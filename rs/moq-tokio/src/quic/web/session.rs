@@ -366,6 +366,15 @@ impl Session {
 			self.close.set(self.map_error(err));
 			return;
 		}
+		if self.web().is_none() {
+			// Raw QUIC mode: no capsule needed. The connection decides which close stands,
+			// including an endpoint close it has yet to take, so record the one it took.
+			self.conn.close(code.into(), reason);
+			if let Some(err) = self.conn.close_reason() {
+				self.close.set(self.map_error(err));
+			}
+			return;
+		}
 		let err = Error::Connection(crate::quic::driver::connection::Error::LocallyClosed {
 			code: code.into(),
 			reason: reason.to_string(),
@@ -395,9 +404,6 @@ impl Session {
 					session.close_with_capsule(send, capsule, code, timeout, critical).await;
 				}));
 			}
-		} else {
-			// Raw QUIC mode: no capsule needed.
-			self.conn.close(code.into(), reason);
 		}
 	}
 
@@ -1221,9 +1227,13 @@ mod tests {
 	async fn connect_credentials_stay_out_of_traces() {
 		let (client, server, _endpoints) = pair().await;
 		let url: url::Url = "https://localhost/room?jwt=url-credential".parse().unwrap();
-		let request = ConnectRequest::new(url)
-			.with_header(http::header::AUTHORIZATION, "Bearer header-credential".parse().unwrap())
-			.with_header(http::header::COOKIE, "session=cookie-credential".parse().unwrap());
+		let mut request = ConnectRequest::new(url);
+		request
+			.headers
+			.append(http::header::AUTHORIZATION, "Bearer header-credential".parse().unwrap());
+		request
+			.headers
+			.append(http::header::COOKIE, "session=cookie-credential".parse().unwrap());
 		let accept = async {
 			let request = crate::quic::web::Connecting::accept(&server).await.unwrap();
 			assert_eq!(request.headers[http::header::COOKIE], "session=cookie-credential");
@@ -1304,19 +1314,77 @@ mod tests {
 	#[tokio::test]
 	async fn a_rejection_refuses_non_error_statuses() {
 		use futures::FutureExt;
-		// 600 parses as an HTTP status but is no error; 99 is no HTTP status at all.
-		for status in [100, 200, 204, 302, 600, 99] {
+		// 600 is a valid HTTP status, but no error.
+		for status in [100, 200, 204, 302, 600] {
 			let (client, server, _endpoints) = pair().await;
 			let (client, ()) = tokio::join!(
 				Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
 				async {
 					let request = crate::quic::web::Request::accept(server).await.unwrap();
-					assert!(matches!(request.reject(status).now_or_never(),
+					let code = http::StatusCode::from_u16(status).unwrap();
+					assert!(matches!(request.reject(code).now_or_never(),
 						Some(Err(crate::quic::web::Error::Handshake(crate::quic::web::HandshakeError::Status(actual)))) if actual == status));
 				},
 			);
 			assert!(client.is_err());
 		}
+	}
+
+	/// A rejection carries its headers, so a server can tell the client when to retry.
+	#[tokio::test]
+	async fn a_rejection_carries_its_headers() {
+		let (client, server, _endpoints) = pair().await;
+		let reject = async {
+			let request = crate::quic::web::Request::accept(server).await.unwrap();
+			let mut response = ConnectResponse::new(http::StatusCode::SERVICE_UNAVAILABLE);
+			response.headers.insert(http::header::RETRY_AFTER, "5".parse().unwrap());
+			request.reject(response).await.unwrap();
+		};
+		// The client's own handshake stops at the status, so read the raw response.
+		let connect = async {
+			let _settings = Settings::connect(&client).await.unwrap();
+			let (mut send, mut recv) = client.open_bi(Default::default()).await.unwrap();
+			let url = url::Url::parse("https://localhost/").unwrap();
+			ConnectRequest::new(url).to_proto().write(&mut send).await.unwrap();
+			web_transport_proto::ConnectResponse::read(&mut recv).await.unwrap()
+		};
+		let ((), response) = tokio::join!(reject, connect);
+		assert_eq!(response.status, http::StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(response.headers[http::header::RETRY_AFTER], "5");
+	}
+
+	/// A rejection cancelled while it waits for the client's acknowledgement still closes.
+	#[tokio::test]
+	async fn a_cancelled_rejection_still_closes() {
+		let (client, server, _endpoints, gate) = gated_pair().await;
+		// The caller may hold the connection past the rejection, so no last-handle close can help.
+		let conn = server.clone();
+		let reject = async {
+			let request = crate::quic::web::Request::accept(server).await.unwrap();
+			// The response cannot leave, so the rejection waits out its grace period.
+			gate.blocked.store(true, Ordering::SeqCst);
+			let mut reject = Box::pin(request.reject(http::StatusCode::SERVICE_UNAVAILABLE));
+			assert!(futures::poll!(&mut reject).is_pending());
+			drop(reject);
+			let reason = conn.close_reason();
+			assert!(
+				matches!(
+					reason,
+					Some(crate::quic::driver::connection::Error::LocallyClosed { .. })
+				),
+				"cancelling the rejection left it open: {reason:?}"
+			);
+			gate.blocked.store(false, Ordering::SeqCst);
+			for waker in std::mem::take(&mut *gate.wakers.lock().unwrap()) {
+				waker.wake();
+			}
+		};
+		// The close discards the unsent response, so the client's handshake just ends.
+		let (client, ()) = tokio::join!(
+			Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
+			reject,
+		);
+		assert!(client.is_err());
 	}
 
 	/// An empty FIN needs no read; payload remains readable before the close watch ends.

@@ -139,25 +139,19 @@ impl Workers {
 	) -> anyhow::Result<Self> {
 		// Before any TLS loads or socket binds, so a bad `[quic]` has no side effects.
 		server.quic.validate()?;
-		// Every setting by name, so one added to `listen` fails to compile here until
-		// these workers honor or refuse it.
+		// A setting added to `listen` must be honored or refused here too. The
+		// implementation is mapped onto the moq handshake by `listen.server()`, and the
+		// load balancer's nonce and forwarding need an id, refused below.
 		let moq_tokio::listen::Resolved {
 			bind,
 			versions,
-			// With the versions and timeout, mapped onto the moq handshake by `listen.server()`.
-			implementation: _,
 			timeout,
 			tls: listen_tls,
 			preferred_v4,
 			preferred_v6,
-			lb:
-				moq_tokio::listen::LoadBalancer {
-					id: lb_id,
-					nonce: _,
-					// Needs an id, refused below.
-					forward: _,
-				},
+			lb: moq_tokio::listen::LoadBalancer { id: lb_id, .. },
 			reset_secret,
+			..
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
 		let moq = server.listen.server()?;
@@ -501,7 +495,7 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 	transport.limits.receive_window = NonZeroU64::new(quic.receive_window);
 	transport.limits.stream_receive_window = NonZeroU64::new(quic.stream_receive_window);
 	transport.limits.send_window = NonZeroU64::new(quic.send_window);
-	transport.congestion = quic.congestion_control.into();
+	transport.congestion = quic.congestion_control.clone().into();
 	Ok(transport)
 }
 
@@ -850,8 +844,8 @@ impl crate::incoming::Incoming for Request {
 		self.handshake.role()
 	}
 
-	fn peer_node(&self) -> Option<std::num::NonZeroU64> {
-		self.handshake.peer_node()
+	fn declared_node(&self) -> Option<moq_net::NodeId> {
+		self.handshake.declared_node()
 	}
 
 	fn with_stats(mut self, stats: moq_net::stats::Session) -> Self {
@@ -969,7 +963,7 @@ mod tests {
 				set(&mut server.listen);
 				let err = Workers::bind(
 					server,
-					moq_tokio::worker::Config::new(1),
+					moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 					&mut crate::handoff::Sockets::disabled(),
 				)
 				.expect_err("the workers cannot advertise a preferred address");
@@ -988,7 +982,7 @@ mod tests {
 		server.listen.lb.nonce = Some(8);
 		let err = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(1),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.expect_err("a QUIC-LB nonce without an id is refused");
@@ -1085,7 +1079,7 @@ mod tests {
 		server.quic.keylog = Some(std::path::PathBuf::new());
 		let err = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(1),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.expect_err("an empty keylog path must be refused");
@@ -1112,7 +1106,7 @@ mod tests {
 		server.listen.tls.generate = vec!["localhost".into()];
 		let workers = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(2),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(2).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.unwrap();

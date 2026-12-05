@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { race, Signal } from "@moq/signals";
-import { Consumer as BroadcastConsumer, Producer as BroadcastProducer, type FetchFrom } from "./broadcast.ts";
+import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
@@ -15,6 +15,7 @@ import { Subscriber as IetfSubscriber } from "./ietf/subscriber.ts";
 import { Version as IetfVersion } from "./ietf/version.ts";
 import { type DropRun, type Hole, hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
 import type { Lister } from "./listing.ts";
+import { textFrame } from "./mock.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Front, routeFailed } from "./resume.ts";
@@ -42,18 +43,29 @@ const path = Path.from("live");
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-// Each clock a test installs, closed after it even when it times out: a timed-out test never
-// reaches its own `finally`, and a clock left installed carries its timers into every later test.
-const installs: Installed[] = [];
+// Each test's teardown, run after it even when it times out: a timed-out test never reaches its
+// own end, and a clock left installed carries its timers into every later test.
+const cleanups: (() => void)[] = [];
 afterEach(() => {
-	for (const installed of installs.splice(0).reverse()) installed.close();
+	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
+
+/** Run `cleanup` once the test ends, after anything deferred later. */
+function defer(cleanup: () => void): void {
+	cleanups.push(cleanup);
+}
 
 /** Install `clock` until the test ends, or until the returned handle closes. */
 function install(clock: Manual): Installed {
 	const installed = clock.install();
-	installs.push(installed);
+	defer(() => installed.close());
 	return installed;
+}
+
+/** A manual clock, installed until `installed` closes. */
+function manual() {
+	const clock = new Manual();
+	return { clock, installed: install(clock) };
 }
 
 async function settle() {
@@ -194,9 +206,32 @@ async function setup() {
 	};
 }
 
+// A routed reader's join reads the live group's moq-timestamp Object ID from a route copy's cached
+// group, never replaying it into a mirror, and agrees with what a mirror of it derives.
+test("a routed join reads the cached timed Object ID without mirroring the group", async () => {
+	const fx = await setup();
+	const source = defined(fx.a.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	const reader = fx.active.track("video").subscribe({ ranges: [{}] });
+	await settle();
+	const group = hooks.createEmpty(source, 1000n);
+	const ids: (bigint | undefined)[] = [];
+	for (const [index, ms] of [1000, 1033, 1033, 1100].entries()) {
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
+		await settle();
+		const direct = hooks.cachedTimedId(reader, 1000n, index, Timescale.MILLI);
+		const mirrored = defined(hooks.cachedGroup(reader, 1000n));
+		expect(direct).toBe(hooks.groupTimedId(mirrored, index, Timescale.MILLI));
+		mirrored.close();
+		ids.push(direct);
+	}
+	expect(ids).toEqual([0n, 33n, 34n, 100n]);
+	group.finish();
+	reader.close();
+	fx.close();
+});
+
 test("returning to a route reuses its subscription and held group", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -205,42 +240,39 @@ test("returning to a route reuses its subscription and held group", async () => 
 	const mirrored = spyOn(open, "mirror");
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		await clock.advance(Duration.ZERO);
-		const held = sub.tryRecvGroup();
-		if (!held) throw new Error("expected the held group");
-		expect(dec.decode((await held.readFrame())?.payload)).toBe("0.0");
-		for (let round = 0; round < 32; round++) {
-			front.serve(handles[round % 2]);
-			await clock.advance(Duration.ZERO);
-			expect(sub.tryRecvGroup()).toBeUndefined();
-			expect(mirrored.mock.calls.length).toBe(1);
-		}
-		tracks[1].write(1n);
-		expect(drain(sub)).toEqual([1n]);
-		front.serve(handles[0]);
-		await clock.advance(Duration.ZERO);
-		open.writeFrame({ payload: enc.encode("0.1"), timestamp: Timestamp.unscaled(open.start) });
-		expect(dec.decode((await held.readFrame())?.payload)).toBe("0.1");
-		tracks[0].write(2n);
-		expect(drain(sub)).toEqual([2n]);
-		held.close();
-	} finally {
+	defer(() => {
 		mirrored.mockRestore();
 		open.finish();
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const held = sub.tryRecvGroup();
+	if (!held) throw new Error("expected the held group");
+	expect(dec.decode((await held.readFrame())?.payload)).toBe("0.0");
+	for (let round = 0; round < 32; round++) {
+		front.serve(handles[round % 2]);
+		await clock.advance(Duration.ZERO);
+		expect(sub.tryRecvGroup()).toBeUndefined();
+		expect(mirrored.mock.calls.length).toBe(1);
 	}
+	tracks[1].write(1n);
+	expect(drain(sub)).toEqual([1n]);
+	front.serve(handles[0]);
+	await clock.advance(Duration.ZERO);
+	open.writeFrame({ payload: enc.encode("0.1"), timestamp: Timestamp.unscaled(open.start) });
+	expect(dec.decode((await held.readFrame())?.payload)).toBe("0.1");
+	tracks[0].write(2n);
+	expect(drain(sub)).toEqual([2n]);
+	held.close();
 });
 
 // Mirrors `a_front_refresh_moves_to_the_next_copy` in rs/moq-net/src/model/track.rs: a pending
 // refresh outlives the copy it asked, and only the logical track closing rejects it.
 test("a pending refresh moves to the next copy when the one it asked closes", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -253,39 +285,37 @@ test("a pending refresh moves to the next copy when the one it asked closes", as
 	});
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe();
-	try {
-		await clock.advance(Duration.ZERO);
-		const refresh = sub.refresh();
-		expect(await isPending(refresh)).toBe(true);
-		tracks[0].abort(new StreamError(StreamCode.SessionClosed));
-		expect(await isPending(refresh)).toBe(true);
-
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		expect(await isPending(refresh)).toBe(true);
-		await clock.advance(Duration.secs(5));
-		expect(tracks[1].demand().refresh.peek()).toBe(true);
-		await refresh;
-
-		const group = hooks.createEmpty(tracks[1], 1n);
-		group.writeFrame({ payload: enc.encode("1"), timestamp: Timestamp.unscaled(group.start) });
-		group.finish();
-		drain(sub);
-		const closed = sub.refresh().catch((err: unknown) => err);
-		expect(await isPending(closed)).toBe(true);
-		// The serving route loses the track: the read ends it, and the refresh with it.
-		tracks[1].abort(new StreamError(StreamCode.Internal));
-		const ended = await sub.recvGroup().catch((err: unknown) => err);
-		expect(ended).toBeInstanceOf(StreamError);
-		expect(await closed).toBe(ended);
-		expect(await sub.refresh().catch((err: unknown) => err)).toBe(ended);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	const refresh = sub.refresh();
+	expect(await isPending(refresh)).toBe(true);
+	tracks[0].abort(new StreamError(StreamCode.SessionClosed));
+	expect(await isPending(refresh)).toBe(true);
+
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	expect(await isPending(refresh)).toBe(true);
+	await clock.advance(Duration.secs(5));
+	expect(tracks[1].demand().refresh.peek()).toBe(true);
+	await refresh;
+
+	const group = hooks.createEmpty(tracks[1], 1n);
+	group.writeFrame({ payload: enc.encode("1"), timestamp: Timestamp.unscaled(group.start) });
+	group.finish();
+	drain(sub);
+	const closed = sub.refresh().catch((err: unknown) => err);
+	expect(await isPending(closed)).toBe(true);
+	// The serving route loses the track: the read ends it, and the refresh with it.
+	tracks[1].abort(new StreamError(StreamCode.Internal));
+	const ended = await sub.recvGroup().catch((err: unknown) => err);
+	expect(ended).toBeInstanceOf(StreamError);
+	expect(await closed).toBe(ended);
+	expect(await sub.refresh().catch((err: unknown) => err)).toBe(ended);
 });
 
 /**
@@ -293,8 +323,7 @@ test("a pending refresh moves to the next copy when the one it asked closes", as
  * what another route already handed out comes through the backfill: the late group once.
  */
 test("a returning route backfills below the reader's newest", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -303,32 +332,30 @@ test("a returning route backfills below the reader's newest", async () => {
 	const mirrored = spyOn(open, "mirror");
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		await clock.advance(Duration.ZERO);
-		const held = sub.tryRecvGroup();
-		if (!held) throw new Error("expected the held group");
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		tb.write(10n);
-		tb.write(20n);
-		expect(drain(sub)).toEqual([20n, 10n]);
-		ta.write(15n);
-		front.serve(handles[0]);
-		await clock.advance(Duration.ZERO);
-		expect(mirrored.mock.calls.length).toBe(1);
-		expect(drain(sub)).toEqual([15n]);
-		ta.write(26n);
-		expect(drain(sub)).toEqual([26n]);
-		held.close();
-	} finally {
+	defer(() => {
 		mirrored.mockRestore();
 		open.finish();
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	const held = sub.tryRecvGroup();
+	if (!held) throw new Error("expected the held group");
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	tb.write(10n);
+	tb.write(20n);
+	expect(drain(sub)).toEqual([20n, 10n]);
+	ta.write(15n);
+	front.serve(handles[0]);
+	await clock.advance(Duration.ZERO);
+	expect(mirrored.mock.calls.length).toBe(1);
+	expect(drain(sub)).toEqual([15n]);
+	ta.write(26n);
+	expect(drain(sub)).toEqual([26n]);
+	held.close();
 });
 
 /**
@@ -336,8 +363,7 @@ test("a returning route backfills below the reader's newest", async () => {
  * range: the cap never becomes the range's own end.
  */
 test("a returning route keeps the reader's bounded end across its cap", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -350,29 +376,27 @@ test("a returning route keeps the reader's bounded end across its cap", async ()
 			ranges: [{ start: 0n, end: 100n }],
 		}),
 	);
-	try {
-		await clock.advance(Duration.ZERO);
-		const held = sub.tryRecvGroup();
-		if (!held) throw new Error("expected the held group");
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		tb.write(10n);
-		tb.write(20n);
-		expect(drain(sub)).toEqual([20n, 10n]);
-		front.serve(handles[0]);
-		await clock.advance(Duration.ZERO);
-		ta.write(30n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([30n]);
-		held.close();
-	} finally {
+	defer(() => {
 		open.finish();
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	const held = sub.tryRecvGroup();
+	if (!held) throw new Error("expected the held group");
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	tb.write(10n);
+	tb.write(20n);
+	expect(drain(sub)).toEqual([20n, 10n]);
+	front.serve(handles[0]);
+	await clock.advance(Duration.ZERO);
+	ta.write(30n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([30n]);
+	held.close();
 });
 
 /**
@@ -380,8 +404,7 @@ test("a returning route keeps the reader's bounded end across its cap", async ()
  * the old ones resolved to.
  */
 test("a resumed reader's replaced ranges reach its serving copy", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -394,38 +417,35 @@ test("a resumed reader's replaced ranges reach its serving copy", async () => {
 			ranges: [{ start: 0n, end: 100n }],
 		}),
 	);
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([5n]);
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		tb.write(10n);
-		expect(drain(sub)).toEqual([10n]);
-		sub.update(
-			withMax({
-				delay: { max: Duration.millis(3_600_000) },
-				ranges: [{ start: 50n, end: 60n }],
-			}),
-		);
-		await clock.advance(Duration.ZERO);
-		tb.write(30n);
-		tb.write(55n);
-		tb.write(70n);
-		await clock.advance(Duration.ZERO);
-		// 30 holds time 50, so the new range starts there; 70 is past its end.
-		expect(drain(sub)).toEqual([55n, 30n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([5n]);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	tb.write(10n);
+	expect(drain(sub)).toEqual([10n]);
+	sub.update(
+		withMax({
+			delay: { max: Duration.millis(3_600_000) },
+			ranges: [{ start: 50n, end: 60n }],
+		}),
+	);
+	await clock.advance(Duration.ZERO);
+	tb.write(30n);
+	tb.write(55n);
+	tb.write(70n);
+	await clock.advance(Duration.ZERO);
+	// 30 holds time 50, so the new range starts there; 70 is past its end.
+	expect(drain(sub)).toEqual([55n, 30n]);
 });
 
 test("a serving copy behind an inner front offers its group in Group Order before a replaced copy's", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const inner = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
@@ -434,29 +454,26 @@ test("a serving copy behind an inner front offers its group in Group Order befor
 	ta.write(2n);
 	front.serve(sources[0].consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 10n }] });
-	try {
-		await clock.advance(Duration.ZERO);
-		const first = sub.tryRecvGroup();
-		expect(first?.start).toBe(2n);
-		first?.close();
-		// The replaced copy still holds 0 unread; the serving one, behind an inner front, holds 3.
-		inner.serve(sources[1].consume());
-		front.serve(inner.consumer);
-		tb.write(3n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([3n, 0n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		inner.consumer.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	const first = sub.tryRecvGroup();
+	expect(first?.start).toBe(2n);
+	first?.close();
+	// The replaced copy still holds 0 unread; the serving one, behind an inner front, holds 3.
+	inner.serve(sources[1].consume());
+	front.serve(inner.consumer);
+	tb.write(3n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([3n, 0n]);
 });
 
 test("a closed copy still holding groups hands them out in the reader's new Group Order", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -466,30 +483,27 @@ test("a closed copy still holding groups hands them out in the reader's new Grou
 	front.serve(handles[0]);
 	const preferences = { delay: { max: Duration.millis(3_600_000) }, ranges: [{ start: 0n }] };
 	const sub = front.consumer.track("seq").subscribe(withMax(preferences));
-	try {
-		await clock.advance(Duration.ZERO);
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		// The replaced copy's subscription closes with groups 0 and 1 still unread.
-		ta.producer.close();
-		await clock.advance(Duration.ZERO);
-		sub.update(withMax({ ...preferences, order: "ascending" }));
-		await clock.advance(Duration.ZERO);
-		tb.write(2n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([0n, 1n, 2n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	// The replaced copy's subscription closes with groups 0 and 1 still unread.
+	ta.producer.close();
+	await clock.advance(Duration.ZERO);
+	sub.update(withMax({ ...preferences, order: "ascending" }));
+	await clock.advance(Duration.ZERO);
+	tb.write(2n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([0n, 1n, 2n]);
 });
 
 test("a group the window dropped above the serving copy's resume point is backfilled once ranges widen to it", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -508,34 +522,31 @@ test("a group the window dropped above the serving copy's resume point is backfi
 			{ order: "ascending" },
 		),
 	);
-	try {
-		await clock.advance(Duration.ZERO);
-		const first = sub.tryRecvGroup();
-		expect(first?.start).toBe(10n);
-		first?.close();
-		// The new copy resumes at group 10 and places time 50 at group 40, the newest it holds at
-		// or before it, which the reader's window leaves out: dropped above that resume point.
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		tb.write(40n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([50n]);
-		sub.update({ ranges: [{ start: 40n, end: 60n }] });
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([40n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	const first = sub.tryRecvGroup();
+	expect(first?.start).toBe(10n);
+	first?.close();
+	// The new copy resumes at group 10 and places time 50 at group 40, the newest it holds at
+	// or before it, which the reader's window leaves out: dropped above that resume point.
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	tb.write(40n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([50n]);
+	sub.update({ ranges: [{ start: 40n, end: 60n }] });
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([40n]);
 });
 
 test("a backfill places a time start its serving copy raised, at the group holding it", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -545,28 +556,26 @@ test("a backfill places a time start its serving copy raised, at the group holdi
 	ta.write(8n);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe(from(8n));
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([8n]);
-		// The replacement resumes from 8, holding nothing yet, so its cache places nothing.
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		sub.update(from(7n));
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		for (const key of [6n, 8n, 9n]) tb.write(key);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub).sort()).toEqual([6n, 9n]);
-		expect(hooks.servingResolved(sub)[0]?.start).toBe(6n);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([8n]);
+	// The replacement resumes from 8, holding nothing yet, so its cache places nothing.
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	sub.update(from(7n));
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	for (const key of [6n, 8n, 9n]) tb.write(key);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub).sort()).toEqual([6n, 9n]);
+	expect(hooks.servingResolved(sub)[0]?.start).toBe(6n);
 });
 
 // A time start added under the serving copy's resume point, over history the reader's budget folded
@@ -574,40 +583,37 @@ test("a backfill places a time start its serving copy raised, at the group holdi
 // the fold took, which the backfill then asks for. Mirrors the Rust
 // `an_added_time_start_over_folded_history_below_the_resume_point_reads_it`.
 test("an added time start over folded history below the resume point reads it", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
 	const [ta, tb] = sources.map(copy);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe(joining(Duration.ZERO));
-	try {
-		await clock.advance(Duration.ZERO);
-		ta.write(10n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([10n]);
-		ta.write(12n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([12n]);
-		// The replacement resumes from 12, holding nothing yet, so its cache places nothing.
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		sub.update({ ranges: [...(joining(Duration.ZERO).ranges ?? []), { start: 5n, end: 9n }] });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		for (const key of [7n, 12n, 13n]) tb.write(key);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub).sort()).toEqual([13n, 7n].sort());
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(10n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([10n]);
+	ta.write(12n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([12n]);
+	// The replacement resumes from 12, holding nothing yet, so its cache places nothing.
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	sub.update({ ranges: [...(joining(Duration.ZERO).ranges ?? []), { start: 5n, end: 9n }] });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	for (const key of [7n, 12n, 13n]) tb.write(key);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub).sort()).toEqual([13n, 7n].sort());
 });
 
 /** Whether a reader asks `producer` for every group from `key` on. */
@@ -626,8 +632,7 @@ test.each([false, true])(
 	"a history range added beside an unbounded one keeps its backfill (other reader: %p)",
 	async (other) => {
 		const K = 1_000_000n;
-		const clock = new Manual();
-		const installed = install(clock);
+		const { clock } = manual();
 		const front = new Front();
 		const sources = [new BroadcastProducer(), new BroadcastProducer()];
 		const handles = sources.map((source) => source.consume());
@@ -645,25 +650,7 @@ test.each([false, true])(
 			.track("seq")
 			.subscribe({ ranges: [{ start: { live: { min: Duration.secs(30), max: null } } }] });
 		const early = other ? tb.producer.subscribe({ ranges: [{ start: 0n, end: 10n }] }) : undefined;
-		try {
-			await clock.advance(Duration.ZERO);
-			ta.write(K);
-			await clock.advance(Duration.ZERO);
-			expect(drain(sub)).toEqual([K]);
-			front.serve(handles[1]);
-			await clock.advance(Duration.ZERO);
-			tb.write(K + 1n);
-			await clock.advance(Duration.ZERO);
-			expect(drain(sub)).toEqual([K + 1n]);
-			expect(askedFrom(tb.producer, K - 1n)).toBe(false);
-			hooks.startTrack(tb.producer, { start: K, requested: other ? 0n : K });
-			sub.update({ ranges: [{}, { start: 0n, end: K - 1n }] });
-			for (let i = 0; i < 3; i++) {
-				await clock.advance(Duration.ZERO);
-				expect(drain(sub)).toEqual([]);
-				expect(askedFrom(tb.producer, 0n)).toBe(true);
-			}
-		} finally {
+		defer(() => {
 			early?.close();
 			for (const fill of fills) fill.close();
 			requests.close();
@@ -671,7 +658,23 @@ test.each([false, true])(
 			front.consumer.close();
 			for (const handle of handles) handle.close();
 			for (const source of sources) source.close();
-			installed.close();
+		});
+		await clock.advance(Duration.ZERO);
+		ta.write(K);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([K]);
+		front.serve(handles[1]);
+		await clock.advance(Duration.ZERO);
+		tb.write(K + 1n);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([K + 1n]);
+		expect(askedFrom(tb.producer, K - 1n)).toBe(false);
+		hooks.startTrack(tb.producer, { start: K, requested: other ? 0n : K });
+		sub.update({ ranges: [{}, { start: 0n, end: K - 1n }] });
+		for (let i = 0; i < 3; i++) {
+			await clock.advance(Duration.ZERO);
+			expect(drain(sub)).toEqual([]);
+			expect(askedFrom(tb.producer, 0n)).toBe(true);
 		}
 	},
 );
@@ -680,8 +683,7 @@ test.each([false, true])(
 // more: a read closes once the track ends, though no group came from the backfill.
 test("a backfill through an inner front that ended cleanly lets the read close", async () => {
 	const K = 1_000_000n;
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const inner = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
@@ -692,45 +694,42 @@ test("a backfill through an inner front that ended cleanly lets the read close",
 	const sub = front.consumer
 		.track("seq")
 		.subscribe({ ranges: [{ start: { live: { min: Duration.secs(30), max: null } } }] });
-	try {
-		await clock.advance(Duration.ZERO);
-		ta.write(K);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([K]);
-		inner.serve(handles[1]);
-		front.serve(inner.consumer);
-		await clock.advance(Duration.ZERO);
-		tb.write(K + 1n);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([K + 1n]);
-		hooks.startTrack(tb.producer, { start: K, requested: K });
-		sub.update({ ranges: [{}, { start: 0n, end: K - 1n }] });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		// The route drops the history and ends.
-		hooks.dropTrackGroups(tb.producer, 0n, K, { reason: "drop" });
-		tb.producer.finish();
-		tb.producer.close();
-		// Nobody reads: the read closes from the copies alone.
-		for (let i = 0; i < 4; i++) await clock.advance(Duration.ZERO);
-		expect(sub.closed.peek()).toBeNull();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		inner.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(K);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([K]);
+	inner.serve(handles[1]);
+	front.serve(inner.consumer);
+	await clock.advance(Duration.ZERO);
+	tb.write(K + 1n);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([K + 1n]);
+	hooks.startTrack(tb.producer, { start: K, requested: K });
+	sub.update({ ranges: [{}, { start: 0n, end: K - 1n }] });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	// The route drops the history and ends.
+	hooks.dropTrackGroups(tb.producer, 0n, K, { reason: "drop" });
+	tb.producer.finish();
+	tb.producer.close();
+	// Nobody reads: the read closes from the copies alone.
+	for (let i = 0; i < 4; i++) await clock.advance(Duration.ZERO);
+	expect(sub.closed.peek()).toBeNull();
 });
 
 // As above, but the route answers one history group just before it ends: the backfill holding it
 // unread through the inner front stays until the read takes it.
 test("a backfill through an inner front that ended cleanly keeps its unread group", async () => {
 	const K = 1_000_000n;
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const inner = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
@@ -741,45 +740,42 @@ test("a backfill through an inner front that ended cleanly keeps its unread grou
 	const sub = front.consumer
 		.track("seq")
 		.subscribe({ ranges: [{ start: { live: { min: Duration.secs(30), max: null } } }] });
-	try {
-		await clock.advance(Duration.ZERO);
-		ta.write(K);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([K]);
-		inner.serve(handles[1]);
-		front.serve(inner.consumer);
-		await clock.advance(Duration.ZERO);
-		tb.write(K + 1n);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([K + 1n]);
-		hooks.startTrack(tb.producer, { start: K, requested: K });
-		sub.update({ ranges: [{}, { start: 0n, end: K - 1n }] });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		// The route answers 5, drops the rest of the history, and ends before anyone reads.
-		tb.write(5n);
-		hooks.dropTrackGroups(tb.producer, 0n, 5n, { reason: "drop" });
-		hooks.dropTrackGroups(tb.producer, 6n, K, { reason: "drop" });
-		tb.producer.finish();
-		tb.producer.close();
-		for (let i = 0; i < 4; i++) await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([5n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		inner.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(K);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([K]);
+	inner.serve(handles[1]);
+	front.serve(inner.consumer);
+	await clock.advance(Duration.ZERO);
+	tb.write(K + 1n);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([K + 1n]);
+	hooks.startTrack(tb.producer, { start: K, requested: K });
+	sub.update({ ranges: [{}, { start: 0n, end: K - 1n }] });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	// The route answers 5, drops the rest of the history, and ends before anyone reads.
+	tb.write(5n);
+	hooks.dropTrackGroups(tb.producer, 0n, 5n, { reason: "drop" });
+	hooks.dropTrackGroups(tb.producer, 6n, K, { reason: "drop" });
+	tb.producer.finish();
+	tb.producer.close();
+	for (let i = 0; i < 4; i++) await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([5n]);
 });
 
 // An ordered read holding a group for an unplaced time start still runs its cursor, so the serving
 // copy's fatal abort reaches it. Mirrors the Rust `a_fronts_held_group_sees_its_copys_fatal_abort`.
 test("a front's held group sees its serving copy's fatal abort", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const source = new BroadcastProducer();
 	const handle = source.consume();
@@ -794,26 +790,24 @@ test("a front's held group sees its serving copy's fatal abort", async () => {
 		.track("seq")
 		.subscribe({ ranges: [{ start: 0n }] })
 		.ordered();
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(ordered.tryNextItem()?.group?.start).toBe(0n);
-		// Group 2 is held behind the gap.
-		expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
-		// Group 2 may still hold time 5, until a later group starts.
-		ordered.update({ ranges: [{ start: 5n }] });
-		await clock.advance(Duration.ZERO);
-		expect(ordered.tryNextItem()).toBeUndefined();
-		const error = new StreamError(StreamCode.FrameTooLarge);
-		const next = ordered.nextItem();
-		ta.producer.abort(error);
-		await expect(next).rejects.toBe(error);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		handle.close();
 		source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
+	// Group 2 is held behind the gap.
+	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
+	// Group 2 may still hold time 5, until a later group starts.
+	ordered.update({ ranges: [{ start: 5n }] });
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()).toBeUndefined();
+	const error = new StreamError(StreamCode.FrameTooLarge);
+	const next = ordered.nextItem();
+	ta.producer.abort(error);
+	await expect(next).rejects.toBe(error);
 });
 
 /**
@@ -839,8 +833,7 @@ test("a front's ordered read reports a drop landing with the group above it", as
 	] as const) {
 		for (const hole of holes) {
 			const name = `${JSON.stringify(hole)}, ${below} from ${from}`;
-			const clock = new Manual();
-			const installed = install(clock);
+			const { clock, installed } = manual();
 			const front = new Front();
 			const source = new BroadcastProducer();
 			const handle = source.consume();
@@ -887,8 +880,7 @@ test("a front's ordered read reports a drop landing with the group above it", as
  * `a_fronts_queued_gap_waits_for_an_updates_time_start_to_place`.
  */
 test("a front's queued gap waits for an update's time start to place", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const source = new BroadcastProducer();
 	const handle = source.consume();
@@ -901,23 +893,21 @@ test("a front's queued gap waits for an update's time start to place", async () 
 		.track("seq")
 		.subscribe({ ranges: [{ start: 0n }] })
 		.ordered();
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(ordered.tryNextGroup()?.start).toBe(0n);
-		ordered.update({ ranges: [{ start: 5n }] });
-		await clock.advance(Duration.ZERO);
-		expect(ordered.tryNextItem()).toBeUndefined();
-		hooks.timeStarts(ta.producer, [[5n, 5n]]);
-		ta.write(5n);
-		await clock.advance(Duration.ZERO);
-		expect(ordered.tryNextItem()?.group?.start).toBe(5n);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		handle.close();
 		source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextGroup()?.start).toBe(0n);
+	ordered.update({ ranges: [{ start: 5n }] });
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()).toBeUndefined();
+	hooks.timeStarts(ta.producer, [[5n, 5n]]);
+	ta.write(5n);
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()?.group?.start).toBe(5n);
 });
 
 /**
@@ -926,8 +916,7 @@ test("a front's queued gap waits for an update's time start to place", async () 
  * `Reader::poll_group`, which returns a serving copy's refusal without marking the copy done.
  */
 test("a front's read recovers from its serving copy's range refusal", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const source = new BroadcastProducer();
 	const handle = source.consume();
@@ -940,25 +929,23 @@ test("a front's read recovers from its serving copy's range refusal", async () =
 		.track("seq")
 		.subscribe({ ranges: [{ start: 5n, end: 6n }, { start: 10n }] })
 		.ordered();
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(ordered.tryNextItem()).toBeUndefined();
-		const fill = await requests.requestedFill();
-		const error = new StreamError(StreamCode.Old);
-		fill?.refuseGroups(fill.start, fill.end ?? 10n, error);
-		await clock.advance(Duration.ZERO);
-		expect(() => ordered.tryNextItem()).toThrow(error);
-		ordered.update({ ranges: [{ start: 10n }] });
-		await clock.advance(Duration.ZERO);
-		expect(ordered.tryNextItem()?.group?.start).toBe(10n);
-	} finally {
+	defer(() => {
 		requests.close();
 		ordered.close();
 		front.consumer.close();
 		handle.close();
 		source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()).toBeUndefined();
+	const fill = await requests.requestedFill();
+	const error = new StreamError(StreamCode.Old);
+	fill?.refuseGroups(fill.start, fill.end ?? 10n, error);
+	await clock.advance(Duration.ZERO);
+	expect(() => ordered.tryNextItem()).toThrow(error);
+	ordered.update({ ranges: [{ start: 10n }] });
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()?.group?.start).toBe(10n);
 });
 
 /**
@@ -966,8 +953,7 @@ test("a front's read recovers from its serving copy's range refusal", async () =
  * refusal, not the track's end. Mirrors the Rust `a_nested_fronts_held_group_waits_behind_its_copys_refusal`.
  */
 test("a nested front's read recovers from its inner copy's range refusal", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const inner = new Front();
 	const source = new BroadcastProducer();
@@ -982,26 +968,24 @@ test("a nested front's read recovers from its inner copy's range refusal", async
 		.track("seq")
 		.subscribe({ ranges: [{ start: 5n, end: 6n }, { start: 10n }] })
 		.ordered();
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(ordered.tryNextItem()).toBeUndefined();
-		const fill = await requests.requestedFill();
-		const error = new StreamError(StreamCode.Old);
-		fill?.refuseGroups(fill.start, fill.end ?? 10n, error);
-		await clock.advance(Duration.ZERO);
-		expect(() => ordered.tryNextItem()).toThrow(error);
-		ordered.update({ ranges: [{ start: 10n }] });
-		await clock.advance(Duration.ZERO);
-		expect(ordered.tryNextItem()?.group?.start).toBe(10n);
-	} finally {
+	defer(() => {
 		requests.close();
 		ordered.close();
 		front.consumer.close();
 		inner.consumer.close();
 		handle.close();
 		source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()).toBeUndefined();
+	const fill = await requests.requestedFill();
+	const error = new StreamError(StreamCode.Old);
+	fill?.refuseGroups(fill.start, fill.end ?? 10n, error);
+	await clock.advance(Duration.ZERO);
+	expect(() => ordered.tryNextItem()).toThrow(error);
+	ordered.update({ ranges: [{ start: 10n }] });
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()?.group?.start).toBe(10n);
 });
 
 /**
@@ -1009,8 +993,7 @@ test("a nested front's read recovers from its inner copy's range refusal", async
  * next read reports. Mirrors the Rust `a_fronts_held_group_goes_out_before_its_copys_fatal_abort`.
  */
 test("a front's held group goes out before its serving copy's fatal abort", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const source = new BroadcastProducer();
 	const handle = source.consume();
@@ -1024,22 +1007,20 @@ test("a front's held group goes out before its serving copy's fatal abort", asyn
 		.track("seq")
 		.subscribe({ ranges: [{ start: 0n }] })
 		.ordered();
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(ordered.tryNextItem()?.group?.start).toBe(0n);
-		// Group 2 is held behind the gap.
-		expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
-		const error = new StreamError(StreamCode.FrameTooLarge);
-		ta.producer.abort(error);
-		expect(ordered.tryNextItem()?.group?.start).toBe(2n);
-		await expect(ordered.nextItem()).rejects.toBe(error);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		handle.close();
 		source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
+	// Group 2 is held behind the gap.
+	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
+	const error = new StreamError(StreamCode.FrameTooLarge);
+	ta.producer.abort(error);
+	expect(ordered.tryNextItem()?.group?.start).toBe(2n);
+	await expect(ordered.nextItem()).rejects.toBe(error);
 });
 
 /**
@@ -1048,8 +1029,7 @@ test("a front's held group goes out before its serving copy's fatal abort", asyn
  * `a_backfill_places_a_raised_start_beside_a_waiting_range`.
  */
 test("a backfill places a raised start beside a waiting range", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -1058,29 +1038,27 @@ test("a backfill places a raised start beside a waiting range", async () => {
 	ta.write(8n);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 8n }] });
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([8n]);
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		sub.update({
-			ranges: [{ start: 7n, end: 8n }, { start: 20n }],
-		});
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		for (const key of [6n, 8n]) tb.write(key);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([6n]);
-		expect(hooks.servingResolved(sub)[0]?.start).toBe(6n);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([8n]);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	sub.update({
+		ranges: [{ start: 7n, end: 8n }, { start: 20n }],
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	for (const key of [6n, 8n]) tb.write(key);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([6n]);
+	expect(hooks.servingResolved(sub)[0]?.start).toBe(6n);
 });
 
 /**
@@ -1089,8 +1067,7 @@ test("a backfill places a raised start beside a waiting range", async () => {
  * `a_backfill_places_a_raised_start_under_an_end_past_the_resume_point`.
  */
 test("a backfill places a raised start under an end past the resume point", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -1099,29 +1076,27 @@ test("a backfill places a raised start under an end past the resume point", asyn
 	ta.write(8n);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 8n }] });
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([8n]);
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		sub.update({ ranges: [{ start: 7n, end: 9n }] });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		for (const key of [9n, 8n, 6n]) tb.write(key);
-		hooks.skipTrackGroups(tb.producer, 7n, 8n);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub).sort()).toEqual([6n, 9n]);
-		expect(hooks.servingResolved(sub)[0]).toMatchObject({ start: 6n, end: 10n });
-		expect(await sub.recvGroup()).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([8n]);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	sub.update({ ranges: [{ start: 7n, end: 9n }] });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	for (const key of [9n, 8n, 6n]) tb.write(key);
+	hooks.skipTrackGroups(tb.producer, 7n, 8n);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub).sort()).toEqual([6n, 9n]);
+	expect(hooks.servingResolved(sub)[0]).toMatchObject({ start: 6n, end: 10n });
+	expect(await sub.recvGroup()).toBeUndefined();
 });
 
 /**
@@ -1131,8 +1106,7 @@ test("a backfill places a raised start under an end past the resume point", asyn
  * `a_raised_start_behind_an_inner_front_places_through_it`.
  */
 test("a raised start behind an inner front places through it", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const inner = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
@@ -1143,34 +1117,32 @@ test("a raised start behind an inner front places through it", async () => {
 	ta.write(8n);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 8n }] });
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([8n]);
-		inner.serve(handles[1]);
-		front.serve(inner.consumer);
-		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		sub.update({ ranges: [{ start: 7n, end: 7n }] });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		const read: bigint[] = [];
-		for (const key of [6n, 7n, 8n, 9n]) {
-			tb.write(key);
-			await clock.advance(Duration.ZERO);
-			await clock.advance(Duration.ZERO);
-			read.push(...drain(sub));
-		}
-		expect(read).toEqual([7n]);
-		expect(hooks.servingResolved(sub)[0]).toMatchObject({ start: 7n, end: 8n });
-		expect(await sub.recvGroup()).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		inner.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([8n]);
+	inner.serve(handles[1]);
+	front.serve(inner.consumer);
+	await clock.advance(Duration.ZERO);
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	sub.update({ ranges: [{ start: 7n, end: 7n }] });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	const read: bigint[] = [];
+	for (const key of [6n, 7n, 8n, 9n]) {
+		tb.write(key);
+		await clock.advance(Duration.ZERO);
+		await clock.advance(Duration.ZERO);
+		read.push(...drain(sub));
 	}
+	expect(read).toEqual([7n]);
+	expect(hooks.servingResolved(sub)[0]).toMatchObject({ start: 7n, end: 8n });
+	expect(await sub.recvGroup()).toBeUndefined();
 });
 
 /**
@@ -1179,8 +1151,7 @@ test("a raised start behind an inner front places through it", async () => {
  * past it, never will. Mirrors the Rust `a_backfill_through_an_inner_front_waits_on_a_copy_it_replaced`.
  */
 test("a backfill through an inner front waits on a copy it replaced", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const { clock } = manual();
 	const front = new Front();
 	const inner = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer(), new BroadcastProducer()];
@@ -1192,40 +1163,38 @@ test("a backfill through an inner front waits on a copy it replaced", async () =
 	ta.write(8n);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay }));
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([8n, 6n]);
-		tb.write(6n);
-		tb.write(8n);
-		inner.serve(handles[1]);
-		front.serve(inner.consumer);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		// The late group 7 is asked of the inner front.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-
-		// The inner front moves on to a copy whose feed starts past the gap.
-		hooks.startTrack(tc.producer, { start: 9n });
-		tc.write(9n);
-		inner.serve(handles[2]);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([9n]);
-
-		tb.write(7n);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([7n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		inner.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([8n, 6n]);
+	tb.write(6n);
+	tb.write(8n);
+	inner.serve(handles[1]);
+	front.serve(inner.consumer);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	// The late group 7 is asked of the inner front.
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+
+	// The inner front moves on to a copy whose feed starts past the gap.
+	hooks.startTrack(tc.producer, { start: 9n });
+	tc.write(9n);
+	inner.serve(handles[2]);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([9n]);
+
+	tb.write(7n);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([7n]);
 });
 
 /**
@@ -1234,8 +1203,7 @@ test("a backfill through an inner front waits on a copy it replaced", async () =
  * `an_unplaced_time_start_waits_on_a_replaced_copy`.
  */
 test("an unplaced time start waits on a replaced copy", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -1243,36 +1211,34 @@ test("an unplaced time start waits on a replaced copy", async () => {
 	for (const t of [tb, tc]) hooks.receiveTrack(t.producer);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 7n, end: 7n }] });
-	try {
-		await clock.advance(Duration.ZERO);
-		tb.write(8n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-
-		hooks.startTrack(tc.producer, { start: 9n });
-		tc.write(9n);
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-
-		const read: bigint[] = [];
-		for (const key of [6n, 7n]) {
-			tb.write(key);
-			await clock.advance(Duration.ZERO);
-			await clock.advance(Duration.ZERO);
-			read.push(...drain(sub));
-		}
-		expect(read).toEqual([7n]);
-		expect(hooks.servingResolved(sub)[0]).toMatchObject({ start: 7n, end: 8n });
-		expect(await sub.recvGroup()).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
+	});
+	await clock.advance(Duration.ZERO);
+	tb.write(8n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+
+	hooks.startTrack(tc.producer, { start: 9n });
+	tc.write(9n);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+
+	const read: bigint[] = [];
+	for (const key of [6n, 7n]) {
+		tb.write(key);
+		await clock.advance(Duration.ZERO);
+		await clock.advance(Duration.ZERO);
+		read.push(...drain(sub));
 	}
+	expect(read).toEqual([7n]);
+	expect(hooks.servingResolved(sub)[0]).toMatchObject({ start: 7n, end: 8n });
+	expect(await sub.recvGroup()).toBeUndefined();
 });
 
 /**
@@ -1283,8 +1249,7 @@ test("an unplaced time start waits on a replaced copy", async () => {
  */
 for (const started of [true, false]) {
 	test(`an unplaced time start waits below its time on a replaced copy (started: ${started})`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const { clock } = manual();
 		const front = new Front();
 		const sources = [new BroadcastProducer(), new BroadcastProducer()];
 		const handles = sources.map((source) => source.consume());
@@ -1292,31 +1257,29 @@ for (const started of [true, false]) {
 		for (const t of [tb, tc]) hooks.receiveTrack(t.producer);
 		front.serve(handles[0]);
 		const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 7n, end: 7n }] });
-		try {
-			await clock.advance(Duration.ZERO);
-			tb.write(8n);
-			if (started) hooks.startTrack(tc.producer, { start: 9n });
-			tc.write(9n);
-			front.serve(handles[1]);
-			await clock.advance(Duration.ZERO);
-			hooks.skipTrackGroups(tb.producer, 7n, 8n);
-			await clock.advance(Duration.ZERO);
-			await clock.advance(Duration.ZERO);
-			expect(drain(sub)).toEqual([]);
-
-			tb.write(6n);
-			await clock.advance(Duration.ZERO);
-			await clock.advance(Duration.ZERO);
-			expect(drain(sub)).toEqual([6n]);
-			expect(hooks.servingResolved(sub)[0]).toMatchObject({ start: 6n, end: 8n });
-			expect(await sub.recvGroup()).toBeUndefined();
-		} finally {
+		defer(() => {
 			sub.close();
 			front.consumer.close();
 			for (const handle of handles) handle.close();
 			for (const source of sources) source.close();
-			installed.close();
-		}
+		});
+		await clock.advance(Duration.ZERO);
+		tb.write(8n);
+		if (started) hooks.startTrack(tc.producer, { start: 9n });
+		tc.write(9n);
+		front.serve(handles[1]);
+		await clock.advance(Duration.ZERO);
+		hooks.skipTrackGroups(tb.producer, 7n, 8n);
+		await clock.advance(Duration.ZERO);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([]);
+
+		tb.write(6n);
+		await clock.advance(Duration.ZERO);
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([6n]);
+		expect(hooks.servingResolved(sub)[0]).toMatchObject({ start: 6n, end: 8n });
+		expect(await sub.recvGroup()).toBeUndefined();
 	});
 }
 
@@ -1327,8 +1290,7 @@ for (const started of [true, false]) {
  * `a_backfill_through_an_inner_front_waits_on_a_copy_replaced_before_placing`.
  */
 test("a backfill through an inner front waits on a copy replaced before placing", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const { clock } = manual();
 	const front = new Front();
 	const inner = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer(), new BroadcastProducer()];
@@ -1339,46 +1301,44 @@ test("a backfill through an inner front waits on a copy replaced before placing"
 	ta.write(8n);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 8n }] });
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([8n]);
-		inner.serve(handles[1]);
-		front.serve(inner.consumer);
-		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		sub.update({ ranges: [{ start: 7n, end: 7n }] });
-		await clock.advance(Duration.ZERO);
-		tb.write(8n);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-
-		// The inner front moves on to a copy whose feed starts past the time.
-		hooks.startTrack(tc.producer, { start: 9n });
-		tc.write(9n);
-		inner.serve(handles[2]);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-
-		const read: bigint[] = [];
-		for (const key of [6n, 7n]) {
-			tb.write(key);
-			await clock.advance(Duration.ZERO);
-			await clock.advance(Duration.ZERO);
-			read.push(...drain(sub));
-		}
-		expect(read).toEqual([7n]);
-		expect(hooks.servingResolved(sub)[0]).toMatchObject({ start: 7n, end: 8n });
-		expect(await sub.recvGroup()).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		inner.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([8n]);
+	inner.serve(handles[1]);
+	front.serve(inner.consumer);
+	await clock.advance(Duration.ZERO);
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	sub.update({ ranges: [{ start: 7n, end: 7n }] });
+	await clock.advance(Duration.ZERO);
+	tb.write(8n);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+
+	// The inner front moves on to a copy whose feed starts past the time.
+	hooks.startTrack(tc.producer, { start: 9n });
+	tc.write(9n);
+	inner.serve(handles[2]);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+
+	const read: bigint[] = [];
+	for (const key of [6n, 7n]) {
+		tb.write(key);
+		await clock.advance(Duration.ZERO);
+		await clock.advance(Duration.ZERO);
+		read.push(...drain(sub));
 	}
+	expect(read).toEqual([7n]);
+	expect(hooks.servingResolved(sub)[0]).toMatchObject({ start: 7n, end: 8n });
+	expect(await sub.recvGroup()).toBeUndefined();
 });
 
 /**
@@ -1386,8 +1346,7 @@ test("a backfill through an inner front waits on a copy replaced before placing"
  * its anchors. Mirrors the Rust `a_backfill_group_a_placed_range_holds_goes_out_beside_a_waiting_range`.
  */
 test("a backfill group a placed range holds goes out beside a waiting range", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -1397,29 +1356,27 @@ test("a backfill group a placed range holds goes out beside a waiting range", as
 	ta.write(8n);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 8n }] });
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([8n]);
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		sub.update({ ranges: [{ start: 7n }] });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		tb.write(7n);
-		await clock.advance(Duration.ZERO);
-		// A range whose start waits on a group still to land leaves the window pending.
-		sub.update({ ranges: [{ start: 7n }, { start: 9n }] });
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([7n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([8n]);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	sub.update({ ranges: [{ start: 7n }] });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	tb.write(7n);
+	await clock.advance(Duration.ZERO);
+	// A range whose start waits on a group still to land leaves the window pending.
+	sub.update({ ranges: [{ start: 7n }, { start: 9n }] });
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([7n]);
 });
 
 /**
@@ -1428,8 +1385,7 @@ test("a backfill group a placed range holds goes out beside a waiting range", as
  * kept for it, below where it was asked from.
  */
 test("a backfill waits for the group holding a time under its floor", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -1440,32 +1396,30 @@ test("a backfill waits for the group holding a time under its floor", async () =
 	tb.write(8n);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe(from(8n));
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([8n]);
-		front.serve(handles[1]);
-		tb.write(9n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([9n]);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		sub.update(from(7n));
-		hooks.skipTrackGroups(tb.producer, 7n, 8n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		tb.write(10n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([10n]);
-		tb.write(6n);
-		await clock.advance(Duration.ZERO);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([6n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([8n]);
+	front.serve(handles[1]);
+	tb.write(9n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([9n]);
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	sub.update(from(7n));
+	hooks.skipTrackGroups(tb.producer, 7n, 8n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	tb.write(10n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([10n]);
+	tb.write(6n);
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([6n]);
 });
 
 /**
@@ -1477,8 +1431,7 @@ test("a backfill waits for the group holding a time under its floor", async () =
  * point widens the route's backfill rather than asking again.
  */
 test("route flaps keep one backfill per distinct route", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -1486,73 +1439,36 @@ test("route flaps keep one backfill per distinct route", async () => {
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
 	const subscribed = tracks.map((track) => spyOn(track.producer, "subscribe"));
-	try {
-		await clock.advance(Duration.ZERO);
-		for (let round = 1; round < 24; round++) {
-			front.serve(handles[round % 2]);
-			await clock.advance(Duration.ZERO);
-			// Every odd group never lands, so every resume point leaves a gap.
-			tracks[round % 2].write(BigInt(round * 2));
-			await clock.advance(Duration.ZERO);
-			expect(drain(sub)).toEqual([BigInt(round * 2)]);
-		}
-		// Each route's one backfill. Its own copy is asked again only once a cap drained it, before
-		// the flaps settle on returning to the copy each route holds.
-		for (const spy of subscribed) {
-			const backfills = spy.mock.calls.filter(([asked]) =>
-				asked?.ranges?.some((range) => range.end !== undefined),
-			);
-			expect(backfills.length).toBe(1);
-			expect(spy.mock.calls.length).toBeLessThanOrEqual(3);
-		}
-		tracks[1].write(1n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([1n]);
-	} finally {
+	defer(() => {
 		for (const spy of subscribed) spy.mockRestore();
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
+	});
+	await clock.advance(Duration.ZERO);
+	for (let round = 1; round < 24; round++) {
+		front.serve(handles[round % 2]);
+		await clock.advance(Duration.ZERO);
+		// Every odd group never lands, so every resume point leaves a gap.
+		tracks[round % 2].write(BigInt(round * 2));
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([BigInt(round * 2)]);
 	}
-});
-
-test("a group below the replacement's resume point is backfilled", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
-	const front = new Front();
-	const sources = [new BroadcastProducer(), new BroadcastProducer()];
-	const handles = sources.map((source) => source.consume());
-	const [ta, tb] = sources.map(copy);
-	front.serve(handles[0]);
-	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		await clock.advance(Duration.ZERO);
-		ta.write(5n);
-		expect(drain(sub)).toEqual([5n]);
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		tb.write(2n);
-		tb.write(6n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([6n, 2n]);
-		tb.write(4n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([4n]);
-	} finally {
-		sub.close();
-		front.consumer.close();
-		for (const handle of handles) handle.close();
-		for (const source of sources) source.close();
-		installed.close();
+	// Each route's one backfill. Its own copy is asked again only once a cap drained it, before
+	// the flaps settle on returning to the copy each route holds.
+	for (const spy of subscribed) {
+		const backfills = spy.mock.calls.filter(([asked]) => asked?.ranges?.some((range) => range.end !== undefined));
+		expect(backfills.length).toBe(1);
+		expect(spy.mock.calls.length).toBeLessThanOrEqual(3);
 	}
+	tracks[1].write(1n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([1n]);
 });
 
 test("a late group on a drained serving copy is read", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -1561,39 +1477,36 @@ test("a late group on a drained serving copy is read", async () => {
 	hooks.receiveTrack(tb.producer);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		await clock.advance(Duration.ZERO);
-		ta.write(0n);
-		expect(drain(sub)).toEqual([0n]);
-		ta.write(2n);
-		// The replaced copy, capped at 2, may still deliver 1, which the new route is asked for.
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([2n]);
-		tb.write(3n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([3n]);
-		tb.producer.finish();
-		const next = sub.recvGroup();
-		expect(await isPending(next)).toBe(true);
-		tb.write(1n);
-		await clock.advance(Duration.ZERO);
-		expect((await next)?.start).toBe(1n);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(0n);
+	expect(drain(sub)).toEqual([0n]);
+	ta.write(2n);
+	// The replaced copy, capped at 2, may still deliver 1, which the new route is asked for.
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([2n]);
+	tb.write(3n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([3n]);
+	tb.producer.finish();
+	const next = sub.recvGroup();
+	expect(await isPending(next)).toBe(true);
+	tb.write(1n);
+	await clock.advance(Duration.ZERO);
+	expect((await next)?.start).toBe(1n);
 });
 
 // A range added behind a resumed reader caught up at the live edge hands out the older group its
 // route delivers after the update, though the reader's budget folded that gap before any range held
 // it. Mirrors the Rust `a_range_added_behind_a_caught_up_resumed_read_hands_out_what_arrives_later`.
 test("a range added behind a caught-up resumed read hands out what arrives later", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const source = new BroadcastProducer();
 	const handle = source.consume();
@@ -1601,33 +1514,30 @@ test("a range added behind a caught-up resumed read hands out what arrives later
 	hooks.receiveTrack(ta.producer);
 	front.serve(handle);
 	const sub = front.consumer.track("seq").subscribe(joining(Duration.ZERO));
-	try {
-		await clock.advance(Duration.ZERO);
-		ta.write(5n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([5n]);
-		ta.write(6n);
-		ta.write(7n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([7n]);
-		sub.update({ ranges: [...(joining(Duration.ZERO).ranges ?? []), { start: 3n, end: 3n }] });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		ta.write(3n);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([3n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		handle.close();
 		source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(5n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([5n]);
+	ta.write(6n);
+	ta.write(7n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([7n]);
+	sub.update({ ranges: [...(joining(Duration.ZERO).ranges ?? []), { start: 3n, end: 3n }] });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([]);
+	ta.write(3n);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([3n]);
 });
 
 test("a late group on a drained serving copy is peeked as the take hands it out", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -1636,36 +1546,33 @@ test("a late group on a drained serving copy is peeked as the take hands it out"
 	hooks.receiveTrack(tb.producer);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		await clock.advance(Duration.ZERO);
-		ta.write(0n);
-		ta.write(2n);
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		tb.write(3n);
-		tb.write(5n);
-		tb.producer.finish();
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([5n, 3n, 2n, 0n]);
-		// The serving copy ran out; a group landing on it late is what the next take hands out.
-		tb.write(4n);
-		await clock.advance(Duration.ZERO);
-		expect(hooks.peekGroup(sub, false)).toBe(4n);
-		expect(drain(sub)).toEqual([4n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(0n);
+	ta.write(2n);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	tb.write(3n);
+	tb.write(5n);
+	tb.producer.finish();
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([5n, 3n, 2n, 0n]);
+	// The serving copy ran out; a group landing on it late is what the next take hands out.
+	tb.write(4n);
+	await clock.advance(Duration.ZERO);
+	expect(hooks.peekGroup(sub, false)).toBe(4n);
+	expect(drain(sub)).toEqual([4n]);
 });
 
 // A replacement that ends cleanly before delivering any group doesn't end the read while the
 // replaced copy may still deliver a group the reader lacks under its cap.
 test("a replacement ending before any group waits for the replaced copy's late group", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -1674,74 +1581,32 @@ test("a replacement ending before any group waits for the replaced copy's late g
 	hooks.receiveTrack(ta.producer);
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		await clock.advance(Duration.ZERO);
-		ta.write(0n);
-		ta.write(2n);
-		expect(drain(sub).sort()).toEqual([0n, 2n]);
-		// Group 1 is still in flight on the old route, capped at 2.
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		tb.producer.finishAt({ group: 3n, frame: 0 });
-		await clock.advance(Duration.ZERO);
-		const next = sub.recvGroup();
-		expect(await isPending(next)).toBe(true);
-		ta.write(1n);
-		await clock.advance(Duration.ZERO);
-		expect((await next)?.start).toBe(1n);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
-	}
-});
-
-test("a late group under the resume point is backfilled again", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
-	const front = new Front();
-	const sources = [new BroadcastProducer(), new BroadcastProducer()];
-	const handles = sources.map((source) => source.consume());
-	const [ta, tb] = sources.map(copy);
-	hooks.receiveTrack(ta.producer);
-	hooks.receiveTrack(tb.producer);
-	front.serve(handles[0]);
-	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		await clock.advance(Duration.ZERO);
-		ta.write(2n);
-		ta.producer.finish();
-		expect(sub.tryRecvGroup()?.start).toBe(2n);
-		// A switch away and back resumes `ta` past 2; the backfill below it finds its track
-		// complete and runs out, while `tb`'s copies hold the read open.
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([]);
-		front.serve(handles[0]);
-		await clock.advance(Duration.ZERO);
-		const next = sub.recvGroup();
-		expect(await isPending(next)).toBe(true);
-		// `tb` fails, and 1 lands late on `ta` before the read looks again.
-		tb.producer.abort(new StreamError(StreamCode.SessionClosed));
-		ta.write(1n);
-		await clock.advance(Duration.ZERO);
-		expect((await next)?.start).toBe(1n);
-	} finally {
-		sub.close();
-		front.consumer.close();
-		for (const handle of handles) handle.close();
-		for (const source of sources) source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(0n);
+	ta.write(2n);
+	expect(drain(sub).sort()).toEqual([0n, 2n]);
+	// Group 1 is still in flight on the old route, capped at 2.
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	tb.producer.finishAt({ group: 3n, frame: 0 });
+	await clock.advance(Duration.ZERO);
+	const next = sub.recvGroup();
+	expect(await isPending(next)).toBe(true);
+	ta.write(1n);
+	await clock.advance(Duration.ZERO);
+	expect((await next)?.start).toBe(1n);
 });
 
 // The switch's backfill waits on a fill the finished new route's handler still owes, rather
 // than counting as drained while the fill is out.
 test("a backfill waits on a fill the finished route still owes", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const sources = [new BroadcastProducer(), new BroadcastProducer()];
 	const handles = sources.map((source) => source.consume());
@@ -1760,43 +1625,41 @@ test("a backfill waits on a fill the finished route still owes", async () => {
 	tb.producer.finish();
 	front.serve(handles[0]);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		await clock.advance(Duration.ZERO);
-		ta.write(5n);
-		expect(drain(sub)).toEqual([5n]);
-		front.serve(handles[1]);
-		await clock.advance(Duration.ZERO);
-		// The route's handler first answers where the reader's newest group falls on it.
-		expect(drain(sub)).toEqual([]);
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([6n]);
-		await clock.advance(Duration.ZERO);
-		expect(fills.length).toBeGreaterThan(0);
-		expect(drain(sub)).toEqual([]);
-		expect(sub.closed.peek()).toBeUndefined();
-		// Only group 2 is in the route's history.
-		for (const fill of fills) {
-			for (let key = fill.wanted(); key !== undefined; key = fill.wanted()) {
-				if (key !== 2n) {
-					fill.dropGroups(key, key + 1n);
-					continue;
-				}
-				const group = defined(fill.accept(key));
-				group.writeFrame({ payload: enc.encode("2.0"), timestamp: Timestamp.unscaled(group.start) });
-				group.finish();
-			}
-			fill.close();
-		}
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([2n]);
-	} finally {
+	defer(() => {
 		requests.close();
 		sub.close();
 		front.consumer.close();
 		for (const handle of handles) handle.close();
 		for (const source of sources) source.close();
-		installed.close();
+	});
+	await clock.advance(Duration.ZERO);
+	ta.write(5n);
+	expect(drain(sub)).toEqual([5n]);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	// The route's handler first answers where the reader's newest group falls on it.
+	expect(drain(sub)).toEqual([]);
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([6n]);
+	await clock.advance(Duration.ZERO);
+	expect(fills.length).toBeGreaterThan(0);
+	expect(drain(sub)).toEqual([]);
+	expect(sub.closed.peek()).toBeUndefined();
+	// Only group 2 is in the route's history.
+	for (const fill of fills) {
+		for (let key = fill.wanted(); key !== undefined; key = fill.wanted()) {
+			if (key !== 2n) {
+				fill.dropGroups(key, key + 1n);
+				continue;
+			}
+			const group = defined(fill.accept(key));
+			group.writeFrame({ payload: enc.encode("2.0"), timestamp: Timestamp.unscaled(group.start) });
+			group.finish();
+		}
+		fill.close();
 	}
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([2n]);
 });
 
 test("a routed source start follows the serving copy and its subscriber floor", async () => {
@@ -1811,18 +1674,17 @@ test("a routed source start follows the serving copy and its subscriber floor", 
 	const front = new Front();
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 3n }] });
-	try {
-		expect(hooks.sourceStart(sub)).toBe(3n);
-		const subscribed = tb.producer.subscription.changed();
-		front.serve(b.consume());
-		await subscribed;
-		expect(hooks.sourceStart(sub)).toBe(5n);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	expect(hooks.sourceStart(sub)).toBe(3n);
+	const subscribed = tb.producer.subscription.changed();
+	front.serve(b.consume());
+	await subscribed;
+	expect(hooks.sourceStart(sub)).toBe(5n);
 });
 
 test("a routed reader serves its live join as the serving copy resolves it", async () => {
@@ -1837,16 +1699,15 @@ test("a routed reader serves its live join as the serving copy resolves it", asy
 			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } }, end: 5n }],
 		}),
 	);
-	try {
-		await settle();
-		// The copy holds the groups the join starts among, so it starts at the latest one.
-		expect(hooks.servingEnd(sub)).toBe(6n);
-		expect(hooks.servingRuns(sub, 0n, 10n)).toEqual([{ start: 4n, end: 6n }]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
-	}
+	});
+	await settle();
+	// The copy holds the groups the join starts among, so it starts at the latest one.
+	expect(hooks.servingEnd(sub)).toBe(6n);
+	expect(hooks.servingRuns(sub, 0n, 10n)).toEqual([{ start: 4n, end: 6n }]);
 });
 
 // A switch asks the next copy for a live join the serving copy placed as that join, placed at the
@@ -1863,27 +1724,26 @@ test("a switch asks a placed live join with its max", async () => {
 	front.serve(a.consume());
 	const hour = Duration.secs(3600);
 	const live = front.consumer.track("seq").subscribe(joining(hour));
-	try {
-		first.write(64n);
-		await settle();
-		expect(drain(live)).toEqual([64n]);
-		first.write(66n);
-		await settle();
-		expect(drain(live)).toEqual([66n]);
-
-		front.serve(b.consume());
-		await settle();
-		// The copy's aggregate, where a placed join's lag places nothing.
-		const asked = hooks.requested(next.producer).peek();
-		expect(asked?.ranges).toEqual([{ start: { live: { min: Duration.ZERO, max: hour } } }]);
-		// At the group the reader was in, as Rust's: JS asks it whole, with no frame to resume at.
-		expect(asked?.placed).toEqual(new Map([[0, 66n]]));
-	} finally {
+	defer(() => {
 		live.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	first.write(64n);
+	await settle();
+	expect(drain(live)).toEqual([64n]);
+	first.write(66n);
+	await settle();
+	expect(drain(live)).toEqual([66n]);
+
+	front.serve(b.consume());
+	await settle();
+	// The copy's aggregate, where a placed join's lag places nothing.
+	const asked = hooks.requested(next.producer).peek();
+	expect(asked?.ranges).toEqual([{ start: { live: { min: Duration.ZERO, max: hour } } }]);
+	// At the group the reader was in, as Rust's: JS asks it whole, with no frame to resume at.
+	expect(asked?.placed).toEqual(new Map([[0, 66n]]));
 });
 
 // A front's reader subscribes to a copy only once a route serves it, which may be after the copy's
@@ -1903,19 +1763,18 @@ test("a front's reader places a live join from an answer its copy recorded befor
 			ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }],
 		}),
 	);
-	try {
-		// The copy's upstream answered the join after the reader added it, before any copy asked.
-		hooks.answerJoin(ta.producer, 0, undefined, 3n, NO_MAX_DELAY);
-		front.serve(a.consume());
-		await settle();
-		await settle();
-		expect(drain(sub)).toEqual([4n, 3n]);
-		expect(hooks.requested(ta.producer).joins()).toEqual([]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
-	}
+	});
+	// The copy's upstream answered the join after the reader added it, before any copy asked.
+	hooks.answerJoin(ta.producer, 0, undefined, 3n, NO_MAX_DELAY);
+	front.serve(a.consume());
+	await settle();
+	await settle();
+	expect(drain(sub)).toEqual([4n, 3n]);
+	expect(hooks.requested(ta.producer).joins()).toEqual([]);
 });
 
 // Mirrors the Rust `Reader::exhausted`: the serving copy judges the window from its resume point,
@@ -1935,34 +1794,33 @@ test("a bounded read through routes ends once its window is read, across a route
 		.track("seq")
 		.subscribe(withMax({ order: "ascending", delay: { max: null }, ranges: [{ start: 1n, end: 4n }] }))
 		.withRange({ start: { included: 3n } });
-	try {
-		expect((await sub.recvGroup())?.start).toBe(1n);
-		expect((await sub.recvGroup())?.start).toBe(2n);
-		const pending = sub.recvGroup();
-		expect(await Promise.race([pending, settle().then(() => "pending")])).toBe("pending");
-		for (let key = 0n; key < 5n; key++) tb.write(key);
-		front.serve(b.consume());
-		expect((await pending)?.start).toBe(3n);
-		expect((await sub.recvGroup())?.start).toBe(4n);
-		// The track goes on, but the window is read.
-		expect(await sub.recvGroup()).toBeUndefined();
-
-		expect((await floored.recvGroup())?.start).toBe(3n);
-		expect((await floored.recvGroup())?.start).toBe(4n);
-		// Groups 1 and 2 are in range under the floor, which may still drop.
-		const held = floored.recvGroup();
-		expect(await Promise.race([held, settle().then(() => "pending")])).toBe("pending");
-		floored.withRange({});
-		expect((await held)?.start).toBe(1n);
-		expect((await floored.recvGroup())?.start).toBe(2n);
-		expect(await floored.recvGroup()).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		floored.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	expect((await sub.recvGroup())?.start).toBe(1n);
+	expect((await sub.recvGroup())?.start).toBe(2n);
+	const pending = sub.recvGroup();
+	expect(await Promise.race([pending, settle().then(() => "pending")])).toBe("pending");
+	for (let key = 0n; key < 5n; key++) tb.write(key);
+	front.serve(b.consume());
+	expect((await pending)?.start).toBe(3n);
+	expect((await sub.recvGroup())?.start).toBe(4n);
+	// The track goes on, but the window is read.
+	expect(await sub.recvGroup()).toBeUndefined();
+
+	expect((await floored.recvGroup())?.start).toBe(3n);
+	expect((await floored.recvGroup())?.start).toBe(4n);
+	// Groups 1 and 2 are in range under the floor, which may still drop.
+	const held = floored.recvGroup();
+	expect(await Promise.race([held, settle().then(() => "pending")])).toBe("pending");
+	floored.withRange({});
+	expect((await held)?.start).toBe(1n);
+	expect((await floored.recvGroup())?.start).toBe(2n);
+	expect(await floored.recvGroup()).toBeUndefined();
 });
 
 /**
@@ -1983,22 +1841,21 @@ test("a skip under the resume point the local floor keeps out ends the read", as
 	const sub = front.consumer
 		.track("seq")
 		.subscribe(withMax({ delay: { max: Duration.millis(3_600_000) }, ranges: [{ start: 0n, end: 3n }] }));
-	try {
-		await settle();
-		expect(drain(sub)).toEqual([2n, 0n]);
-		tb.write(3n);
-		front.serve(b.consume());
-		sub.withRange({ start: { included: 2n }, end: { excluded: 4n } });
-		await settle();
-		expect(drain(sub)).toEqual([3n]);
-		expect(await isPending(sub.recvGroup())).toBe(false);
-		expect(await sub.recvGroup()).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	await settle();
+	expect(drain(sub)).toEqual([2n, 0n]);
+	tb.write(3n);
+	front.serve(b.consume());
+	sub.withRange({ start: { included: 2n }, end: { excluded: 4n } });
+	await settle();
+	expect(drain(sub)).toEqual([3n]);
+	expect(await isPending(sub.recvGroup())).toBe(false);
+	expect(await sub.recvGroup()).toBeUndefined();
 });
 
 /**
@@ -2021,27 +1878,26 @@ test("a kept-out key is asked through an inner front", async () => {
 	const sub = front.consumer
 		.track("seq")
 		.subscribe(withMax({ delay: { max: Duration.millis(3_600_000) }, ranges: [{ start: 0n, end: 3n }] }));
-	try {
-		await settle();
-		expect(drain(sub)).toEqual([2n, 0n]);
-		tb.write(3n);
-		inner.serve(b.consume());
-		front.serve(inner.consumer);
-		sub.withRange({ start: { included: 2n }, end: { excluded: 4n } });
-		await settle();
-		expect(drain(sub)).toEqual([3n]);
-		const ended = sub.recvGroup();
-		expect(await isPending(ended)).toBe(true);
-		expect(askedFor(tb.producer, 1n)).toBe(true);
-		hooks.skipTrackGroups(tb.producer, 1n, 2n);
-		expect(await ended).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		inner.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	await settle();
+	expect(drain(sub)).toEqual([2n, 0n]);
+	tb.write(3n);
+	inner.serve(b.consume());
+	front.serve(inner.consumer);
+	sub.withRange({ start: { included: 2n }, end: { excluded: 4n } });
+	await settle();
+	expect(drain(sub)).toEqual([3n]);
+	const ended = sub.recvGroup();
+	expect(await isPending(ended)).toBe(true);
+	expect(askedFor(tb.producer, 1n)).toBe(true);
+	hooks.skipTrackGroups(tb.producer, 1n, 2n);
+	expect(await ended).toBeUndefined();
 });
 
 /**
@@ -2051,8 +1907,7 @@ test("a kept-out key is asked through an inner front", async () => {
  * `a_skip_starting_a_gap_the_local_floor_keeps_out_ends_the_read`.
  */
 test("a skip starting a gap the local floor keeps out ends the read", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
 	const ta = copy(a);
@@ -2068,28 +1923,26 @@ test("a skip starting a gap the local floor keeps out ends the read", async () =
 	const sub = front.consumer
 		.track("seq")
 		.subscribe(withMax({ delay: { max: Duration.millis(3_600_000) }, ranges: [{ end: 4n }] }));
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([3n, 0n]);
-		tb.write(4n);
-		front.serve(b.consume());
-		sub.withRange({ start: { included: 2n }, end: { excluded: 5n } });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([4n]);
-		// The replaced copy may still deliver 2.
-		const ended = sub.recvGroup();
-		expect(await isPending(ended)).toBe(true);
-		// Past the grace a late group is waited for, the replaced copy has nothing more and goes.
-		await clock.advance(Duration.millis(3_600_000));
-		expect(await ended).toBeUndefined();
-		expect(askedFor(tb.producer, 1n)).toBe(false);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([3n, 0n]);
+	tb.write(4n);
+	front.serve(b.consume());
+	sub.withRange({ start: { included: 2n }, end: { excluded: 5n } });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([4n]);
+	// The replaced copy may still deliver 2.
+	const ended = sub.recvGroup();
+	expect(await isPending(ended)).toBe(true);
+	// Past the grace a late group is waited for, the replaced copy has nothing more and goes.
+	await clock.advance(Duration.millis(3_600_000));
+	expect(await ended).toBeUndefined();
+	expect(askedFor(tb.producer, 1n)).toBe(false);
 });
 
 /**
@@ -2099,8 +1952,7 @@ test("a skip starting a gap the local floor keeps out ends the read", async () =
  * `a_skip_split_between_a_replaced_and_the_serving_copy_ends_the_read`.
  */
 test("a skip split between a replaced and the serving copy ends the read", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
 	const ta = copy(a);
@@ -2117,27 +1969,25 @@ test("a skip split between a replaced and the serving copy ends the read", async
 	const sub = front.consumer
 		.track("seq")
 		.subscribe(withMax({ delay: { max: Duration.millis(3_600_000) }, ranges: [{ end: 5n }] }));
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([4n, 0n]);
-		hooks.skipTrackGroups(tb.producer, 1n, 2n);
-		tb.write(5n);
-		front.serve(b.consume());
-		sub.withRange({ start: { included: 3n }, end: { excluded: 6n } });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([5n]);
-		// The replaced copy may still deliver 3.
-		const ended = sub.recvGroup();
-		expect(await isPending(ended)).toBe(true);
-		await clock.advance(Duration.millis(3_600_000));
-		expect(await ended).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([4n, 0n]);
+	hooks.skipTrackGroups(tb.producer, 1n, 2n);
+	tb.write(5n);
+	front.serve(b.consume());
+	sub.withRange({ start: { included: 3n }, end: { excluded: 6n } });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([5n]);
+	// The replaced copy may still deliver 3.
+	const ended = sub.recvGroup();
+	expect(await isPending(ended)).toBe(true);
+	await clock.advance(Duration.millis(3_600_000));
+	expect(await ended).toBeUndefined();
 });
 
 /**
@@ -2146,8 +1996,7 @@ test("a skip split between a replaced and the serving copy ends the read", async
  * read, as it ends one cursor's. Mirrors the Rust `a_kept_out_skip_a_let_go_copy_knew_stays_skipped`.
  */
 test("a kept-out skip a let-go copy knew stays skipped", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const { clock } = manual();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
 	const ta = copy(a);
@@ -2162,32 +2011,30 @@ test("a kept-out skip a let-go copy knew stays skipped", async () => {
 	const sub = front.consumer
 		.track("seq")
 		.subscribe(withMax({ delay: { max: Duration.millis(3_600_000) }, ranges: [{ start: 0n, end: 6n }] }));
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([5n, 0n]);
-		tb.write(6n);
-		front.serve(b.consume());
-		sub.withRange({ start: { included: 3n }, end: { excluded: 7n } });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([6n]);
-		const ended = sub.recvGroup();
-		// History waits on a replaced copy until it has nothing more: its route fails, so it goes,
-		// and the new route answers the groups it dropped.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		hooks.skipTrackGroups(tb.producer, 3n, 5n);
-		await clock.advance(Duration.ZERO);
-		expect(await isPending(ended)).toBe(true);
-		expect(askedFor(tb.producer, 1n)).toBe(true);
-		// Only the drop is owed: the let-go copy's skip of 2 is the content's own.
-		hooks.skipTrackGroups(tb.producer, 1n, 2n);
-		expect(await ended).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([5n, 0n]);
+	tb.write(6n);
+	front.serve(b.consume());
+	sub.withRange({ start: { included: 3n }, end: { excluded: 7n } });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([6n]);
+	const ended = sub.recvGroup();
+	// History waits on a replaced copy until it has nothing more: its route fails, so it goes,
+	// and the new route answers the groups it dropped.
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	hooks.skipTrackGroups(tb.producer, 3n, 5n);
+	await clock.advance(Duration.ZERO);
+	expect(await isPending(ended)).toBe(true);
+	expect(askedFor(tb.producer, 1n)).toBe(true);
+	// Only the drop is owed: the let-go copy's skip of 2 is the content's own.
+	hooks.skipTrackGroups(tb.producer, 1n, 2n);
+	expect(await ended).toBeUndefined();
 });
 
 /**
@@ -2197,8 +2044,7 @@ test("a kept-out skip a let-go copy knew stays skipped", async () => {
  * `a_kept_out_skip_the_asked_copy_forgot_is_asked_again`.
  */
 test("a kept-out skip the asked copy forgot is asked again", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const { clock } = manual();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
 	const ta = copy(a);
@@ -2209,50 +2055,47 @@ test("a kept-out skip the asked copy forgot is asked again", async () => {
 	const front = new Front();
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 6n }] });
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([5n, 0n]);
-		tb.write(6n);
-		front.serve(b.consume());
-		sub.withRange({ start: { included: 5n }, end: { excluded: 7n } });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([6n]);
-		// Only now a source answers fills, so none stands in for the route's subscription above.
-		const requests = tb.producer.requests();
-		const fills: FillGroups[] = [];
-		void (async () => {
-			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill())
-				fills.push(fill);
-		})();
-		const ended = sub.recvGroup();
-		await clock.advance(Duration.millis(3_600_000));
-		expect(await isPending(ended)).toBe(true);
-		expect(askedFor(tb.producer, 1n)).toBe(true);
-		// The copy's own miss of 5, which no budget makes stale, is asked of its fills and answered.
-		expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[5n, 6n]]);
-		tb.write(5n);
-		// The upstream answers part of what the reader asked.
-		hooks.skipTrackGroups(tb.producer, 3n, 5n);
-		await clock.advance(Duration.ZERO);
-		expect(await isPending(ended)).toBe(true);
-		const asked = fills.length;
-
-		// Past the broadcast pool's idle window, the copy's track forgets that skip.
-		await clock.advance(Duration.millis(60_000));
-		hooks.skipTrackGroups(tb.producer, 1n, 3n);
-		await clock.advance(Duration.ZERO);
-		expect(await isPending(ended)).toBe(true);
-		expect(fills.slice(asked).map((fill) => [fill.start, fill.end])).toEqual([[3n, 5n]]);
-		hooks.skipTrackGroups(tb.producer, 3n, 5n);
-		expect(await ended).toBeUndefined();
-		requests.close();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([5n, 0n]);
+	tb.write(6n);
+	front.serve(b.consume());
+	sub.withRange({ start: { included: 5n }, end: { excluded: 7n } });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([6n]);
+	// Only now a source answers fills, so none stands in for the route's subscription above.
+	const requests = tb.producer.requests();
+	const fills: FillGroups[] = [];
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) fills.push(fill);
+	})();
+	const ended = sub.recvGroup();
+	await clock.advance(Duration.millis(3_600_000));
+	expect(await isPending(ended)).toBe(true);
+	expect(askedFor(tb.producer, 1n)).toBe(true);
+	// The copy's own miss of 5, which no budget makes stale, is asked of its fills and answered.
+	expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[5n, 6n]]);
+	tb.write(5n);
+	// The upstream answers part of what the reader asked.
+	hooks.skipTrackGroups(tb.producer, 3n, 5n);
+	await clock.advance(Duration.ZERO);
+	expect(await isPending(ended)).toBe(true);
+	const asked = fills.length;
+
+	// Past the broadcast pool's idle window, the copy's track forgets that skip.
+	await clock.advance(Duration.millis(60_000));
+	hooks.skipTrackGroups(tb.producer, 1n, 3n);
+	await clock.advance(Duration.ZERO);
+	expect(await isPending(ended)).toBe(true);
+	expect(fills.slice(asked).map((fill) => [fill.start, fill.end])).toEqual([[3n, 5n]]);
+	hooks.skipTrackGroups(tb.producer, 3n, 5n);
+	expect(await ended).toBeUndefined();
+	requests.close();
 });
 
 /**
@@ -2263,8 +2106,7 @@ test("a kept-out skip the asked copy forgot is asked again", async () => {
  */
 for (const nested of [false, true]) {
 	test(`a forgotten kept-out key a fill refused ends the resumed read${nested ? " through an inner front" : ""}`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const { clock } = manual();
 		const a = new BroadcastProducer();
 		const b = new BroadcastProducer();
 		const ta = copy(a);
@@ -2283,45 +2125,43 @@ for (const nested of [false, true]) {
 		};
 		serve(a);
 		const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 6n }] });
-		try {
-			await clock.advance(Duration.ZERO);
-			expect(drain(sub)).toEqual([5n, 0n]);
-			tb.write(6n);
-			tb.write(5n);
-			serve(b);
-			sub.withRange({ start: { included: 5n }, end: { excluded: 7n } });
-			await clock.advance(Duration.ZERO);
-			expect(drain(sub)).toEqual([6n]);
-			const requests = tb.producer.requests();
-			const fills: FillGroups[] = [];
-			void (async () => {
-				for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill())
-					fills.push(fill);
-			})();
-			const ended = sub.recvGroup();
-			await clock.advance(Duration.millis(3_600_000));
-			expect(await isPending(ended)).toBe(true);
-			expect(askedFor(tb.producer, 1n)).toBe(true);
-			// The upstream answers all but 4, then the rest once the copy's track forgot it.
-			hooks.skipTrackGroups(tb.producer, 4n, 5n);
-			await clock.advance(Duration.ZERO);
-			expect(await isPending(ended)).toBe(true);
-			await clock.advance(Duration.millis(60_000));
-			hooks.skipTrackGroups(tb.producer, 1n, 4n);
-			await clock.advance(Duration.ZERO);
-			expect(await isPending(ended)).toBe(true);
-			expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[4n, 5n]]);
-			fills[0].refuseGroups(4n, 5n, new Error("not found"));
-			expect(await ended).toBeUndefined();
-			requests.close();
-		} finally {
+		defer(() => {
 			sub.close();
 			front.consumer.close();
 			for (const inner of inners) inner.consumer.close();
 			a.close();
 			b.close();
-			installed.close();
-		}
+		});
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([5n, 0n]);
+		tb.write(6n);
+		tb.write(5n);
+		serve(b);
+		sub.withRange({ start: { included: 5n }, end: { excluded: 7n } });
+		await clock.advance(Duration.ZERO);
+		expect(drain(sub)).toEqual([6n]);
+		const requests = tb.producer.requests();
+		const fills: FillGroups[] = [];
+		void (async () => {
+			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill())
+				fills.push(fill);
+		})();
+		const ended = sub.recvGroup();
+		await clock.advance(Duration.millis(3_600_000));
+		expect(await isPending(ended)).toBe(true);
+		expect(askedFor(tb.producer, 1n)).toBe(true);
+		// The upstream answers all but 4, then the rest once the copy's track forgot it.
+		hooks.skipTrackGroups(tb.producer, 4n, 5n);
+		await clock.advance(Duration.ZERO);
+		expect(await isPending(ended)).toBe(true);
+		await clock.advance(Duration.millis(60_000));
+		hooks.skipTrackGroups(tb.producer, 1n, 4n);
+		await clock.advance(Duration.ZERO);
+		expect(await isPending(ended)).toBe(true);
+		expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[4n, 5n]]);
+		fills[0].refuseGroups(4n, 5n, new Error("not found"));
+		expect(await ended).toBeUndefined();
+		requests.close();
 	});
 }
 
@@ -2344,34 +2184,33 @@ test("a kept-out group is asked once and stays owed", async () => {
 		.track("seq")
 		.subscribe(withMax({ delay: { max: Duration.millis(3_600_000) }, ranges: [{ start: 0n, end: 3n }] }));
 	const subscribed = spyOn(tb.producer, "subscribe");
-	try {
-		await settle();
-		expect(drain(sub)).toEqual([2n, 0n]);
-		tb.write(3n);
-		front.serve(b.consume());
-		sub.withRange({ start: { included: 2n }, end: { excluded: 4n } });
-		await settle();
-		expect(drain(sub)).toEqual([3n]);
-		const ended = sub.recvGroup();
-		expect(await isPending(ended)).toBe(true);
-		expect(askedFor(tb.producer, 1n)).toBe(true);
-		const asks = subscribed.mock.calls.length;
-		tb.write(1n);
-		for (let poll = 0; poll < 4; poll++) {
-			await settle();
-			expect(await isPending(ended)).toBe(true);
-		}
-		expect(subscribed.mock.calls.length).toBe(asks);
-		sub.withRange({ start: { included: 1n }, end: { excluded: 4n } });
-		expect((await ended)?.start).toBe(1n);
-		expect(await sub.recvGroup()).toBeUndefined();
-	} finally {
+	defer(() => {
 		subscribed.mockRestore();
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
+	});
+	await settle();
+	expect(drain(sub)).toEqual([2n, 0n]);
+	tb.write(3n);
+	front.serve(b.consume());
+	sub.withRange({ start: { included: 2n }, end: { excluded: 4n } });
+	await settle();
+	expect(drain(sub)).toEqual([3n]);
+	const ended = sub.recvGroup();
+	expect(await isPending(ended)).toBe(true);
+	expect(askedFor(tb.producer, 1n)).toBe(true);
+	const asks = subscribed.mock.calls.length;
+	tb.write(1n);
+	for (let poll = 0; poll < 4; poll++) {
+		await settle();
+		expect(await isPending(ended)).toBe(true);
 	}
+	expect(subscribed.mock.calls.length).toBe(asks);
+	sub.withRange({ start: { included: 1n }, end: { excluded: 4n } });
+	expect((await ended)?.start).toBe(1n);
+	expect(await sub.recvGroup()).toBeUndefined();
 });
 
 /**
@@ -2380,8 +2219,7 @@ test("a kept-out group is asked once and stays owed", async () => {
  * `a_window_moved_down_under_the_local_floor_keeps_one_ask`.
  */
 test("a window moved down under the cursor keeps one ask", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const { clock } = manual();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
 	const ta = copy(a);
@@ -2406,34 +2244,32 @@ test("a window moved down under the cursor keeps one ask", async () => {
 		};
 		return asked;
 	});
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([11n, 10n]);
-		front.serve(b.consume());
-		sub.withRange({ start: { included: 10n }, end: { excluded: 13n } });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([12n]);
-		const ended = sub.recvGroup();
-		for (let start = 9n; start >= 0n; start--) {
-			// The route gets the group first, so the window's new start places there, kept out.
-			tb.write(start);
-			sub.update(withMax({ delay, ranges: [{ start, end: 13n }] }));
-			await clock.advance(Duration.ZERO);
-			expect(await isPending(ended)).toBe(true);
-		}
-		await clock.advance(Duration.millis(3_600_000));
-		expect(await isPending(ended)).toBe(true);
-		expect(askedFor(tb.producer, 0n)).toBe(true);
-		// The serving copy's and the one ask's.
-		expect(open.size).toBe(2);
-	} finally {
+	defer(() => {
 		subscribed.mockRestore();
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-		installed.close();
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([11n, 10n]);
+	front.serve(b.consume());
+	sub.withRange({ start: { included: 10n }, end: { excluded: 13n } });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([12n]);
+	const ended = sub.recvGroup();
+	for (let start = 9n; start >= 0n; start--) {
+		// The route gets the group first, so the window's new start places there, kept out.
+		tb.write(start);
+		sub.update(withMax({ delay, ranges: [{ start, end: 13n }] }));
+		await clock.advance(Duration.ZERO);
+		expect(await isPending(ended)).toBe(true);
 	}
+	await clock.advance(Duration.millis(3_600_000));
+	expect(await isPending(ended)).toBe(true);
+	expect(askedFor(tb.producer, 0n)).toBe(true);
+	// The serving copy's and the one ask's.
+	expect(open.size).toBe(2);
 });
 
 /**
@@ -2443,8 +2279,7 @@ test("a window moved down under the cursor keeps one ask", async () => {
  * `a_skip_behind_an_inner_switch_ends_the_read`.
  */
 test("a skip behind an inner switch ends the read", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
 	const c = new BroadcastProducer();
@@ -2461,32 +2296,30 @@ test("a skip behind an inner switch ends the read", async () => {
 	const sub = front.consumer
 		.track("seq")
 		.subscribe(withMax({ delay: { max: Duration.millis(3_600_000) }, ranges: [{ start: 0n, end: 4n }] }));
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([2n, 0n]);
-		tb.write(3n);
-		inner.serve(b.consume());
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([3n]);
-		tc.write(4n);
-		front.serve(c.consume());
-		sub.withRange({ start: { included: 2n }, end: { excluded: 5n } });
-		await clock.advance(Duration.ZERO);
-		expect(drain(sub)).toEqual([4n]);
-		const ended = sub.recvGroup();
-		await clock.advance(Duration.millis(3_600_000));
-		// The route's answer, for a reader that asks.
-		hooks.skipTrackGroups(tc.producer, 1n, 2n);
-		expect(await ended).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		inner.consumer.close();
 		a.close();
 		b.close();
 		c.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([2n, 0n]);
+	tb.write(3n);
+	inner.serve(b.consume());
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([3n]);
+	tc.write(4n);
+	front.serve(c.consume());
+	sub.withRange({ start: { included: 2n }, end: { excluded: 5n } });
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub)).toEqual([4n]);
+	const ended = sub.recvGroup();
+	await clock.advance(Duration.millis(3_600_000));
+	// The route's answer, for a reader that asks.
+	hooks.skipTrackGroups(tc.producer, 1n, 2n);
+	expect(await ended).toBeUndefined();
 });
 
 /**
@@ -2506,16 +2339,15 @@ test("a skip under the local floor ends a single route read", async () => {
 		.track("seq")
 		.subscribe(withMax({ delay: { max: Duration.millis(3_600_000) }, ranges: [{ start: 0n, end: 2n }] }))
 		.withRange({ start: { included: 1n }, end: { excluded: 3n } });
-	try {
-		await settle();
-		expect(drain(sub)).toEqual([2n, 1n]);
-		expect(await isPending(sub.recvGroup())).toBe(false);
-		expect(await sub.recvGroup()).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
-	}
+	});
+	await settle();
+	expect(drain(sub)).toEqual([2n, 1n]);
+	expect(await isPending(sub.recvGroup())).toBe(false);
+	expect(await sub.recvGroup()).toBeUndefined();
 });
 
 /**
@@ -2537,26 +2369,25 @@ test("a skip between overlapping placements ends the read", async () => {
 		{ start: 0n, end: 8n },
 	];
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(3_600_000) }, ranges }));
-	try {
-		await settle();
-		expect(drain(sub)).toEqual([6n]);
-		hooks.skipTrackGroups(tb.producer, 0n, 6n);
-		front.serve(b.consume());
-		await settle();
-		expect(drain(sub)).toEqual([]);
-		hooks.skipTrackGroups(tb.producer, 7n, 8n);
-		tb.write(8n);
-		tb.write(9n);
-		await settle();
-		expect(drain(sub)).toEqual([8n]);
-		expect(await isPending(sub.recvGroup())).toBe(false);
-		expect(await sub.recvGroup()).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	await settle();
+	expect(drain(sub)).toEqual([6n]);
+	hooks.skipTrackGroups(tb.producer, 0n, 6n);
+	front.serve(b.consume());
+	await settle();
+	expect(drain(sub)).toEqual([]);
+	hooks.skipTrackGroups(tb.producer, 7n, 8n);
+	tb.write(8n);
+	tb.write(9n);
+	await settle();
+	expect(drain(sub)).toEqual([8n]);
+	expect(await isPending(sub.recvGroup())).toBe(false);
+	expect(await sub.recvGroup()).toBeUndefined();
 });
 
 // A group the serving copy failed while buffered still comes out of a read with dispositions, to
@@ -2570,26 +2401,25 @@ test("a read with dispositions hands out a group its serving copy failed", async
 	const front = new Front();
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe();
-	try {
-		hooks.abortGroup(ta.write(0n, 1, false), new StreamError(StreamCode.SessionClosed));
-		const recv = hooks.tryRecvGroup(sub, true);
-		if (recv.kind !== "group") throw new Error(`expected group 0, got ${recv.kind}`);
-		const group = recv.group;
-		expect(group.start).toBe(0n);
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-		const next = group.readFrame();
-		tb.write(0n, 3);
-		front.serve(b.consume());
-		expect(dec.decode((await next)?.payload)).toBe("0.1");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
-		expect(await group.readFrame()).toBeUndefined();
-	} finally {
+	defer(() => {
 		pending.close();
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	hooks.abortGroup(ta.write(0n, 1, false), new StreamError(StreamCode.SessionClosed));
+	const recv = hooks.tryRecvGroup(sub, true);
+	if (recv.kind !== "group") throw new Error(`expected group 0, got ${recv.kind}`);
+	const group = recv.group;
+	expect(group.start).toBe(0n);
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	const next = group.readFrame();
+	tb.write(0n, 3);
+	front.serve(b.consume());
+	expect(dec.decode((await next)?.payload)).toBe("0.1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
+	expect(await group.readFrame()).toBeUndefined();
 });
 
 test("a fork continues its open group across a route failure after its parent closes", async () => {
@@ -2604,28 +2434,27 @@ test("a fork continues its open group across a route failure after its parent cl
 	front.serve(a.consume());
 	const parent = front.consumer.track("seq").subscribe();
 	const fork = parent.fork();
-	try {
-		const stalled = ta.write(0n, 1, false);
-		const group = await fork.recvGroup();
-		if (!group) throw new Error("expected group 0");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-		parent.close();
-
-		const next = group.readFrame();
-		tb.write(0n, 3);
-		front.serve(b.consume());
-		hooks.abortGroup(stalled, new StreamError(StreamCode.SessionClosed));
-		expect(dec.decode((await next)?.payload)).toBe("0.1");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
-		expect(await group.readFrame()).toBeUndefined();
-	} finally {
+	defer(() => {
 		pending.close();
 		parent.close();
 		fork.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	const stalled = ta.write(0n, 1, false);
+	const group = await fork.recvGroup();
+	if (!group) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	parent.close();
+
+	const next = group.readFrame();
+	tb.write(0n, 3);
+	front.serve(b.consume());
+	hooks.abortGroup(stalled, new StreamError(StreamCode.SessionClosed));
+	expect(dec.decode((await next)?.payload)).toBe("0.1");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
+	expect(await group.readFrame()).toBeUndefined();
 });
 
 test.each(["conclude", "park"] as const)("a fork made after the front's %s replays its parent's copy", async (end) => {
@@ -2639,14 +2468,13 @@ test.each(["conclude", "park"] as const)("a fork made after the front's %s repla
 	expect(drain(parent)).toEqual([1n]);
 	front[end]();
 	const fork = parent.fork(withMax({ delay: { max: Duration.millis(10_000) } }));
-	try {
-		expect(drain(fork)).toEqual([1n, 0n]);
-	} finally {
+	defer(() => {
 		parent.close();
 		fork.close();
 		front.consumer.close();
 		a.close();
-	}
+	});
+	expect(drain(fork)).toEqual([1n, 0n]);
 });
 
 test("a resumed fork has its own preferences and replay cursor", async () => {
@@ -2661,28 +2489,27 @@ test("a resumed fork has its own preferences and replay cursor", async () => {
 	ta.write(1n);
 	expect(drain(parent)).toEqual([1n]);
 	const fork = parent.fork(withMax({ priority: 7, delay: { max: Duration.millis(10_000) } }));
-	try {
-		expect(drain(fork)).toEqual([1n, 0n]);
-		fork.update(everyRange({}, { priority: 9 }));
-		expect(topPolicy(parent.subscription.peek())?.priority).toBe(2);
-		expect(topPolicy(fork.subscription.peek())?.priority).toBe(9);
-		const subscribed = tb.producer.subscription.changed();
-		front.serve(b.consume());
-		expect(topPolicy(await subscribed)?.priority).toBe(9);
-		const narrowed = tb.producer.subscription.changed();
-		fork.close();
-		expect(topPolicy(await narrowed)?.priority).toBe(2);
-		tb.write(2n);
-		expect(drain(parent)).toEqual([2n]);
-		parent.close();
-		await unwanted(tb.producer.demand());
-	} finally {
+	defer(() => {
 		parent.close();
 		fork.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	expect(drain(fork)).toEqual([1n, 0n]);
+	fork.update(everyRange({}, { priority: 9 }));
+	expect(topPolicy(parent.subscription.peek())?.priority).toBe(2);
+	expect(topPolicy(fork.subscription.peek())?.priority).toBe(9);
+	const subscribed = tb.producer.subscription.changed();
+	front.serve(b.consume());
+	expect(topPolicy(await subscribed)?.priority).toBe(9);
+	const narrowed = tb.producer.subscription.changed();
+	fork.close();
+	expect(topPolicy(await narrowed)?.priority).toBe(2);
+	tb.write(2n);
+	expect(drain(parent)).toEqual([2n]);
+	parent.close();
+	await unwanted(tb.producer.demand());
 });
 
 test("a resumed fork shares an on-demand track request", async () => {
@@ -2888,55 +2715,6 @@ test("a subscription reads on across a same-identity route swap, each group once
 	close();
 });
 
-test("a stalled group continues from the replacement at the next frame", async () => {
-	const { a, b, swap, active, close } = await setup();
-	const ta = copy(a);
-	const tb = copy(b);
-	const sub = active.track("seq").subscribe();
-	ta.write(0n, 1, false);
-	const group = sub.tryRecvGroup();
-	if (!group) throw new Error("expected group 0");
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-
-	// The new route has the rest of it; the old one stalls.
-	tb.write(0n, 3);
-	await swap();
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
-	expect(await group.readFrame()).toBeUndefined();
-
-	sub.close();
-	close();
-});
-
-for (const closeFirst of [true, false]) {
-	test(`a replaced copy's short group continues from the replacement (closeFirst=${closeFirst})`, async () => {
-		const { a, b, swap, active, close } = await setup();
-		const ta = copy(a);
-		const tb = copy(b);
-		const sub = active.track("seq").subscribe(withMax({ delay: { max: Duration.millis(300_000) } }));
-		const short = ta.write(0n, 1, false);
-		const group = sub.tryRecvGroup();
-		if (!group) throw new Error("expected group 0");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-		// The old copy closes it short (FIN without GROUP_END); the new route holds the rest.
-		const whole = tb.write(0n, 3, false);
-		if (closeFirst) short.finish();
-		await swap();
-		if (!closeFirst) short.finish();
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.2");
-		expect(group.closed.peek()).toBeUndefined();
-		whole.finishAt(3n);
-		expect(await group.readFrame()).toBeUndefined();
-		expect(group.end).toBe(3n);
-		expect(await group.closed).toBeNull();
-
-		sub.close();
-		close();
-	});
-}
-
 // A watch no longer looking, or one that never judges, leaves a short close to the reader.
 for (const watch of ["race", "givenUp"] as const) {
 	test(`a short group a ${watch} watched continues from the replacement`, async () => {
@@ -3025,33 +2803,6 @@ for (const whole of [true, false]) {
 	});
 }
 
-// Taken after the failure too: a group the copy buffered for the reader is no less continuable
-// for not being taken yet, as a Rust reader takes it from the cache.
-for (const taken of ["before", "after"]) {
-	test(`a short group on a failed route waits for the next one, taken ${taken} the failure`, async () => {
-		const { a, b, swap, active, close } = await setup();
-		const ta = copy(a);
-		const tb = copy(b);
-		const sub = active.track("seq").subscribe({ ranges: [{}] });
-		ta.write(0n, 1);
-		let group = taken === "before" ? sub.tryRecvGroup() : undefined;
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		await settle();
-		group ??= sub.tryRecvGroup();
-		if (!group) throw new Error("expected group 0");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-		const reading = group.readFrame();
-		expect(await isPending(reading)).toBe(true);
-		tb.write(0n, 2);
-		await swap();
-		expect(dec.decode((await reading)?.payload)).toBe("0.1");
-		expect(await group.readFrame()).toBeUndefined();
-
-		sub.close();
-		close();
-	});
-}
-
 /** A route serving `source` whose track info answers only once `gate` resolves, through every handle the front clones. */
 function gated(source: BroadcastProducer, gate: Promise<void>): BroadcastConsumer {
 	class Gated extends BroadcastConsumer {
@@ -3081,8 +2832,7 @@ function gated(source: BroadcastProducer, gate: Promise<void>): BroadcastConsume
 // meanwhile waits for that answer. Mirrors `a_short_group_waits_for_a_staged_replacement`.
 for (const spliced of [true, false]) {
 	test(`a short group waits for the copy the front is splicing in (spliced: ${spliced})`, async () => {
-		const clock = new Manual();
-		const installed = install(clock);
+		const { clock } = manual();
 		const front = new Front();
 		const sources = [new BroadcastProducer(), new BroadcastProducer()];
 		let answer = () => {};
@@ -3092,29 +2842,25 @@ for (const spliced of [true, false]) {
 		const next = spliced ? copy(sources[1]) : { producer: defined(sources[1].createTrack("seq", INFO_REFUSED)) };
 		front.serve(handles[0]);
 		const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-		try {
-			await clock.advance(Duration.ZERO);
-			const group = sub.tryRecvGroup();
-			if (!group) throw new Error("expected group 0");
-			expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-			front.serve(handles[1]);
-			short.finish();
-			// A read waits for the splice; so does `closed` awaited without one, which a refusal settles.
-			const reading = spliced
-				? group.readFrame().then((frame) => frame && dec.decode(frame.payload))
-				: group.closed;
-			expect(await isPending(Promise.resolve(reading))).toBe(true);
-			if ("write" in next) next.write(0n, 2);
-			answer();
-			expect(await reading).toBe(spliced ? "0.1" : null);
-			if (spliced) expect(await group.readFrame()).toBeUndefined();
-		} finally {
+		defer(() => {
 			sub.close();
 			front.consumer.close();
 			for (const handle of handles) handle.close();
 			for (const source of sources) source.close();
-			installed.close();
-		}
+		});
+		await clock.advance(Duration.ZERO);
+		const group = sub.tryRecvGroup();
+		if (!group) throw new Error("expected group 0");
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+		front.serve(handles[1]);
+		short.finish();
+		// A read waits for the splice; so does `closed` awaited without one, which a refusal settles.
+		const reading = spliced ? group.readFrame().then((frame) => frame && dec.decode(frame.payload)) : group.closed;
+		expect(await isPending(Promise.resolve(reading))).toBe(true);
+		if ("write" in next) next.write(0n, 2);
+		answer();
+		expect(await reading).toBe(spliced ? "0.1" : null);
+		if (spliced) expect(await group.readFrame()).toBeUndefined();
 	});
 }
 
@@ -3124,8 +2870,7 @@ for (const spliced of [true, false]) {
 // `a_short_group_waits_for_a_replacement_after_its_settled_copy_fails`.
 for (const lost of [true, false]) {
 	test(`a short group after its settled copy aborts (session ended: ${lost})`, async () => {
-		const clock = new Manual();
-		const installed = install(clock);
+		const { clock } = manual();
 		const front = new Front();
 		const sources = [new BroadcastProducer(), new BroadcastProducer()];
 		const handles = sources.map((source) => source.consume());
@@ -3134,77 +2879,28 @@ for (const lost of [true, false]) {
 		route.producer.finish();
 		front.serve(handles[0]);
 		const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-		try {
-			await clock.advance(Duration.ZERO);
-			const group = sub.tryRecvGroup();
-			if (!group) throw new Error("expected group 0");
-			expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-			short.finish();
-			route.producer.abort(new StreamError(lost ? StreamCode.SessionClosed : StreamCode.Cancel));
-			const reading = group.readFrame().then((frame) => frame && dec.decode(frame.payload));
-			if (lost) {
-				expect(await isPending(reading)).toBe(true);
-				copy(sources[1]).write(0n, 2);
-				front.serve(handles[1]);
-				expect(await reading).toBe("0.1");
-			}
-			expect(await (lost ? group.readFrame() : reading)).toBeUndefined();
-		} finally {
+		defer(() => {
 			sub.close();
 			front.consumer.close();
 			for (const handle of handles) handle.close();
 			for (const source of sources) source.close();
-			installed.close();
+		});
+		await clock.advance(Duration.ZERO);
+		const group = sub.tryRecvGroup();
+		if (!group) throw new Error("expected group 0");
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+		short.finish();
+		route.producer.abort(new StreamError(lost ? StreamCode.SessionClosed : StreamCode.Cancel));
+		const reading = group.readFrame().then((frame) => frame && dec.decode(frame.payload));
+		if (lost) {
+			expect(await isPending(reading)).toBe(true);
+			copy(sources[1]).write(0n, 2);
+			front.serve(handles[1]);
+			expect(await reading).toBe("0.1");
 		}
+		expect(await (lost ? group.readFrame() : reading)).toBeUndefined();
 	});
 }
-
-test("a short group ends once no route holds more of it", async () => {
-	const { a, b, swap, active, close } = await setup();
-	const ta = copy(a);
-	const tb = copy(b);
-	const sub = active.track("seq").subscribe(withMax({ delay: { max: Duration.millis(300_000) } }));
-	ta.write(0n, 1);
-	const group = sub.tryRecvGroup();
-	if (!group) throw new Error("expected group 0");
-	// The replacement closed it at the same frame.
-	tb.write(0n, 1);
-	await swap();
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-	expect(await group.readFrame()).toBeUndefined();
-
-	sub.close();
-	close();
-});
-
-// No route said the group ends at the frames already read. Mirrors the Rust test.
-test("a short close below the frames read fails the group", async () => {
-	const { a, b, swap, active, close } = await setup();
-	const ta = copy(a);
-	const tb = copy(b);
-	const sub = active.track("seq").subscribe(withMax({ delay: { max: Duration.millis(300_000) } }));
-	const first = ta.write(0n, 2, false);
-	const group = sub.tryRecvGroup();
-	if (!group) throw new Error("expected group 0");
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
-	// The route replacing a holds one frame, then a fails and b closes the group there.
-	const second = tb.write(0n, 1, false);
-	await swap();
-	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-	second.finish();
-	await settle();
-	const err = await group.readFrame().then(
-		(frame) => frame,
-		(e: unknown) => e,
-	);
-	expect(err).toBeInstanceOf(Error);
-	expect(await group.closed).toBeInstanceOf(Error);
-	expect(first).toBeDefined();
-
-	sub.close();
-	close();
-});
 
 // A close below only frames a filtered read discarded ends it cleanly, as an empty range does.
 // Mirrors the Rust test.
@@ -3306,28 +3002,6 @@ test("a short group ends once no route is left to ask", async () => {
 	disposeA();
 	await settle();
 	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-	expect(await group.readFrame()).toBeUndefined();
-
-	sub.close();
-	close();
-});
-
-test("a group whose route fails continues from the replacement", async () => {
-	const { a, b, swap, active, disposeA, close } = await setup();
-	const ta = copy(a);
-	const tb = copy(b);
-	const sub = active.track("seq").subscribe();
-	const stalled = ta.write(0n, 1, false);
-	const group = sub.tryRecvGroup();
-	if (!group) throw new Error("expected group 0");
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-
-	tb.write(0n, 2);
-	await swap();
-	// The old route's session goes, failing what it was still delivering.
-	hooks.abortGroup(stalled, new StreamError(StreamCode.SessionClosed));
-	disposeA();
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
 	expect(await group.readFrame()).toBeUndefined();
 
 	sub.close();
@@ -3565,7 +3239,7 @@ for (const [name, before, after] of [
 	});
 }
 
-// Mirrors `a_replacement_aborted_after_its_answer_keeps_the_incumbent` in rs/moq-net/src/model/origin.rs.
+// Mirrors `a_replacement_aborted_without_history_keeps_the_incumbent` in rs/moq-net/src/model/origin.rs.
 test("a replacement that answers and then aborts before its first group leaves the incumbent serving", async () => {
 	const { a, b, swap, active, close } = await setup();
 	const ta = copy(a);
@@ -3589,57 +3263,6 @@ test("a replacement that answers and then aborts before its first group leaves t
 
 	sub.close();
 	close();
-});
-
-test("a replacement that aborts before any group was held leaves the incumbent serving", async () => {
-	const { a, b, swap, active, close } = await setup();
-	const ta = copy(a);
-	const tb = copy(b);
-	const sub = active.track("seq").subscribe();
-	await settle();
-
-	await swap();
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
-	await settle();
-	expect(sub.closed.peek()).toBeUndefined();
-
-	ta.write(1n);
-	await settle();
-	expect(drain(sub)).toEqual([1n]);
-
-	sub.close();
-	close();
-});
-
-// Mirrors `a_stranded_track_still_draining_asks_again_when_the_table_moves` in rs/moq-net/src/model/front.rs:
-// a replacement losing its route judged the route, so it refuses nothing the next route serves.
-test("a replacement that loses its route before its first group leaves the next route free to serve", async () => {
-	const front = new Front();
-	const [a, b, c] = [new BroadcastProducer(), new BroadcastProducer(), new BroadcastProducer()];
-	const [ta, tb, tc] = [copy(a), copy(b), copy(c)];
-	front.serve(a.consume());
-	const sub = front.consumer.track("seq").subscribe();
-	ta.write(0n);
-	await settle();
-	expect(drain(sub)).toEqual([0n]);
-
-	front.serve(b.consume());
-	await settle();
-	tb.producer.abort(new StreamError(StreamCode.Unroutable));
-	await settle();
-	ta.write(1n);
-	await settle();
-	expect(drain(sub)).toEqual([1n]);
-
-	front.serve(c.consume());
-	tc.write(2n);
-	await settle();
-	expect(drain(sub)).toEqual([2n]);
-	expect(sub.closed.peek()).toBeUndefined();
-
-	sub.close();
-	front.consumer.close();
-	for (const broadcast of [a, b, c]) broadcast.close();
 });
 
 // Mirrors the Rust front: an incumbent that finished cleanly ends the track whoever serves it.
@@ -3723,59 +3346,6 @@ test("a reader joining before the replacement delivers keeps the incumbent when 
 	close();
 });
 
-// The incumbent is the source that last delivered, however many replacements answered since.
-test("a reader joining after two undelivered replacements keeps the incumbent when both abort", async () => {
-	const { origin, a, b, swap, active, close } = await setup();
-	const c = new BroadcastProducer();
-	const ta = copy(a);
-	const tb = copy(b);
-	const tc = copy(c);
-	const first = active.track("seq").subscribe();
-	ta.write(0n);
-	expect(drain(first)).toEqual([0n]);
-	await swap();
-	const disposeC = serve(origin, c, 0n);
-	await settle();
-	await settle();
-	const joiner = active.track("seq").subscribe();
-	await settle();
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
-	tc.producer.abort(new StreamError(StreamCode.app(0)));
-	await settle();
-	ta.write(1n);
-	await settle();
-	expect(drain(joiner)).toContain(1n);
-	expect(joiner.closed.peek()).toBeUndefined();
-
-	first.close();
-	joiner.close();
-	disposeC();
-	close();
-});
-
-// A fork joins like any reader arriving before the replacement delivers.
-test("a fork made before the replacement delivers keeps the incumbent when the replacement aborts", async () => {
-	const { a, b, swap, active, close } = await setup();
-	const ta = copy(a);
-	const tb = copy(b);
-	const sub = active.track("seq").subscribe();
-	ta.write(0n);
-	expect(drain(sub)).toEqual([0n]);
-	await swap();
-	const fork = sub.fork();
-	await settle();
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
-	await settle();
-	ta.write(1n);
-	await settle();
-	expect(drain(fork)).toContain(1n);
-	expect(fork.closed.peek()).toBeUndefined();
-
-	sub.close();
-	fork.close();
-	close();
-});
-
 // Only an end some other copy settled cleanly excuses the serving copy's failure.
 test("a serving copy that declares an end and then aborts short of it keeps the error", async () => {
 	const { a, active, close } = await setup();
@@ -3788,27 +3358,6 @@ test("a serving copy that declares an end and then aborts short of it keeps the 
 	ta.producer.abort(new StreamError(StreamCode.app(0)));
 	await settle();
 	await expect(sub.recvGroup()).rejects.toThrow("64");
-
-	sub.close();
-	close();
-});
-
-// Mirrors `a_replacement_aborted_after_its_answer_keeps_the_incumbent` for a reader awaiting only the end.
-test("waiting for the end of a track whose replacement aborts before its first group follows the incumbent", async () => {
-	const { a, b, swap, active, close } = await setup();
-	const ta = copy(a);
-	const tb = copy(b);
-	const sub = active.track("seq").subscribe();
-	ta.write(0n);
-	expect(drain(sub)).toEqual([0n]);
-
-	await swap();
-	const finished = sub.finished();
-	finished.catch(() => {});
-	tb.producer.abort(new StreamError(StreamCode.app(0)));
-	await settle();
-	ta.producer.finish();
-	await expect(finished).resolves.toEqual({ group: 1n, frame: 0 });
 
 	sub.close();
 	close();
@@ -4208,45 +3757,6 @@ test("a replacement that refuses a track as unroutable is asked again once the t
 	for (const broadcast of [a, b]) broadcast.close();
 });
 
-// The table moving twice in one turn, the second time toward a cheaper route that has yet to
-// answer: the first move's news is stale by the time the read could act on it.
-test("a read stranded on a route waits out a takeover that went pending in the same turn", async () => {
-	const { origin, a, b, active, close } = await setup();
-	const first = copy(a);
-	const sub = active.track("seq").subscribe();
-	first.write(0n);
-	await settle();
-	expect(drain(sub)).toEqual([0n]);
-
-	first.producer.abort(new StreamError(StreamCode.Unroutable));
-	await settle();
-	expect(sub.tryRecvGroup()).toBeUndefined();
-	const second = copy(a);
-	second.write(1n);
-	// A dearer route moves the table while the stranded one still wins, then a cheaper one does.
-	const dearer = wireOf(origin).receive(path, WireRoute.normalize({ identity: IDENTITY, cost: 10n }));
-	const next = wireOf(origin).receive(path, WireRoute.normalize({ identity: IDENTITY, cost: 1n }));
-	const asked = next.requested();
-	await settle();
-	await settle();
-	expect(sub.tryRecvGroup()).toBeUndefined();
-	expect(sub.closed.peek()).toBeUndefined();
-
-	const tb = copy(b);
-	const { value: pending } = await asked.next();
-	pending.serve(b.consume());
-	await settle();
-	await settle();
-	tb.write(2n);
-	await settle();
-	expect(drain(sub)).toEqual([2n]);
-
-	sub.close();
-	dearer.close();
-	next.close();
-	close();
-});
-
 // A concluded front has no route left to move: the copy that serves it losing its route ends the
 // read rather than strand it, even when it serves again after a replacement failed.
 test("a concluded front's copy that loses its route ends the read", async () => {
@@ -4466,20 +3976,19 @@ test("a routed fetch returns a fill handler's refusal while the route stays live
 	const { producer } = copy(source);
 	const requests = producer.requests();
 	front.serve(source.consume());
-	try {
-		const fetching = front.consumer.track("seq").fetchGroup(5n);
-		void fetching.catch(() => {});
-		const fill = defined(await requests.requestedFill());
-		const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
-		fill.refuseGroups(5n, 6n, refusal);
-		fill.close();
-		expect(await isPending(fetching)).toBe(false);
-		await expect(fetching).rejects.toBe(refusal);
-	} finally {
+	defer(() => {
 		requests.close();
 		front.consumer.close();
 		source.close();
-	}
+	});
+	const fetching = front.consumer.track("seq").fetchGroup(5n);
+	void fetching.catch(() => {});
+	const fill = defined(await requests.requestedFill());
+	const refusal = new StreamError(StreamCode.Cancel, { message: "storage busy" });
+	fill.refuseGroups(5n, 6n, refusal);
+	fill.close();
+	expect(await isPending(fetching)).toBe(false);
+	await expect(fetching).rejects.toBe(refusal);
 });
 
 test("a routed fetch waits for the next route after an upstream fill fails", async () => {
@@ -4495,31 +4004,30 @@ test("a routed fetch waits for the next route after an upstream fill fails", asy
 	const replacement = new BroadcastProducer();
 	copy(replacement).write(5n);
 	front.serve(remote);
-	try {
-		const fetching = front.consumer.track("seq").fetchGroup(5n);
-		void fetching.catch(() => {});
-		const request = defined(await wireOf(remote).requested());
-		const track = request.accept(INFO);
-		hooks.receiveTrack(track);
-		const requests = track.requests();
-		try {
-			// A fetch sharing a lite-07 subscription asks that copy's fill handler.
-			const fill = defined(await requests.requestedFill());
-			fill.refuseGroups(5n, 6n, new StreamError(StreamCode.Cancel));
-			fill.close();
-			expect(await isPending(fetching)).toBe(true);
-
-			front.serve(replacement.consume());
-			const group = await fetching;
-			expect(dec.decode((await group.readFrame())?.payload)).toBe("5.0");
-			group.close();
-		} finally {
-			requests.close();
-		}
-	} finally {
+	defer(() => {
 		front.consumer.close();
 		remote.close();
 		replacement.close();
+	});
+	const fetching = front.consumer.track("seq").fetchGroup(5n);
+	void fetching.catch(() => {});
+	const request = defined(await wireOf(remote).requested());
+	const track = request.accept(INFO);
+	hooks.receiveTrack(track);
+	const requests = track.requests();
+	try {
+		// A fetch sharing a lite-07 subscription asks that copy's fill handler.
+		const fill = defined(await requests.requestedFill());
+		fill.refuseGroups(5n, 6n, new StreamError(StreamCode.Cancel));
+		fill.close();
+		expect(await isPending(fetching)).toBe(true);
+
+		front.serve(replacement.consume());
+		const group = await fetching;
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("5.0");
+		group.close();
+	} finally {
+		requests.close();
 	}
 });
 
@@ -4554,7 +4062,7 @@ test.each([
 	{ readers: "a bounded one too", stale: false, bounded: true },
 ])("a group fetched over a wire goes stale only by the publisher's max age ($readers)", async ({ stale, bounded }) => {
 	// Still until the test moves it: a scale-less track ages by arrival alone.
-	const { clock, installed } = manual();
+	const { clock } = manual();
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const ta = copy(a);
@@ -4566,66 +4074,35 @@ test.each([
 		return answer.consume();
 	});
 	front.serve(route);
-	try {
-		const group = await front.consumer.track("seq").fetchGroup(0n);
-		ta.write(1000n);
-		await settle();
-		// Fetch-only: nothing pulls the track, so nothing newer is known here.
-		expect(ta.producer.demand().wanted.peek()).toBe(false);
-		expect(group.expired.peek()).toBeUndefined();
-		// Listening before any copy exists, so a copy subscribed later has to wake it.
-		const verdict = new Promise<Error>((resolve) => void group.expired.then(resolve));
-
-		// A reader of group 0 alone subscribes the first copy, and a live one whose own budget is
-		// far wider the next.
-		const first = bounded ? front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 0n }] }) : undefined;
-		const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-		await settle();
-		expect(group.expired.peek()).toBeUndefined();
-
-		// Group 0's successor arrived at the copy a second ago.
-		ta.write(2000n);
-		await clock.advance(SECOND);
-		if (stale) expect(await verdict).toMatchObject({ code: StreamCode.Old });
-		else expect(await isPending(verdict)).toBe(true);
-
-		first?.close();
-		sub.close();
-		group.close();
-	} finally {
+	defer(() => {
 		front.consumer.close();
 		a.close();
-		installed.close();
-	}
-});
-
-test("a held fetch lets go of the route it resumed onto once its reader releases the group", async () => {
-	const front = new Front();
-	const a = new BroadcastProducer();
-	const b = new BroadcastProducer();
-	const ta = copy(a);
-	const tb = copy(b);
-	const stalled = ta.write(5n, 1, false);
-	front.serve(a.consume());
-	// Held, as the lite publisher asks while a FETCH reply waits for its acknowledgement.
-	const held: track.FetchGroupOptions & FetchFrom = { held: true };
-	const group = await front.consumer.track("seq").fetchGroup(5n, held);
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("5.0");
-
-	tb.write(5n, 2);
-	front.serve(b.consume());
-	hooks.abortGroup(stalled, new StreamError(StreamCode.SessionClosed));
-	expect(dec.decode((await group.readFrame())?.payload)).toBe("5.1");
-	expect(await group.readFrame()).toBeUndefined();
+	});
+	const group = await front.consumer.track("seq").fetchGroup(0n);
+	ta.write(1000n);
 	await settle();
-	expect(tb.producer.demand().wanted.peek()).toBe(true);
+	// Fetch-only: nothing pulls the track, so nothing newer is known here.
+	expect(ta.producer.demand().wanted.peek()).toBe(false);
+	expect(group.expired.peek()).toBeUndefined();
+	// Listening before any copy exists, so a copy subscribed later has to wake it.
+	const verdict = new Promise<Error>((resolve) => void group.expired.then(resolve));
 
+	// A reader of group 0 alone subscribes the first copy, and a live one whose own budget is
+	// far wider the next.
+	const first = bounded ? front.consumer.track("seq").subscribe({ ranges: [{ start: 0n, end: 0n }] }) : undefined;
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	await settle();
+	expect(group.expired.peek()).toBeUndefined();
+
+	// Group 0's successor arrived at the copy a second ago.
+	ta.write(2000n);
+	await clock.advance(SECOND);
+	if (stale) expect(await verdict).toMatchObject({ code: StreamCode.Old });
+	else expect(await isPending(verdict)).toBe(true);
+
+	first?.close();
+	sub.close();
 	group.close();
-	await unwanted(tb.producer.demand());
-
-	front.consumer.close();
-	a.close();
-	b.close();
 });
 
 test("a replacement spliced before the first copy answers is still checked against it", async () => {
@@ -4743,24 +4220,23 @@ test("an ordered resumed reader owes no window group under its local floor", asy
 		)
 		.withRange({ start: { included: 60n } });
 	const ordered = sub.ordered();
-	try {
-		await settle();
-		// The window resolves before any group is read.
-		expect(hooks.servingResolved(sub).map((range) => range?.start)).toEqual([10n, 100n]);
-		// The replacement places time 100 at group 80, the newest it holds at or before it, which the
-		// window leaves out. Group 10 is still owed, but under the local floor.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		tb.write(80n);
-		tb.write(120n);
-		front.serve(b.consume());
-		await settle();
-		expect(ordered.tryNextGroup()?.start).toBe(120n);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	await settle();
+	// The window resolves before any group is read.
+	expect(hooks.servingResolved(sub).map((range) => range?.start)).toEqual([10n, 100n]);
+	// The replacement places time 100 at group 80, the newest it holds at or before it, which the
+	// window leaves out. Group 10 is still owed, but under the local floor.
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	tb.write(80n);
+	tb.write(120n);
+	front.serve(b.consume());
+	await settle();
+	expect(ordered.tryNextGroup()?.start).toBe(120n);
 });
 
 // A window group the replacement declares skipped never lands on it, so it is no reason to hold
@@ -4784,24 +4260,23 @@ test("an ordered resumed reader owes no window group its copy declares skipped",
 		}),
 	);
 	const ordered = sub.ordered();
-	try {
-		await settle();
-		expect(ordered.tryNextGroup()?.start).toBe(10n);
-		// The replacement places time 100 at group 80, which the window leaves out, and skips the
-		// rest of the first range.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		hooks.skipTrackGroups(tb.producer, 11n, 31n);
-		tb.write(80n);
-		tb.write(120n);
-		front.serve(b.consume());
-		await settle();
-		expect(ordered.tryNextGroup()?.start).toBe(120n);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	await settle();
+	expect(ordered.tryNextGroup()?.start).toBe(10n);
+	// The replacement places time 100 at group 80, which the window leaves out, and skips the
+	// rest of the first range.
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	hooks.skipTrackGroups(tb.producer, 11n, 31n);
+	tb.write(80n);
+	tb.write(120n);
+	front.serve(b.consume());
+	await settle();
+	expect(ordered.tryNextGroup()?.start).toBe(120n);
 });
 
 // A failed copy receives nothing more, so a window group under its cursor is no reason to hold it:
@@ -4825,25 +4300,24 @@ test("an ordered resumed reader does not hold a failed copy for a group it can n
 		}),
 	);
 	const ordered = sub.ordered();
-	try {
-		await settle();
-		expect(ordered.tryNextGroup()?.start).toBe(10n);
-		// The replacement places time 100 at group 80, which the window leaves out, then fails
-		// without 11 to 30 ever landing on it.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		tb.write(80n);
-		tb.write(120n);
-		front.serve(b.consume());
-		await settle();
-		tb.producer.abort(new StreamError(StreamCode.SessionClosed));
-		await settle();
-		expect(ordered.tryNextGroup()?.start).toBe(120n);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	await settle();
+	expect(ordered.tryNextGroup()?.start).toBe(10n);
+	// The replacement places time 100 at group 80, which the window leaves out, then fails
+	// without 11 to 30 ever landing on it.
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	tb.write(80n);
+	tb.write(120n);
+	front.serve(b.consume());
+	await settle();
+	tb.producer.abort(new StreamError(StreamCode.SessionClosed));
+	await settle();
+	expect(ordered.tryNextGroup()?.start).toBe(120n);
 });
 
 // An ordered read whose window still owes a group below the switch boundary, which the replaced
@@ -4869,25 +4343,24 @@ test("an ordered resumed reader holding a copy wakes when the owed group lands",
 		}),
 	);
 	const ordered = sub.ordered();
-	try {
-		await settle();
-		expect(ordered.tryNextGroup()?.start).toBe(10n);
-		// The switch splits at 100, the largest group a holds; the window still owes the rest of
-		// the first range below it, which a, capped at 100, may still deliver.
-		tb.write(120n);
-		front.serve(b.consume());
-		await settle();
-		const next = ordered.nextGroup();
-		expect(await isPending(next)).toBe(true);
-		ta.write(11n);
-		expect(await isPending(next)).toBe(false);
-		expect((await next)?.start).toBe(11n);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	await settle();
+	expect(ordered.tryNextGroup()?.start).toBe(10n);
+	// The switch splits at 100, the largest group a holds; the window still owes the rest of
+	// the first range below it, which a, capped at 100, may still deliver.
+	tb.write(120n);
+	front.serve(b.consume());
+	await settle();
+	const next = ordered.nextGroup();
+	expect(await isPending(next)).toBe(true);
+	ta.write(11n);
+	expect(await isPending(next)).toBe(false);
+	expect((await next)?.start).toBe(11n);
 });
 
 // A copy's take may pass the group it offered, such as one missing its head, and return a later one:
@@ -4910,32 +4383,31 @@ test("a resumed reader drops a taken group outside its window when the offered o
 			],
 		}),
 	);
-	try {
-		await settle();
-		// The switch splits at 10. The replacement holds group 10 from frame 1 only, which a bounded
-		// copy gives up with no fill to ask, for group 80, and places time 100 at group 100, so the
-		// window leaves 80 out.
-		const tb = defined(b.createTrack("seq", { maxAge: null }));
-		const tail = hooks.receiveGroup(tb, { start: 10n, offset: 1 });
-		tail.writeFrame({ payload: enc.encode("10.1"), timestamp: Timestamp.unscaled(10n) });
-		tail.finish();
-		for (const key of [80n, 100n, 120n]) {
-			const group = hooks.createEmpty(tb, key);
-			group.writeFrame({ payload: enc.encode(`${key}.0`), timestamp: Timestamp.unscaled(key) });
-			group.finish();
-		}
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		front.serve(b.consume());
-		await settle();
-		// Group 10 still goes out from the failed copy that holds it whole, once the replacement placed
-		// its range; 80 never does.
-		expect(drain(sub).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0))).toEqual([10n, 100n, 120n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
+	});
+	await settle();
+	// The switch splits at 10. The replacement holds group 10 from frame 1 only, which a bounded
+	// copy gives up with no fill to ask, for group 80, and places time 100 at group 100, so the
+	// window leaves 80 out.
+	const tb = defined(b.createTrack("seq", { maxAge: null }));
+	const tail = hooks.receiveGroup(tb, { start: 10n, offset: 1 });
+	tail.writeFrame({ payload: enc.encode("10.1"), timestamp: Timestamp.unscaled(10n) });
+	tail.finish();
+	for (const key of [80n, 100n, 120n]) {
+		const group = hooks.createEmpty(tb, key);
+		group.writeFrame({ payload: enc.encode(`${key}.0`), timestamp: Timestamp.unscaled(key) });
+		group.finish();
 	}
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	front.serve(b.consume());
+	await settle();
+	// Group 10 still goes out from the failed copy that holds it whole, once the replacement placed
+	// its range; 80 never does.
+	expect(drain(sub).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0))).toEqual([10n, 100n, 120n]);
 });
 
 test("a routed read right after an update picks its group under the new preferences", async () => {
@@ -4947,25 +4419,23 @@ test("a routed read right after an update picks its group under the new preferen
 		.track("seq")
 		.subscribe(withMax({ delay: { max: null } }))
 		.ordered();
-	try {
-		ta.write(0n);
-		ta.write(1n);
-		await settle();
-		// The copy learns of the update a microtask later; the read must not pick under its old budget.
-		ordered.update(withMax({ delay: { max: Duration.ZERO } }));
-		expect(ordered.tryNextGroup()?.start).toBe(1n);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		a.close();
-	}
+	});
+	ta.write(0n);
+	ta.write(1n);
+	await settle();
+	// The copy learns of the update a microtask later; the read must not pick under its old budget.
+	ordered.update(withMax({ delay: { max: Duration.ZERO } }));
+	expect(ordered.tryNextGroup()?.start).toBe(1n);
 });
 
 // The copy reports the owed key it passed to take the group above, and the reader returns that
 // gap before the group, as a direct read of the same track does.
 test("a routed ordered read returns the gap its copy passed to take a group", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const ta = copy(a);
@@ -4975,21 +4445,19 @@ test("a routed ordered read returns the gap its copy passed to take a group", as
 		.track("seq")
 		.subscribe(joining(Duration.millis(1000)))
 		.ordered();
-	try {
-		ta.write(4n);
-		expect((await ordered.nextItem())?.group?.start).toBe(4n);
-		ta.write(6n);
-		const held = ordered.nextItem();
-		expect(await isPending(held)).toBe(true);
-		await clock.advance(Duration.millis(1000));
-		expect(await held).toMatchObject({ kind: "gap", start: 5n, end: 6n });
-		expect((await ordered.nextItem())?.group?.start).toBe(6n);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		a.close();
-		installed.close();
-	}
+	});
+	ta.write(4n);
+	expect((await ordered.nextItem())?.group?.start).toBe(4n);
+	ta.write(6n);
+	const held = ordered.nextItem();
+	expect(await isPending(held)).toBe(true);
+	await clock.advance(Duration.millis(1000));
+	expect(await held).toMatchObject({ kind: "gap", start: 5n, end: 6n });
+	expect((await ordered.nextItem())?.group?.start).toBe(6n);
 });
 
 // A gap the serving copy reported and the ordered read holds behind a lower group still owed
@@ -5033,38 +4501,37 @@ for (const [switched, widened] of [
 			}
 			return out;
 		};
-		try {
-			await settle();
-			expect(read()).toEqual(["group 998"]);
-			const fill = await requests.requestedFill();
-			expect([fill?.start, fill?.end]).toEqual([1000n, 1500n]);
-			fill?.refuseGroups(1000n, 1500n, new StreamError(StreamCode.Old));
-			await settle();
-			// The gap waits behind group 999.
-			expect(read()).toEqual([]);
-
-			if (switched) {
-				// A newer route gives the run up for good, held back while the old one may deliver 999.
-				front.serve(b.consume());
-				hooks.dropTrackGroups(tb, 1000n, 1500n, { reason: "drop" });
-				await settle();
-				expect(read()).toEqual([]);
-			}
-			if (widened) {
-				ordered.update(withMax({ delay: { max: null } }));
-				await settle();
-				expect(read()).toEqual([]);
-			}
-			write(ta, 999n);
-			await settle();
-			expect(read()).toEqual(["group 999", "gap 1000..1500"]);
-		} finally {
+		defer(() => {
 			requests.close();
 			ordered.close();
 			front.consumer.close();
 			a.close();
 			b.close();
+		});
+		await settle();
+		expect(read()).toEqual(["group 998"]);
+		const fill = await requests.requestedFill();
+		expect([fill?.start, fill?.end]).toEqual([1000n, 1500n]);
+		fill?.refuseGroups(1000n, 1500n, new StreamError(StreamCode.Old));
+		await settle();
+		// The gap waits behind group 999.
+		expect(read()).toEqual([]);
+
+		if (switched) {
+			// A newer route gives the run up for good, held back while the old one may deliver 999.
+			front.serve(b.consume());
+			hooks.dropTrackGroups(tb, 1000n, 1500n, { reason: "drop" });
+			await settle();
+			expect(read()).toEqual([]);
 		}
+		if (widened) {
+			ordered.update(withMax({ delay: { max: null } }));
+			await settle();
+			expect(read()).toEqual([]);
+		}
+		write(ta, 999n);
+		await settle();
+		expect(read()).toEqual(["group 999", "gap 1000..1500"]);
 	});
 }
 
@@ -5094,37 +4561,35 @@ for (const placed of [2n, 4n]) {
 			}
 			return out;
 		};
-		try {
-			write(0n);
-			hooks.dropTrackGroups(ta, 1n, 2n, { reason: "drop" });
-			write(2n);
-			await settle();
-			// Group 2 is held behind the gap.
-			expect(read(2)).toEqual(["group 0", "gap 1..2"]);
-			ordered.update(withMax({ delay: { max: null }, ranges: [{ start: 5n }] }));
-			await settle();
-			expect(read()).toEqual([]);
-			hooks.timeStarts(ta, [[5n, placed]]);
-			await settle();
-			if (placed === 2n) expect(read()).toEqual(["group 2"]);
-			else {
-				hooks.skipTrackGroups(ta, 3n, 4n);
-				write(4n);
-				await settle();
-				expect(read()).toEqual(["group 4"]);
-			}
-		} finally {
+		defer(() => {
 			ordered.close();
 			front.consumer.close();
 			a.close();
+		});
+		write(0n);
+		hooks.dropTrackGroups(ta, 1n, 2n, { reason: "drop" });
+		write(2n);
+		await settle();
+		// Group 2 is held behind the gap.
+		expect(read(2)).toEqual(["group 0", "gap 1..2"]);
+		ordered.update(withMax({ delay: { max: null }, ranges: [{ start: 5n }] }));
+		await settle();
+		expect(read()).toEqual([]);
+		hooks.timeStarts(ta, [[5n, placed]]);
+		await settle();
+		if (placed === 2n) expect(read()).toEqual(["group 2"]);
+		else {
+			hooks.skipTrackGroups(ta, 3n, 4n);
+			write(4n);
+			await settle();
+			expect(read()).toEqual(["group 4"]);
 		}
 	});
 }
 
 for (const resolution of ["arrival", "drop", "other copy", "budget"] as const) {
 	test(`an ordered resumed reader keeps an older copy's owed hole until ${resolution}`, async () => {
-		const clock = new Manual();
-		const installed = install(clock);
+		const { clock } = manual();
 		const front = new Front();
 		const a = new BroadcastProducer();
 		const b = new BroadcastProducer();
@@ -5137,48 +4602,46 @@ for (const resolution of ["arrival", "drop", "other copy", "budget"] as const) {
 			.track("seq")
 			.subscribe(joining(Duration.millis(1000)))
 			.ordered();
-		try {
-			ta.write(4n);
-			expect((await ordered.nextGroup())?.start).toBe(4n);
-			ta.write(6n);
-			tb.write(7n);
-			// The session reports where the range the front asked from time 4 started, as with its START.
-			hooks.timeStarts(tb.producer, [[4n, 7n]]);
-			hooks.startTrack(tb.producer, { start: 7n, requested: 4n });
-			front.serve(b.consume());
-			await settle();
-			const held = ordered.nextGroup();
-			expect(await isPending(held)).toBe(true);
-			if (resolution === "arrival") ta.write(5n);
-			if (resolution === "other copy") {
-				tb.write(5n);
-				tb.write(6n);
-			}
-			if (resolution === "drop") {
-				hooks.dropTrackGroups(ta.producer, 5n, 6n, { reason: "old" });
-				// The serving route the switch asked for 5 still owes it: a drop is only that route's.
-				await settle();
-				expect(await isPending(held)).toBe(true);
-				hooks.dropTrackGroups(tb.producer, 5n, 6n, { reason: "old" });
-			}
-			if (resolution === "budget") await clock.advance(Duration.millis(1000));
-			// The budget runs from when the serving copy held 7, past the boundary at 6: once it
-			// passed, 6 is stale too, as on a plain read of one route.
-			const expected = {
-				arrival: [5n, 6n, 7n],
-				"other copy": [5n, 6n, 7n],
-				drop: [6n, 7n],
-				budget: [7n],
-			}[resolution];
-			expect((await held)?.start).toBe(expected[0]);
-			for (const key of expected.slice(1)) expect((await ordered.nextGroup())?.start).toBe(key);
-		} finally {
+		defer(() => {
 			ordered.close();
 			front.consumer.close();
 			a.close();
 			b.close();
-			installed.close();
+		});
+		ta.write(4n);
+		expect((await ordered.nextGroup())?.start).toBe(4n);
+		ta.write(6n);
+		tb.write(7n);
+		// The session reports where the range the front asked from time 4 started, as with its START.
+		hooks.timeStarts(tb.producer, [[4n, 7n]]);
+		hooks.startTrack(tb.producer, { start: 7n, requested: 4n });
+		front.serve(b.consume());
+		await settle();
+		const held = ordered.nextGroup();
+		expect(await isPending(held)).toBe(true);
+		if (resolution === "arrival") ta.write(5n);
+		if (resolution === "other copy") {
+			tb.write(5n);
+			tb.write(6n);
 		}
+		if (resolution === "drop") {
+			hooks.dropTrackGroups(ta.producer, 5n, 6n, { reason: "old" });
+			// The serving route the switch asked for 5 still owes it: a drop is only that route's.
+			await settle();
+			expect(await isPending(held)).toBe(true);
+			hooks.dropTrackGroups(tb.producer, 5n, 6n, { reason: "old" });
+		}
+		if (resolution === "budget") await clock.advance(Duration.millis(1000));
+		// The budget runs from when the serving copy held 7, past the boundary at 6: once it
+		// passed, 6 is stale too, as on a plain read of one route.
+		const expected = {
+			arrival: [5n, 6n, 7n],
+			"other copy": [5n, 6n, 7n],
+			drop: [6n, 7n],
+			budget: [7n],
+		}[resolution];
+		expect((await held)?.start).toBe(expected[0]);
+		for (const key of expected.slice(1)) expect((await ordered.nextGroup())?.start).toBe(key);
 	});
 }
 
@@ -5339,23 +4802,22 @@ test("a route copy's record folds while the reader returns only gaps", () => {
 		.track("seq")
 		.subscribe(withMax({ delay: { max: null } }))
 		.ordered();
-	try {
-		ta.write(0n);
-		expect(ordered.tryNextItem()).toMatchObject({ kind: "group" });
-		for (let i = 1n; i <= 1000n; i++) {
-			// A drop and a skip apart, so each would be a run of its own in the copy's record.
-			hooks.dropTrackGroups(ta.producer, 2n * i - 1n, 2n * i, { reason: "drop" });
-			hooks.skipTrackGroups(ta.producer, 2n * i, 2n * i + 1n);
-			expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 2n * i - 1n, end: 2n * i });
-		}
-		expect(copies.size).toBeGreaterThan(0);
-		for (const sub of copies) expect(hooks.reportedRuns(sub)).toBeLessThanOrEqual(4);
-	} finally {
+	defer(() => {
 		hooks.fold = fold;
 		ordered.close();
 		front.consumer.close();
 		a.close();
+	});
+	ta.write(0n);
+	expect(ordered.tryNextItem()).toMatchObject({ kind: "group" });
+	for (let i = 1n; i <= 1000n; i++) {
+		// A drop and a skip apart, so each would be a run of its own in the copy's record.
+		hooks.dropTrackGroups(ta.producer, 2n * i - 1n, 2n * i, { reason: "drop" });
+		hooks.skipTrackGroups(ta.producer, 2n * i, 2n * i + 1n);
+		expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 2n * i - 1n, end: 2n * i });
 	}
+	expect(copies.size).toBeGreaterThan(0);
+	for (const sub of copies) expect(hooks.reportedRuns(sub)).toBeLessThanOrEqual(4);
 });
 
 test("a separately polled drop does not deliver its run", () => {
@@ -5381,109 +4843,94 @@ test("a separately polled drop does not deliver its run", () => {
 // Before the group it passed for, as a direct reader of the copy reports it, so a publisher still
 // waiting to say where delivery starts hears of it first.
 test("a resumed reader reports a group its serving copy skipped past the budget", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
-	try {
-		const front = new Front();
-		const a = new BroadcastProducer();
-		const ta = copy(a);
-		front.serve(a.consume());
-		const budget = withMax({ delay: { max: Duration.millis(1_000) } });
-		const sub = front.consumer.track("seq").subscribe(budget);
-		const direct = ta.producer.subscribe(budget);
-		expect(recvDisposition(sub)).toBe("idle");
-		ta.write(0n);
-		ta.write(1n);
-		await clock.advance(Duration.nanos(2_000_000_000));
-		for (const reader of [direct, sub]) {
-			expect(recvDisposition(reader)).toEqual([0n, 1n, "old"]);
-			expect(recvDisposition(reader)).toBe(1n);
-			expect(recvDisposition(reader)).toBe("idle");
-		}
-
-		direct.close();
-		sub.close();
-		front.consumer.close();
-		a.close();
-	} finally {
-		installed.close();
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	front.serve(a.consume());
+	const budget = withMax({ delay: { max: Duration.millis(1_000) } });
+	const sub = front.consumer.track("seq").subscribe(budget);
+	const direct = ta.producer.subscribe(budget);
+	expect(recvDisposition(sub)).toBe("idle");
+	ta.write(0n);
+	ta.write(1n);
+	await clock.advance(Duration.nanos(2_000_000_000));
+	for (const reader of [direct, sub]) {
+		expect(recvDisposition(reader)).toEqual([0n, 1n, "old"]);
+		expect(recvDisposition(reader)).toBe(1n);
+		expect(recvDisposition(reader)).toBe("idle");
 	}
+
+	direct.close();
+	sub.close();
+	front.consumer.close();
+	a.close();
 });
 
 // The boundary group goes out from the replaced copy holding it, whatever the serving copy says
 // of it: its drop is no verdict, before or after the budget. Mirrors the Rust
 // `a_reader_takes_the_boundary_group_the_serving_copy_dropped`.
 test("a drop of the boundary group a replaced copy holds is no verdict", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
-	try {
-		const front = new Front();
-		const a = new BroadcastProducer();
-		const b = new BroadcastProducer();
-		const ta = copy(a);
-		const tb = copy(b);
-		front.serve(a.consume());
-		const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } }));
-		ta.write(0n);
-		expect(recvDisposition(sub)).toBe(0n);
-		// Group 1 is the boundary, still arriving on the old route.
-		ta.write(1n, 1, false);
-		front.serve(b.consume());
-		await settle();
-		// Only the new route gave group 1 up; the old one holds it.
-		hooks.dropTrackGroups(tb.producer, 1n, 2n, { reason: "drop" });
-		expect(recvDisposition(sub)).toBe(1n);
-		expect(recvDisposition(sub)).toBe("idle");
-		tb.write(2n);
-		expect(recvDisposition(sub)).toBe(2n);
-		await clock.advance(Duration.nanos(1_000_000_000));
-		expect(recvDisposition(sub)).toBe("idle");
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } }));
+	ta.write(0n);
+	expect(recvDisposition(sub)).toBe(0n);
+	// Group 1 is the boundary, still arriving on the old route.
+	ta.write(1n, 1, false);
+	front.serve(b.consume());
+	await settle();
+	// Only the new route gave group 1 up; the old one holds it.
+	hooks.dropTrackGroups(tb.producer, 1n, 2n, { reason: "drop" });
+	expect(recvDisposition(sub)).toBe(1n);
+	expect(recvDisposition(sub)).toBe("idle");
+	tb.write(2n);
+	expect(recvDisposition(sub)).toBe(2n);
+	await clock.advance(Duration.nanos(1_000_000_000));
+	expect(recvDisposition(sub)).toBe("idle");
 
-		sub.close();
-		front.consumer.close();
-		a.close();
-		b.close();
-	} finally {
-		installed.close();
-	}
+	sub.close();
+	front.consumer.close();
+	a.close();
+	b.close();
 });
 
 // A received stale run the reader held back is unknown again once a new upstream subscription
 // supersedes it on the serving copy, so it is not reported.
 test("a held-back stale run a new subscription supersedes is not reported", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
-	try {
-		const front = new Front();
-		const a = new BroadcastProducer();
-		const b = new BroadcastProducer();
-		const ta = copy(a);
-		const tb = copy(b);
-		front.serve(a.consume());
-		const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } }));
-		ta.write(0n);
-		expect(recvDisposition(sub)).toBe(0n);
-		ta.write(1n, 1, false);
-		front.serve(b.consume());
-		await settle();
-		// The new route's upstream judged the boundary group stale; the old route holds it.
-		hooks.dropTrackGroups(tb.producer, 1n, 2n, staleHole(1_000));
-		expect(recvDisposition(sub)).toBe(1n);
-		expect(recvDisposition(sub)).toBe("idle");
-		tb.write(2n);
-		expect(recvDisposition(sub)).toBe(2n);
-		// The route subscribes anew before the old copy is past the budget.
-		hooks.supersedeStale(tb.producer);
-		await clock.advance(Duration.nanos(1_000_000_000));
-		expect(recvDisposition(sub)).toBe("idle");
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } }));
+	ta.write(0n);
+	expect(recvDisposition(sub)).toBe(0n);
+	ta.write(1n, 1, false);
+	front.serve(b.consume());
+	await settle();
+	// The new route's upstream judged the boundary group stale; the old route holds it.
+	hooks.dropTrackGroups(tb.producer, 1n, 2n, staleHole(1_000));
+	expect(recvDisposition(sub)).toBe(1n);
+	expect(recvDisposition(sub)).toBe("idle");
+	tb.write(2n);
+	expect(recvDisposition(sub)).toBe(2n);
+	// The route subscribes anew before the old copy is past the budget.
+	hooks.supersedeStale(tb.producer);
+	await clock.advance(Duration.nanos(1_000_000_000));
+	expect(recvDisposition(sub)).toBe("idle");
 
-		sub.close();
-		front.consumer.close();
-		a.close();
-		b.close();
-	} finally {
-		installed.close();
-	}
+	sub.close();
+	front.consumer.close();
+	a.close();
+	b.close();
 });
 
 test("a drop a replaced route held back is no verdict on the route serving next", async () => {
@@ -5680,25 +5127,6 @@ test("a failed group whose replacement cannot fetch ends with the failure, or co
 	}
 });
 
-test("a fetch never reads a replacement refused for its track properties", async () => {
-	const front = new Front();
-	const a = new BroadcastProducer();
-	const b = new BroadcastProducer();
-	defined(a.createTrack("seq", { priority: 1 }));
-	const tb = defined(b.createTrack("seq", { priority: 2 }));
-	const group = hooks.createEmpty(tb, 0n);
-	group.writeFrame({ payload: enc.encode("b"), timestamp: Timestamp.unscaled(group.start) });
-	group.finish();
-	front.serve(a.consume());
-	await front.consumer.track("seq").info();
-	front.serve(b.consume());
-	await expect(front.consumer.track("seq").fetchGroup(0n)).rejects.toThrow("changed its properties");
-
-	front.consumer.close();
-	a.close();
-	b.close();
-});
-
 test("the first fetch of a track says what the track is for later routes", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
@@ -5825,27 +5253,26 @@ for (const ordered of [false, true]) {
 			for (let group = keyOrder.tryNextGroup(); group; group = keyOrder.tryNextGroup()) keys.push(group.start);
 			return keys;
 		};
-		try {
-			ta.write(0n);
-			expect(take()).toEqual([0n]);
-			// Held, though not yet handed out.
-			ta.write(1n);
-			front.serve(b.consume());
-			await settle();
-			expect(tb.producer.subscription.peek()?.ranges?.[0]?.start).toBe(1n);
-			// The old route finishes the boundary group and sends nothing newer.
-			expect(ta.producer.subscription.peek()?.ranges?.[0]?.end).toBe(1n);
-			expect(take()).toEqual([1n]);
-			ta.write(2n);
-			expect(take()).toEqual([]);
-			tb.write(2n);
-			expect(take()).toEqual([2n]);
-		} finally {
+		defer(() => {
 			(keyOrder ?? sub).close();
 			front.consumer.close();
 			a.close();
 			b.close();
-		}
+		});
+		ta.write(0n);
+		expect(take()).toEqual([0n]);
+		// Held, though not yet handed out.
+		ta.write(1n);
+		front.serve(b.consume());
+		await settle();
+		expect(tb.producer.subscription.peek()?.ranges?.[0]?.start).toBe(1n);
+		// The old route finishes the boundary group and sends nothing newer.
+		expect(ta.producer.subscription.peek()?.ranges?.[0]?.end).toBe(1n);
+		expect(take()).toEqual([1n]);
+		ta.write(2n);
+		expect(take()).toEqual([]);
+		tb.write(2n);
+		expect(take()).toEqual([2n]);
 	});
 }
 
@@ -5863,35 +5290,33 @@ test("a switch backfills a group the replaced copy holds without its head", asyn
 		.track("seq")
 		.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 3n }] }))
 		.ordered();
-	try {
-		expect(ordered.tryNextGroup()).toBeUndefined();
-		await settle();
-		const tail = hooks.receiveGroup(ta.producer, { start: 0n, offset: 1 });
-		tail.writeFrame({ payload: enc.encode("0.1"), timestamp: Timestamp.unscaled(0n) });
-		tail.finish();
-		for (let key = 1n; key < 4n; key++) ta.write(key);
-		for (let key = 0n; key < 4n; key++) tb.write(key);
-		front.serve(b.consume());
-		await settle();
-		const items = [];
-		for (let item = await ordered.nextItem(); item; item = await ordered.nextItem()) {
-			items.push(item.kind === "group" ? `group ${item.group.start}` : `${item.kind} ${item.start}`);
-		}
-		expect(items).toEqual(["group 0", "group 1", "group 2", "group 3"]);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		a.close();
 		b.close();
+	});
+	expect(ordered.tryNextGroup()).toBeUndefined();
+	await settle();
+	const tail = hooks.receiveGroup(ta.producer, { start: 0n, offset: 1 });
+	tail.writeFrame({ payload: enc.encode("0.1"), timestamp: Timestamp.unscaled(0n) });
+	tail.finish();
+	for (let key = 1n; key < 4n; key++) ta.write(key);
+	for (let key = 0n; key < 4n; key++) tb.write(key);
+	front.serve(b.consume());
+	await settle();
+	const items = [];
+	for (let item = await ordered.nextItem(); item; item = await ordered.nextItem()) {
+		items.push(item.kind === "group" ? `group ${item.group.start}` : `${item.kind} ${item.start}`);
 	}
+	expect(items).toEqual(["group 0", "group 1", "group 2", "group 3"]);
 });
 
 // An ordered read passes every key below a group it hands out, so a group a replaced copy was left
 // to drain and lost is asked of the serving route before one above it goes out. Mirrors the Rust
 // `an_ordered_read_asks_for_a_lost_drain_before_passing_it`.
 test("an ordered read asks for a group a draining copy loses before passing it", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
@@ -5902,36 +5327,34 @@ test("an ordered read asks for a group a draining copy loses before passing it",
 		.track("seq")
 		.subscribe(withMax({ delay: { max: null } }))
 		.ordered();
-	try {
-		ta.write(0n);
-		await settle();
-		expect(ordered.tryNextGroup()?.start).toBe(0n);
-		ta.write(1n);
-		ta.write(2n);
-		ta.write(3n);
-		front.serve(b.consume());
-		await settle();
-		// The switch leaves groups 1 and 2 to the replaced copy.
-		expect(ordered.tryNextGroup()?.start).toBe(1n);
-		// Idle past the cache window, so the next write evicts every group but the new edge.
-		clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
-		ta.write(4n);
-		tb.write(2n);
-		tb.write(3n);
-		await settle();
-		const keys: bigint[] = [];
-		for (let group = ordered.tryNextGroup(); group; group = ordered.tryNextGroup()) {
-			keys.push(group.start);
-			group.close();
-		}
-		expect(keys).toEqual([2n, 3n]);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-		installed.close();
+	});
+	ta.write(0n);
+	await settle();
+	expect(ordered.tryNextGroup()?.start).toBe(0n);
+	ta.write(1n);
+	ta.write(2n);
+	ta.write(3n);
+	front.serve(b.consume());
+	await settle();
+	// The switch leaves groups 1 and 2 to the replaced copy.
+	expect(ordered.tryNextGroup()?.start).toBe(1n);
+	// Idle past the cache window, so the next write evicts every group but the new edge.
+	clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+	ta.write(4n);
+	tb.write(2n);
+	tb.write(3n);
+	await settle();
+	const keys: bigint[] = [];
+	for (let group = ordered.tryNextGroup(); group; group = ordered.tryNextGroup()) {
+		keys.push(group.start);
+		group.close();
 	}
+	expect(keys).toEqual([2n, 3n]);
 });
 
 // A group a replaced copy lost, before the switch or after it left that copy the group to drain, is
@@ -5947,8 +5370,7 @@ for (const [before, answer] of [
 ] as const) {
 	for (const nested of [false, true]) {
 		test(`an ordered read waits for a lost group its serving route answers late (before ${before}, ${answer}, nested ${nested})`, async () => {
-			const clock = new Manual();
-			const installed = install(clock);
+			const { clock } = manual();
 			const front = new Front();
 			const inner = new Front();
 			const a = new BroadcastProducer();
@@ -5968,48 +5390,46 @@ for (const [before, answer] of [
 				.track("seq")
 				.subscribe(withMax({ delay: { max: null } }))
 				.ordered();
-			try {
-				ta.write(0n);
-				await settle();
-				expect(ordered.tryNextGroup()?.start).toBe(0n);
-				ta.write(1n);
-				ta.write(2n);
-				// Idle past the cache window, so the next write evicts every group but the new edge.
-				if (before) clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
-				ta.write(3n);
-				if (nested) {
-					inner.serve(b.consume());
-					front.serve(inner.consumer);
-				} else front.serve(b.consume());
-				await settle();
-				if (!before) {
-					// The switch leaves groups 1 and 2 to the replaced copy, which then loses 2.
-					expect(ordered.tryNextGroup()?.start).toBe(1n);
-					clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
-					ta.write(4n);
-					await settle();
-				}
-				expect(ordered.tryNextGroup()).toBeUndefined();
-				const lost = before ? [1n, 2n] : [2n];
-				for (const key of lost) {
-					if (answer === "skip") hooks.skipTrackGroups(tb.producer, key, key + 1n);
-					else tb.write(key);
-				}
-				await settle();
-				const keys: bigint[] = [];
-				for (let group = ordered.tryNextGroup(); group; group = ordered.tryNextGroup()) {
-					keys.push(group.start);
-					group.close();
-				}
-				expect(keys).toEqual(answer === "skip" ? [3n] : [...lost, 3n]);
-			} finally {
+			defer(() => {
 				ordered.close();
 				front.consumer.close();
 				inner.consumer.close();
 				a.close();
 				b.close();
-				installed.close();
+			});
+			ta.write(0n);
+			await settle();
+			expect(ordered.tryNextGroup()?.start).toBe(0n);
+			ta.write(1n);
+			ta.write(2n);
+			// Idle past the cache window, so the next write evicts every group but the new edge.
+			if (before) clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+			ta.write(3n);
+			if (nested) {
+				inner.serve(b.consume());
+				front.serve(inner.consumer);
+			} else front.serve(b.consume());
+			await settle();
+			if (!before) {
+				// The switch leaves groups 1 and 2 to the replaced copy, which then loses 2.
+				expect(ordered.tryNextGroup()?.start).toBe(1n);
+				clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+				ta.write(4n);
+				await settle();
 			}
+			expect(ordered.tryNextGroup()).toBeUndefined();
+			const lost = before ? [1n, 2n] : [2n];
+			for (const key of lost) {
+				if (answer === "skip") hooks.skipTrackGroups(tb.producer, key, key + 1n);
+				else tb.write(key);
+			}
+			await settle();
+			const keys: bigint[] = [];
+			for (let group = ordered.tryNextGroup(); group; group = ordered.tryNextGroup()) {
+				keys.push(group.start);
+				group.close();
+			}
+			expect(keys).toEqual(answer === "skip" ? [3n] : [...lost, 3n]);
 		});
 	}
 }
@@ -6019,8 +5439,7 @@ for (const [before, answer] of [
 // gives it up. The Rust `an_ordered_read_reads_a_drain_its_copy_got_again_without_its_head` hands
 // out the reserved group instead.
 test("an ordered read asks for a drain its copy holds without its head", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
@@ -6031,47 +5450,44 @@ test("an ordered read asks for a drain its copy holds without its head", async (
 		.track("seq")
 		.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 3n }] }))
 		.ordered();
-	try {
-		ta.write(0n);
-		await settle();
-		expect(ordered.tryNextGroup()?.start).toBe(0n);
-		ta.write(1n);
-		ta.write(2n);
-		ta.write(3n);
-		front.serve(b.consume());
-		await settle();
-		// The switch leaves groups 1 and 2 to the replaced copy.
-		expect(ordered.tryNextGroup()?.start).toBe(1n);
-		// Idle past the cache window, so the next write evicts every group but the new edge.
-		clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
-		ta.write(4n);
-		const tail = hooks.receiveGroup(ta.producer, { start: 2n, offset: 1 });
-		tail.writeFrame({ payload: enc.encode("2.1"), timestamp: Timestamp.unscaled(2n) });
-		tail.finish();
-		tb.write(2n);
-		tb.write(3n);
-		await settle();
-		const keys: bigint[] = [];
-		for (let group = ordered.tryNextGroup(); group; group = ordered.tryNextGroup()) {
-			keys.push(group.start);
-			group.close();
-		}
-		expect(keys).toEqual([2n, 3n]);
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-		installed.close();
+	});
+	ta.write(0n);
+	await settle();
+	expect(ordered.tryNextGroup()?.start).toBe(0n);
+	ta.write(1n);
+	ta.write(2n);
+	ta.write(3n);
+	front.serve(b.consume());
+	await settle();
+	// The switch leaves groups 1 and 2 to the replaced copy.
+	expect(ordered.tryNextGroup()?.start).toBe(1n);
+	// Idle past the cache window, so the next write evicts every group but the new edge.
+	clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+	ta.write(4n);
+	const tail = hooks.receiveGroup(ta.producer, { start: 2n, offset: 1 });
+	tail.writeFrame({ payload: enc.encode("2.1"), timestamp: Timestamp.unscaled(2n) });
+	tail.finish();
+	tb.write(2n);
+	tb.write(3n);
+	await settle();
+	const keys: bigint[] = [];
+	for (let group = ordered.tryNextGroup(); group; group = ordered.tryNextGroup()) {
+		keys.push(group.start);
+		group.close();
 	}
+	expect(keys).toEqual([2n, 3n]);
 });
 
 // A group the switch left to a replaced copy to drain, which that copy's cache then evicts, is asked
 // of the serving route after all: what the reader gets never depends on what a copy happens to hold.
 // Mirrors the Rust `a_group_a_draining_copy_loses_is_backfilled`.
 test("a group a draining copy loses is backfilled", async () => {
-	const clock = new Manual();
-	install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
@@ -6079,33 +5495,32 @@ test("a group a draining copy loses is backfilled", async () => {
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: null } }));
-	try {
-		ta.write(0n);
-		await settle();
-		expect(drain(sub)).toEqual([0n]);
-		ta.write(1n);
-		ta.write(2n);
-		ta.write(3n);
-		front.serve(b.consume());
-		await settle();
-		// The switch leaves groups 1 and 2 to the replaced copy, so it asks the serving route for
-		// neither.
-		expect(sub.tryRecvGroup()?.start).toBe(3n);
-		// Idle past the cache window, so the next write evicts every group but the new edge.
-		clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
-		ta.write(4n);
-		await settle();
-		expect(drain(sub)).toEqual([]);
-		tb.write(1n);
-		tb.write(2n);
-		await settle();
-		expect(drain(sub)).toEqual([2n, 1n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	ta.write(0n);
+	await settle();
+	expect(drain(sub)).toEqual([0n]);
+	ta.write(1n);
+	ta.write(2n);
+	ta.write(3n);
+	front.serve(b.consume());
+	await settle();
+	// The switch leaves groups 1 and 2 to the replaced copy, so it asks the serving route for
+	// neither.
+	expect(sub.tryRecvGroup()?.start).toBe(3n);
+	// Idle past the cache window, so the next write evicts every group but the new edge.
+	clock.jump(Duration.millis(DEFAULT_EXPIRY.asMillis() + 1000));
+	ta.write(4n);
+	await settle();
+	expect(drain(sub)).toEqual([]);
+	tb.write(1n);
+	tb.write(2n);
+	await settle();
+	expect(drain(sub)).toEqual([2n, 1n]);
 });
 
 // A group the switch left to a replaced copy to drain is asked of the serving route once that copy
@@ -6113,8 +5528,7 @@ test("a group a draining copy loses is backfilled", async () => {
 // Mirrors the Rust `a_group_a_draining_copy_gives_up_is_backfilled`.
 test("a group a draining copy gives up is backfilled", async () => {
 	for (const leased of [false, true]) {
-		const clock = new Manual();
-		const installed = install(clock);
+		const { clock, installed } = manual();
 		const front = new Front();
 		const a = new BroadcastProducer();
 		const b = new BroadcastProducer();
@@ -6170,27 +5584,26 @@ test("a switch before any group drops the replaced copy once the new route deliv
 	// A budget long enough that the replaced copy's late group would still be read.
 	const subscription = withMax({ delay: { max: Duration.millis(3_600_000) } });
 	const sub = front.consumer.track("seq").subscribe(subscription);
-	try {
-		expect(drain(sub)).toEqual([]);
-		front.serve(b.consume());
-		await settle();
-		// Nothing held nor handed out: nothing to split, so the new route is asked as the reader was.
-		expect(tb.producer.subscription.peek()?.ranges).toEqual(subscription.ranges);
-		expect(ta.producer.subscription.peek()).toBeDefined();
-		tb.write(2n);
-		expect(sub.tryRecvGroup()?.start).toBe(2n);
-		// Landing after the new route delivered, the old route's group is not read: the Rust
-		// reader never held that copy past the splice.
-		ta.write(1n);
-		expect(drain(sub)).toEqual([]);
-		await settle();
-		expect(ta.producer.subscription.peek()).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	expect(drain(sub)).toEqual([]);
+	front.serve(b.consume());
+	await settle();
+	// Nothing held nor handed out: nothing to split, so the new route is asked as the reader was.
+	expect(tb.producer.subscription.peek()?.ranges).toEqual(subscription.ranges);
+	expect(ta.producer.subscription.peek()).toBeDefined();
+	tb.write(2n);
+	expect(sub.tryRecvGroup()?.start).toBe(2n);
+	// Landing after the new route delivered, the old route's group is not read: the Rust
+	// reader never held that copy past the splice.
+	ta.write(1n);
+	expect(drain(sub)).toEqual([]);
+	await settle();
+	expect(ta.producer.subscription.peek()).toBeUndefined();
 });
 
 // A switch keeps only the incumbent's copy: one whose route was replaced before it delivered goes
@@ -6201,24 +5614,23 @@ test("a switch before any group drops a replaced copy that never delivered", asy
 	const [ta, tb, tc] = sources.map(copy);
 	front.serve(sources[0].consume());
 	const sub = front.consumer.track("seq").subscribe();
-	try {
-		front.serve(sources[1].consume());
-		await settle();
-		expect(tb.producer.subscription.peek()).toBeDefined();
-		front.serve(sources[2].consume());
-		await settle();
-		expect(tb.producer.subscription.peek()).toBeUndefined();
-		// The incumbent still serves until the new route delivers.
-		ta.write(0n);
-		await settle();
-		expect(drain(sub)).toEqual([0n]);
-		tc.write(1n);
-		expect(drain(sub)).toEqual([1n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const source of sources) source.close();
-	}
+	});
+	front.serve(sources[1].consume());
+	await settle();
+	expect(tb.producer.subscription.peek()).toBeDefined();
+	front.serve(sources[2].consume());
+	await settle();
+	expect(tb.producer.subscription.peek()).toBeUndefined();
+	// The incumbent still serves until the new route delivers.
+	ta.write(0n);
+	await settle();
+	expect(drain(sub)).toEqual([0n]);
+	tc.write(1n);
+	expect(drain(sub)).toEqual([1n]);
 });
 
 // Parking between routes replaces the serving route with none: the copy that served stays until the
@@ -6229,46 +5641,20 @@ test("a switch before any group after a park keeps the parked copy until the new
 	const [ta, tb] = sources.map(copy);
 	front.serve(sources[0].consume());
 	const sub = front.consumer.track("seq").subscribe();
-	try {
-		await settle();
-		front.park();
-		front.serve(sources[1].consume());
-		await settle();
-		ta.write(0n);
-		await settle();
-		expect(drain(sub)).toEqual([0n]);
-		tb.write(1n);
-		expect(drain(sub)).toEqual([1n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		for (const source of sources) source.close();
-	}
-});
-
-// A replacement after a park that fails before delivering leaves the parked copy serving.
-test("a replacement after a park that aborts before any group leaves the parked copy serving", async () => {
-	const front = new Front();
-	const sources = [new BroadcastProducer(), new BroadcastProducer()];
-	const [ta, tb] = sources.map(copy);
-	front.serve(sources[0].consume());
-	const sub = front.consumer.track("seq").subscribe();
-	try {
-		await settle();
-		front.park();
-		front.serve(sources[1].consume());
-		await settle();
-		tb.producer.abort(new StreamError(StreamCode.app(0)));
-		await settle();
-		expect(sub.closed.peek()).toBeUndefined();
-		ta.write(1n);
-		await settle();
-		expect(drain(sub)).toEqual([1n]);
-	} finally {
-		sub.close();
-		front.consumer.close();
-		for (const source of sources) source.close();
-	}
+	});
+	await settle();
+	front.park();
+	front.serve(sources[1].consume());
+	await settle();
+	ta.write(0n);
+	await settle();
+	expect(drain(sub)).toEqual([0n]);
+	tb.write(1n);
+	expect(drain(sub)).toEqual([1n]);
 });
 
 test("a group the new route replays bounds nothing, so the old route's next group still arrives", async () => {
@@ -6561,19 +5947,18 @@ test("a serving track verdict keeps its cause after delivering", async () => {
 	const track = copy(source);
 	front.serve(source.consume());
 	const sub = front.consumer.track("seq").subscribe();
-	try {
-		track.write(0n);
-		const first = await sub.recvGroup();
-		expect(first?.start).toBe(0n);
-		first?.close();
-		const cause = new StreamError(StreamCode.FrameTooLarge);
-		track.producer.abort(cause);
-		await expect(sub.recvGroup()).rejects.toBe(cause);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		source.close();
-	}
+	});
+	track.write(0n);
+	const first = await sub.recvGroup();
+	expect(first?.start).toBe(0n);
+	first?.close();
+	const cause = new StreamError(StreamCode.FrameTooLarge);
+	track.producer.abort(cause);
+	await expect(sub.recvGroup()).rejects.toBe(cause);
 });
 
 test("a refusal from the copy being read is the track's answer, for its readers and fetches alike", async () => {
@@ -6635,8 +6020,7 @@ test("a fetch waits for the copy being read to say what the track is", async () 
 // `a_replaced_copys_unread_late_groups_outlive_the_serving_copys_stale_verdict`.
 test("a replaced copy's unread late groups outlive the serving copy's stale verdict", async () => {
 	for (const routed of [false, true]) {
-		const clock = new Manual();
-		const installed = install(clock);
+		const { clock, installed } = manual();
 		try {
 			const front = new Front();
 			const a = new BroadcastProducer();
@@ -6681,8 +6065,7 @@ test("a replaced copy's unread late groups outlive the serving copy's stale verd
 // `a_widened_budget_reads_an_expired_copys_groups_past_a_hand_out`.
 test("a widened budget reads an expired copy's groups past a hand-out", async () => {
 	for (const routed of [false, true]) {
-		const clock = new Manual();
-		const installed = install(clock);
+		const { clock, installed } = manual();
 		try {
 			const front = new Front();
 			const a = new BroadcastProducer();
@@ -6738,8 +6121,7 @@ test("a widened budget reads an expired copy's groups past a hand-out", async ()
 // `a_widened_budget_reads_late_groups_landing_on_an_expired_copy_past_a_hand_out`.
 test("a widened budget reads late groups landing on an expired copy past a hand-out", async () => {
 	for (const routed of [false, true]) {
-		const clock = new Manual();
-		const installed = install(clock);
+		const { clock, installed } = manual();
 		try {
 			const front = new Front();
 			const a = new BroadcastProducer();
@@ -6791,8 +6173,7 @@ test("a widened budget reads late groups landing on an expired copy past a hand-
 // widened budget reads them then. Mirrors the Rust
 // `an_expired_copy_past_its_max_age_bound_holds_back_no_gap`.
 test("an expired copy past its max age bound holds back no gap", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
@@ -6800,47 +6181,44 @@ test("an expired copy past its max age bound holds back no gap", async () => {
 	const tb = copyOf(defined(b.createTrack("seq", { maxAge: Duration.millis(2_000) })));
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } }));
-	try {
-		ta.write(0n);
-		ta.write(5n);
-		// Held, so the replaced copy stays subscribed once it expires.
-		const held = defined(sub.tryRecvGroup());
-		expect(drain(sub)).toEqual([0n]);
-		front.serve(b.consume());
-		await settle();
-		tb.write(6n);
-		await clock.advance(Duration.millis(900));
-		expect(drain(sub)).toEqual([6n]);
-		await clock.advance(Duration.millis(50));
-		for (const key of [4n, 2n, 1n]) ta.write(key);
-		tb.write(7n);
-		// Newest first, so the late groups are left unread.
-		const seven = defined(sub.tryRecvGroup());
-		expect(seven.start).toBe(7n);
-		for (let key = 9n; key < 40n; key += 2n) {
-			await clock.advance(Duration.millis(1_100));
-			tb.write(key);
-			expect(drain(sub)).toEqual([key]);
-		}
-		// No more than after the first of them, however long the lease lasts.
-		expect(hooks.deliveredRuns(sub)).toBe(3);
-		seven.close();
-		held.close();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-		installed.close();
+	});
+	ta.write(0n);
+	ta.write(5n);
+	// Held, so the replaced copy stays subscribed once it expires.
+	const held = defined(sub.tryRecvGroup());
+	expect(drain(sub)).toEqual([0n]);
+	front.serve(b.consume());
+	await settle();
+	tb.write(6n);
+	await clock.advance(Duration.millis(900));
+	expect(drain(sub)).toEqual([6n]);
+	await clock.advance(Duration.millis(50));
+	for (const key of [4n, 2n, 1n]) ta.write(key);
+	tb.write(7n);
+	// Newest first, so the late groups are left unread.
+	const seven = defined(sub.tryRecvGroup());
+	expect(seven.start).toBe(7n);
+	for (let key = 9n; key < 40n; key += 2n) {
+		await clock.advance(Duration.millis(1_100));
+		tb.write(key);
+		expect(drain(sub)).toEqual([key]);
 	}
+	// No more than after the first of them, however long the lease lasts.
+	expect(hooks.deliveredRuns(sub)).toBe(3);
+	seven.close();
+	held.close();
 });
 
 // An expired copy's unread group still fresh by its own successor at the track's max age stays
 // owed, so a budget widened past that age reads it, while one stale even at that age is forgotten.
 // Mirrors the Rust `a_widened_budget_reads_an_expired_copys_group_fresh_at_its_max_age`.
 test("a widened budget reads an expired copy's group fresh at its max age", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
@@ -6848,40 +6226,38 @@ test("a widened budget reads an expired copy's group fresh at its max age", asyn
 	const tb = copyOf(defined(b.createTrack("seq", { maxAge: Duration.millis(2_000) })));
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(1_000) } }));
-	try {
-		ta.write(0n);
-		ta.write(5n);
-		// Held, so the replaced copy stays subscribed once it expires.
-		const held = defined(sub.tryRecvGroup());
-		expect(drain(sub)).toEqual([0n]);
-		front.serve(b.consume());
-		await settle();
-		tb.write(6n);
-		expect(drain(sub)).toEqual([6n]);
-		await clock.advance(Duration.millis(900));
-		// 3 lands with its successor 4, while 4's successor 5 landed long before.
-		ta.write(3n);
-		ta.write(4n);
-		tb.write(7n);
-		// Newest first, so the late groups are left unread.
-		const seven = defined(sub.tryRecvGroup());
-		expect(seven.start).toBe(7n);
-		// The replaced copy expires, past the track's max age since it was replaced.
-		await clock.advance(Duration.millis(1_200));
-		tb.write(8n);
-		expect(drain(sub)).toEqual([8n]);
-		// Wider than the max age, which still keeps 3 fresh by 4, but not 4 by 5.
-		sub.update(withMax({ delay: { max: Duration.millis(3_000) } }));
-		expect(drain(sub)).toEqual([3n]);
-		seven.close();
-		held.close();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-		installed.close();
-	}
+	});
+	ta.write(0n);
+	ta.write(5n);
+	// Held, so the replaced copy stays subscribed once it expires.
+	const held = defined(sub.tryRecvGroup());
+	expect(drain(sub)).toEqual([0n]);
+	front.serve(b.consume());
+	await settle();
+	tb.write(6n);
+	expect(drain(sub)).toEqual([6n]);
+	await clock.advance(Duration.millis(900));
+	// 3 lands with its successor 4, while 4's successor 5 landed long before.
+	ta.write(3n);
+	ta.write(4n);
+	tb.write(7n);
+	// Newest first, so the late groups are left unread.
+	const seven = defined(sub.tryRecvGroup());
+	expect(seven.start).toBe(7n);
+	// The replaced copy expires, past the track's max age since it was replaced.
+	await clock.advance(Duration.millis(1_200));
+	tb.write(8n);
+	expect(drain(sub)).toEqual([8n]);
+	// Wider than the max age, which still keeps 3 fresh by 4, but not 4 by 5.
+	sub.update(withMax({ delay: { max: Duration.millis(3_000) } }));
+	expect(drain(sub)).toEqual([3n]);
+	seven.close();
+	held.close();
 });
 
 test("an arrival read takes a replaced copy's buffered group before the new copy's later one", async () => {
@@ -7003,18 +6379,12 @@ test("the largest follows the serving copy across a swap without moving back, an
 	b.close();
 });
 
-/** A manual clock, installed until `installed` closes. */
-function manual() {
-	const clock = new Manual();
-	return { clock, installed: install(clock) };
-}
-
 const SECOND = Duration.millis(1000);
 
 test.each(["lands", "dropped", "expired"])(
 	"an arrival reader gets a group still in flight on the replaced route (%s)",
 	async (outcome) => {
-		const { clock, installed } = manual();
+		const { clock } = manual();
 		const front = new Front();
 		const a = new BroadcastProducer();
 		const b = new BroadcastProducer();
@@ -7023,41 +6393,39 @@ test.each(["lands", "dropped", "expired"])(
 		hooks.receiveTrack(ta.producer);
 		front.serve(a.consume());
 		const sub = front.consumer.track("seq").subscribe(joining(SECOND));
-		try {
-			ta.write(0n);
-			expect(drain(sub)).toEqual([0n]);
-			ta.write(2n);
-			// The switch splits at 2, below which the old route may still deliver 1.
-			front.serve(b.consume());
-			await settle();
-			tb.write(3n);
-			expect(drain(sub)).toEqual([3n, 2n]);
-			expect(drain(sub)).toEqual([]);
-			expect(ta.producer.demand().wanted.peek()).toBe(true);
-
-			if (outcome === "dropped") hooks.dropTrackGroups(ta.producer, 1n, 2n, { reason: "drop" });
-			if (outcome === "expired") await clock.advance(SECOND);
-			if (outcome !== "lands") {
-				// The groups drained above are released once their close settles.
-				await settle();
-				expect(drain(sub)).toEqual([]);
-				await settle();
-				expect(ta.producer.demand().wanted.peek()).toBe(false);
-			}
-			ta.write(1n);
-			expect(drain(sub)).toEqual(outcome === "lands" ? [1n] : []);
-		} finally {
+		defer(() => {
 			sub.close();
 			front.consumer.close();
 			a.close();
 			b.close();
-			installed.close();
+		});
+		ta.write(0n);
+		expect(drain(sub)).toEqual([0n]);
+		ta.write(2n);
+		// The switch splits at 2, below which the old route may still deliver 1.
+		front.serve(b.consume());
+		await settle();
+		tb.write(3n);
+		expect(drain(sub)).toEqual([3n, 2n]);
+		expect(drain(sub)).toEqual([]);
+		expect(ta.producer.demand().wanted.peek()).toBe(true);
+
+		if (outcome === "dropped") hooks.dropTrackGroups(ta.producer, 1n, 2n, { reason: "drop" });
+		if (outcome === "expired") await clock.advance(SECOND);
+		if (outcome !== "lands") {
+			// The groups drained above are released once their close settles.
+			await settle();
+			expect(drain(sub)).toEqual([]);
+			await settle();
+			expect(ta.producer.demand().wanted.peek()).toBe(false);
 		}
+		ta.write(1n);
+		expect(drain(sub)).toEqual(outcome === "lands" ? [1n] : []);
 	},
 );
 
 test("a group read whole still expires once the reader lets go of its copy", async () => {
-	const { clock, installed } = manual();
+	const { clock } = manual();
 	const front = new Front();
 	const a = new BroadcastProducer();
 	const b = new BroadcastProducer();
@@ -7065,47 +6433,45 @@ test("a group read whole still expires once the reader lets go of its copy", asy
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: SECOND } }));
-	try {
-		ta.write(0n);
-		const group = sub.tryRecvGroup();
-		if (!group) throw new Error("expected group 0");
-		// Read whole and released, as a publisher does before it drains the stream it wrote it to.
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-		expect(await group.readFrame()).toBeUndefined();
-		group.close();
-		// Its successor lands on the same copy, starting the budget there.
-		const half = SECOND.div(2);
-		await clock.advance(half);
-		ta.write(1n);
-		expect(drain(sub)).toEqual([1n]);
-
-		let expired: Error | undefined;
-		void group.expired.then((err) => {
-			expired = err;
-		});
-		// The switch splits at 1, and the replaced copy has nothing left to drain below it: the next
-		// read lets go of it, closing its subscription.
-		front.serve(b.consume());
-		await settle();
-		tb.write(2n);
-		expect(drain(sub)).toEqual([2n]);
-		await settle();
-		expect(ta.producer.demand().wanted.peek()).toBe(false);
-		await clock.advance(half);
-		await settle();
-		expect(expired).toBeUndefined();
-
-		await clock.advance(half);
-		await settle();
-		expect(expired).toBeInstanceOf(StreamError);
-		expect((expired as StreamError).code).toBe(StreamCode.Old);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-		installed.close();
-	}
+	});
+	ta.write(0n);
+	const group = sub.tryRecvGroup();
+	if (!group) throw new Error("expected group 0");
+	// Read whole and released, as a publisher does before it drains the stream it wrote it to.
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	expect(await group.readFrame()).toBeUndefined();
+	group.close();
+	// Its successor lands on the same copy, starting the budget there.
+	const half = SECOND.div(2);
+	await clock.advance(half);
+	ta.write(1n);
+	expect(drain(sub)).toEqual([1n]);
+
+	let expired: Error | undefined;
+	void group.expired.then((err) => {
+		expired = err;
+	});
+	// The switch splits at 1, and the replaced copy has nothing left to drain below it: the next
+	// read lets go of it, closing its subscription.
+	front.serve(b.consume());
+	await settle();
+	tb.write(2n);
+	expect(drain(sub)).toEqual([2n]);
+	await settle();
+	expect(ta.producer.demand().wanted.peek()).toBe(false);
+	await clock.advance(half);
+	await settle();
+	expect(expired).toBeUndefined();
+
+	await clock.advance(half);
+	await settle();
+	expect(expired).toBeInstanceOf(StreamError);
+	expect((expired as StreamError).code).toBe(StreamCode.Old);
 });
 
 test("an ordered reader keeps no copy for a group it passed", async () => {
@@ -7235,29 +6601,28 @@ test("a clean end waits for a group the replaced copy still carries", async () =
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: SECOND } }));
-	try {
-		ta.write(0n);
-		ta.write(2n);
-		expect(drain(sub)).toEqual([2n, 0n]);
-
-		// The new route has only the group already handed out, and ends there.
-		tb.write(2n);
-		tb.producer.finish();
-		tb.producer.close();
-		front.serve(b.consume());
-		await settle();
-		const next = sub.recvGroup();
-		expect(await isPending(next)).toBe(true);
-
-		ta.write(1n);
-		expect((await next)?.start).toBe(1n);
-		expect(await sub.recvGroup()).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	ta.write(0n);
+	ta.write(2n);
+	expect(drain(sub)).toEqual([2n, 0n]);
+
+	// The new route has only the group already handed out, and ends there.
+	tb.write(2n);
+	tb.producer.finish();
+	tb.producer.close();
+	front.serve(b.consume());
+	await settle();
+	const next = sub.recvGroup();
+	expect(await isPending(next)).toBe(true);
+
+	ta.write(1n);
+	expect((await next)?.start).toBe(1n);
+	expect(await sub.recvGroup()).toBeUndefined();
 });
 
 test("a group-only reader of a finite track settles closed and lets go of its copy", async () => {
@@ -7274,27 +6639,6 @@ test("a group-only reader of a finite track settles closed and lets go of its co
 	await settle();
 	expect(sub.closed.peek()).toBeNull();
 	expect(ta.producer.demand().wanted.peek()).toBe(false);
-
-	sub.close();
-	front.consumer.close();
-	a.close();
-});
-
-test("a routed track's errored end outlives the copy that declared it", async () => {
-	const front = new Front();
-	const a = new BroadcastProducer();
-	const ta = copy(a);
-	front.serve(a.consume());
-	const sub = front.consumer.track("seq").subscribe();
-	ta.write(0n);
-	const failed = new StreamError(StreamCode.app(7));
-	ta.producer.fail(failed);
-	const group = await sub.recvGroup();
-	expect(group?.start).toBe(0n);
-	group?.close();
-	// Concluding releases the copy that declared the end.
-	await settle();
-	await expect(sub.recvGroup()).rejects.toBe(failed);
 
 	sub.close();
 	front.consumer.close();
@@ -7340,13 +6684,11 @@ test("an end a replaced copy declared holds across a swap", async () => {
 	expect(hooks.subscriberEnd(sub)).toEqual({ group: 2n, frame: 0 });
 	expect(await sub.finished()).toEqual({ group: 2n, frame: 0 });
 
-	// A copy declaring another end leaves the first one, and its error with it.
-	// Past its live edge, which only a received copy declares with an error.
-	hooks.endTrack(tb.producer, { group: 3n, frame: 0 }, new StreamError(StreamCode.app(6), { message: "other" }));
+	// A copy declaring another end leaves the first one.
+	hooks.endTrack(tb.producer, { group: 3n, frame: 0 });
 	await settle();
 	expect(sub.closed.peek()).not.toBeInstanceOf(Error);
 	expect(hooks.subscriberEnd(sub)).toEqual({ group: 2n, frame: 0 });
-	expect(hooks.subscriberEndError(sub)).toBeUndefined();
 
 	sub.close();
 	front.consumer.close();
@@ -7453,7 +6795,7 @@ test("closing with an abort settles a recovery in flight with it", async () => {
 test.each(["lands", "expired"])(
 	"the serving copy closing cleanly settles closed once a group the replaced copy may carry is in (%s)",
 	async (outcome) => {
-		const { clock, installed } = manual();
+		const { clock } = manual();
 		const front = new Front();
 		const a = new BroadcastProducer();
 		const b = new BroadcastProducer();
@@ -7461,35 +6803,33 @@ test.each(["lands", "expired"])(
 		const tb = copy(b);
 		front.serve(a.consume());
 		const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: SECOND } }));
-		try {
-			ta.write(0n);
-			ta.write(2n);
-			expect(drain(sub)).toEqual([2n, 0n]);
-
-			// The new route has only the group already handed out, and ends there. Nothing reads.
-			tb.write(2n);
-			tb.producer.finish();
-			tb.producer.close();
-			front.serve(b.consume());
-			await settle();
-			expect(sub.closed.peek()).toBeUndefined();
-
-			if (outcome === "lands") ta.write(1n);
-			else await clock.advance(SECOND);
-			await settle();
-			// Settled like a direct reader's, with the group that landed still readable.
-			expect(sub.closed.peek()).toBeNull();
-			expect(drain(sub)).toEqual(outcome === "lands" ? [1n] : []);
-			expect(await sub.recvGroup()).toBeUndefined();
-			await settle();
-			expect(ta.producer.demand().wanted.peek()).toBe(false);
-		} finally {
+		defer(() => {
 			sub.close();
 			front.consumer.close();
 			a.close();
 			b.close();
-			installed.close();
-		}
+		});
+		ta.write(0n);
+		ta.write(2n);
+		expect(drain(sub)).toEqual([2n, 0n]);
+
+		// The new route has only the group already handed out, and ends there. Nothing reads.
+		tb.write(2n);
+		tb.producer.finish();
+		tb.producer.close();
+		front.serve(b.consume());
+		await settle();
+		expect(sub.closed.peek()).toBeUndefined();
+
+		if (outcome === "lands") ta.write(1n);
+		else await clock.advance(SECOND);
+		await settle();
+		// Settled like a direct reader's, with the group that landed still readable.
+		expect(sub.closed.peek()).toBeNull();
+		expect(drain(sub)).toEqual(outcome === "lands" ? [1n] : []);
+		expect(await sub.recvGroup()).toBeUndefined();
+		await settle();
+		expect(ta.producer.demand().wanted.peek()).toBe(false);
 	},
 );
 
@@ -7503,8 +6843,7 @@ test.each([
 ])(
 	"a lowered floor asks the serving route for a released copy's groups (cached=%p, ordered=%p)",
 	async (cached, ordered) => {
-		const clock = new Manual();
-		const installed = install(clock);
+		const { clock } = manual();
 		const front = new Front();
 		const a = new BroadcastProducer();
 		const b = new BroadcastProducer();
@@ -7523,38 +6862,36 @@ test.each([
 			return keys;
 		};
 		const asked = () => tb.producer.subscription.peek()?.ranges?.[0]?.start;
-		try {
-			sub.withRange({ start: { included: 4n } });
-			await clock.advance(Duration.ZERO);
-			for (let key = 0n; key < 6n; key++) ta.write(key);
-			expect(read()).toEqual(ordered ? [4n, 5n] : [5n, 4n]);
-
-			if (cached) for (let key = 0n; key < 6n; key++) tb.write(key);
-			front.serve(b.consume());
-			await clock.advance(Duration.ZERO);
-			tb.write(6n);
-			expect(read()).toEqual([6n]);
-			await clock.advance(Duration.ZERO);
-			expect(ta.producer.demand().wanted.peek()).toBe(false);
-			expect(asked()).toBe(5n);
-
-			sub.withRange({ start: { included: 1n } });
-			await clock.advance(Duration.ZERO);
-			expect(asked()).toBe(ordered ? 5n : 1n);
-			if (!cached) {
-				expect(read()).toEqual([]);
-				for (let key = 1n; key < 4n; key++) tb.write(key);
-			}
-			expect(read()).toEqual(ordered ? [] : [3n, 2n, 1n]);
-			tb.write(7n);
-			expect(read()).toEqual([7n]);
-		} finally {
+		defer(() => {
 			sub.close();
 			front.consumer.close();
 			a.close();
 			b.close();
-			installed.close();
+		});
+		sub.withRange({ start: { included: 4n } });
+		await clock.advance(Duration.ZERO);
+		for (let key = 0n; key < 6n; key++) ta.write(key);
+		expect(read()).toEqual(ordered ? [4n, 5n] : [5n, 4n]);
+
+		if (cached) for (let key = 0n; key < 6n; key++) tb.write(key);
+		front.serve(b.consume());
+		await clock.advance(Duration.ZERO);
+		tb.write(6n);
+		expect(read()).toEqual([6n]);
+		await clock.advance(Duration.ZERO);
+		expect(ta.producer.demand().wanted.peek()).toBe(false);
+		expect(asked()).toBe(5n);
+
+		sub.withRange({ start: { included: 1n } });
+		await clock.advance(Duration.ZERO);
+		expect(asked()).toBe(ordered ? 5n : 1n);
+		if (!cached) {
+			expect(read()).toEqual([]);
+			for (let key = 1n; key < 4n; key++) tb.write(key);
 		}
+		expect(read()).toEqual(ordered ? [] : [3n, 2n, 1n]);
+		tb.write(7n);
+		expect(read()).toEqual([7n]);
 	},
 );
 
@@ -7566,35 +6903,34 @@ test("a clean end keeps the serving copy while a group read from a replaced one 
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		ta.write(0n);
-		expect(drain(sub)).toEqual([0n]);
-		// Group 1, the boundary, is handed out from the old route, its first frame still unread.
-		const stalled = ta.write(1n, 1, false);
-		front.serve(b.consume());
-		await settle();
-		const group = await sub.recvGroup();
-		if (group?.start !== 1n) throw new Error("expected group 1");
-
-		// The new route has all of group 1 and ends there.
-		tb.write(1n, 2);
-		tb.producer.finish();
-		tb.producer.close();
-		await settle();
-		expect(sub.closed.peek()).toBeNull();
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("1.0");
-
-		// The old route fails: the group continues from the copy that ended.
-		hooks.abortGroup(stalled, new StreamError(StreamCode.SessionClosed));
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("1.1");
-		expect(await group.readFrame()).toBeUndefined();
-		group.close();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	ta.write(0n);
+	expect(drain(sub)).toEqual([0n]);
+	// Group 1, the boundary, is handed out from the old route, its first frame still unread.
+	const stalled = ta.write(1n, 1, false);
+	front.serve(b.consume());
+	await settle();
+	const group = await sub.recvGroup();
+	if (group?.start !== 1n) throw new Error("expected group 1");
+
+	// The new route has all of group 1 and ends there.
+	tb.write(1n, 2);
+	tb.producer.finish();
+	tb.producer.close();
+	await settle();
+	expect(sub.closed.peek()).toBeNull();
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.0");
+
+	// The old route fails: the group continues from the copy that ended.
+	hooks.abortGroup(stalled, new StreamError(StreamCode.SessionClosed));
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.1");
+	expect(await group.readFrame()).toBeUndefined();
+	group.close();
 });
 
 // Once the track ended cleanly, a group still read whose route dies continues from the copy the
@@ -7610,35 +6946,34 @@ test.each([true, false])("an ended track's group moves off a dying route (rerout
 	const failure = new StreamError(StreamCode.SessionClosed);
 	front.serve(counted(a, () => Promise.reject(failure)).route);
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(3_600_000) } }));
-	try {
-		const open = ta.write(0n, 1, false);
-		const group = await sub.recvGroup();
-		if (group?.start !== 0n) throw new Error("expected group 0");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-		ta.producer.finish();
-		expect(await sub.recvGroup()).toBeUndefined();
-		expect(sub.closed.peek()).toBeNull();
-
-		// The route dies under the open group.
-		hooks.abortGroup(open, failure);
-		const read = group.readFrame();
-		expect(await isPending(read)).toBe(true);
-		if (!rerouted) {
-			front.consumer.close();
-			expect(read).rejects.toBe(failure);
-			return;
-		}
-		tb.write(0n, 2);
-		front.serve(b.consume());
-		expect(dec.decode((await read)?.payload)).toBe("0.1");
-		expect(await group.readFrame()).toBeUndefined();
-		group.close();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
+	});
+	const open = ta.write(0n, 1, false);
+	const group = await sub.recvGroup();
+	if (group?.start !== 0n) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	ta.producer.finish();
+	expect(await sub.recvGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeNull();
+
+	// The route dies under the open group.
+	hooks.abortGroup(open, failure);
+	const read = group.readFrame();
+	expect(await isPending(read)).toBe(true);
+	if (!rerouted) {
+		front.consumer.close();
+		expect(read).rejects.toBe(failure);
+		return;
 	}
+	tb.write(0n, 2);
+	front.serve(b.consume());
+	expect(dec.decode((await read)?.payload)).toBe("0.1");
+	expect(await group.readFrame()).toBeUndefined();
+	group.close();
 });
 
 // A copy rerouted after the clean end that caches the rest of a failed group continues it, even once
@@ -7652,30 +6987,29 @@ test("an ended track's group continues from a rerouted copy's cache once the fro
 	const failure = new StreamError(StreamCode.SessionClosed);
 	front.serve(counted(a, () => Promise.reject(failure)).route);
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(3_600_000) } }));
-	try {
-		// Its frame stays unread, so the group never stalls onto the rerouted copy.
-		const open = ta.write(0n, 1, false);
-		const group = await sub.recvGroup();
-		if (group?.start !== 0n) throw new Error("expected group 0");
-		ta.producer.finish();
-		expect(await sub.recvGroup()).toBeUndefined();
-
-		tb.write(0n, 2);
-		front.serve(counted(b, () => Promise.reject(failure)).route);
-		await settle();
-		front.consumer.close();
-		await settle();
-		hooks.abortGroup(open, failure);
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
-		expect(await group.readFrame()).toBeUndefined();
-		group.close();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	// Its frame stays unread, so the group never stalls onto the rerouted copy.
+	const open = ta.write(0n, 1, false);
+	const group = await sub.recvGroup();
+	if (group?.start !== 0n) throw new Error("expected group 0");
+	ta.producer.finish();
+	expect(await sub.recvGroup()).toBeUndefined();
+
+	tb.write(0n, 2);
+	front.serve(counted(b, () => Promise.reject(failure)).route);
+	await settle();
+	front.consumer.close();
+	await settle();
+	hooks.abortGroup(open, failure);
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
+	expect(await group.readFrame()).toBeUndefined();
+	group.close();
 });
 
 // The copy a front serves after the clean end only continues the groups still read: it hands out
@@ -7692,37 +7026,36 @@ test("an ended track's reader hands out nothing from the copy served after the e
 	const sub = front.consumer
 		.track("seq")
 		.subscribe(withMax({ order: "ascending", delay: { max: Duration.millis(3_600_000) } }));
-	try {
-		const open = ta.write(1n, 1, false);
-		ta.write(3n);
-		const group = await sub.recvGroup();
-		if (group?.start !== 1n) throw new Error("expected group 1");
-		expect(drain(sub)).toEqual([3n]);
-		ta.producer.finish();
-		expect(await sub.recvGroup()).toBeUndefined();
-
-		// The copy served next holds group 2, which the copy the track ended on never had.
-		tb.write(1n, 2);
-		tb.write(2n);
-		tb.write(3n);
-		front.serve(b.consume());
-		await settle();
-		expect(drain(sub)).toEqual([]);
-		expect(sub.closed.peek()).toBeNull();
-
-		// It still continues the group read once its route dies.
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("1.0");
-		hooks.abortGroup(open, failure);
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("1.1");
-		expect(await group.readFrame()).toBeUndefined();
-		group.close();
-		expect(drain(sub)).toEqual([]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	const open = ta.write(1n, 1, false);
+	ta.write(3n);
+	const group = await sub.recvGroup();
+	if (group?.start !== 1n) throw new Error("expected group 1");
+	expect(drain(sub)).toEqual([3n]);
+	ta.producer.finish();
+	expect(await sub.recvGroup()).toBeUndefined();
+
+	// The copy served next holds group 2, which the copy the track ended on never had.
+	tb.write(1n, 2);
+	tb.write(2n);
+	tb.write(3n);
+	front.serve(b.consume());
+	await settle();
+	expect(drain(sub)).toEqual([]);
+	expect(sub.closed.peek()).toBeNull();
+
+	// It still continues the group read once its route dies.
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.0");
+	hooks.abortGroup(open, failure);
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("1.1");
+	expect(await group.readFrame()).toBeUndefined();
+	group.close();
+	expect(drain(sub)).toEqual([]);
 });
 
 // Once the track ended cleanly, a copy kept for a group it may still deliver can claim another
@@ -7735,36 +7068,35 @@ test("a retained copy declaring another end after a clean end fails nothing", as
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: SECOND } }));
-	try {
-		ta.write(0n);
-		ta.write(2n);
-		expect(drain(sub)).toEqual([2n, 0n]);
-
-		// The new route ends at 3, while the old one still owes group 1.
-		tb.write(2n);
-		tb.producer.finishAt({ group: 3n, frame: 0 });
-		tb.producer.finish();
-		tb.producer.close();
-		front.serve(b.consume());
-		await settle();
-		ta.write(1n);
-		await settle();
-		expect(sub.closed.peek()).toBeNull();
-
-		// The copy still holding group 1 claims another end.
-		ta.producer.finishAt({ group: 5n, frame: 0 });
-		ta.write(4n);
-		await settle();
-		expect(hooks.subscriberEnd(sub)).toEqual({ group: 3n, frame: 0 });
-		expect((await sub.recvGroup())?.start).toBe(1n);
-		expect(await sub.recvGroup()).toBeUndefined();
-		expect(sub.closed.peek()).toBeNull();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	ta.write(0n);
+	ta.write(2n);
+	expect(drain(sub)).toEqual([2n, 0n]);
+
+	// The new route ends at 3, while the old one still owes group 1.
+	tb.write(2n);
+	tb.producer.finishAt({ group: 3n, frame: 0 });
+	tb.producer.finish();
+	tb.producer.close();
+	front.serve(b.consume());
+	await settle();
+	ta.write(1n);
+	await settle();
+	expect(sub.closed.peek()).toBeNull();
+
+	// The copy still holding group 1 claims another end.
+	ta.producer.finishAt({ group: 5n, frame: 0 });
+	ta.write(4n);
+	await settle();
+	expect(hooks.subscriberEnd(sub)).toEqual({ group: 3n, frame: 0 });
+	expect((await sub.recvGroup())?.start).toBe(1n);
+	expect(await sub.recvGroup()).toBeUndefined();
+	expect(sub.closed.peek()).toBeNull();
 });
 
 test("a clean end keeps the serving copy while a group handed out before the swap may continue from it", async () => {
@@ -7775,33 +7107,32 @@ test("a clean end keeps the serving copy while a group handed out before the swa
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		// Group 0 is handed out while the old route is the only one.
-		const stalled = ta.write(0n, 1, false);
-		const group = await sub.recvGroup();
-		if (group?.start !== 0n) throw new Error("expected group 0");
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
-
-		// The new route has all of group 0 and ends there.
-		front.serve(b.consume());
-		await settle();
-		tb.write(0n, 2);
-		tb.producer.finish();
-		tb.producer.close();
-		await settle();
-		expect(sub.closed.peek()).toBeNull();
-
-		// The old route fails: the group continues from the copy that ended.
-		hooks.abortGroup(stalled, new StreamError(StreamCode.SessionClosed));
-		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
-		expect(await group.readFrame()).toBeUndefined();
-		group.close();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	// Group 0 is handed out while the old route is the only one.
+	const stalled = ta.write(0n, 1, false);
+	const group = await sub.recvGroup();
+	if (group?.start !== 0n) throw new Error("expected group 0");
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	// The new route has all of group 0 and ends there.
+	front.serve(b.consume());
+	await settle();
+	tb.write(0n, 2);
+	tb.producer.finish();
+	tb.producer.close();
+	await settle();
+	expect(sub.closed.peek()).toBeNull();
+
+	// The old route fails: the group continues from the copy that ended.
+	hooks.abortGroup(stalled, new StreamError(StreamCode.SessionClosed));
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
+	expect(await group.readFrame()).toBeUndefined();
+	group.close();
 });
 
 // A copy contradicting another's end breaks the track's identity, which hurts only this track:
@@ -7814,25 +7145,24 @@ test.each(["handed out", "buffered"])("an end below a group another copy %s leav
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe();
-	try {
-		ta.write(5n);
-		ta.producer.finishAt({ group: 6n, frame: 0 });
-		if (seen === "handed out") expect(drain(sub)).toEqual([5n]);
-		front.serve(b.consume());
-		await settle();
-
-		// The new route ends the track before a group the old one has.
-		tb.producer.finishAt({ group: 3n, frame: 0 });
-		await settle();
-		expect(drain(sub)).toEqual(seen === "handed out" ? [] : [5n]);
-		expect(await sub.finished()).toEqual({ group: 6n, frame: 0 });
-		expect(sub.closed.peek()).not.toBeInstanceOf(Error);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	ta.write(5n);
+	ta.producer.finishAt({ group: 6n, frame: 0 });
+	if (seen === "handed out") expect(drain(sub)).toEqual([5n]);
+	front.serve(b.consume());
+	await settle();
+
+	// The new route ends the track before a group the old one has.
+	tb.producer.finishAt({ group: 3n, frame: 0 });
+	await settle();
+	expect(drain(sub)).toEqual(seen === "handed out" ? [] : [5n]);
+	expect(await sub.finished()).toEqual({ group: 6n, frame: 0 });
+	expect(sub.closed.peek()).not.toBeInstanceOf(Error);
 });
 
 test.each([
@@ -7850,27 +7180,26 @@ test.each([
 	defined(b.createTrack("seq"));
 	front.serve(from);
 	const tracks = front.consumer.tracks();
-	try {
-		expect(await tracks.next()).toMatchObject({ kind: "synced" });
-
-		// The new source takes over just as the old source's listing settles, which a later
-		// reader of it sees at the same moment the front's reader does.
-		const witness = from.tracks();
-		expect(await witness.next()).toMatchObject({ kind: "synced" });
-		const takeover = () => front.serve(b.consume());
-		const settled = witness.next().then(takeover, takeover);
-		end(answer);
-		await settled;
-		expect(await tracks.next()).toMatchObject({ kind: "added", name: "seq" });
-		defined(b.createTrack("late"));
-		expect(await tracks.next()).toMatchObject({ kind: "added", name: "late" });
-	} finally {
+	defer(() => {
 		tracks.close();
 		answer.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	expect(await tracks.next()).toMatchObject({ kind: "synced" });
+
+	// The new source takes over just as the old source's listing settles, which a later
+	// reader of it sees at the same moment the front's reader does.
+	const witness = from.tracks();
+	expect(await witness.next()).toMatchObject({ kind: "synced" });
+	const takeover = () => front.serve(b.consume());
+	const settled = witness.next().then(takeover, takeover);
+	end(answer);
+	await settled;
+	expect(await tracks.next()).toMatchObject({ kind: "added", name: "seq" });
+	defined(b.createTrack("late"));
+	expect(await tracks.next()).toMatchObject({ kind: "added", name: "late" });
 });
 
 // A source that finished a track and closed just before the front concluded ended its listing
@@ -7885,20 +7214,19 @@ test("a concluded front's listing keeps its closed source's finishes", async () 
 	answer.synced();
 	front.serve(from);
 	const tracks = front.consumer.tracks();
-	try {
-		for (const event of [{ kind: "added", name: "seq" }, { kind: "added", name: "live" }, { kind: "synced" }])
-			expect(await tracks.next()).toMatchObject(event);
-		answer.finish("seq");
-		a.close();
-		front.conclude();
-		expect(await tracks.next()).toMatchObject({ kind: "finished", name: "seq" });
-		expect(await tracks.next()).toBeUndefined();
-	} finally {
+	defer(() => {
 		tracks.close();
 		answer.close();
 		front.consumer.close();
 		a.close();
-	}
+	});
+	for (const event of [{ kind: "added", name: "seq" }, { kind: "added", name: "live" }, { kind: "synced" }])
+		expect(await tracks.next()).toMatchObject(event);
+	answer.finish("seq");
+	a.close();
+	front.conclude();
+	expect(await tracks.next()).toMatchObject({ kind: "finished", name: "seq" });
+	expect(await tracks.next()).toBeUndefined();
 });
 
 // Each source event wakes the listing's wait, which must drop the registrations it made on the
@@ -7934,20 +7262,19 @@ test("a front's listing leaves no registration behind per event", async () => {
 			dispose();
 		};
 	} as typeof changed);
-	try {
-		expect(await tracks.next()).toMatchObject({ kind: "synced" });
-		for (let i = 0; i < 20; i++) {
-			answer.add(`track${i}`, { info: INFO });
-			expect(await tracks.next()).toMatchObject({ kind: "added", name: `track${i}` });
-		}
-		expect(Math.max(0, ...[...live.values()].map((pending) => pending.size))).toBeLessThanOrEqual(2);
-	} finally {
+	defer(() => {
 		spy.mockRestore();
 		tracks.close();
 		answer.close();
 		front.consumer.close();
 		a.close();
+	});
+	expect(await tracks.next()).toMatchObject({ kind: "synced" });
+	for (let i = 0; i < 20; i++) {
+		answer.add(`track${i}`, { info: INFO });
+		expect(await tracks.next()).toMatchObject({ kind: "added", name: `track${i}` });
 	}
+	expect(Math.max(0, ...[...live.values()].map((pending) => pending.size))).toBeLessThanOrEqual(2);
 });
 
 test("only delivery codes are a route failing", () => {
@@ -8281,32 +7608,27 @@ test("a route whose IETF session closed before subscribing moves the track to th
 });
 
 test("routed metadata receives a refusal without polling a group cursor", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const origin = new Producer();
-	try {
-		origin.route(Path.from("missing-track"));
-		for (const request of [origin.request(Path.from("missing-track")), origin.follow(Path.from("missing-track"))]) {
-			const broadcast = request.active.peek();
-			if (!broadcast) throw new Error("local broadcast missing");
-			const subscriber = broadcast.track("absent").subscribe();
-			let outcome: unknown;
-			void subscriber.info().then(
-				() => {
-					outcome = "accepted";
-				},
-				(error) => {
-					outcome = error;
-				},
-			);
-			await clock.advance(Duration.ZERO);
-			expect(outcome).toBeInstanceOf(NotFound);
-			subscriber.close();
-			request.close();
-		}
-	} finally {
-		origin.close();
-		installed.close();
+	defer(() => origin.close());
+	origin.route(Path.from("missing-track"));
+	for (const request of [origin.request(Path.from("missing-track")), origin.follow(Path.from("missing-track"))]) {
+		const broadcast = request.active.peek();
+		if (!broadcast) throw new Error("local broadcast missing");
+		const subscriber = broadcast.track("absent").subscribe();
+		let outcome: unknown;
+		void subscriber.info().then(
+			() => {
+				outcome = "accepted";
+			},
+			(error) => {
+				outcome = error;
+			},
+		);
+		await clock.advance(Duration.ZERO);
+		expect(outcome).toBeInstanceOf(NotFound);
+		subscriber.close();
+		request.close();
 	}
 });
 
@@ -8354,16 +7676,15 @@ test("a routed reader places a range past one still waiting", async () => {
 	const sub = front.consumer
 		.track("seq")
 		.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 66n }, { start: 64n }] }));
-	try {
-		await settle();
-		const resolved = hooks.servingResolved(sub);
-		expect(resolved[0]).toBeUndefined();
-		expect(resolved[1]?.start).toBe(64n);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
-	}
+	});
+	await settle();
+	const resolved = hooks.servingResolved(sub);
+	expect(resolved[0]).toBeUndefined();
+	expect(resolved[1]?.start).toBe(64n);
 });
 
 // Mirrors `an_ended_copy_leaves_a_time_start_to_the_serving_copy` in rs/moq-net/src/model/resume.rs:
@@ -8380,37 +7701,36 @@ test("a failed copy leaves a time start to the serving copy", async () => {
 	front.serve(a.consume());
 	ta.write(64n);
 	const waiting = front.consumer.track("seq").subscribe(withMax({ delay: { max: null }, ranges: [{ start: 66n }] }));
-	try {
-		const read: bigint[] = [];
-		const reading = (async () => {
-			for (let group = await waiting.recvGroup(); group; group = await waiting.recvGroup()) {
-				read.push(group.start);
-				group.close();
-				if (read.length === 2) return;
-			}
-		})();
-		await settle();
-		// The source fails before the group holding the start arrives.
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		await settle();
-		expect(read).toEqual([]);
-		// Nor does the reader report a start the failed copy placed.
-		expect(hooks.servingResolved(waiting)[0]).toBeUndefined();
-		expect(hooks.servingStarts(waiting, 0n)[0]).toBeUndefined();
-		front.serve(b.consume());
-		await settle();
-		// Fetched ahead of the live feed's 66.
-		tb.write(67n);
-		tb.write(66n);
-		await reading;
-		expect(read.sort()).toEqual([66n, 67n]);
-		expect(hooks.servingResolved(waiting)[0]?.start).toBe(66n);
-	} finally {
+	defer(() => {
 		waiting.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	const read: bigint[] = [];
+	const reading = (async () => {
+		for (let group = await waiting.recvGroup(); group; group = await waiting.recvGroup()) {
+			read.push(group.start);
+			group.close();
+			if (read.length === 2) return;
+		}
+	})();
+	await settle();
+	// The source fails before the group holding the start arrives.
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	await settle();
+	expect(read).toEqual([]);
+	// Nor does the reader report a start the failed copy placed.
+	expect(hooks.servingResolved(waiting)[0]).toBeUndefined();
+	expect(hooks.servingStarts(waiting, 0n)[0]).toBeUndefined();
+	front.serve(b.consume());
+	await settle();
+	// Fetched ahead of the live feed's 66.
+	tb.write(67n);
+	tb.write(66n);
+	await reading;
+	expect(read.sort()).toEqual([66n, 67n]);
+	expect(hooks.servingResolved(waiting)[0]?.start).toBe(66n);
 });
 
 // A range from the oldest group needs no copy to place it, so a failed copy's buffered group goes
@@ -8422,18 +7742,17 @@ test("a failed copy hands out its buffered group under ranges no copy places", a
 	const front = new Front();
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: null } }));
-	try {
-		ta.write(64n);
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		await settle();
-		const group = sub.tryRecvGroup();
-		expect(group?.start).toBe(64n);
-		group?.close();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
-	}
+	});
+	ta.write(64n);
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	await settle();
+	const group = sub.tryRecvGroup();
+	expect(group?.start).toBe(64n);
+	group?.close();
 });
 
 // A failed copy holding a group back for a placement still reports its failure: a route still
@@ -8557,22 +7876,20 @@ test("an ordered read through a front returns the gap its copy gave up before en
 		.track("seq")
 		.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 1n }] }))
 		.ordered();
-	try {
-		expect(await ordered.nextItem()).toMatchObject({ kind: "gap", start: 0n, end: 1n });
-		expect(await ordered.nextItem()).toBeUndefined();
-	} finally {
+	defer(() => {
 		ordered.close();
 		front.consumer.close();
 		a.close();
-	}
+	});
+	expect(await ordered.nextItem()).toMatchObject({ kind: "gap", start: 0n, end: 1n });
+	expect(await ordered.nextItem()).toBeUndefined();
 });
 
 // A routed reader knows a whole group's span from its serving copy, as the Rust
 // `Subscriber::span_end` asks it, so a publisher reading through it names none of the starts
 // inside the span.
 test("a routed reader reports its serving copy's whole group spans", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const source = new BroadcastProducer();
 	const handle = source.consume();
@@ -8582,45 +7899,41 @@ test("a routed reader reports its serving copy's whole group spans", async () =>
 	group.finishAt(10n);
 	front.serve(handle);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(sub.tryRecvGroup()?.start).toBe(3n);
-		expect(hooks.wholeEnd(sub, 3n)).toBe(10n);
-		expect(hooks.wholeAround(sub, 5n)).toEqual({ start: 3n, end: 10n });
-		expect(hooks.wholeAround(sub, 10n)).toBeUndefined();
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		handle.close();
 		source.close();
-		installed.close();
-	}
+	});
+	await clock.advance(Duration.ZERO);
+	expect(sub.tryRecvGroup()?.start).toBe(3n);
+	expect(hooks.wholeEnd(sub, 3n)).toBe(10n);
+	expect(hooks.wholeAround(sub, 5n)).toEqual({ start: 3n, end: 10n });
+	expect(hooks.wholeAround(sub, 10n)).toBeUndefined();
 });
 
 test("a front reports the kinds and datagram metadata of the source serving it", () => {
 	const front = new Front();
 	const source = new BroadcastProducer();
 	const handle = source.consume();
-	try {
-		const view = wireOf(front.consumer);
-		const meta = wireOf(front.consumer).meta?.();
-		expect([view.distinguishesKinds, view.localDatagrams, meta?.distinguishesKinds]).toEqual([false, false, false]);
-		// A local source keeps both kinds apart and takes its datagram metadata from the application,
-		// which a handle made before it served still reads.
-		front.serve(handle);
-		expect([view.distinguishesKinds, view.localDatagrams, meta?.distinguishesKinds]).toEqual([true, true, true]);
-	} finally {
+	defer(() => {
 		front.consumer.close();
 		handle.close();
 		source.close();
-	}
+	});
+	const view = wireOf(front.consumer);
+	const meta = wireOf(front.consumer).meta?.();
+	expect([view.distinguishesKinds, view.localDatagrams, meta?.distinguishesKinds]).toEqual([false, false, false]);
+	// A local source keeps both kinds apart and takes its datagram metadata from the application,
+	// which a handle made before it served still reads.
+	front.serve(handle);
+	expect([view.distinguishesKinds, view.localDatagrams, meta?.distinguishesKinds]).toEqual([true, true, true]);
 });
 
 // A front reader on a sparse live track settles each handed-out group on its copy so `reported`
 // coalesces with declared skips into O(1) runs on both the copy and logical records.
 test("a sparse live track through a front keeps reported runs bounded", async () => {
-	const clock = new Manual();
-	const installed = install(clock);
+	const { clock } = manual();
 	const front = new Front();
 	const source = new BroadcastProducer();
 	const handle = source.consume();
@@ -8629,34 +7942,32 @@ test("a sparse live track through a front keeps reported runs bounded", async ()
 	front.serve(handle);
 	const sub = front.consumer.track("sparse").subscribe(withMax({ delay: { max: Duration.millis(200) } }));
 	const wire = hooks.wire(sub);
-	try {
-		await clock.advance(Duration.ZERO);
-		const spacing = 17n;
-		const base = 1_000_003n;
-		for (let n = 0n; n < 300n; n++) {
-			const key = base + n * spacing;
-			const group = producer.appendGroup({
-				payload: enc.encode("x"),
-				timestamp: Timestamp.fromMillis(Number(key)),
-			});
-			group.finishAt(key + spacing);
-			hooks.skipTrackGroups(producer, key + 1n, key + spacing);
-			await clock.advance(Duration.millis(Number(spacing)));
-			const got = sub.tryRecvGroup();
-			expect(got?.start).toBe(key);
-			got?.close();
-			wire.tell(key, key + 1n);
-			while (hooks.tryDrop(sub)) {}
-			expect(hooks.reportedRuns(sub)).toBeLessThanOrEqual(2);
-		}
-		expect(hooks.deliveredRuns(sub)).toBeLessThanOrEqual(20);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		handle.close();
 		source.close();
-		installed.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const spacing = 17n;
+	const base = 1_000_003n;
+	for (let n = 0n; n < 300n; n++) {
+		const key = base + n * spacing;
+		const group = producer.appendGroup({
+			payload: enc.encode("x"),
+			timestamp: Timestamp.fromMillis(Number(key)),
+		});
+		group.finishAt(key + spacing);
+		hooks.skipTrackGroups(producer, key + 1n, key + spacing);
+		await clock.advance(Duration.millis(Number(spacing)));
+		const got = sub.tryRecvGroup();
+		expect(got?.start).toBe(key);
+		got?.close();
+		wire.tell(key, key + 1n);
+		while (hooks.tryDrop(sub)) {}
+		expect(hooks.reportedRuns(sub)).toBeLessThanOrEqual(2);
 	}
+	expect(hooks.deliveredRuns(sub)).toBeLessThanOrEqual(20);
 });
 
 /** Every group readable now, then every skip the drop poll reports, lowest first. */
@@ -8680,22 +7991,21 @@ test("a lowered start owes a let-go copy's skips", async () => {
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		hooks.skipTrackGroups(ta.producer, 0n, 3n);
-		front.serve(b.consume());
-		tb.write(3n);
-		await settle();
-		expect(drain(sub)).toEqual([3n]);
-		const skipped = settledDrops(sub, 0n, 3n)
-			.filter((run) => run.reason === "skip")
-			.map(({ start, end }) => [start, end]);
-		expect(skipped).toEqual([[0n, 3n]]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	hooks.skipTrackGroups(ta.producer, 0n, 3n);
+	front.serve(b.consume());
+	tb.write(3n);
+	await settle();
+	expect(drain(sub)).toEqual([3n]);
+	const skipped = settledDrops(sub, 0n, 3n)
+		.filter((run) => run.reason === "skip")
+		.map(({ start, end }) => [start, end]);
+	expect(skipped).toEqual([[0n, 3n]]);
 });
 
 // A lowered start owes a front's reader a skip it kept that lies inside the serving copy's route
@@ -8709,23 +8019,22 @@ test("a lowered start owes a kept skip inside a route failure", async () => {
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		hooks.skipTrackGroups(ta.producer, 2n, 3n);
-		front.serve(b.consume());
-		tb.write(5n);
-		await settle();
-		expect(drain(sub)).toEqual([5n]);
-		hooks.loseTrackGroups(tb.producer, 1n, 5n);
-		const skipped = settledDrops(sub, 0n, 5n)
-			.filter((run) => run.reason === "skip")
-			.map(({ start, end }) => [start, end]);
-		expect(skipped).toEqual([[2n, 3n]]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	hooks.skipTrackGroups(ta.producer, 2n, 3n);
+	front.serve(b.consume());
+	tb.write(5n);
+	await settle();
+	expect(drain(sub)).toEqual([5n]);
+	hooks.loseTrackGroups(tb.producer, 1n, 5n);
+	const skipped = settledDrops(sub, 0n, 5n)
+		.filter((run) => run.reason === "skip")
+		.map(({ start, end }) => [start, end]);
+	expect(skipped).toEqual([[2n, 3n]]);
 });
 
 // A lowered start owes a front's reader a skip it kept whole, one run, though the serving copy's route
@@ -8739,26 +8048,25 @@ test("a lowered start owes a kept skip whole across route failures", async () =>
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		hooks.skipTrackGroups(ta.producer, 0n, 10n);
-		front.serve(b.consume());
-		tb.write(10n);
-		await settle();
-		expect(drain(sub)).toEqual([10n]);
-		hooks.loseTrackGroups(tb.producer, 2n, 3n);
-		hooks.loseTrackGroups(tb.producer, 5n, 6n);
-		const settled = settledDrops(sub, 0n, 10n).map(({ start, end }) => [start, end]);
-		expect(settled).toEqual([[0n, 10n]]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	hooks.skipTrackGroups(ta.producer, 0n, 10n);
+	front.serve(b.consume());
+	tb.write(10n);
+	await settle();
+	expect(drain(sub)).toEqual([10n]);
+	hooks.loseTrackGroups(tb.producer, 2n, 3n);
+	hooks.loseTrackGroups(tb.producer, 5n, 6n);
+	const settled = settledDrops(sub, 0n, 10n).map(({ start, end }) => [start, end]);
+	expect(settled).toEqual([[0n, 10n]]);
 });
 
 // A lowered start walks the many skips a front's reader kept, one lookup each, rather than copying
-// every one left at each step. Mirrors the Rust `a_lowered_start_walks_many_kept_skips`.
+// every one left at each step. Mirrors the Rust `a_lowered_start_walks_kept_skips_among_unsettled_verdicts`.
 test("a lowered start walks many kept skips", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
@@ -8768,19 +8076,18 @@ test("a lowered start walks many kept skips", async () => {
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
 	const skips = 20_000n;
-	try {
-		for (let key = 0n; key < 2n * skips; key += 2n) hooks.skipTrackGroups(ta.producer, key, key + 1n);
-		front.serve(b.consume());
-		tb.write(2n * skips);
-		await settle();
-		expect(drain(sub)).toEqual([2n * skips]);
-		expect(BigInt(settledDrops(sub, 0n, 2n * skips).length)).toBe(skips);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	for (let key = 0n; key < 2n * skips; key += 2n) hooks.skipTrackGroups(ta.producer, key, key + 1n);
+	front.serve(b.consume());
+	tb.write(2n * skips);
+	await settle();
+	expect(drain(sub)).toEqual([2n * skips]);
+	expect(BigInt(settledDrops(sub, 0n, 2n * skips).length)).toBe(skips);
 });
 
 // A lowered start waits on a front no route serves yet rather than taking its silence as no drop:
@@ -8791,19 +8098,18 @@ test("a lowered start waits on a route yet to serve", async () => {
 	const a = new BroadcastProducer();
 	const ta = copy(a);
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		await settle();
-		expect(hooks.nextSettledDrop(sub, 1n, 2n)).toBe("pending");
-		front.serve(a.consume());
-		hooks.dropTrackGroups(ta.producer, 1n, 2n, { reason: "drop" });
-		await settle();
-		const settled = settledDrops(sub, 1n, 2n).map(({ start, end }) => [start, end]);
-		expect(settled).toEqual([[1n, 2n]]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
-	}
+	});
+	await settle();
+	expect(hooks.nextSettledDrop(sub, 1n, 2n)).toBe("pending");
+	front.serve(a.consume());
+	hooks.dropTrackGroups(ta.producer, 1n, 2n, { reason: "drop" });
+	await settle();
+	const settled = settledDrops(sub, 1n, 2n).map(({ start, end }) => [start, end]);
+	expect(settled).toEqual([[1n, 2n]]);
 });
 
 /**
@@ -8819,26 +8125,25 @@ test("a skip on a replaced copy reaches its reader", async () => {
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		ta.write(0n);
-		hooks.skipTrackGroups(ta.producer, 1n, 3n);
-		ta.write(3n);
-		await settle();
-		expect(drain(sub).sort()).toEqual([0n, 3n]);
-		tb.write(3n);
-		hooks.skipTrackGroups(tb.producer, 4n, 6n);
-		tb.write(6n);
-		front.serve(b.consume());
-		await settle();
-		tb.producer.finishAt({ group: 7n, frame: 0 });
-		await settle();
-		expect(drainSkips(sub)).toContainEqual([1n, 3n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	ta.write(0n);
+	hooks.skipTrackGroups(ta.producer, 1n, 3n);
+	ta.write(3n);
+	await settle();
+	expect(drain(sub).sort()).toEqual([0n, 3n]);
+	tb.write(3n);
+	hooks.skipTrackGroups(tb.producer, 4n, 6n);
+	tb.write(6n);
+	front.serve(b.consume());
+	await settle();
+	tb.producer.finishAt({ group: 7n, frame: 0 });
+	await settle();
+	expect(drainSkips(sub)).toContainEqual([1n, 3n]);
 });
 
 /**
@@ -8854,29 +8159,28 @@ test("a publisher's read of a front reports a replaced copy's skips", async () =
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		ta.write(0n);
-		hooks.skipTrackGroups(ta.producer, 1n, 3n);
-		ta.write(3n);
-		await settle();
-		tb.write(3n);
-		tb.write(4n);
-		front.serve(b.consume());
-		await settle();
-		tb.producer.finishAt({ group: 5n, frame: 0 });
-		await settle();
-		const skips: [bigint, bigint][] = [];
-		for (let recv = hooks.tryRecvGroup(sub, true); recv.kind !== "done" && recv.kind !== "idle"; ) {
-			if (recv.kind === "drop" && recv.reason === "skip") skips.push([recv.start, recv.end]);
-			recv = hooks.tryRecvGroup(sub, true);
-		}
-		expect(skips).toContainEqual([1n, 3n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
+	});
+	ta.write(0n);
+	hooks.skipTrackGroups(ta.producer, 1n, 3n);
+	ta.write(3n);
+	await settle();
+	tb.write(3n);
+	tb.write(4n);
+	front.serve(b.consume());
+	await settle();
+	tb.producer.finishAt({ group: 5n, frame: 0 });
+	await settle();
+	const skips: [bigint, bigint][] = [];
+	for (let recv = hooks.tryRecvGroup(sub, true); recv.kind !== "done" && recv.kind !== "idle"; ) {
+		if (recv.kind === "drop" && recv.reason === "skip") skips.push([recv.start, recv.end]);
+		recv = hooks.tryRecvGroup(sub, true);
 	}
+	expect(skips).toContainEqual([1n, 3n]);
 });
 
 /**
@@ -8900,25 +8204,24 @@ test("a publisher's last read of a front reports a skip kept on its way to the e
 		}
 		return skips;
 	};
-	try {
-		ta.write(0n);
-		await settle();
-		read();
-		tb.write(0n);
-		front.serve(b.consume());
-		await settle();
-		hooks.skipTrackGroups(ta.producer, 1n, 4n);
-		ta.producer.finishAt({ group: 4n, frame: 0 });
-		tb.write(4n);
-		tb.producer.finishAt({ group: 5n, frame: 0 });
-		await settle();
-		expect(read()).toContainEqual([1n, 4n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	ta.write(0n);
+	await settle();
+	read();
+	tb.write(0n);
+	front.serve(b.consume());
+	await settle();
+	hooks.skipTrackGroups(ta.producer, 1n, 4n);
+	ta.producer.finishAt({ group: 4n, frame: 0 });
+	tb.write(4n);
+	tb.producer.finishAt({ group: 5n, frame: 0 });
+	await settle();
+	expect(read()).toContainEqual([1n, 4n]);
 });
 
 /**
@@ -8935,28 +8238,27 @@ test("a reader joining after a switch reports the replaced copy's skips", async 
 	front.serve(a.consume());
 	const first = front.consumer.track("seq").subscribe({ ranges: [{}] });
 	let late: track.Subscriber | undefined;
-	try {
-		ta.write(0n);
-		hooks.skipTrackGroups(ta.producer, 1n, 3n);
-		ta.write(3n);
-		await settle();
-		drain(first);
-		tb.write(3n);
-		tb.write(4n);
-		front.serve(b.consume());
-		await settle();
-		late = front.consumer.track("seq").subscribe({ ranges: [{}] });
-		await settle();
-		expect(late.isSkipped(1n, 3n)).toBe(true);
-		expect(hooks.skippedBelow(late, 3n)).toBe(2n);
-		expect(drainSkips(late)).toContainEqual([1n, 3n]);
-	} finally {
+	defer(() => {
 		late?.close();
 		first.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	ta.write(0n);
+	hooks.skipTrackGroups(ta.producer, 1n, 3n);
+	ta.write(3n);
+	await settle();
+	drain(first);
+	tb.write(3n);
+	tb.write(4n);
+	front.serve(b.consume());
+	await settle();
+	late = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	await settle();
+	expect(late.isSkipped(1n, 3n)).toBe(true);
+	expect(hooks.skippedBelow(late, 3n)).toBe(2n);
+	expect(drainSkips(late)).toContainEqual([1n, 3n]);
 });
 
 /**
@@ -8972,25 +8274,24 @@ test("a replaced copy's skip past its cap reaches its reader", async () => {
 	const tb = copy(b);
 	front.serve(a.consume());
 	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		ta.write(0n);
-		await settle();
-		expect(drain(sub)).toEqual([0n]);
-		tb.write(0n);
-		front.serve(b.consume());
-		await settle();
-		hooks.skipTrackGroups(ta.producer, 1n, 4n);
-		ta.producer.finishAt({ group: 4n, frame: 0 });
-		tb.write(4n);
-		tb.producer.finishAt({ group: 5n, frame: 0 });
-		await settle();
-		expect(drainSkips(sub)).toContainEqual([1n, 4n]);
-	} finally {
+	defer(() => {
 		sub.close();
 		front.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	ta.write(0n);
+	await settle();
+	expect(drain(sub)).toEqual([0n]);
+	tb.write(0n);
+	front.serve(b.consume());
+	await settle();
+	hooks.skipTrackGroups(ta.producer, 1n, 4n);
+	ta.producer.finishAt({ group: 4n, frame: 0 });
+	tb.write(4n);
+	tb.producer.finishAt({ group: 5n, frame: 0 });
+	await settle();
+	expect(drainSkips(sub)).toContainEqual([1n, 4n]);
 });
 
 /**
@@ -9007,26 +8308,75 @@ test("a nested front answers from the inner front's kept skips", async () => {
 	inner.serve(a.consume());
 	outer.serve(inner.consumer);
 	const sub = outer.consumer.track("seq").subscribe({ ranges: [{}] });
-	try {
-		ta.write(0n);
-		hooks.skipTrackGroups(ta.producer, 1n, 3n);
-		ta.write(3n);
-		await settle();
-		drain(sub);
-		tb.write(3n);
-		tb.write(4n);
-		inner.serve(b.consume());
-		await settle();
-		ta.producer.abort(new StreamError(StreamCode.SessionClosed));
-		await settle();
-		expect(sub.isSkipped(1n, 3n)).toBe(true);
-		expect(hooks.skippedBelow(sub, 3n)).toBe(2n);
-		expect(hooks.skippedIn(sub, 0n, 5n)).toEqual([{ start: 1n, end: 3n }]);
-	} finally {
+	defer(() => {
 		sub.close();
 		outer.consumer.close();
 		inner.consumer.close();
 		a.close();
 		b.close();
-	}
+	});
+	ta.write(0n);
+	hooks.skipTrackGroups(ta.producer, 1n, 3n);
+	ta.write(3n);
+	await settle();
+	drain(sub);
+	tb.write(3n);
+	tb.write(4n);
+	inner.serve(b.consume());
+	await settle();
+	ta.producer.abort(new StreamError(StreamCode.SessionClosed));
+	await settle();
+	expect(sub.isSkipped(1n, 3n)).toBe(true);
+	expect(hooks.skippedBelow(sub, 3n)).toBe(2n);
+	expect(hooks.skippedIn(sub, 0n, 5n)).toEqual([{ start: 1n, end: 3n }]);
 });
+
+// Mirrors `a_superseded_claims_refusal_ends_the_track` in rs/moq-net/src/model/front.rs: a lite-07
+// claim whose identity lost the path refusing a copy that delivered nothing ends the track,
+// whichever is learned first, rather than ask the claim again. A claim whose identity still wins,
+// another route's refusal, and a copy that delivered first wait for the table and ask again.
+for (const { name, claim, lost, delivered } of [
+	{ name: "the loss learned after the refusal", claim: true, lost: "after", delivered: false },
+	{ name: "the loss learned before the refusal", claim: true, lost: "before", delivered: false },
+	{ name: "a claim whose identity still wins", claim: true, lost: "never", delivered: false },
+	{ name: "a route that is no claim", claim: false, lost: "after", delivered: false },
+	{ name: "a copy that delivered first", claim: true, lost: "after", delivered: true },
+] as const) {
+	const ends = claim && lost !== "never" && !delivered;
+	test(`an unroutable refusal ${ends ? "ends the track" : "waits for the table"}: ${name}`, async () => {
+		let superseded = lost === "before";
+		const front = new Front(() => superseded);
+		const a = new BroadcastProducer();
+		front.serve(a.consume(), false, claim);
+		const first = copy(a);
+		const sub = front.consumer.track("seq").subscribe();
+		if (delivered) {
+			first.write(0n);
+			await settle();
+			expect(drain(sub)).toEqual([0n]);
+		}
+
+		const unroutable = expect.objectContaining({ code: StreamCode.Unroutable });
+		first.producer.abort(new StreamError(StreamCode.Unroutable));
+		await settle();
+		if (lost === "before" && ends) {
+			// The loss already learned, the refusal stands at once.
+			expect(() => sub.tryRecvGroup()).toThrow(unroutable);
+		} else {
+			// The read strands on the refusal, until the table moves.
+			expect(sub.tryRecvGroup()).toBeUndefined();
+			if (lost === "after") superseded = true;
+			const second = copy(a);
+			second.write(1n);
+			front.moved();
+			await settle();
+			await settle();
+			if (ends) expect(() => sub.tryRecvGroup()).toThrow(unroutable);
+			else expect(drain(sub)).toEqual([1n]);
+		}
+
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+}

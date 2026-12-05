@@ -12,24 +12,19 @@ use moq_net::{Path, broadcast, origin, track};
 use serde::Serialize;
 
 use crate::{
-	Epoch, Prefix, Totals, Usage, parse_prefix_track, parse_presence_track, prefix_track, presence_track, totals_track,
+	Epoch, Prefix, TOTALS_TRACK, Totals, Usage, parse_prefix_track, parse_presence_track, prefix_track, presence_track,
 };
 
 /// Settings for a [`Producer`]. Construct with [`Config::new`] and chain
 /// the `with_*` setters (e.g.
-/// `Config::new().with_origin(origin).with_prefix(".foo".parse()?)`), then hand it
-/// to [`Producer::new`].
-///
-/// With no origin set the resulting producer is a no-op: its registry is
-/// disabled (bumps are dropped) and its [`Publisher`] returns at once. Call
-/// [`Config::with_origin`] to publish.
+/// `Config::new(origin).with_prefix(".foo".parse()?)`), then hand it
+/// to [`Producer::new`]. For a relay with stats off, use [`Producer::disabled`].
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
 	/// Origin the stats broadcast is created on.
-	/// When `None`, [`Producer::new`] publishes nothing.
-	pub origin: Option<origin::Producer>,
-	/// Top-level path stats are published under (default `.stats`). The full
+	pub origin: origin::Producer,
+	/// Top-level path stats are published under (default `.stats`), never empty. The full
 	/// advertised path is `<prefix>/node/<node>` (or `<prefix>/node` when
 	/// `node` is unset), announced under a fresh [`Identity`](moq_net::Identity) each time. Also the
 	/// registry's exclude prefix, so serving a stats broadcast doesn't generate
@@ -84,12 +79,11 @@ pub struct Config {
 }
 
 impl Config {
-	/// A config with default settings: no origin (no-op), `.stats` prefix, 1s
-	/// interval, and no node suffix. Call [`Self::with_origin`] to actually
-	/// publish.
-	pub fn new() -> Self {
+	/// A config publishing on `origin` with default settings: `.stats` prefix, 1s
+	/// interval, and no node suffix.
+	pub fn new(origin: origin::Producer) -> Self {
 		Self {
-			origin: None,
+			origin,
 			prefix: ".stats".parse().expect("a constant prefix parses"),
 			node: None,
 			interval: Duration::from_secs(1),
@@ -99,14 +93,7 @@ impl Config {
 		}
 	}
 
-	/// Set the origin to publish the stats broadcast on. Without this the
-	/// producer is a no-op.
-	pub fn with_origin(mut self, origin: impl Into<Option<origin::Producer>>) -> Self {
-		self.origin = origin.into();
-		self
-	}
-
-	/// Override the top-level prefix (default `.stats`).
+	/// Override the top-level prefix (default `.stats`). [`Producer::new`] refuses an empty one.
 	pub fn with_prefix(mut self, prefix: moq_net::Prefix) -> Self {
 		self.prefix = prefix;
 		self
@@ -149,17 +136,11 @@ impl Config {
 /// bucket's viewers returned 46 to 112 seconds after the last one left.
 const DEFAULT_LINGER: Duration = Duration::from_secs(300);
 
-impl Default for Config {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
 /// Keeps the publish task alive: the task holds only a `Weak` to this, so it
 /// exits once the last [`Producer`] clone drops.
 struct Keepalive;
 
-/// Publishes a [`Registry`]'s counters as a stats broadcast. Cheap to clone.
+/// Publishes a [`Registry`]'s counters as a stats broadcast, or nothing when [`disabled`](Self::disabled). Cheap to clone.
 ///
 /// [`Producer::new`] builds the registry itself (wiring the config's prefix as
 /// its exclude prefix) and returns the [`Publisher`] to run; hand sessions
@@ -169,7 +150,7 @@ struct Keepalive;
 #[derive(Clone)]
 pub struct Producer {
 	registry: Registry,
-	/// `None` for a no-op producer (config had no origin): nothing publishes
+	/// `None` for a [disabled](Self::disabled) producer: nothing publishes
 	/// and the registry is disabled.
 	_keepalive: Option<Arc<Keepalive>>,
 }
@@ -179,15 +160,18 @@ impl Producer {
 	///
 	/// The publisher announces the stats broadcast once it runs, and publishes
 	/// until the last [`Producer`] clone is dropped. Spawning it is the caller's,
-	/// so the caller decides what a panic in it ends. With no origin the producer
-	/// is a no-op: its registry is disabled and the publisher returns at once.
+	/// so the caller decides what a panic in it ends.
 	///
 	/// Returns [`Error::ShortInterval`](crate::Error::ShortInterval) if `config.interval` is under a
-	/// millisecond, and [`Error::InvalidPrefix`](crate::Error::InvalidPrefix) if `config.prefix` is no
-	/// broadcast path.
+	/// millisecond, [`Error::EmptyPrefix`](crate::Error::EmptyPrefix) if `config.prefix` is empty
+	/// (stats would then exclude every path), and [`Error::InvalidPrefix`](crate::Error::InvalidPrefix)
+	/// if it is no broadcast path.
 	pub fn new(config: Config) -> crate::Result<(Self, Publisher)> {
 		if config.interval < Duration::from_millis(1) {
 			return Err(crate::Error::ShortInterval);
+		}
+		if config.prefix.is_empty() {
+			return Err(crate::Error::EmptyPrefix);
 		}
 		let Config {
 			origin,
@@ -202,14 +186,6 @@ impl Producer {
 		// downstream code only sees a single representation. We do this here
 		// (not in `with_node`) so a directly-assigned `config.node` is covered too.
 		let node = node.filter(|p| !p.is_empty());
-
-		let Some(origin) = origin else {
-			let producer = Self {
-				registry: Registry::disabled(),
-				_keepalive: None,
-			};
-			return Ok((producer, Publisher(Run::Done)));
-		};
 
 		let path = Path::new(prefix.as_str()).map_err(crate::Error::InvalidPrefix)?;
 		let mut registry = moq_net::stats::Config::new().with_exclude(prefix.clone());
@@ -241,9 +217,18 @@ impl Producer {
 		Ok((producer, publisher))
 	}
 
+	/// A producer that publishes nothing, for a relay with stats off: its registry is disabled
+	/// (bumps are dropped) and there is no [`Publisher`] to run.
+	pub fn disabled() -> Self {
+		Self {
+			registry: Registry::disabled(),
+			_keepalive: None,
+		}
+	}
+
 	/// The registry this producer drains. Hand sessions tier-scoped handles via
 	/// [`Registry::tier`]; read node totals back with [`Registry::snapshot`].
-	/// Disabled (all bumps no-op) for a no-op producer.
+	/// Disabled (all bumps no-op) for a [disabled](Self::disabled) producer.
 	pub fn registry(&self) -> &Registry {
 		&self.registry
 	}
@@ -270,7 +255,7 @@ struct Running {
 }
 
 impl Publisher {
-	/// Publish until the last [`Producer`] clone drops; at once for a no-op producer.
+	/// Publish until the last [`Producer`] clone drops.
 	///
 	/// The broadcast is announced on the first poll and ends when this resolves or
 	/// the publisher drops.
@@ -294,7 +279,7 @@ impl Publisher {
 		Poll::Ready(())
 	}
 
-	/// Publish until the last [`Producer`] clone drops; at once for a no-op producer.
+	/// Publish until the last [`Producer`] clone drops.
 	/// See [`Self::poll_run`].
 	#[cfg(feature = "async")]
 	pub async fn run(mut self) {
@@ -659,7 +644,7 @@ impl<T: Serialize> Snapshot<T> {
 			// An append skips what it leaves below, which would contradict a relay still serving
 			// an earlier track's group there; a drop leaves the relay's copy readable.
 			if self.recreated && self.opened.is_none() {
-				self.track.requests().drop_groups(0..start);
+				self.track.requests().drop_groups(0..start)?;
 			}
 			let group = self
 				.track
@@ -1285,7 +1270,7 @@ impl NodePublisher {
 		};
 		tracing::debug!(advertised = %advertised, "stats: publishing broadcast");
 
-		let name = totals_track();
+		let name = TOTALS_TRACK;
 		let totals = match Output::create(route.broadcast(), name) {
 			Ok(output) => TotalsTrack {
 				output,
@@ -1432,7 +1417,7 @@ impl NodePublisher {
 		}
 
 		self.totals.sums.fill(&mut self.totals.output.frame);
-		self.totals.output.publish(crate::TOTALS, stamp);
+		self.totals.output.publish(crate::TOTALS_TRACK, stamp);
 		for track in self.presence.values_mut() {
 			track.publish(stamp);
 		}
@@ -1731,10 +1716,23 @@ mod tests {
 
 	#[test]
 	fn an_interval_under_a_millisecond_is_refused() {
-		let built = Producer::new(Config::new().with_interval(Duration::ZERO));
+		let (origin, _driver) = origin::Producer::new(origin::Config::default());
+		let built = Producer::new(Config::new(origin.clone()).with_interval(Duration::ZERO));
 		assert!(matches!(built, Err(crate::Error::ShortInterval)));
-		let built = Producer::new(Config::new().with_interval(Duration::from_micros(999)));
+		let built = Producer::new(Config::new(origin).with_interval(Duration::from_micros(999)));
 		assert!(matches!(built, Err(crate::Error::ShortInterval)));
+	}
+
+	#[test]
+	fn an_empty_prefix_is_refused() {
+		let (origin, _driver) = origin::Producer::new(origin::Config::default());
+		let built = Producer::new(Config::new(origin).with_prefix(moq_net::Prefix::all()));
+		assert!(matches!(built, Err(crate::Error::EmptyPrefix)));
+	}
+
+	#[test]
+	fn a_disabled_producer_drops_bumps() {
+		assert!(!Producer::disabled().registry().is_enabled());
 	}
 
 	/// A group closed because the next one starts ends where that one begins, so a
@@ -1829,7 +1827,7 @@ mod tests {
 	/// is reclaimed. A re-hold must refresh that cache before exposing any frame.
 	#[tokio::test(start_paused = true)]
 	async fn reheld_wire_presence_refreshes_two_relay_caches() {
-		for version in ["moq-lite-06", "moq-lite-07-wip"].map(|value| value.parse().unwrap()) {
+		for version in ["moq-lite-06", "moq-lite-07"].map(|value| value.parse().unwrap()) {
 			let registry = Registry::new(moq_net::stats::Config::new());
 			let origin = produce_origin();
 			let mut drain = Drain::new(Task {
@@ -1973,7 +1971,7 @@ mod tests {
 	/// group's stream. A cut there would drop the deltas a counter's reader needs.
 	#[tokio::test(start_paused = true)]
 	async fn a_patient_reader_waits_for_a_finish_behind_the_next_group() {
-		for version in ["moq-lite-06", "moq-lite-07-wip"].map(|value| value.parse().unwrap()) {
+		for version in ["moq-lite-06", "moq-lite-07"].map(|value| value.parse().unwrap()) {
 			let origin = produce_origin();
 			let route = origin
 				.route(Path::from_static(".stats/node"), origin::RouteOptions::default())
@@ -2131,9 +2129,7 @@ mod tests {
 	fn test_producer(node: Option<&str>) -> (Producer, origin::Producer) {
 		let origin = produce_origin();
 		let producer = crate::produce::spawned(Producer::new(
-			Config::new()
-				.with_origin(origin.clone())
-				.with_node(node.map(|s| Path::try_from(s.to_string()).unwrap())),
+			Config::new(origin.clone()).with_node(node.map(|s| Path::try_from(s.to_string()).unwrap())),
 		));
 		(producer, origin)
 	}
@@ -2293,7 +2289,7 @@ mod tests {
 
 	/// The latest buffered totals frame.
 	async fn read_totals(broadcast: &moq_net::broadcast::Consumer) -> TotalsFrame {
-		let track = broadcast.track(crate::TOTALS).expect("track");
+		let track = broadcast.track(crate::TOTALS_TRACK).expect("track");
 		let mut reader = moq_json::snapshot::Consumer::<TotalsFrame>::new(track, Default::default());
 		reader.latest().await.expect("read").expect("frame").value
 	}
@@ -2369,7 +2365,7 @@ mod tests {
 			.request(".stats/node/sjc", None)
 			.await
 			.expect("resolve");
-		let mut totals = reader::<TotalsFrame>(&broadcast, crate::TOTALS).await;
+		let mut totals = reader::<TotalsFrame>(&broadcast, crate::TOTALS_TRACK).await;
 		let mut sent = |bytes: u64| {
 			counters.set_sent_bytes(bytes);
 			totals
@@ -2416,9 +2412,7 @@ mod tests {
 	/// A producer on `origin` publishing as node `sjc` at depth 0.
 	fn node_producer(origin: &origin::Producer) -> Producer {
 		crate::produce::spawned(Producer::new(
-			Config::new()
-				.with_origin(origin.clone())
-				.with_node(Path::from_static("sjc")),
+			Config::new(origin.clone()).with_node(Path::from_static("sjc")),
 		))
 	}
 
@@ -2493,12 +2487,8 @@ mod tests {
 		let origin = produce_origin();
 		let mut events = origin.consume().with_hidden(true).routes();
 
-		let (stale, publisher) = Producer::new(
-			Config::new()
-				.with_origin(origin.clone())
-				.with_node(Path::from_static("sjc")),
-		)
-		.unwrap();
+		let (stale, publisher) =
+			Producer::new(Config::new(origin.clone()).with_node(Path::from_static("sjc"))).unwrap();
 		drop(stale);
 
 		let _newer = node_producer(&origin);
@@ -2517,16 +2507,12 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_cancelled_publisher_finishes_its_tracks() {
 		let origin = produce_origin();
-		let (_producer, publisher) = Producer::new(
-			Config::new()
-				.with_origin(origin.clone())
-				.with_node(Path::from_static("sjc")),
-		)
-		.unwrap();
+		let (_producer, publisher) =
+			Producer::new(Config::new(origin.clone()).with_node(Path::from_static("sjc"))).unwrap();
 		let task = tokio::spawn(publisher.run());
 		drive_tick().await;
 		let (_, broadcast) = announced(&origin).await;
-		let mut totals = subscribe(&broadcast, crate::TOTALS).await;
+		let mut totals = subscribe(&broadcast, crate::TOTALS_TRACK).await;
 		while try_next_frame(&mut totals).is_some() {}
 
 		task.abort();
@@ -2728,8 +2714,7 @@ mod tests {
 	fn bucketed_producer(linger: Duration) -> (Producer, origin::Producer) {
 		let origin = produce_origin();
 		let producer = crate::produce::spawned(Producer::new(
-			Config::new()
-				.with_origin(origin.clone())
+			Config::new(origin.clone())
 				.with_node(Path::from_static("sjc"))
 				.with_depth(1)
 				.with_linger(linger),
@@ -2743,10 +2728,7 @@ mod tests {
 	async fn each_root_sees_only_its_own_subtree() {
 		let origin = produce_origin();
 		let producer = crate::produce::spawned(Producer::new(
-			Config::new()
-				.with_origin(origin.clone())
-				.with_roots(true)
-				.with_linger(Duration::ZERO),
+			Config::new(origin.clone()).with_roots(true).with_linger(Duration::ZERO),
 		));
 		let registry = producer.registry();
 		let session = |root: &'static str, label: &'static str| {
@@ -2836,7 +2818,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_label_keeps_an_ended_roots_counts() {
 		let origin = produce_origin();
-		let producer = crate::produce::spawned(Producer::new(Config::new().with_origin(origin.clone())));
+		let producer = crate::produce::spawned(Producer::new(Config::new(origin.clone())));
 		let session = |root: &'static str| {
 			producer
 				.registry()
@@ -3727,7 +3709,7 @@ mod tests {
 		})
 		.unwrap();
 		let (edge, _cache) = relay();
-		let _link = link(&origin, &edge, "moq-lite-07-wip".parse().unwrap()).await;
+		let _link = link(&origin, &edge, "moq-lite-07".parse().unwrap()).await;
 		let start = Instant::now();
 
 		let acme =

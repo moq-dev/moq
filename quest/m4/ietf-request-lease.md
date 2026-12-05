@@ -51,6 +51,6 @@ merge conflicts; the lease is the lever on fix count.
 
 Consider the same shape for lite's request machines, where the audit found
 "abandoned, revoked, or retired before the answer" re-implemented in
-`TrackInfoFetch`, `Establish`, `FetchServeRun`, and `TracksRecv`.
+`TrackInfoFetch`, `Establish`, and `TracksRecv`.
 
 Public API: none. Wire: none.

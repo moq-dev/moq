@@ -171,10 +171,7 @@ fn publish(
 	// group with PSI is dropped. Give the synthetic publisher an explicit clock.
 	passthrough.pcr_pid = objects.first().and_then(|object| object.pcr_pid);
 	catalog
-		.mutate(
-			|catalog| catalog.ext.mpegts.passthrough = Some(passthrough),
-			catalog.next_timestamp(),
-		)
+		.mutate(|catalog| catalog.ext.mpegts.passthrough = Some(passthrough), None)
 		.unwrap();
 	let consumer = broadcast.consume();
 	let start = Instant::now();
@@ -198,7 +195,7 @@ fn publish(
 				// What the relay neither delivered nor skipped below this group it lost.
 				let from = track.largest().map_or(0, |largest| largest.group + 1);
 				if from < object.group {
-					requests.drop_groups(from..object.group);
+					requests.drop_groups(from..object.group).unwrap();
 				}
 				group = Some((object.group, Lazy::creating(&track, &requests)));
 			}
@@ -591,7 +588,7 @@ async fn a_withdrawn_stitch_target_does_not_discard_old_runs() {
 		catalog
 			.mutate(
 				|snapshot| snapshot.ext.mpegts.passthrough = Some(PassthroughTrack::new(track.name())),
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		kio::clock::sleep(Duration::from_millis(10)).await;

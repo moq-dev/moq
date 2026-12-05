@@ -171,7 +171,10 @@ export class Echo {
 		const renditions: Record<string, Received> = Object.fromEntries(
 			this.#sources.flatMap((source) => Object.entries(source.feedback(base))),
 		);
-		return { transport: Report.transport(this.#started, this.in.probe.peek(), this.in.sample.peek()), renditions };
+		return {
+			transport: Report.transport("receive", this.#started, this.in.probe.peek(), this.in.sample.peek()),
+			renditions,
+		};
 	}
 
 	/** Stop publishing and release everything this holds. */

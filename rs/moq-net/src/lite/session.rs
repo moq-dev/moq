@@ -192,9 +192,10 @@ pub struct Config {
 	/// `origin::{Consumer, Producer}::with_stats` before calling [`start`].
 	pub subscribe: Option<origin::Producer>,
 
-	/// The origin (hop) id assigned to the peer, used whenever the peer doesn't
-	/// declare one itself. See `Client::with_peer_node`.
-	pub peer_node: Option<Hop>,
+	/// The node id this end assigned the peer, which `Session::peer_node` reports: every
+	/// route the session lands is attributed to it, and it stands in for split horizon
+	/// wherever the peer declares no id of its own. See `Client::with_peer_node`.
+	pub peer_node: crate::NodeId,
 
 	/// The version of the protocol to use.
 	pub version: Version,
@@ -1013,7 +1014,7 @@ mod tests {
 			setup_stream: None,
 			publish: None,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			version: Version::Lite07,
 			our_setup: Setup::default(),
 			peer_setup: None,
@@ -1059,7 +1060,7 @@ mod tests {
 			setup_stream: None,
 			publish: None,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			version: Version::Lite07,
 			our_setup: Setup::default(),
 			peer_setup: None,
@@ -1157,7 +1158,7 @@ mod tests {
 				setup_stream: None,
 				publish: None,
 				subscribe: None,
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				version: Version::Lite07,
 				our_setup: Setup::default(),
 				peer_setup: None,
@@ -1245,7 +1246,7 @@ mod tests {
 			setup_stream: None,
 			publish: None,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			version: Version::Lite07,
 			our_setup,
 			peer_setup: None,
@@ -1315,7 +1316,7 @@ mod tests {
 					setup_stream: None,
 					publish: None,
 					subscribe: None,
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					version,
 					our_setup: Setup::default(),
 					peer_setup: None,
@@ -1371,7 +1372,7 @@ mod tests {
 					setup_stream: None,
 					publish: None,
 					subscribe: None,
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					version,
 					our_setup: Setup::default(),
 					peer_setup: None,
@@ -1406,7 +1407,7 @@ mod tests {
 			setup_stream: None,
 			publish: None,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			version,
 			our_setup: Setup::default(),
 			peer_setup,

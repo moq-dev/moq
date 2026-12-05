@@ -21,19 +21,17 @@ small examples. The [API reference](/lib/js/api/) covers every package; source l
 | [@moq/net](/lib/js/net) | The pub/sub layer: connections, broadcasts, tracks, groups, frames, discovery. |
 | [@moq/qmux](https://www.npmjs.com/package/@moq/qmux) | WebTransport over WebSockets fallback with QMux framing, used by `@moq/net`. |
 | [@moq/hang](/lib/js/hang) | The media layer: catalog types and containers. |
-| [@moq/libav](/lib/js/api/libav) | libav.js decoding Opus and AAC, which `@moq/hang` loads as its WebCodecs fallback in Node, Bun, and browsers without `AudioDecoder`. LGPL-2.1-or-later. |
+| [@moq/libav](/lib/js/api/libav) | libav.js decoding Opus and AAC, which `@moq/watch` and `@moq/publish` load as their WebCodecs fallback in Node, Bun, and browsers without `AudioDecoder`. LGPL-2.1-or-later. |
 | [@moq/watch](/lib/js/watch) | Subscribe, decode, and render. `<moq-watch>` plus an optional UI overlay. |
-| [@moq/video](/lib/js/video) | Draw video frames into a canvas through WebGPU or Canvas2D. Used by `@moq/watch` and `@moq/publish`. |
 | [@moq/publish](/lib/js/publish) | Capture, encode, and publish. `<moq-publish>` plus an optional UI overlay. |
 | [@moq/room](/lib/js/room) | Headless rooms: announce-derived roster, local publish, remote watch, and a chat track. |
 | [@moq/auth](/lib/js/auth) | Validate a relay's request, build its grant, and mint and verify relay JWTs. |
 | [@moq/clock](/lib/js/clock) | Logical monotonic time, wall time, and deterministic timers. |
 | [@moq/signals](/lib/js/signals) | The reactive primitives every package exposes its state through. |
 | [@moq/json](/lib/js/json) | JSON over tracks: snapshots with merge-patch deltas, or append logs. |
-| [@moq/stats](/lib/js/api/stats) | Read a relay's published traffic stats: discover nodes and yield typed frames. |
 | [@moq/obs](/lib/js/api/obs) | Set up the OBS on the user's machine from a web page: a MoQ or RTMP(S) destination, live stats, and MoQ Sources. |
 | [@moq/e2ee](https://github.com/moq-dev/moq/tree/main/js/e2ee) | Experimental end-to-end encryption of groups, datagrams, and track names, bound to each broadcast and publisher instance, so relays forward content they cannot read. Workspace-only until the browser components use it. |
-| [@moq/loc](/lib/js/api/loc), [@moq/msf](/lib/js/api/msf) | The IETF LOC container and MSF catalog. |
+| [@moq/msf](/lib/js/api/msf) | The IETF MSF catalog. The LOC container is `@moq/hang/container`'s `Loc`. |
 
 ## Web components
 

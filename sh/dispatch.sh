@@ -11,23 +11,22 @@
 # `--query` prints the selection before CI installs its toolchain and caches.
 # A local check skips a `memo` module's phase that last passed in this worktree
 # on the same inputs; CHECK_RERUN=1 runs it anyway. CI never skips one.
-# `ci-platform` exists only as a query for the native platform workflows.
 set -euo pipefail
 
 # The environment as the caller passed it, for the memo below. Taken first: the
 # dev shell exports names such as `name` and `phases` that this script reuses.
 inherited=$(export -p)
 
-usage="usage: sh/dispatch.sh check|fix|ci [BASE|--all] [--query], or ci-platform BASE|--all --query"
+usage="usage: sh/dispatch.sh check|fix|ci [BASE|--all] [--query]"
 action=${1:?$usage}
 base=${2:-}
 query=${3:-}
-if [[ $# -gt 3 || (-n "$query" && "$query" != --query) || ("$action" == ci-platform && -z "$query") ]]; then
+if [[ $# -gt 3 || (-n "$query" && "$query" != --query) ]]; then
     echo "$usage" >&2
     exit 2
 fi
 case "$action" in
-    check | fix | ci | ci-platform) ;;
+    check | fix | ci) ;;
     *)
         echo "$usage" >&2
         exit 2
@@ -275,6 +274,9 @@ module text ''
 # The notice every kodecs-opus-linking artifact ships against the resolved kodecs-opus's.
 module opus_license '^(LICENSE-OPUS|Cargo\.(toml|lock)|sh/opus-license\.sh)$' \
     tools='cargo jq'
+# No tracked `[patch]` or `paths` override: builds resolve what crates.io users get.
+module cargo_patch '(^|/)(Cargo\.toml|\.cargo/config(\.toml)?)$|^sh/cargo-patch\.py$' \
+    tools='uv'
 # A verify-* skill's Coverage table against the source it names, so a rename
 # or deletion of modelled code fails until the table follows it.
 module coverage_tables '^(rs/|js/.*\.ts$|js/room/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
@@ -291,31 +293,6 @@ module justfile '' \
 # without racing on libmoq_ffi.so.
 module dart '^(\.cargo/config\.toml$|dart/|sh/dart/|rs/moq-ffi/|doc/lib/dart/|doc/lib/samples\.sh$)' \
     tools='cargo dart uniffi_bindgen_dart' compiles=check lane=ffi_testing fix
-
-# Report each native suite from the same impact map, before any toolchain is
-# installed. Rust dependencies can break external consumers too, so include
-# them in each build.
-if [[ "$action" == ci-platform ]]; then
-    needed=false
-    shared=$all
-    if grep -qE '^(\.cargo/|\.github/|[^/]+/justfile$|justfile$)' "$changed"; then
-        shared=1
-    fi
-    for module in rs swift c cpp obs_compile moq_sh; do
-        enabled=false
-        pattern=${scope[$module]}
-        case "$module" in
-            swift | c | cpp | obs_compile) pattern+="|${scope[rs]}" ;;
-        esac
-        if [[ -n "$shared" ]] || grep -qE "$pattern" "$changed"; then
-            enabled=true
-            needed=true
-        fi
-        echo "$module=$enabled"
-    done
-    echo "needed=$needed"
-    exit
-fi
 
 # CI and the local check share one selection and one lint/test dispatch.
 verb=$action
@@ -504,6 +481,7 @@ step() {
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
         check:opus_license) run sh/opus-license.sh ;;
+        check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
         check:coverage_tables)
             run uv run --no-project python sh/js/install.py frozen
             run python3 sh/coverage-tables.py js/room/verify/README.md

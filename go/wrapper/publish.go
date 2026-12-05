@@ -179,6 +179,11 @@ func (d *TrackDemand) Refresh(ctx context.Context) error {
 	return d.inner.Refresh(ctx)
 }
 
+// Cancel fails every current and future WantedChanged and Refresh. Terminal.
+func (d *TrackDemand) Cancel() {
+	d.inner.Cancel()
+}
+
 // TrackProducer writes arbitrary byte payloads with no codec required.
 type TrackProducer struct {
 	inner *ffi.MoqTrackProducer
@@ -250,13 +255,15 @@ func (t *TrackProducer) Consume(subscription *Subscription) (*TrackConsumer, err
 	return &TrackConsumer{inner: inner}, nil
 }
 
-// Finish ends the track at the live edge. The handle remains so Abort can still run.
+// Finish ends the track at the live edge, or past the highest group a requests drop gave up
+// above it. The handle remains so Abort can still run.
 func (t *TrackProducer) Finish() error {
 	return t.inner.Finish()
 }
 
-// FinishAt declares the exclusive final group start ahead of the live edge.
-// The producer remains open for groups below the boundary.
+// FinishAt declares the exclusive final group start ahead of the live edge, failing at or
+// below a group a requests drop gave up. The producer remains open for groups below the
+// boundary.
 func (t *TrackProducer) FinishAt(finalStart uint64) error {
 	return t.inner.FinishAt(finalStart)
 }
@@ -368,7 +375,9 @@ func (d *TrackRequests) SkipGroups(start, end uint64) error {
 // DropGroups declares that groups start up to the exclusive end, below the newest group
 // or not, will not be produced: each drops as not found, so readers move past it. Unlike
 // a skip it says nothing of whether a group ever existed, and a drop is not final:
-// CreateGroup may create one again. A group already written keeps what it is.
+// CreateGroup may create one again, though a reader the drop already moved past never
+// sees it. A group already written keeps what it is. Once the track's end is declared,
+// naming a group at or past it returns an error and records nothing.
 func (d *TrackRequests) DropGroups(start, end uint64) error {
 	return d.inner.DropGroups(start, end)
 }
@@ -402,12 +411,14 @@ func (f *Fill) End() uint64 {
 }
 
 // Priority is the most urgent delivery priority among the readers waiting on it.
-func (f *Fill) Priority() int8 {
+// Errors with ErrCancelled after Cancel.
+func (f *Fill) Priority() (int8, error) {
 	return f.inner.Priority()
 }
 
-// Order is which end to fill first.
-func (f *Fill) Order() Order {
+// Order is which end to fill first now, as the readers waiting on it change.
+// It fails with ErrCancelled after Cancel.
+func (f *Fill) Order() (Order, error) {
 	return f.inner.Order()
 }
 
@@ -452,4 +463,11 @@ func (f *Fill) IsWanted(start uint64) bool {
 // serving it.
 func (f *Fill) Unwanted(ctx context.Context, start uint64) error {
 	return f.inner.Unwanted(ctx, start)
+}
+
+// Cancel releases the fill now, from any goroutine, naming whatever is left as
+// dropped while a reader still wants it. Current and future waits fail with
+// ErrCancelled; groups already accepted keep filling. Terminal.
+func (f *Fill) Cancel() {
+	f.inner.Cancel()
 }

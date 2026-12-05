@@ -50,6 +50,16 @@ doing nothing).
     compression is `track::Info::compression` in `moq-net` and `@moq/net`.
   - `@moq/binary` (the npm half of `moq-binary` above): opaque byte streams
     are raw `@moq/net` tracks with optional compression.
+- Deprecate with a message (added 2026-12-04, maintainer, `/quest-plan` of the
+  final pre-`0.22.0` API cut, landed by [moq-dev/moq#10683](https://github.com/moq-dev/moq/pull/10683)):
+  - `moq-loc` (crates.io pointer patch starting from the latest published tag
+    verified at retirement time, `0.2.33` on `origin/release` -> `0.2.34`):
+    folded into `moq-mux` (`moq_mux::container::loc`).
+  - `@moq/loc` (npm deprecation, published at `0.2.4`): folded into `@moq/hang`
+    (`@moq/hang/container`'s `Loc`).
+  - `@moq/video` and `@moq/stats` (remove their unused `0.0.0` npm trusted
+    publishers / deprecate placeholders if visible): marked private before
+    `0.22.0`.
 - First confirm the list against the registries: compare the crates and
   packages `release` publishes with what the cut's `main` publishes, and add
   any name this list misses.

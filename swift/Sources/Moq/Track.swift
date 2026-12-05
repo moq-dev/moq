@@ -174,11 +174,6 @@ public final class MetaGroup: AsyncSequence, Sendable {
         ffi.start()
     }
 
-    /// The index of the next frame this reader returns.
-    public var index: UInt64 {
-        ffi.index()
-    }
-
     /// The next frame's header, without its payload, or `nil` once the group ends.
     public func nextHeader() async throws -> FrameHeader? {
         try await ffi.nextHeader()
@@ -236,6 +231,11 @@ public final class TrackDemand: Sendable {
     public func refresh() async throws {
         try await ffi.refresh()
     }
+
+    /// Cancel all current and future `wantedChanged()` and `refresh()` calls. Terminal.
+    public func cancel() {
+        ffi.cancel()
+    }
 }
 
 /// Write side of a raw track.
@@ -287,13 +287,14 @@ public final class TrackProducer: Sendable {
         try ffi.abort(errorCode: errorCode)
     }
 
-    /// Finish the track. No more groups can be appended.
+    /// Finish the track at the live edge, or past the highest group a requests drop gave up
+    /// above it. No more groups can be appended.
     public func finish() throws {
         try ffi.finish()
     }
 
-    /// Declare the exclusive final group start ahead of the live edge.
-    /// The producer remains open for groups below the boundary.
+    /// Declare the exclusive final group start ahead of the live edge, failing at or below a
+    /// group a requests drop gave up. The producer remains open for groups below the boundary.
     public func finish(at finalStart: UInt64) throws {
         try ffi.finishAt(finalStart: finalStart)
     }

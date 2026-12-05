@@ -416,6 +416,22 @@ test("a start the output abandons rejects", async () => {
 	client.close();
 });
 
+test("a start that stops before OBS replies rejects without an unhandled rejection", async () => {
+	obs({ failStart: "stopped", replyLate: (type) => type === "StartStream" });
+	const unhandled: unknown[] = [];
+	const record = (error: unknown) => unhandled.push(error);
+	process.on("unhandledRejection", record);
+	try {
+		const client = await connect();
+		await expect(client.start()).rejects.toThrow("OBS stopped the stream before it went live");
+		client.close();
+		await clock.advance(Duration.ZERO);
+		expect(unhandled).toEqual([]);
+	} finally {
+		process.off("unhandledRejection", record);
+	}
+});
+
 test("a start OBS fails without an event rejects at the deadline", async () => {
 	obs({ failStart: "silent" });
 	const client = await connect();
@@ -483,6 +499,37 @@ test("polls stats only while live", async () => {
 	await clock.advance(Duration.secs(5));
 	expect(fake.log.filter((entry) => entry.type === "GetStats").length).toBe(polls);
 	client.close();
+});
+
+test.each(["GetStreamStatus", "GetStats"])("stats recover after a failed %s request", async (failed) => {
+	const server = obs();
+	const client = await connect();
+	try {
+		server.bytes = 1000;
+		await client.start();
+		await clock.advance(Duration.ZERO);
+		expect(client.stats.peek()?.bytes).toBe(1000);
+
+		const handle = server.handle.bind(server);
+		server.handle = (type, data) => {
+			if (type === failed) throw [500, "sample unavailable"];
+			return handle(type, data);
+		};
+		await clock.advance(Duration.secs(1));
+		expect(client.stats.peek()).toBeUndefined();
+
+		server.handle = handle;
+		server.bytes = 3000;
+		await clock.advance(Duration.secs(1));
+		expect(client.stats.peek()?.bytes).toBe(3000);
+		expect(Object.hasOwn(client.stats.peek() ?? {}, "bitrate")).toBe(false);
+
+		server.bytes = 4000;
+		await clock.advance(Duration.secs(1));
+		expect(client.stats.peek()?.bitrate).toBe(8000);
+	} finally {
+		client.close();
+	}
 });
 
 test("an empty URL credential conflicts with a separate token", async () => {

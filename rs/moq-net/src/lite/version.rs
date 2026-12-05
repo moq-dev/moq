@@ -15,16 +15,14 @@ pub enum Version {
 	/// implicitly assigns the next ordinal, and `ended`/`restart` reference that id
 	/// instead of repeating the path. Also adds the route cost carried alongside the
 	/// hop chain, ranking above hop count in route selection. Advertised over ALPN
-	/// as `moq-lite-06` and preferred by the default version sets.
+	/// as `moq-lite-06`.
 	Lite06,
 	/// Lite-07. Adds the hidden opt-in to ANNOUNCE_REQUEST: without it, a route with
 	/// a `.`-prefixed segment below the requested prefix is left out. SUBSCRIBE_DROP
 	/// accounts for every group the subscription will not deliver.
 	/// ANNOUNCE_START may copy a path head from a live
 	/// announcement on the same stream, and name a Route ID in place of the hop chain.
-	/// Adds the Auth Stream. SUBSCRIBE carries a list of ranges. The wire format is
-	/// still work-in-progress, so it is advertised over ALPN as `moq-lite-07-wip` and
-	/// only when explicitly requested; the default version sets leave it out.
+	/// Adds the Auth Stream. SUBSCRIBE carries a list of ranges.
 	Lite07,
 }
 
@@ -49,13 +47,6 @@ impl Version {
 		)
 	}
 
-	/// Whether a copy received over this version resolves relative and time range anchors
-	/// as its publisher would: the start resolves from the budget and the answer reports the
-	/// largest. Added in lite-07; an earlier copy refuses them.
-	pub(crate) fn resolves_anchors(self) -> bool {
-		self.resolves_start() && self.has_largest()
-	}
-
 	/// Whether the version has lite-05's dedicated TRACK stream and related stream
 	/// layout changes.
 	///
@@ -63,12 +54,6 @@ impl Version {
 	/// SUBSCRIBE_START/END, and per-frame timestamp prefixes.
 	pub(crate) fn has_track_stream(self) -> bool {
 		!matches!(self, Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04)
-	}
-
-	/// Whether the session supports the FETCH control stream (0x3). Present in lite-05 and
-	/// lite-06 only; lite-07 removes FETCH in favor of bounded SUBSCRIBE ranges.
-	pub(crate) fn has_fetch(self) -> bool {
-		matches!(self, Self::Lite05 | Self::Lite06)
 	}
 
 	/// Whether the PROBE message carries the RTT field. Added in lite-04; lite-03
@@ -310,15 +295,6 @@ impl Version {
 		)
 	}
 
-	/// Whether SUBSCRIBE_END carries the error the track ended with, so an errored end
-	/// keeps its history across a hop. Added in lite-07; earlier versions can only reset.
-	pub(crate) fn has_end_error(self) -> bool {
-		!matches!(
-			self,
-			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
-		)
-	}
-
 	/// Whether announcements carry their identity and epoch, and track requests the
 	/// identity they pin. Added in lite-07. Older versions carry nothing, so the
 	/// receiving session mints an identity for each announcement.
@@ -415,7 +391,7 @@ impl fmt::Display for Version {
 			Self::Lite04 => write!(f, "moq-lite-04"),
 			Self::Lite05 => write!(f, "moq-lite-05"),
 			Self::Lite06 => write!(f, "moq-lite-06"),
-			Self::Lite07 => write!(f, "moq-lite-07-wip"),
+			Self::Lite07 => write!(f, "moq-lite-07"),
 		}
 	}
 }

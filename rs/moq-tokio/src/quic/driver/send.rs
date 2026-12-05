@@ -1,4 +1,4 @@
-//! Outgoing streams and datagrams: their handles, scheduling, and errors.
+//! Outgoing streams: their handles, scheduling, and errors.
 
 use std::{
 	future::Future,
@@ -627,7 +627,7 @@ impl Drop for GroupInner {
 	}
 }
 
-/// Errors from sending on a stream or as a datagram
+/// Errors from sending on a stream
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -636,12 +636,6 @@ pub enum Error {
 	/// Carries an application-defined error code.
 	#[error("sending stopped by peer: error {0}")]
 	Stopped(VarInt),
-	/// The datagram is larger than the connection can send
-	#[error("datagram too large")]
-	TooLarge,
-	/// Datagrams are disabled locally or unsupported by the peer
-	#[error("datagrams unsupported")]
-	Unsupported,
 	/// The connection was lost
 	#[error("connection lost: {0}")]
 	Connection(#[from] ConnectionError),
@@ -651,8 +645,6 @@ impl From<Error> for io::Error {
 	fn from(x: Error) -> Self {
 		let kind = match x {
 			Error::Stopped(_) => io::ErrorKind::ConnectionReset,
-			Error::TooLarge => io::ErrorKind::InvalidInput,
-			Error::Unsupported => io::ErrorKind::Unsupported,
 			Error::Connection(_) => io::ErrorKind::NotConnected,
 		};
 		Self::new(kind, x)

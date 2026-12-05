@@ -1,5 +1,6 @@
 //! RTSP import: pull an IP camera's session, reconnecting under a fresh identity per run.
 
+use moq_mux::catalog::Stream as _;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -46,7 +47,7 @@ pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()
 			Ok(moq_rtsp::End::Jumped) if published => continue,
 			Ok(moq_rtsp::End::Jumped) => tracing::warn!(%url, "RTSP timeline jumped before publishing"),
 			Ok(_) => tracing::info!(%url, "RTSP session ended"),
-			Err(Failure::Session(err)) if retries(&err) => tracing::warn!(%url, "RTSP session failed: {err}"),
+			Err(Failure::Session(err)) if !err.is_final() => tracing::warn!(%url, "RTSP session failed: {err}"),
 			Err(Failure::Session(err)) => return Err(err.into()),
 			Err(Failure::Local(err)) => return Err(err),
 		}
@@ -71,14 +72,6 @@ impl std::fmt::Display for Failure {
 			Self::Local(err) => write!(f, "{err:#}"),
 		}
 	}
-}
-
-/// Whether redialing can fix a session failure: anything but refused access or nothing publishable.
-fn retries(err: &moq_rtsp::Error) -> bool {
-	!matches!(
-		err,
-		moq_rtsp::Error::Unauthorized(_) | moq_rtsp::Error::NoSupportedStream(_)
-	)
 }
 
 /// Publish one session as one broadcast, announced once its catalog names a track, setting
@@ -124,19 +117,4 @@ async fn run(target: &ImportTarget, client: &moq_rtsp::Client, published: &mut b
 	route.broadcast().close();
 	finished.map_err(|err| Failure::Local(err.into()))?;
 	end
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// A session failure is worth redialing unless the server refused access or offers nothing
-	/// publishable.
-	#[test]
-	fn session_failures_retry() {
-		assert!(retries(&moq_rtsp::Error::Rtsp("connection reset".into())));
-		assert!(retries(&moq_rtsp::Error::Stalled(Duration::from_secs(10))));
-		assert!(!retries(&moq_rtsp::Error::Unauthorized("401".into())));
-		assert!(!retries(&moq_rtsp::Error::NoSupportedStream("audio/pcmu".into())));
-	}
 }

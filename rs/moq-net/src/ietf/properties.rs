@@ -27,11 +27,6 @@ const MAX_KVP_VALUE_LEN: usize = (1 << 16) - 1;
 /// MAX_CACHE_DURATION (0x04): how long a relay may serve an object from its cache.
 const MAX_CACHE_DURATION: u64 = 0x04;
 
-/// Legacy `TIMESCALE` (0x08), kept on Draft18..Draft22 as a temporary migration shim for
-/// `moq-net-v0.3.24` rolling upgrades (delete next bump). On Draft23+ 0x08 passes through
-/// opaquely as LOC's TIMESCALE.
-pub(super) const LEGACY_TIMESCALE: u64 = 0x08;
-
 /// ID_TIMESCALE (0x40B70), from draft-lcurley-moq-timestamp.
 ///
 /// Track scope: it declares the units of the track's Group IDs and Object IDs (`dts =
@@ -126,11 +121,7 @@ impl Properties {
 			known.push(int(MAX_CACHE_DURATION, millis));
 		}
 		if let Some(timescale) = self.timescale {
-			let id = match version.timestamp_object_ids() {
-				true => TIMESCALE,
-				false => LEGACY_TIMESCALE,
-			};
-			known.push(int(id, u64::from(timescale)));
+			known.push(int(TIMESCALE, u64::from(timescale)));
 		}
 		if let Some(priority) = self.priority {
 			known.push(int(DEFAULT_PUBLISHER_PRIORITY, u64::from(priority)));
@@ -150,13 +141,7 @@ impl Properties {
 
 		let mut properties: Vec<_> = known
 			.iter()
-			.filter(|property| {
-				!sealed_keys(&self.unknown, version).any(|id| {
-					id == property.id
-						|| (property.id == LEGACY_TIMESCALE && id == TIMESCALE)
-						|| (property.id == TIMESCALE && !version.timestamp_object_ids() && id == LEGACY_TIMESCALE)
-				})
-			})
+			.filter(|property| !sealed_keys(&self.unknown, version).any(|id| id == property.id))
 			.chain(&self.unknown)
 			.collect();
 		// Delta types require ascending order. Equal types keep the publisher's order.
@@ -207,7 +192,7 @@ impl Properties {
 			if abs % 2 == 0 {
 				// Even type: single varint value
 				let value = r.varint()?;
-				if !properties.known(abs, value, version, &mut seen)? {
+				if !properties.known(abs, value, &mut seen)? {
 					properties.unknown.push(Property {
 						id: abs,
 						value: Value::Int(value),
@@ -225,12 +210,7 @@ impl Properties {
 					if immutable(&properties.unknown).is_some() {
 						return Err(DecodeError::InvalidValue);
 					}
-					sealed(
-						&mut Decoder::new(value, version.into()),
-						version,
-						&mut properties,
-						&mut seen,
-					)?;
+					sealed(&mut Decoder::new(value, version.into()), &mut properties, &mut seen)?;
 				}
 				// A small kept property must not pin the message's larger buffer.
 				properties.unknown.push(Property {
@@ -246,7 +226,7 @@ impl Properties {
 	/// Apply a property we understand, returning `false` for any other. Each holds one
 	/// value and is searched in both lists, so a second occurrence, mutable or sealed, is
 	/// malformed: forwarding the sealed one would contradict the one we act on.
-	fn known(&mut self, id: u64, value: u64, version: Version, seen: &mut Vec<u64>) -> Result<bool, DecodeError> {
+	fn known(&mut self, id: u64, value: u64, seen: &mut Vec<u64>) -> Result<bool, DecodeError> {
 		let seen_id = match id {
 			MAX_CACHE_DURATION => {
 				self.max_cache_duration = Some(Duration::from_millis(value));
@@ -255,11 +235,6 @@ impl Properties {
 			TIMESCALE => {
 				// A zero timescale is invalid; treat it as no declaration rather than
 				// failing the whole message over one property we could have ignored.
-				self.timescale = Timescale::new(value).ok();
-				TIMESCALE
-			}
-			LEGACY_TIMESCALE if !version.timestamp_object_ids() => {
-				// Temporary migration shim for moq-net-v0.3.24 on Draft18..22 (delete next bump).
 				self.timescale = Timescale::new(value).ok();
 				TIMESCALE
 			}
@@ -309,10 +284,9 @@ const UNDERSTOOD: [u64; 6] = [
 	super::flate::COMPRESSION,
 ];
 
-/// Whether moq-net applies the Track Property `id` of a track published over moq-transport
-/// `version` itself: draft-18..22 tracks still carry their timescale as `0x08`.
-pub(crate) fn understood(id: u64, version: super::Version) -> bool {
-	UNDERSTOOD.contains(&id) || (id == LEGACY_TIMESCALE && !version.timestamp_object_ids())
+/// Whether moq-net applies the Track Property `id` itself rather than forwarding it.
+pub(crate) fn understood(id: u64) -> bool {
+	UNDERSTOOD.contains(&id)
 }
 
 /// The most Track Properties a relay forwards, leaving room for every one it restates
@@ -324,7 +298,6 @@ pub(crate) const MAX_FORWARDED: usize = MAX_PROPERTIES as usize - UNDERSTOOD.len
 pub(crate) fn check_immutable(block: &[u8], version: Version) -> Result<(), DecodeError> {
 	sealed(
 		&mut Decoder::new(block, version.into()),
-		version,
 		&mut Properties::default(),
 		&mut Vec::new(),
 	)
@@ -398,7 +371,7 @@ impl TrackProperties {
 		let mut seen = Vec::new();
 		let r = &mut Decoder::new(block, self.version.into());
 		// Ingress checked the block, so a malformed one cannot occur and is refused.
-		if self::sealed(r, self.version, &mut sealed, &mut seen).is_err() {
+		if self::sealed(r, &mut sealed, &mut seen).is_err() {
 			return true;
 		}
 		seen.into_iter().any(|id| match id {
@@ -434,17 +407,12 @@ pub(super) fn dynamic_groups(value: u64) -> Result<bool, DecodeError> {
 /// Check the keys inside an Immutable Properties value, applying the ones we understand,
 /// which the draft makes a processor search too. Its pairs are delta-encoded like the outer
 /// list, and nesting another Immutable Properties makes the track malformed.
-fn sealed(
-	r: &mut Decoder<'_>,
-	version: Version,
-	properties: &mut Properties,
-	seen: &mut Vec<u64>,
-) -> Result<(), DecodeError> {
+fn sealed(r: &mut Decoder<'_>, properties: &mut Properties, seen: &mut Vec<u64>) -> Result<(), DecodeError> {
 	let mut id: u64 = 0;
 	while !r.is_empty() {
 		id = id.checked_add(r.varint()?).ok_or(DecodeError::BoundsExceeded)?;
 		if id.is_multiple_of(2) {
-			properties.known(id, r.varint()?, version, seen)?;
+			properties.known(id, r.varint()?, seen)?;
 		} else {
 			if id == IMMUTABLE {
 				return Err(DecodeError::InvalidValue);
@@ -637,6 +605,38 @@ mod tests {
 			.encode(&mut Encoder::new(&mut buf, Version::Draft22.into()), Version::Draft22)
 			.unwrap();
 		assert!(buf.is_empty());
+	}
+
+	/// Every draft declares the timescale as ID_TIMESCALE (0x40B70), and LOC's TIMESCALE
+	/// (0x08) stays an opaque property that times nothing.
+	#[test]
+	fn id_timescale_on_every_draft() {
+		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+			let mut loc = Vec::new();
+			let w = &mut Encoder::new(&mut loc, version.into());
+			w.varint(0x08u64).unwrap();
+			w.varint(48_000u64).unwrap();
+			let mut block = loc.clone();
+			let w = &mut Encoder::new(&mut block, version.into());
+			w.varint(TIMESCALE - 0x08).unwrap();
+			w.varint(1000u64).unwrap();
+
+			let (properties, written) = round_trip(version, &block);
+			assert_eq!(properties.timescale, Some(Timescale::MILLI), "{version}");
+			assert_eq!(
+				properties.unknown,
+				vec![Property {
+					id: 0x08,
+					value: Value::Int(48_000),
+				}],
+				"{version}"
+			);
+			assert_eq!(written, block, "{version}");
+
+			// 0x08 alone leaves the track untimed.
+			let (properties, _) = round_trip(version, &loc);
+			assert_eq!(properties.timescale, None, "{version}");
+		}
 	}
 
 	fn round_trip(version: Version, block: &[u8]) -> (Properties, Vec<u8>) {

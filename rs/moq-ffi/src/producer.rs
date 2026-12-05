@@ -243,7 +243,7 @@ impl Children {
 	}
 
 	/// Whether both are the children of one broadcast.
-	fn same(&self, other: &Self) -> bool {
+	pub(crate) fn same(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.family, &other.family)
 	}
 
@@ -608,12 +608,15 @@ impl MoqTrackRequests {
 	/// Readers waiting on them move past without ending, and a relay forwards the drop. Unlike a
 	/// skip it says nothing of whether a group ever existed, so a relay still caching one keeps
 	/// serving it, and a drop is not final: [`create_group`](Self::create_group) may create one
-	/// again. A group already written keeps what it is.
+	/// again, though a reader the drop already moved past never sees it. A group already
+	/// written keeps what it is. Once the track's end is declared, naming a group at or past
+	/// it fails and records nothing.
 	pub fn drop_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.reads
 			.peek(|requests| requests.drop_groups(start..end))
-			.ok_or(MoqError::Cancelled)
+			.ok_or(MoqError::Cancelled)??;
+		Ok(())
 	}
 
 	/// Cancel all current and future `requested_fill()` calls.
@@ -636,15 +639,20 @@ impl MoqTrackRequests {
 /// fills you take concurrently: each waits on its own readers.
 #[derive(uniffi::Object)]
 pub struct MoqFill {
-	inner: moq_net::track::FillGroups,
-	/// The watcher `wanted_changed` advances, kept apart from `inner` so its cursor is its own.
-	changes: Polled<moq_net::track::FillGroups>,
+	/// The fill, held only here so [`cancel`](Self::cancel) releases it. `wanted_changed`
+	/// advances its cursor; the other calls only read it.
+	fill: Polled<moq_net::track::FillGroups>,
+	start: moq_net::track::Position,
+	end: u64,
 }
 
 impl MoqFill {
-	fn new(inner: moq_net::track::FillGroups) -> Self {
-		let changes = Polled::new(inner.clone());
-		Self { inner, changes }
+	fn new(fill: moq_net::track::FillGroups) -> Self {
+		Self {
+			start: fill.start(),
+			end: fill.end(),
+			fill: Polled::new(fill),
+		}
 	}
 }
 
@@ -652,28 +660,33 @@ impl MoqFill {
 impl MoqFill {
 	/// The first group to fill, and the frame within it to start from.
 	pub fn start(&self) -> MoqPosition {
-		self.inner.start().into()
+		self.start.into()
 	}
 
 	/// The exclusive end group.
 	pub fn end(&self) -> u64 {
-		self.inner.end()
+		self.end
 	}
 
-	/// The most urgent delivery priority among the readers waiting on it.
-	pub fn priority(&self) -> i8 {
-		self.inner.priority()
+	/// The most urgent delivery priority among the readers waiting on it now.
+	///
+	/// Fails with [`MoqError::Cancelled`] after [`cancel`](Self::cancel).
+	pub fn priority(&self) -> Result<i8, MoqError> {
+		self.fill.peek(|fill| fill.priority()).ok_or(MoqError::Cancelled)
 	}
 
-	/// Which end to fill first.
-	pub fn order(&self) -> MoqOrder {
-		self.inner.order().into()
+	/// Which end to fill first now, as the readers waiting on it change.
+	///
+	/// Fails with [`MoqError::Cancelled`] after [`cancel`](Self::cancel).
+	pub fn order(&self) -> Result<MoqOrder, MoqError> {
+		self.fill.peek(|fill| fill.order().into()).ok_or(MoqError::Cancelled)
 	}
 
-	/// The next group still owed in the fill's order, or null once every group is answered or
-	/// no reader waits on the fill. It does not wait for the readers; `wanted_changed` does.
+	/// The next group still owed in the fill's order, or null once every group is answered,
+	/// no reader waits on the fill, or it was cancelled. It does not wait for the readers;
+	/// `wanted_changed` does.
 	pub fn wanted(&self) -> Option<u64> {
-		self.inner.wanted()
+		self.fill.peek(|fill| fill.wanted()).flatten()
 	}
 
 	/// The next group to serve: `wanted` once it changed and every group this fill accepted
@@ -683,7 +696,7 @@ impl MoqFill {
 	pub async fn wanted_changed(&self) -> Result<Option<u64>, MoqError> {
 		// Polled in place: a cancelled call left unfreed must not advance the
 		// watcher and swallow the change the next call waits for.
-		self.changes
+		self.fill
 			.wait(|fill, waiter| Poll::Ready(Ok(ready!(fill.poll_wanted_changed(waiter)))))
 			.await
 	}
@@ -693,29 +706,38 @@ impl MoqFill {
 	/// frame 0 must be stamped at `start`, the group's name, or its write fails.
 	pub fn accept(&self, start: u64) -> Result<Arc<MoqGroupProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let group = self.inner.accept(start, None)?.ok_or(moq_net::Error::Duplicate)?;
+		let group = self
+			.fill
+			.peek(|fill| fill.accept(start, None))
+			.ok_or(MoqError::Cancelled)??
+			.ok_or(moq_net::Error::Duplicate)?;
 		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
 	}
 
 	/// Name groups `start` up to the exclusive `end` as never to be delivered.
 	pub fn drop_groups(&self, start: u64, end: u64) {
 		let _guard = crate::ffi::enter();
-		self.inner.drop_groups(start..end);
+		self.fill.peek(|fill| fill.drop_groups(start..end));
 	}
 
 	/// Whether a reader still waits for group `start` from this fill: false once every
-	/// reader took it or narrowed past it, or nobody waits on the fill.
+	/// reader took it or narrowed past it, nobody waits on the fill, or it was cancelled.
 	pub fn is_wanted(&self, start: u64) -> bool {
-		self.inner.is_wanted(start)
+		self.fill.peek(|fill| fill.is_wanted(start)).unwrap_or(false)
 	}
 
 	/// Wait until no reader waits for group `start` from this fill, so stop serving it.
 	pub async fn unwanted(&self, start: u64) -> Result<(), MoqError> {
-		crate::ffi::run(async {
-			self.inner.unwanted(start).await;
-			Ok::<_, MoqError>(())
-		})
-		.await
+		self.fill
+			.wait(|fill, waiter| fill.poll_unwanted(start, waiter).map(Ok))
+			.await
+	}
+
+	/// Release the fill here, not when the handle is, naming whatever is left as dropped
+	/// while a reader still wants it. Current and future waits fail with
+	/// [`MoqError::Cancelled`]; groups already accepted keep filling. Terminal.
+	pub fn cancel(&self) {
+		self.fill.cancel();
 	}
 }
 
@@ -1041,7 +1063,8 @@ impl MoqTrackProducer {
 		Ok(())
 	}
 
-	/// End the track at the live edge.
+	/// End the track at the live edge, or past the highest group
+	/// [`MoqTrackRequests::drop_groups`] gave up above it.
 	///
 	/// [`finish_at`](Self::finish_at) declares the boundary ahead of time, so this keeps
 	/// that boundary. The handle remains so a later [`abort`](Self::abort) can still run, and
@@ -1070,8 +1093,10 @@ impl MoqTrackProducer {
 	/// Declare the exclusive final group start, possibly ahead of the live edge.
 	///
 	/// Groups below `final_start` may still be created afterwards. Groups at or
-	/// above it are rejected. The producer remains open for groups below the boundary;
-	/// call [`finish`](Self::finish) after producing the remaining groups.
+	/// above it are rejected. A boundary at or below a group
+	/// [`MoqTrackRequests::drop_groups`] gave up fails with a protocol violation. The producer
+	/// remains open for groups below the boundary; call [`finish`](Self::finish) after producing
+	/// the remaining groups.
 	pub fn finish_at(&self, final_start: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();

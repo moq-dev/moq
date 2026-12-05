@@ -14,10 +14,10 @@
   > ### Playback follows a changing latency with received-audio stretch
   >
   > `Sink::set_latency(duration)?` updates the device callback's playout target without replacing the sink. The duration must be non-zero, fit the current ring (the target at the last device open or rebuild plus three seconds, less a 30 ms window), and stay within `moq_mux::container::DELAY_MAX`. Existing callers need no change: sinks stretch toward `Input::latency` by default. `buffered()` includes output staged by the stretcher, and the new `Sink::finish()` returns a `Drain` that plays it out. Missing input still plays silence; this adds no packet loss concealment.
-- "Capture is one producer with independent consumers": [#8269](https://github.com/moq-dev/moq/pull/8269) removed `encode::Control` (its `start`, `stop`, and `replace` have no replacement), kept `encode::Publication`, made `publish_capture` return `(Publication, Driver)`, renamed `Capture::on_demand` to `retain`, and made `Status::Failed` carry the error. `Bus::capture` is new API, not a migration step. Replace with (this also absorbs "Capture handles are `Control` and `Capture`"):
+- "Capture is one producer with independent consumers": [#8269](https://github.com/moq-dev/moq/pull/8269) removed `encode::Control` (its `start`, `stop`, and `replace` have no replacement), kept `encode::Publication`, made `publish_capture` return `(Publication, Driver)`, changed what `Capture::on_demand` does (since [#10687](https://github.com/moq-dev/moq/pull/10687) a capture encodes continuously unless `on_demand = true` defers encoding, keeping the microphone open), and made `Status::Failed` carry the error. `Bus::capture` is new API, not a migration step. Replace with (this also absorbs "Capture handles are `Control` and `Capture`"):
   > ### Capture is one producer with independent consumers
   >
-  > Opening the device and publishing it are now separate. Open the device once with `capture::Producer::open(config).await?`, take a `capture::Consumer` per destination with `capture.consume()`, and drive `capture.run()` alongside the publish drivers. `encode::PublicationOptions` is `encode::Capture`: build it with `encode::Capture::new(consumer)` and set `encode` and `retain`. Its `capture: capture::Config` field is now the consumer, and its `clock` field is gone: samples are stamped on `catalog.clock()`.
+  > Opening the device and publishing it are now separate. Open the device once with `capture::Producer::open(config).await?`, take a `capture::Consumer` per destination with `capture.consume()`, and drive `capture.run()` alongside the publish drivers. `encode::PublicationOptions` is `encode::Capture`: build it with `encode::Capture::new(consumer)` and set `encode` and `on_demand`. Its `capture: capture::Config` field is now the consumer, and its `clock` field is gone: samples are stamped on `catalog.clock()`.
   >
   > `encode::publish_capture(broadcast, catalog, capture)` is a plain fn returning `Result<(Publication, Driver), Error>`, replacing both the old `async` `publish_capture` and `Publication::new`:
   >
@@ -33,8 +33,8 @@
   > - `Driver<E>` has no type parameter.
   > - `Status::Stopped` is gone, `Status::Failed` is `Failed(Error)`, and `Status::Cancelled` is new (the `Driver` or its `run` future was dropped). `State::failure()` is gone and `State::status()` returns `&Status`; `Status` is no longer `Copy` or `Eq`, so compare with `matches!`.
   > - `encode::Level` is `moq_audio::Level`.
-  > - `Capture::retain` (default `true`) keeps the microphone open and encodes the retained past for each subscriber. Set it `false` to encode continuously. No mode closes the device between subscribers any more.
-  > - A capture failure is terminal: the driver sets `Status::Failed`, serves retained audio until it is served or expires, then returns the failure. There is no automatic reopen; open a new capture and publish again. Dropping the capture producer stops every consumer; dropping one consumer leaves the others running.
+  > - `Capture::on_demand` (default `false`) encodes continuously. Set it `true` to keep the microphone open, retain raw audio up to the track's `max_age`, and encode the retained past only for each subscriber. No mode closes the device between subscribers any more.
+  > - A capture failure is terminal: the driver sets `Status::Failed`, aborts the track at once (discarding retained audio), and returns the failure. There is no automatic reopen; open a new capture and publish again. Dropping the capture producer stops every consumer; dropping one consumer leaves the others running.
   > - Device channel counts above stereo are `Layout::Discrete`, since a microphone array declares no speaker positions. `publish_capture` refuses such a consumer under the default stereo config (and Opus in any config): request mono or stereo through `capture::Config::channels`, or set `encode.config.layout` to that same `Layout::Discrete` for a codec that carries it.
 - "`decode::Options` takes a `Delay` and `estimate` ([#7311](https://github.com/moq-dev/moq/pull/7311), [#7597](https://github.com/moq-dev/moq/pull/7597))": 0.1.24 had `Options::max_age`, not `max_delay`, and no playout `delay` field; `Delay` is `moq_mux::container::Delay` since [#9316](https://github.com/moq-dev/moq/pull/9316), and its `max` is an `Option`. Replace with (this also absorbs "Decoder staleness is `max_delay`"):
   > ### `decode::Options::max_age` is `delay`, with `estimate` ([#4917](https://github.com/moq-dev/moq/pull/4917), [#7311](https://github.com/moq-dev/moq/pull/7311))
@@ -112,7 +112,7 @@ Match the variants instead: `U8Planar | S16Planar | S32Planar | F32Planar` for p
 
 ### Disposition
 
-- Covered by `## Unreleased` (after the corrections above): #4917, #5146, #5687, #6475, #6797 (`Level` at the crate root; its bus never shipped), #7311, #7597, #7706, #7856, #8916, #4184 and `8e7e612d3e` (capture handles), #7238 (`retain` default, in the capture entry), #9316 (`Delay` type, in the `decode::Options` entry).
+- Covered by `## Unreleased` (after the corrections above): #4917, #5146, #5687, #6475, #6797 (`Level` at the crate root; its bus never shipped), #7311, #7597, #7706, #7856, #8916, #4184 and `8e7e612d3e` (capture handles), #7238 (`on_demand` default, in the capture entry), #9316 (`Delay` type, in the `decode::Options` entry).
 - Covered by the Missing notes above: #6398, #6517, #8269 (also the capture replacement entry), #8270, #8395, #8461, #8588, #8851, #9000, #9797, #9923.
 - No note needed:
   - Unreleased API only (no release had it): #7726 and #8273 (bus), #8274 (mix-minus), #7725 (retained audio across a stop), #7942 (a test-trace field; the declared-silence behavior is in the comfort-noise entry), #8722 (`Sink::due`, observer fields), #8906 and #9550 (`abort_unwanted` added then removed; `Producer::requested` is additive; a refused rendition now aborts with `NotFound`, a minor behavior change), #8121 (`Options::join` is a new field), #7607 (bus mix reader), `8c62e88b27` (`is_used` never on audio's producer).
@@ -434,6 +434,13 @@ Replace `moq-vaapi = "0.2"` with `kodecs-vaapi = "0.1"` and `moq_vaapi::` with `
 
 `Getter<T>` gains a required `watch(fn)`: it calls `fn` with the current value on a microtask, then on every change. A hand-written `Getter` must add it; `getter()` still accepts a readable by shape.
 
+#### Effect helpers take one shape, without DOM types ([#10695](https://github.com/moq-dev/moq/pull/10695))
+
+- `effect.race(a, b)` takes an array, like the free `race` and `Promise.race`: write `effect.race([a, b])`.
+- `effect.subscribe(signal, fn)` is `effect.watch(signal, fn)`.
+- `Once<T>` refuses a `T` that includes `undefined`, its pending value: use `null` or another sentinel.
+- `effect.event(target, type, listener)` takes any `EventTargetLike` and types the event from the target's `on<type>` handler, else as its generic `Event`; `window`'s `"error"` is an `Event`, not an `ErrorEvent`. Read the target from `event.currentTarget` or a closure instead of `this`, and pass a function, not a `{ handleEvent }` object. `effect.animate`'s callback takes a `number`.
+
 ### Auto-trait changes
 
 None.
@@ -710,9 +717,9 @@ None.
   - Updated callers of `@moq/net`, `@moq/hang`, `@moq/json`, `@moq/clock`, or `@moq/pattern` changes, with no `@moq/watch` API change: #9924, #9848, #9800, #9719, #9553, #9720, #9409, #9316, #9265, #9251, #9150, #9151, #9054, #9027, #8955, #8938, #8960, #8638, #8434, #8375, #8366, #8292, #8266, #8063, #7806, #7678, #7736, #7729, #7753, #7681, #7476, #7597, #7489, #7311, #7266, #7077, #7173, #6648, #6753, #6752, #6751, #6750, #6827, #6795, #6496, #6054, #6222, #5678, #5466, #5288, #5314, #5099, #5087, #5070, #4826, #4968, #4916, #4384, #4261, #4032.
   - Unchanged public behavior from internal or tooling work: #8671 (bundle size), #8078 (test timer guard), #6906 and #6477 (API report tooling).
 
-## js/video (@moq/video unpublished -> 0.22.0)
+## js/video (@moq/video, private)
 
-First publish; no `MIGRATE.md` note. `Video.Backend` and `Video.Canvas` reach `@moq/watch` users as new re-exports (additive).
+Never published: [#10683](https://github.com/moq-dev/moq/pull/10683) makes it a private package that `@moq/watch` and `@moq/publish` bundle, so no `MIGRATE.md` note. `Video.Backend` and `Video.Canvas` reach `@moq/watch` users as new re-exports (additive).
 
 ### Corrections to `## Unreleased`
 
@@ -803,7 +810,7 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
 - moq-audio, moq-video, and moq-transcode: the 0.0.27 -> 0.1.0 train shipped 2026-09-24 on `release`, before the merge base `d0b086e71b`, and 0.1.10 through 0.1.24 changed no source in these crates. No published version between the merge base and 0.1.24 broke API, so `## Unreleased` diffs cleanly against 0.1.24 and no transition section is needed.
 - moq-vaapi: the `_VAImage`/`_VAImageFormat` "lost `Send`" report is a cargo-semver-checks false positive from #8921 hiding the underscore names behind aliases.
 - `moq-opus` and `kopus` were never published; Opus first published as `kodecs-opus` 0.1.0 from moq-dev/kodecs, so none needs a note.
-- `@moq/video`, `@moq/obs`, and `@moq/libav` are first publishes; `@moq/ui` is private.
+- `@moq/obs` and `@moq/libav` are first publishes; `@moq/ui`, `@moq/video`, and `@moq/browser` are private ([#10683](https://github.com/moq-dev/moq/pull/10683)).
 - The MoQ Boy retirement note has no `MIGRATE.md` to live in: put it in the cut's top-level release notes or `doc/setup/upgrade.md`. The cut also deprecates `@moq/boy` on npm, yanks or deprecates `moq-boy` on crates.io, and removes `@moq/boy`'s trusted-publisher entry.
 - BREAKING.md's #8977 instruction rewrites the publish #7652 entry; the js/publish correction follows it.
 - Three breaks have no PR number and are dispositioned by commit: `fd114eb41f` (moq-video `Control::cut`), `8e7e612d3e` (capture handles), `8c62e88b27` (track demand via `demand()`).

@@ -70,10 +70,6 @@ groundwork it would need.
 
 Public API: none, unless an export grows an order option. Wire: none.
 
-## Required
-
-- [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - lite-06 and earlier serve an ascending request newest-first
-
 ## Related
 
 - [A path that's back is used within an RTT](/quest/m3/quic-path-return.md) - the transport half of the same outage

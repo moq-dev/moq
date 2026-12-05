@@ -62,17 +62,18 @@ async function active(origin: Origin.Producer, path: Path.Valid): Promise<Broadc
 	}
 }
 
-// Whether the wire carries the route's identity, and whether each frame carries its own time
-// rather than its group's key, as moq-transport before draft-23 does. Neither is authenticated,
-// so the frames open either way.
+// Whether the wire carries the route's identity, which is not authenticated, so the frames open
+// either way.
 const transports = [
-	["moq-lite-07", "moq-lite-07-wip", true, true],
-	["moq-lite-05", "moq-lite-05", false, true],
-	["moq-transport-18", "moqt-18", false, false],
-	["moq-transport-23", "moqt-23", false, true],
+	["moq-lite-07", "moq-lite-07", true],
+	["moq-lite-05", "moq-lite-05", false],
+	["moq-transport-18", "moqt-18", false],
+	["moq-transport-20", "moqt-20", false],
+	["moq-transport-22", "moqt-22", false],
+	["moq-transport-23", "moqt-23", false],
 ] as const;
 
-for (const [name, protocol, routed, perFrame] of transports) {
+for (const [name, protocol, routed] of transports) {
 	test(`${name}: grouped frames roundtrip encrypted`, async () => {
 		const { publisher, subscriber, close } = await session(protocol);
 		const cred = credential();
@@ -107,10 +108,10 @@ for (const [name, protocol, routed, perFrame] of transports) {
 		const at = (frame: typeof first) =>
 			lite05 ? frame?.timestamp?.scale : frame?.timestamp?.as(Time.Timescale.MILLI);
 		expect(at(first)).toBe(lite05 ? undefined : 1);
-		// A later frame keyed by its group reads at the group's start.
+		// A later frame keeps its own time.
 		const delta = await received.readFrame();
 		expect(decoder.decode(delta?.payload)).toBe("delta");
-		expect(at(delta)).toBe(lite05 ? undefined : perFrame ? 2 : 1);
+		expect(at(delta)).toBe(lite05 ? undefined : 2);
 
 		// Later frames on the open group, and a second group.
 		await group.writeFrame({ timestamp: ms(3), payload: encoder.encode("late") });
@@ -133,7 +134,7 @@ for (const [name, protocol, routed, perFrame] of transports) {
 }
 
 for (const [name, protocol, routed] of [
-	["moq-lite-07", "moq-lite-07-wip", true],
+	["moq-lite-07", "moq-lite-07", true],
 	["moq-lite-05", "moq-lite-05", false],
 ] as const)
 	test(`${name}: datagrams roundtrip encrypted`, async () => {

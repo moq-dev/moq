@@ -134,7 +134,7 @@ A partial Group is delivered only when requested by a Position Anchor (or a Join
 # Session and Transports
 
 ## Version and Setup Negotiation
-The moq-lite version identifier is `moq-lite-xx` (`moq-lite-07-wip` while in progress, `moq-lite-07` once finalized), negotiated via:
+The moq-lite version identifier is `moq-lite-xx` (`moq-lite-07` for this draft), negotiated via:
 
 - **QUIC**: TLS ALPN token.
 - **WebTransport over HTTP/3**: `WT-Available-Protocols` / `WT-Protocol` CONNECT headers (QUIC ALPN remains `h3`).
@@ -229,7 +229,7 @@ Every stream starts with a varint `STREAM_TYPE` ({{stream_type}}).
 Subscriber sends `SUBSCRIBE` followed by zero or more `SUBSCRIBE_UPDATE` messages.
 Publisher replies with one `SUBSCRIBE_START` per Range once its start resolves, `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, or `SUBSCRIBE_OLD` for undelivered starts ({{subscribe-drop}}), and `SUBSCRIBE_END` once the Track's final boundary is known.
 
-- Each Range is answered independently as soon as resolved. A publisher MAY withhold `SUBSCRIBE_START` (and withholds `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD` until the first `SUBSCRIBE_START`) until a matching group resolves it, but MUST answer once no group can resolve a bounded Range or the Track finishes. A Track finishing with zero groups is answered by `SUBSCRIBE_END(Group=0)` alone.
+- Each Range is answered independently as soon as resolved. A publisher MAY withhold `SUBSCRIBE_START` (and withholds `SUBSCRIBE_DROP`, `SUBSCRIBE_SKIP`, and `SUBSCRIBE_OLD` until the first `SUBSCRIBE_START`) until a matching group resolves it, but MUST answer once no group can resolve a bounded Range or the Track finishes. A Track whose final boundary is Group 0 is answered by `SUBSCRIBE_END(Group=0)` alone; one that ends past starts it dropped or skipped without writing a Group still answers `SUBSCRIBE_START` and names them.
 - Refusals (missing track, ended broadcast, unserved claim) MUST promptly reset the stream with a typed code rather than hang.
 - Immutable track properties come from a concurrent [Track Stream](#track-stream) (subscribers MAY buffer frames until `TRACK_INFO` arrives).
 - Neither `SUBSCRIBE_START` nor `SUBSCRIBE_END` closes the stream while the subscriber's send half is open: publishers never FIN first, so subscribers can widen Ranges via `SUBSCRIBE_UPDATE` even into an ended Track's history.
@@ -403,7 +403,7 @@ Requests naming no `Node` resolve against claims covering the requested path:
 3. **Epoch gating**: within the winning tier, a claim is ineligible if another claim of the tier carries its `Identity` at a higher `Epoch` (even if unavailable -> `UNROUTABLE`).
 4. **Ranking (SHOULD)**: not `Unavailable` > not draining > highest `Priority` > lowest total `Cost` (claim cost + route cost) > claims shown at exactly the requested path from a non-routing session (skipping Rendezvous Hash, ties broken by most recently received) > lowest 64-bit FNV-1a Rendezvous Hash (`offset = 0xCBF29CE484222325`) of `requested_path_utf8 || Identity` > most recently received. (When choosing which claim to advertise for a prefix, `requested_path` is the prefix itself.)
 
-Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active (optionally under the claim's Identity, rotating the claim's Identity if that concrete announcement later ends).
+Relays MUST NOT announce a path merely because they resolved it; producers SHOULD announce concrete paths once active, each under an Identity of its own: a claim's Identity names only what the claim itself answers, and stays unchanged as those concrete announcements start and end. A request pinned to the claim's Identity at a path its producer now serves under a concrete announcement of another Identity is refused with `UNROUTABLE`, and its requester resolves the path anew.
 
 
 # Delivery
@@ -876,10 +876,10 @@ SUBSCRIBE_END Message {
   Type (i) = 0x1,
   Message Length (i),
   Group (i),              ; exclusive end of Track (0 = ended with no Groups)
-  Error Code opt(i),      ; 0 = clean, else stream error code + 1
 }
 ~~~
-Publishers SHOULD send `SUBSCRIBE_END` as soon as the end is known while lower Groups remain in flight; lower Groups stay deliverable, and the subscriber surfaces `Error Code` upon reaching `Group`.
+Publishers SHOULD send `SUBSCRIBE_END` as soon as the end is known while lower Groups remain in flight; lower Groups stay deliverable.
+No Group exists at or past `Group`, so a subscriber ignores the part of any `SUBSCRIBE_DROP` or `SUBSCRIBE_OLD` at or past it, whichever arrives first, and never treats one as a protocol violation.
 
 ### SUBSCRIBE_DROP {#subscribe-drop}
 ~~~
@@ -1093,7 +1093,7 @@ This document has no IANA actions.
 ## moq-lite-07
 {:numbered="false"}
 
-- Assigned `moq-lite-07-wip` as this draft's protocol identifier until finalized as `moq-lite-07`.
+- Assigned `moq-lite-07` as this draft's protocol identifier, retiring the interim `moq-lite-07-wip`.
 - Removed rules for mapping onto earlier versions and moq-transport, and guidance on internal relay bookkeeping.
 
 ### Session and Encoding {#changelog-07-session}
@@ -1127,6 +1127,7 @@ This document has no IANA actions.
 - Added `.`-prefixed hidden path filtering and `ANNOUNCE_REQUEST.Hidden`.
 - Replaced bidirectional Announce Stream (`0x1`) with one unidirectional Announce Stream (`0x3`) per peer carrying prefix-set edits (`ANNOUNCE_REQUEST` with `More`, `ANNOUNCE_OK`), `SYNCED(Prefix ID)`, claims (`ANNOUNCE_START`/`UPDATE`/`END` with `Identity`, `Minted`, `Epoch`, `Above`, `Cost`, `Flags`, `Priority`, `Chain`, `Path Base`/`Path Keep`, `Lost`), and path-vector routing (`Node ID` parameter, `ROUTE`, `ROUTE_END`, `DEAD`, `DRAIN`, `ANNOUNCE_FLOOR`).
 - Added `Identity` (non-empty UTF-8, at most 256 bytes), `Minted`, and `Node` to `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS`; replaced Warm/Cold costs with single additive `Cost >= 1` and FNV-1a Rendezvous Hash tie-breaking.
+- Concrete announcements answering a claim carry an `Identity` of their own by default, leaving the claim's unchanged; a request pinned to the claim's `Identity` at a path its producer now serves under a concrete announcement of another `Identity` is refused with `UNROUTABLE`.
 
 ### Tracks, Subscriptions, and Delivery {#changelog-07-delivery}
 {:numbered="false"}
@@ -1134,7 +1135,7 @@ This document has no IANA actions.
 - Added Tracks Stream (`0x8`: `TRACKS`, `TRACKS_ADD`/`REMOVE`/`FINISH` with `Kind`, `SYNCED`).
 - Added `TRACK_INFO` `Refresh`, `Refresh Interval`, `Compression`, the `NOT_SUPPORTED` stream error, optional `Publisher Max Age`, and scale-less `Timescale = 0`; added `SUBSCRIBE_UPDATE.Wanted Start`.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61`; `2^64-1` reserved) and added `GROUP_END` (`Payload Length = 0` followed by `End Delta`) with non-overlapping `[start, End)` group spans.
-- Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, half-open `SUBSCRIBE_DROP` spans, and `SUBSCRIBE_END.Error Code`; Subscribe Streams remain open until subscriber FIN.
+- Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, and half-open `SUBSCRIBE_DROP` spans; Subscribe Streams remain open until subscriber FIN.
 - A `SUBSCRIBE_START` accounts for the skipped prefix of its own Range only.
 - Removed the Fetch Stream (`0x3`) and `FETCH`: single-group and frame-slice reads are bounded `SUBSCRIBE` Ranges with `Position` Anchors. A `Position` Anchor allows `Frame = 0`, names only the Group starting exactly at its `Timestamp`, and is exclusive as an `End`; reaching it closes the Group Stream with `FIN` and no `GROUP_END`. A subscriber's clean `FIN` ends only its updates: the publisher delivers the remaining Ranges and then FINs, so a `SUBSCRIBE` followed at once by `FIN` is a one-round-trip request answered as if the `FIN` came later (a Range past the live edge waits for its Groups), and a reset cancels.
 - Replaced group datagrams with separate datagram Tracks (`0x9` Datagrams Stream: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`) keyed by `Timestamp` alone, with no `Sequence`.
@@ -1147,6 +1148,7 @@ This document has no IANA actions.
 - Replaced `SUBSCRIBE_DROP.Error Code` with three messages: `SUBSCRIBE_DROP` (`0x2`), scoped to its subscription and never cached as a Group's absence; `SUBSCRIBE_SKIP` (`0x3`), for starts the publisher declared it will never produce, permanent, cached by relays, and superseding unfinished copies; and `SUBSCRIBE_OLD` (`0x5`), carrying the finite `Max Age` in milliseconds the Groups were judged stale under. A start nothing accounts for is still owed, so a subscriber waits out no grace period.
 - Named Groups given up without a staleness verdict under the narrowest finite `Max Age` asked when they were given up.
 - Added stream error code `SKIP` (`0x3A`) for a Group Stream reset because its Group was retracted.
+- A subscriber ignores the part of a `SUBSCRIBE_DROP` or `SUBSCRIBE_OLD` at or past `SUBSCRIBE_END.Group`, in either arrival order; a Track that ends past starts it dropped or skipped without writing a Group still answers `SUBSCRIBE_START`.
 - Added `SUBSCRIBE.Meta` for a metadata subscription (`0x1`), fixed for its life, whose `FRAME`s carry no `Inflated Size` or payload, `Payload Length` being the inflated size + 1. A relay serves one from a payload copy or a metadata subscription upstream, from the Track's one payload subscription only where its upstream cannot carry the mode, and never serves a payload reader from metadata.
 - A publisher that resets a Group Stream with `RESET_STREAM_AT` whose Reliable Size covers the `GROUP` message, over QUIC or QMux, names no such Group in `SUBSCRIBE_DROP`; any other reset, including every reset over WebTransport, may lose the `GROUP` message, so the publisher names the Group, and a reset that may cut a `GROUP_END` names its inner starts again in `SUBSCRIBE_SKIP`. A stopped Group Stream is named in `SUBSCRIBE_DROP` only when stopped with `EVICTED` before its `GROUP` message was acknowledged.
 - A reset of the Announce Stream closes the session unless the transport cannot tell the reset from the session closing.

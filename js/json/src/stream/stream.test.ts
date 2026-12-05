@@ -2,6 +2,7 @@ import { beforeEach, expect, spyOn, test } from "bun:test";
 import { StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
 import { key, resetKeys } from "../key.test-util.ts";
+import { TAIL_BYTES } from "../limits.ts";
 import { Consumer, Producer, Rolled } from "./index.ts";
 
 beforeEach(resetKeys);
@@ -114,22 +115,23 @@ test("a second group is reported while the first is still open", async () => {
 });
 
 for (const compress of [false, true]) {
-	test(`schema validation stays inside the read (compress=${compress})`, async () => {
+	test(`a schema that reads again waits its turn (compress=${compress})`, async () => {
 		const track = new Track.Producer("test").accept({ compression: compress ? "deflate" : "none" });
 		const producer = new Producer<Rec>({ track });
 		producer.append({ n: 1 }, key());
 		producer.finish();
 
+		let reentrant: Promise<unknown> | undefined;
 		const schema = z.pipe(
 			z.object({ n: z.number() }),
 			z.transform((record) => {
-				expect(() => consumer.next()).toThrow("multiple calls to next not supported");
+				reentrant ??= consumer.next();
 				return record.n + 1;
 			}),
 		);
 		const consumer = new Consumer({ track: track.subscribe(), schema });
 		expect((await consumer.next())?.value).toBe(2);
-		expect(await consumer.next()).toBeUndefined();
+		expect(await reentrant).toBeUndefined();
 	});
 }
 
@@ -142,18 +144,22 @@ test("a failed track preserves its error", async () => {
 	await expect(next).rejects.toBe(failure);
 });
 
-test("a second concurrent read is refused rather than served the first one's group", async () => {
-	// Both calls would await the same in-flight `recvGroup`, and the loser would take the winner's
-	// group for a second one and fail a perfectly good log. Rust gets this from `&mut self`.
+test("overlapping reads take turns rather than share the first one's group", async () => {
+	// Run at once, both calls would await the same in-flight `recvGroup`, and the loser would take
+	// the winner's group for a second one and fail a perfectly good log. Rust gets this from `&mut self`.
 	const track = new Track.Producer("test");
 	const producer = new Producer<Rec>({ track });
-	producer.append({ n: 0 }, key());
-	producer.finish();
-
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const first = consumer.next();
-	expect(() => consumer.next()).toThrow("multiple calls to next not supported");
+	const second = consumer.next();
+	const third = consumer.next();
+
+	producer.append({ n: 0 }, key());
+	producer.append({ n: 1 }, key());
+	producer.finish();
 	expect((await first)?.value).toEqual({ n: 0 });
+	expect((await second)?.value).toEqual({ n: 1 });
+	expect(await third).toBeUndefined();
 });
 
 // Counts the reactions `run` attaches to promises still pending once it returns. A promise holds each
@@ -241,8 +247,10 @@ for (const compress of [false, true]) {
 		const producer = new Producer<{ n: number; pad: string }>({ track });
 		const fast = new Consumer<{ n: number; pad: string }>({ track: track.subscribe() });
 		const slow = new Consumer<Rec>({ track: track.subscribe() });
-		const pad = "x".repeat(1024 * 1024);
-		for (let n = 0; n < 100; n++) {
+		// Three records of 3/8 of the live tail overflow it once (9/8 of it) while the fast reader
+		// still reads past the eviction; many small records cost far more to deflate for the same result.
+		const pad = "x".repeat((TAIL_BYTES * 3) / 8);
+		for (let n = 0; n < 3; n++) {
 			producer.append({ n, pad }, key());
 			expect((await fast.next())?.value.n).toBe(n);
 		}
@@ -254,15 +262,12 @@ for (const compress of [false, true]) {
 	});
 }
 
-// Mirrors the Rust `stream::Finished` doctest: the log `finish` returns takes no record, at
-// compile time and at run time.
-test("finishing returns a log that appends nothing", async () => {
+test("a finished log appends nothing", async () => {
 	const track = new Track.Producer("test");
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
-	const finished = producer.finish();
-	// @ts-expect-error a finished log appends no record
-	expect(() => finished.append({ n: 1 }, key())).toThrow();
+	producer.finish();
+	expect(() => producer.append({ n: 1 }, key())).toThrow();
 	expect(await drain(track.subscribe())).toEqual([0]);
 });
 
