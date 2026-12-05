@@ -47,7 +47,7 @@ IGNORE = re.compile(r'^[ \t]*#\[ignore(?:\s*=\s*"((?:[^"\\]|\\.)*)")?\]', re.M)
 # The test an attribute marks; a macro's `fn $name` goes by its enclosing module.
 FUNCTION = re.compile(r"\bfn\s+(\$?\w+)")
 MODULE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{", re.M)
-CALL = re.compile(r"\bjust\s+([\w-]+)(?:\s+([\w-]+))?")
+CALL = re.compile(r"\bjust[ \t]+\"?([\w-]+)\"?(?:[ \t]+\"?([\w-]+)\"?)?")
 MATRIX = re.compile(r"^\s*-?\s*recipe:\s*(.*)$", re.M)
 BUN_TEST = re.compile(r"\bbun test\b([^;&|\n]*)")
 BUN_FILE = re.compile(r"\.(?:test|spec|browser)\.[cm]?[jt]sx?$")
@@ -179,7 +179,8 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
         return next((packages[str(parent)] for parent in Path(path).parents if str(parent) in packages), "")
 
     def selects(line: str, name: str, manifest: str) -> bool:
-        return bool(re.search(rf"(-p|--package) {re.escape(name)}(\s|$)|--manifest-path {re.escape(manifest)}", line))
+        path = rf"|--manifest-path {re.escape(manifest)}" if manifest else ""
+        return bool(re.search(rf"(-p|--package) {re.escape(name)}(\s|$){path}", line))
 
     orphans: dict[str, str] = {}
     for name, text in tracked(root, "*.rs").items():
