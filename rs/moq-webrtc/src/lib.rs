@@ -180,6 +180,14 @@ mod tests {
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), server::Config::default())
 			.await
 			.unwrap();
+		serve_whep_on(server, origin).await
+	}
+
+	/// [`serve_whep`] on `server`.
+	async fn serve_whep_on(
+		server: Server,
+		origin: &moq_net::origin::Producer,
+	) -> (url::Url, tokio::task::JoinHandle<()>, Sessions) {
 		let whep_origin = origin.consume();
 		let (sessions_tx, sessions) = tokio::sync::mpsc::channel(1);
 		let app = Router::new().route(
@@ -248,7 +256,7 @@ mod tests {
 		use str0m::media::{Direction, MediaKind};
 
 		let local = udp.local_addr().unwrap();
-		let socket = crate::ice::Socket::new(udp.clone(), vec![local], crate::ice::reader(udp)).unwrap();
+		let socket = crate::ice::Socket::udp(udp, vec![local]).unwrap();
 		let mut rtc = crate::session::rtc_config().build(kio::clock::now().into_std());
 		for addr in socket.locals() {
 			rtc.add_local_candidate(str0m::Candidate::host(*addr, "udp").unwrap());
@@ -268,7 +276,7 @@ mod tests {
 			.unwrap();
 		let answer = str0m::change::SdpAnswer::from_sdp_string(&answer).unwrap();
 		rtc.sdp_api().accept_answer(pending, answer).unwrap();
-		let mut agent = crate::ice::Agent::new(rtc, socket).unwrap();
+		let mut agent = crate::ice::Agent::new(rtc, socket);
 
 		let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 		let task = tokio::spawn(async move {
@@ -515,6 +523,40 @@ mod tests {
 		let _new_session = sessions.recv().await.unwrap();
 		assert_eq!(live.play(NEW_PACKET, &mut viewer).await, NEW_PACKET);
 		http.abort();
+	}
+
+	/// A server fed by a dual-stack QUIC listener's port serves an IPv4 viewer through that
+	/// port: ICE, DTLS, and RTP all cross the listener's socket.
+	#[tokio::test]
+	async fn a_whep_viewer_plays_through_a_shared_quic_port() {
+		moq_crypto::provider::install_default();
+		let origin = moq_tokio::origin::spawn();
+		let (_route, mut bridge, _catalog) = publish_opus(&origin, moq_net::Identity::random());
+		let mut live = Live::new(&mut *bridge);
+
+		let mut quic = moq_tokio::server::Config::default();
+		quic.listen.bind = Some("[::]:0".parse().unwrap());
+		quic.listen.tls.generate = vec!["localhost".into()];
+		let demux = quic.demux.clone();
+		let listener = quic.init().unwrap().listen().await.unwrap();
+		let port = listener.local_addr().expect("QUIC listener bound").port();
+
+		let config = server::Config {
+			ice_candidates: vec!["127.0.0.1:0".parse().unwrap()],
+		};
+		let server = Server::feed(demux.webrtc(), config).unwrap();
+		assert_eq!(server.local_addr().port(), port);
+
+		let (url, http, mut sessions) = serve_whep_on(server, &origin).await;
+		let (_viewer, mut played) = raw_view(url).await;
+		let _session = kio::clock::timeout(TIMEOUT, sessions.recv())
+			.await
+			.expect("WHEP negotiation timed out")
+			.unwrap();
+		assert_eq!(live.play(OPUS_PACKET, &mut played).await, OPUS_PACKET);
+		assert_eq!(demux.counters().get(moq_tokio::quic::demux::Discard::Unclaimed), 0);
+		http.abort();
+		drop(listener);
 	}
 
 	/// A WHIP push stays on the identity it resolved the same way, and

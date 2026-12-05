@@ -172,7 +172,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// with what the catalog actually has, instead of agreeing to a codec we can't
 	// fulfil; set the mux's known ICE credentials on the same config.
 	let mux = server.mux();
-	let (creds, inbound, registration) = mux.register();
+	let (creds, inbound, registration) = mux.register()?;
 	let mut rtc = session::rtc_config_with_codecs(&codecs)
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
@@ -183,8 +183,8 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 
 	let answer = rtc.sdp_api().accept_offer(offer).map_err(Error::rtc)?;
 	let resource_id = sdp::new_resource_id();
-	let socket = crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?;
-	let session = session::Session::egress(rtc, socket, source)?;
+	let socket = crate::ice::Socket::new(mux.transmit(), mux.candidates().to_vec(), inbound)?;
+	let session = session::Session::egress(rtc, socket, source);
 
 	// Register before returning so a DELETE that races startup still finds the
 	// session; Response::run unregisters itself when it ends.
