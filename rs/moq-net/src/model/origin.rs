@@ -6869,9 +6869,9 @@ impl OriginState {
 						.map(|(_, entry)| *entry)
 						.filter(|entry| cursor.visible(entry));
 					let epochs = Epochs::of(visible.clone());
-					let eligible = visible.filter(|entry| !epochs.superseded(entry));
+					let mut eligible = visible.filter(|entry| !epochs.superseded(entry));
 					let closest = Closest::of(eligible.clone());
-					let best = eligible.clone().find(|entry| !closest.standby(entry));
+					let best = eligible.find(|entry| !closest.standby(entry));
 					cursor.update(&presented, best, gone);
 				}
 			}
