@@ -2354,6 +2354,8 @@ export class Producer {
 	}
 
 	/** The timescale from the committed {@link Info}: `null` when scale-less, undefined before {@link accept}. */
+	// Read through `Track.Producer`-typed parameters in @moq/hang and @moq/json, which fallow does not link.
+	// fallow-ignore-next-line unused-class-member
 	get timescale(): Timescale | null | undefined {
 		return this.#state.info.peek()?.timescale;
 	}

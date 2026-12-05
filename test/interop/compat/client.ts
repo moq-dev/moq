@@ -31,7 +31,8 @@ const HANG_UTIL = "@moq/hang/util";
 const { Hex, Libav }: Util =
 	"Hex" in Catalog
 		? { Hex: Catalog.Hex, Libav: (await import("@moq/browser")).Libav }
-		: ((await import(HANG_UTIL)) as Util);
+		: // fallow-ignore-next-line unresolved-import
+			((await import(HANG_UTIL)) as Util);
 
 // The error namespace was `Error` before the checkout renamed it `Errors`; read whichever exists.
 const Errors = ((Moq as { Errors?: typeof Moq.Errors }).Errors ??

@@ -10,7 +10,9 @@ interface State {
 // @moq/watch and @moq/publish each bundle their own copy of this module, while the page has one
 // set of WebCodecs globals, so the load state is kept on the global object for every copy to share.
 const STATE = Symbol.for("@moq/browser/libav");
-const state: State = ((globalThis as { [STATE]?: State })[STATE] ??= {});
+const shared = globalThis as { [STATE]?: State };
+shared[STATE] ??= {};
+const state: State = shared[STATE];
 
 /**
  * Load the libav WebCodecs polyfill (Opus, plus AAC decoding) if AudioEncoder/AudioDecoder are missing. Resolves true once available.
