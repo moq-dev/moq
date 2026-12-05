@@ -47,7 +47,7 @@ export class Effect {
 	watch<T>(signal: Getter<T>, fn: (value: T) => void): void;
 }
 
-export type EventOf<T, K extends string> = T extends { [P in `on${K}`]: ((event: infer E) => unknown) | null } ? E : T extends {
+export type EventOf<T, K extends string> = T extends { [P in `on${K}`]: ((event: infer E) => unknown) | null } ? Exclude<E, string> : T extends {
 	addEventListener(type: string, listener: infer L, ...rest: never[]): unknown;
 } ? L extends ((event: infer E) => unknown) ? E : never : never;
 

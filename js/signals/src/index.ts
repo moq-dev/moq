@@ -738,10 +738,11 @@ export interface EventTargetLike {
 
 /**
  * The event `T` dispatches for `type` `K`: its `on<K>` handler's argument, else the argument of its generic
- * `addEventListener(type: string, listener)` overload, which inference picks as the last one.
+ * `addEventListener(type: string, listener)` overload, which inference picks as the last one. A string is
+ * dropped, since only `onerror`'s legacy script-error form passes one.
  */
 export type EventOf<T, K extends string> = T extends { [P in `on${K}`]: ((event: infer E) => unknown) | null }
-	? E
+	? Exclude<E, string>
 	: T extends { addEventListener(type: string, listener: infer L, ...rest: never[]): unknown }
 		? L extends (event: infer E) => unknown
 			? E
