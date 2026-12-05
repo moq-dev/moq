@@ -230,7 +230,10 @@ mod tests {
 			.split_once("#[cfg(test)]\nmod tests")
 			.expect("the test module follows the code");
 		for setter in ["recv_buffer_size", "RCVBUF"] {
-			assert!(!code.contains(setter), "the receive path sets its buffer through {setter}");
+			assert!(
+				!code.contains(setter),
+				"the receive path sets its buffer through {setter}"
+			);
 		}
 	}
 
