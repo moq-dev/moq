@@ -12,7 +12,7 @@ import { type Ordered, Producer as TrackProducer } from "./track.ts";
 
 // A session-fed copy owes holes; an in-process producer does not.
 function receivedTrack() {
-	const producer = new TrackProducer("test").accept({ maxAge: null });
+	const producer = new TrackProducer("test", { maxAge: null });
 	hooks.receiveTrack(producer);
 	return producer;
 }
@@ -152,7 +152,7 @@ test("a key passed under a stale verdict that does not settle this reader is sti
 	}));
 
 test("a key a local track never produced is no gap", () => {
-	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const ordered = producer.subscribe(withMax({ delay: { max: Duration.secs(1) } })).ordered();
 	put(producer, 0n);
 	put(producer, 2n);
@@ -411,7 +411,7 @@ test("the frame helpers read past a gap", async () => {
 
 test("a local track waits for what it asked a fill for, and reports a gap once the budget gives up", () =>
 	withClock((clock) => {
-		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
+		const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 		const requests = producer.requests();
 		const ordered = producer.subscribe(withMax({ delay: { max: Duration.millis(50) } })).ordered();
 		put(producer, 0n);
@@ -870,7 +870,7 @@ test("a stale verdict a capped ordered read rejects leaves its time start waitin
 // A session-fed timed copy whose wire reports where its ranges start, as the Rust `received` and
 // `anchored` producer.
 function anchoredTrack() {
-	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	hooks.receiveTrack(producer);
 	return producer;
 }
@@ -1093,7 +1093,7 @@ test("a time end between received groups ends an ordered read only once the skip
 // Mirrors the Rust `an_ordered_read_ended_past_a_stale_group_reports_it_first`.
 test("an ordered read whose window ends past a group it passed as stale reports it first", () =>
 	withClock((clock) => {
-		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+		const producer = new TrackProducer("test", { timescale: Timescale.MILLI });
 		const first = hooks.createEmpty(producer, 0n);
 		first.writeFrame(textFrame("x", Timestamp.fromMillis(0)));
 		first.finishAt(10n);
@@ -1111,7 +1111,7 @@ test("an ordered read whose window ends past a group it passed as stale reports 
 // comes before the later one held. Ports the Rust
 // `waiting_time_start::a_looked_up_time_start_reads_before_a_held_later_group`.
 test("a looked-up time start reads before a held later group", async () => {
-	const producer = new TrackProducer("test").accept({ maxAge: null });
+	const producer = new TrackProducer("test", { maxAge: null });
 	const requests = producer.requests();
 	put(producer, 66n, false);
 	const ordered = producer
@@ -1130,7 +1130,7 @@ test("a looked-up time start reads before a held later group", async () => {
 // never passes the group the lookup finds.
 test("a stale group waits behind a looked-up time start", async () => {
 	using clock = manual();
-	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const requests = producer.requests();
 	put(producer, 66n);
 	clock.jump(Duration.secs(5));
@@ -1161,7 +1161,7 @@ test("a stale group waits behind a looked-up time start", async () => {
 // `a_local_ordered_reader_ends_its_wait_however_a_handler_answers`.
 test("a local ordered reader ends its wait however a handler answers", async () => {
 	for (const answer of ["refuse", "close fill", "close handler"] as const) {
-		const producer = new TrackProducer("test").accept({ maxAge: null });
+		const producer = new TrackProducer("test", { maxAge: null });
 		const requests = producer.requests();
 		put(producer, 3n, false);
 		const ordered = producer
@@ -1193,7 +1193,7 @@ test("a bounded range refuses its last group past max age", () => {
 		[2500, "gap 0..1 (old)"],
 		[1500, "group 0"],
 	] as const) {
-		const producer = new TrackProducer("test").accept({
+		const producer = new TrackProducer("test", {
 			timescale: Timescale.MILLI,
 			maxAge: Duration.millis(1000),
 		});

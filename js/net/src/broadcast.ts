@@ -523,9 +523,8 @@ export class Producer {
 	 * from the returned producer. A request a handler has already taken stays a duplicate.
 	 * An append on the track throws if it would reuse a key an earlier track of the name
 	 * wrote in this broadcast, so a replacement writes its first group explicitly. Throws if the
-	 * broadcast is closed, or if the name holds a lone surrogate, which UTF-8 cannot carry. `info`
-	 * resolves as {@link track.Producer.accept} does, so an omitted `maxAge` is zero, the live
-	 * edge only.
+	 * broadcast is closed, or if the name holds a lone surrogate, which UTF-8 cannot carry. An omitted
+	 * `maxAge` in `info` is zero, the live edge only.
 	 */
 	createTrack(name: string, info: track.InfoInit = {}): track.Producer | undefined {
 		if (this.#state.closed.peek() !== undefined) {

@@ -492,7 +492,7 @@ for (const version of VERSIONS) {
 
 for (const ietf of [undefined, Version.DRAFT_18]) {
 	test(`live metadata alone does not turn its pending data into a cache miss (${ietf ?? "lite"})`, async () => {
-		const producer = new TrackProducer("video").accept({ ietf });
+		const producer = new TrackProducer("video", { ietf });
 		hooks.receiveTrack(producer);
 		hooks.reportedGroup(producer, 5n);
 		const requests = producer.requests();

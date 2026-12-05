@@ -26,7 +26,7 @@ class Live {
 
 	constructor(config: { ops?: boolean; compression?: Track.Compression; checkpointRecords?: number } = {}) {
 		const { compression, ...producer } = config;
-		const track = new Track.Producer("test").accept({ compression });
+		const track = new Track.Producer("test", { compression });
 		this.producer = new Producer<Rec>({ track, ...producer });
 		this.consumer = new Consumer<Rec>({ track: track.subscribe() });
 	}
@@ -239,7 +239,7 @@ test("a joiner over the ratio gets a fresh header", async () => {
 		[2, [3]],
 		[3, [4, 1]],
 	] as const) {
-		const track = new Track.Producer("test").accept({ refresh: { ratio: 1 }, maxAge: null });
+		const track = new Track.Producer("test", { refresh: { ratio: 1 }, maxAge: null });
 		const producer = new Producer<Rec>({ track });
 		producer.push({ n: 1000 }, key());
 		for (let n = 0; n < pushes; n++) producer.push({ n }, key());
@@ -254,7 +254,7 @@ test("a joiner over the ratio gets a fresh header", async () => {
 });
 
 test("a window refresh reuses the newest timestamp", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		refresh: { ratio: 0 },
 		maxAge: null,
@@ -284,7 +284,7 @@ test("a window refresh reuses the newest timestamp", async () => {
 // timestamp is still the group's own start waits for a later edit, then restates the window there. (Mirrors the Rust
 // `a_refresh_after_older_edits_waits_for_a_later_one`.)
 test("a window refresh after an older edit waits for a later one", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		refresh: { ratio: 0 },
 		maxAge: null,
@@ -412,7 +412,7 @@ test("consumer resumes at a checkpoint after losing a group", async () => {
 		new NetError.Stream(StreamCode.Internal),
 		new Error("cut"),
 	]) {
-		const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
+		const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 		const consumer = new Consumer<Rec>({ track: track.subscribe() });
 		const encoder = new Encoder<Rec>({ ops: false });
 
@@ -570,7 +570,7 @@ test("an uncommitted edit leaves the window unchanged", () => {
 
 test("edits keep their timestamps, and a scale-less edit its group's key", async () => {
 	for (const at of [Time.Timestamp.unscaled(3n), Time.Timestamp.fromMillis(1_000)]) {
-		const track = new Track.Producer("test").accept(at.scale ? { timescale: Time.Timescale.MILLI } : {});
+		const track = new Track.Producer("test", at.scale ? { timescale: Time.Timescale.MILLI } : {});
 		const producer = new Producer<Rec>({ track });
 		producer.push({ n: 0 }, at);
 		producer.pop(1, at.scale ? at : Time.Timestamp.unscaled(4n));
@@ -585,7 +585,7 @@ test("edits keep their timestamps, and a scale-less edit its group's key", async
 test("events carry their frame's timestamp, and a header's restated records get the header's", async () => {
 	const at = (ms: number) => Time.Timestamp.fromMillis(ms);
 	const millis = (event: Timed<Event<Rec>> | undefined) => event?.at?.as(Time.Timescale.MILLI);
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 	const live = new Consumer<Rec>({ track: track.subscribe() });
 	const late = track.subscribe();
 	const producer = new Producer<Rec>({ track });

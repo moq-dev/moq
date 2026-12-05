@@ -586,7 +586,7 @@ test("a failed encoder stays failed until the capture source changes", async () 
 	const enabled = new Signal(true);
 	const source = new Signal(fakeSource());
 	const capture = new Capture({ enabled, source: source as never });
-	const track = new Moq.Track.Producer("audio").accept({ timescale: Moq.Time.Timescale.MILLI });
+	const track = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MILLI });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),

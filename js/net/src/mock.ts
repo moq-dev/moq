@@ -13,6 +13,16 @@ import type { Frame } from "./group.ts";
 import type { SendStream } from "./stream.ts";
 import { Timestamp } from "./time.ts";
 
+/** A frame's payload decoded as UTF-8, or `undefined` at the end of what was read. */
+export function frameText(frame: { payload: Uint8Array } | undefined): string | undefined {
+	return frame && new TextDecoder().decode(frame.payload);
+}
+
+/** A frame's payload parsed as JSON, or `undefined` at the end of what was read. */
+export function frameJson(frame: { payload: Uint8Array } | undefined): unknown {
+	const text = frameText(frame);
+	return text === undefined ? undefined : JSON.parse(text);
+}
 /** A UTF-8 text frame stamped `timestamp` (now by default), for a test writing to a timed track. */
 export function textFrame(text: string, timestamp = Timestamp.now()): Frame {
 	return { payload: new TextEncoder().encode(text), timestamp };

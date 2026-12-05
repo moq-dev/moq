@@ -209,7 +209,7 @@ test("encoding tracks encoder config in its child effect", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 
-	const track = new Moq.Track.Producer("video/hd").accept({ timescale: Moq.Time.Timescale.MICRO });
+	const track = new Moq.Track.Producer("video/hd", { timescale: Moq.Time.Timescale.MICRO });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
@@ -252,7 +252,7 @@ test("an on-demand gap marks a discontinuity and leaves the broadcast-owned trac
 	using _videoEncoder = installFakeVideoEncoder();
 	const discontinuity = spyOn(Container.Legacy.Producer.prototype, "discontinuity");
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const live = new Signal<Moq.Track.Producer | undefined>(track);
 	const rendition = {
 		slot: new Signal(undefined),
@@ -309,7 +309,7 @@ test("an on-demand gap marks a discontinuity and leaves the broadcast-owned trac
 test("a bandwidth estimate updates the bitrate without blanking the config or re-probing", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const sub = track.subscribe();
 	const rendition = {
 		slot: new Signal(undefined),
@@ -402,7 +402,7 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 			}),
 			{ clone: (frame) => frame, release: () => {} },
 		);
-		const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MILLI, priority: 60 });
+		const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MILLI, priority: 60 });
 		const sub = track.subscribe();
 		const rendition = {
 			slot: new Signal(undefined),
@@ -572,7 +572,7 @@ test("a codec without a constant bitrate is skipped, since a variable one has no
 
 // The broadcast's current catalog, read through a fresh subscriber, which the producer seeds.
 async function readCatalog(broadcast: Broadcast): Promise<Catalog.Root | undefined> {
-	const track = new Moq.Track.Producer("catalog.json").accept({ timescale: Moq.Time.Timescale.MILLI });
+	const track = new Moq.Track.Producer("catalog.json", { timescale: Moq.Time.Timescale.MILLI });
 	const effect = new Effect();
 	serveCatalog(broadcast.catalog, track, effect);
 	try {
@@ -595,7 +595,7 @@ test("every published config fits a probe for its own codec", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 	FakeVideoEncoder.accepted = [];
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const sub = track.subscribe();
 	const rendition = {
 		slot: new Signal(undefined),
@@ -1030,7 +1030,7 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 		{ clone: (frame) => frame.clone(), release: (frame) => frame.close() },
 	);
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
@@ -1201,7 +1201,7 @@ test("the probe encodes with the frame rate and bitrate ceiling", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 	const probe = spyOn(FakeVideoEncoder, "isConfigSupported");
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const sub = track.subscribe();
 	const rendition = {
 		slot: new Signal(undefined),
@@ -1408,7 +1408,7 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 	test(`a stalled final black frame cannot block ${stop}`, async () => {
 		using recording = await installRecording();
 		const enabled = new Signal(true);
-		const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO });
+		const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO });
 		const rendition = {
 			slot: new Signal(undefined),
 			config: new Signal(undefined),
@@ -1449,9 +1449,7 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 			else if (stop === "detach") broadcast.set(undefined);
 			else if (stop === "track closed") track.close();
 			else if (stop === "track replaced")
-				rendition.track.set(
-					new Moq.Track.Producer("replacement").accept({ timescale: Moq.Time.Timescale.MICRO }),
-				);
+				rendition.track.set(new Moq.Track.Producer("replacement", { timescale: Moq.Time.Timescale.MICRO }));
 			else enabled.set(true);
 			await settle();
 			expect(closed.mock.calls.length).toBeGreaterThan(before);
@@ -1483,7 +1481,7 @@ async function recordKeyframes(
 ): Promise<number[]> {
 	using recording = await installRecording();
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, ...info });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, ...info });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
@@ -2022,7 +2020,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 		{ clone: (frame) => frame.clone(), release: (frame) => frame.close() },
 	);
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
@@ -2096,7 +2094,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 // catalog. Only a rise does.
 test("the catalog bitrate and frame rate only rise", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const sub = track.subscribe();
 	const rendition = {
 		slot: new Signal(undefined),

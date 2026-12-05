@@ -7,7 +7,7 @@ import { encodable } from "./flate/group.ts";
 import { Producer } from "./group.ts";
 import { timestampObjectId } from "./ietf/object.ts";
 import { hooks, type Replacement } from "./internal.ts";
-import { textFrame } from "./mock.ts";
+import { frameText, textFrame } from "./mock.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { authoredInfo, Producer as TrackProducer } from "./track.ts";
 
@@ -148,7 +148,7 @@ test("the last timed Object ID matches a fresh derivation", () => {
 // A join reads the cached group's moq-timestamp Object ID from the group itself, never replaying it
 // into a mirror, and agrees with what a mirror of it derives.
 test("a join reads the cached timed Object ID without mirroring the group", () => {
-	const producer = new TrackProducer("timed").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(60_000) });
+	const producer = new TrackProducer("timed", { timescale: Timescale.MILLI, maxAge: Duration.millis(60_000) });
 	const subscriber = producer.subscribe({ ranges: [{}] });
 	const group = hooks.createEmpty(producer, 1000n);
 	const ids: (bigint | undefined)[] = [];
@@ -560,7 +560,7 @@ test("readable waits past replayed frames after adopting an open replacement", a
 		},
 	});
 	producer.writeFrame(textFrame("zero"));
-	expect(await consumer.readString()).toBe("zero");
+	expect(await consumer.readFrame().then(frameText)).toBe("zero");
 	replacement.writeFrame(textFrame("zero"));
 	route.set(true);
 
@@ -601,7 +601,7 @@ test("done ignores replayed frames an adopted copy buffers", async () => {
 		}),
 	});
 	producer.writeFrame(textFrame("zero"));
-	expect(await consumer.readString()).toBe("zero");
+	expect(await consumer.readFrame().then(frameText)).toBe("zero");
 	route.set(true);
 
 	const readable = consumer.readable();
@@ -623,7 +623,7 @@ test("buffered frames are still readable after the group closes", async () => {
 	producer.finish();
 
 	// Closing doesn't discard buffered frames; the blocking reader drains them before ending.
-	expect(await consumer.readString()).toBe("a");
+	expect(await consumer.readFrame().then(frameText)).toBe("a");
 	expect(await consumer.readFrame()).toBeUndefined();
 });
 
@@ -1090,7 +1090,7 @@ test("a drained unfinished group fails with Old when its budget gives up", async
 	const expired = new Signal(false);
 	hooks.expireGroup(consumer, { expired: () => expired.peek(), changed: [expired] });
 
-	expect(await consumer.readString()).toBe("a");
+	expect(await consumer.readFrame().then(frameText)).toBe("a");
 	const pending = consumer.readFrame();
 	expired.set(true);
 

@@ -23,7 +23,7 @@ import { hooks } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
 import { Publisher as LitePublisher } from "./lite/publisher.ts";
 import { Routed } from "./lite/routed.ts";
-import { createMockTransportPair, manual, settlesWithin, textFrame, waitFor } from "./mock.ts";
+import { createMockTransportPair, frameText, manual, settlesWithin, textFrame, waitFor } from "./mock.ts";
 import type { Consumer as OriginConsumer } from "./origin.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
@@ -94,13 +94,13 @@ async function routed(origin: OriginConsumer, path: Path.Valid): Promise<Broadca
 	return request.active.peek()?.clone();
 }
 
-async function runPublishSubscribeFlow(protocol: string, version?: number) {
+async function runPublishSubscribeFlow(protocol: string, versions?: string[]) {
 	const pair = createMockTransportPair(protocol);
 	const origin = new OriginProducer();
 
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
-		accept(pair.server, url, { version, publish: origin.consume() }),
+		accept(pair.server, url, { versions, publish: origin.consume() }),
 	]);
 
 	// Server publishes a broadcast
@@ -143,7 +143,7 @@ async function runPublishSubscribeFlow(protocol: string, version?: number) {
 	const track = remote.track("video").subscribe().ordered();
 
 	// Client reads data
-	const data = await track.readString();
+	const data = await track.readFrame().then(frameText);
 	expect(data).toBe("hello");
 	expect(served).toBeGreaterThan(0);
 
@@ -159,11 +159,11 @@ async function runPublishSubscribeFlow(protocol: string, version?: number) {
 }
 
 test("integration: lite draft-01", async () => {
-	await runPublishSubscribeFlow("", Lite.Version.DRAFT_01);
+	await runPublishSubscribeFlow("", ["moq-lite-01"]);
 });
 
 test("integration: lite draft-02", async () => {
-	await runPublishSubscribeFlow("", Lite.Version.DRAFT_02);
+	await runPublishSubscribeFlow("", ["moq-lite-02"]);
 });
 
 test("integration: lite draft-03", async () => {
@@ -756,7 +756,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 
 		const remote = wireOf(client).consume(Path.from("test"));
 		const track = remote.track("video").subscribe().ordered();
-		expect(await track.readString()).toBe("hello");
+		expect(await track.readFrame().then(frameText)).toBe("hello");
 		await clock.advance(Duration.millis(50));
 		// One request, wanted from its subscription on and never let go in between.
 		if (!producer) throw new Error("the track was never answered");
@@ -910,7 +910,7 @@ test("integration: a group reset carries the peer's code to the subscriber", asy
 
 	const consumer = await track.nextGroup();
 	if (!consumer) throw new Error("expected a group");
-	expect(await consumer.readString()).toBe("frame");
+	expect(await consumer.readFrame().then(frameText)).toBe("frame");
 
 	// Reset the group stream the way a peer that dropped the group does.
 	hooks.abortGroup(group, new Reset(2));
@@ -950,7 +950,7 @@ test("integration: a locally raised group error reaches the peer as its own code
 
 	const consumer = await track.nextGroup();
 	if (!consumer) throw new Error("expected a group");
-	expect(await consumer.readString()).toBe("frame");
+	expect(await consumer.readFrame().then(frameText)).toBe("frame");
 
 	// The publisher's own cache dropped the rest of the group. Nothing hand-builds a transport
 	// error here, which is the point: the condition is raised the way the library raises it.
@@ -1353,7 +1353,7 @@ test("integration: ietf SUBSCRIBE_TRACKS is refused per request", async () => {
 
 		const remote = wireOf(client).consume(Path.from("test"));
 		const track = remote.track("video").subscribe().ordered();
-		expect(await track.readString()).toBe("before");
+		expect(await track.readFrame().then(frameText)).toBe("before");
 
 		const bidi = await pair.client.createBidirectionalStream();
 		const listing = new Stream({ ...bidi, version });
@@ -1364,7 +1364,7 @@ test("integration: ietf SUBSCRIBE_TRACKS is refused per request", async () => {
 		expect((await RequestError.decode(listing.reader, version)).errorCode).toBe(0x3);
 
 		for (const producer of served) producer.writeFrame(textFrame("after", Timestamp.fromMillis(1)));
-		expect(await track.readString()).toBe("after");
+		expect(await track.readFrame().then(frameText)).toBe("after");
 
 		broadcast.close();
 		await serving;
@@ -1380,12 +1380,12 @@ test("integration: ietf draft-18", async () => {
 
 // consume(path) dedupes per path: repeat calls for a still-live path share one reference-counted
 // broadcast, so it stays live until every handle closes and a closed path re-consumes fresh.
-async function runConsumeDedup(protocol: string, version?: number) {
+async function runConsumeDedup(protocol: string, versions?: string[]) {
 	const pair = createMockTransportPair(protocol);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
-		accept(pair.server, url, { version, publish: origin.consume() }),
+		accept(pair.server, url, { versions, publish: origin.consume() }),
 	]);
 
 	// Two handles to the same path share one broadcast: closing the first leaves it live...
@@ -1416,12 +1416,12 @@ async function runConsumeDedup(protocol: string, version?: number) {
 
 // Closing the last subscriber to a track tears the wire subscription down, so the publisher stops
 // serving it (the muted-watch-tile case in #2355) instead of sending groups to a reader that left.
-async function runSubscriberTeardown(protocol: string, version?: number) {
+async function runSubscriberTeardown(protocol: string, versions?: string[]) {
 	const pair = createMockTransportPair(protocol);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
-		accept(pair.server, url, { version, publish: origin.consume() }),
+		accept(pair.server, url, { versions, publish: origin.consume() }),
 	]);
 
 	const broadcast = publish(origin, Path.from("test"));
@@ -1430,7 +1430,7 @@ async function runSubscriberTeardown(protocol: string, version?: number) {
 
 	const remote = wireOf(client).consume(Path.from("test"));
 	const sub = remote.track("video").subscribe().ordered();
-	expect(await sub.readString()).toBe("hello");
+	expect(await sub.readFrame().then(frameText)).toBe("hello");
 
 	// The publisher now has a live downstream reader for the track.
 	await waitFor(video.demand().wanted, (wanted) => wanted);
@@ -1471,7 +1471,7 @@ test("integration: lite fetch teardown when the reader abandons an open group", 
 
 	const remote = wireOf(client).consume(Path.from("test"));
 	const fetched = await remote.track("video").fetchGroup(group.start);
-	expect(await fetched.readString()).toBe("hello");
+	expect(await fetched.readFrame().then(frameText)).toBe("hello");
 
 	// The publisher is now serving the still-open group.
 	await waitFor(group.demand().wanted, (wanted) => wanted);
@@ -1491,7 +1491,7 @@ test("integration: lite fetch teardown when the reader abandons an open group", 
 // Older drafts have no TRACK stream or SUBSCRIBE_UPDATE, so the demand loop must still tear the
 // subscription down through the plain stream-close path.
 test("integration: lite draft-01 subscriber teardown on last unsubscribe", async () => {
-	await runSubscriberTeardown("", Lite.Version.DRAFT_01);
+	await runSubscriberTeardown("", ["moq-lite-01"]);
 });
 
 // Two subscribers to one track dedupe onto a single wire subscription: closing one keeps it alive
@@ -1511,14 +1511,14 @@ test("integration: lite fan-out keeps the upstream until the last subscriber lea
 	const remote = wireOf(client).consume(Path.from("test"));
 	const a = remote.track("video").subscribe().ordered();
 	const b = remote.track("video").subscribe().ordered();
-	expect(await a.readString()).toBe("hello");
-	expect(await b.readString()).toBe("hello");
+	expect(await a.readFrame().then(frameText)).toBe("hello");
+	expect(await b.readFrame().then(frameText)).toBe("hello");
 	await waitFor(video.demand().wanted, (wanted) => wanted);
 
 	// Closing one leaves the shared upstream serving the other.
 	a.close();
 	video.writeFrame(textFrame("more", Timestamp.fromMillis(1)));
-	expect(await b.readString()).toBe("more");
+	expect(await b.readFrame().then(frameText)).toBe("more");
 	expect(video.demand().wanted.peek()).toBe(true);
 
 	// The last close tears it down.
@@ -1549,7 +1549,7 @@ test("integration: lite re-subscribe re-opens the upstream after each teardown",
 	for (let i = 0; i < 8; i++) {
 		video.writeFrame(textFrame(`hello-${i}`, Timestamp.fromMillis(i)));
 		const sub = remote.track("video").subscribe().ordered();
-		expect(await sub.readString()).toBe(`hello-${i}`);
+		expect(await sub.readFrame().then(frameText)).toBe(`hello-${i}`);
 		await waitFor(video.demand().wanted, (wanted) => wanted);
 
 		sub.close();
@@ -1580,14 +1580,14 @@ test("integration: lite coalesced fetch stays until every reader abandons the op
 	const remote = wireOf(client).consume(Path.from("test"));
 	const f1 = await remote.track("video").fetchGroup(group.start);
 	const f2 = await remote.track("video").fetchGroup(group.start);
-	expect(await f1.readString()).toBe("hello");
-	expect(await f2.readString()).toBe("hello");
+	expect(await f1.readFrame().then(frameText)).toBe("hello");
+	expect(await f2.readFrame().then(frameText)).toBe("hello");
 	await waitFor(group.demand().wanted, (wanted) => wanted);
 
 	// Closing one coalesced reader keeps the shared upstream flowing for the other.
 	f1.close();
 	group.writeFrame(textFrame("more"));
-	expect(await f2.readString()).toBe("more");
+	expect(await f2.readFrame().then(frameText)).toBe("more");
 	expect(group.demand().wanted.peek()).toBe(true);
 
 	// The last abandon cancels the upstream.
@@ -1624,15 +1624,15 @@ test("integration: lite fetch re-armed by a late reader keeps every frame", asyn
 		group.writeFrame(textFrame("hello", at));
 
 		const f1 = await remote.track("video").fetchGroup(group.start);
-		expect(await f1.readString()).toBe("hello");
+		expect(await f1.readFrame().then(frameText)).toBe("hello");
 
 		f1.close();
 		for (let i = 0; i < delay; i++) await Promise.resolve();
 		const f2 = await remote.track("video").fetchGroup(group.start);
-		expect(await f2.readString()).toBe("hello");
+		expect(await f2.readFrame().then(frameText)).toBe("hello");
 
 		group.writeFrame(textFrame("more", at));
-		const more = f2.readString();
+		const more = f2.readFrame().then(frameText);
 		expect(`${delay}: ${await settlesWithin(more, clock, Duration.millis(500))}`).toBe(`${delay}: true`);
 		expect(await more).toBe("more");
 
@@ -1666,10 +1666,10 @@ test("integration: lite fetch delivers every frame of a finite multi-frame group
 	const remote = wireOf(client).consume(Path.from("test"));
 	const fetched = await remote.track("video").fetchGroup(group.start);
 	for (let i = 0; i < count; i++) {
-		expect(await fetched.readString()).toBe(`f${i}`);
+		expect(await fetched.readFrame().then(frameText)).toBe(`f${i}`);
 	}
 	// Every frame read, then a clean end.
-	expect(await fetched.readString()).toBeUndefined();
+	expect(await fetched.readFrame().then(frameText)).toBeUndefined();
 
 	broadcast.close();
 	remote.close();
@@ -1701,7 +1701,7 @@ test("integration: subscribe to non-existent broadcast", async () => {
 	// Reading should eventually error since the broadcast doesn't exist
 	await expect(
 		(async () => {
-			await track.readString();
+			await track.readFrame().then(frameText);
 		})(),
 	).rejects.toThrow();
 
@@ -1741,7 +1741,7 @@ test("integration: a follower waits for a late publisher", async () => {
 
 	const active = await waitFor(watched.active, (b) => b !== undefined);
 	if (!active) throw new Error("expected an active broadcast");
-	expect(await active.track("video").subscribe().ordered().readString()).toBe("hello");
+	expect(await active.track("video").subscribe().ordered().readFrame().then(frameText)).toBe("hello");
 
 	// It goes away; the request stays open for the next publisher identity.
 	first.close();
@@ -1757,7 +1757,7 @@ test("integration: a follower waits for a late publisher", async () => {
 	const republished = await waitFor(again.active, (b) => b !== undefined);
 	if (!republished) throw new Error("expected a republished broadcast");
 	expect(republished).not.toBe(active);
-	expect(await republished.track("video").subscribe().ordered().readString()).toBe("world");
+	expect(await republished.track("video").subscribe().ordered().readFrame().then(frameText)).toBe("world");
 
 	// Closing the handle releases the broadcast it held.
 	again.close();
@@ -1795,7 +1795,7 @@ test("integration: only a request consumes blind without discovery", async () =>
 	const watched = clientOrigin.request(Path.from("test"));
 	const active = await waitFor(watched.active, (b) => b !== undefined);
 	if (!active) throw new Error("expected an active broadcast");
-	expect(await active.track("video").subscribe().ordered().readString()).toBe("blind");
+	expect(await active.track("video").subscribe().ordered().readFrame().then(frameText)).toBe("blind");
 
 	watched.close();
 	followed.close();
@@ -1829,7 +1829,7 @@ test("integration: a republish is not served from the previous generation's cach
 	const watched = clientOrigin.follow(Path.from("shared"));
 	const active = await waitFor(watched.active, (b) => b !== undefined);
 	if (!active) throw new Error("expected an active broadcast");
-	expect(await active.track("video").subscribe().ordered().readString()).toBe("old");
+	expect(await active.track("video").subscribe().ordered().readFrame().then(frameText)).toBe("old");
 
 	// A second holder of the same path, which is what makes the cache reachable: consumed
 	// broadcasts are reference-counted, so the handle closing its own copy below does not
@@ -1849,7 +1849,7 @@ test("integration: a republish is not served from the previous generation's cach
 	const again = clientOrigin.follow(Path.from("shared"));
 	const republished = await waitFor(again.active, (b) => b !== undefined);
 	if (!republished) throw new Error("expected a republished broadcast");
-	expect(await republished.track("video").subscribe().ordered().readString()).toBe("new");
+	expect(await republished.track("video").subscribe().ordered().readFrame().then(frameText)).toBe("new");
 
 	bystander.close();
 	again.close();
@@ -1896,7 +1896,7 @@ async function runRepublishCycle(protocol: string) {
 		);
 		if (!active) throw new Error("expected an active broadcast");
 		const frame = withTimeout(
-			active.track("audio").subscribe().ordered().readString(),
+			active.track("audio").subscribe().ordered().readFrame().then(frameText),
 			Duration.millis(1000),
 			`generation ${generation} never served a frame`,
 		);
@@ -1951,7 +1951,7 @@ test("integration: a blind handle picks up a publisher that arrives late", async
 
 	// Nobody publishes the path yet, so a subscribe is how the caller finds out. That kills the
 	// track, not the handle: a consumed broadcast is scoped to the path, not to one publisher.
-	await expect(blind.track("video").subscribe().ordered().readString()).rejects.toMatchObject({
+	await expect(blind.track("video").subscribe().ordered().readFrame().then(frameText)).rejects.toMatchObject({
 		code: StreamCode.NotFound,
 	});
 	expect(watched.active.peek()).toBe(blind);
@@ -1966,7 +1966,7 @@ test("integration: a blind handle picks up a publisher that arrives late", async
 		}
 	})();
 
-	expect(await blind.track("video").subscribe().ordered().readString()).toBe("late");
+	expect(await blind.track("video").subscribe().ordered().readFrame().then(frameText)).toBe("late");
 
 	watched.close();
 	producer.close();
@@ -2016,7 +2016,9 @@ test("integration: ietf blind handle picks up a publisher that arrives late", as
 	if (!blind) throw new Error("expected a blind consumer");
 
 	// Rejects with 404 rather than resetting the whole handle.
-	await expect(blind.track("video").subscribe().ordered().readString()).rejects.toThrow("does_not_exist");
+	await expect(blind.track("video").subscribe().ordered().readFrame().then(frameText)).rejects.toThrow(
+		"does_not_exist",
+	);
 	expect(watched.active.peek()).toBe(blind);
 
 	const producer = publish(origin, Path.from("later"));
@@ -2028,7 +2030,7 @@ test("integration: ietf blind handle picks up a publisher that arrives late", as
 		}
 	})();
 
-	expect(await blind.track("video").subscribe().ordered().readString()).toBe("ietf-late");
+	expect(await blind.track("video").subscribe().ordered().readFrame().then(frameText)).toBe("ietf-late");
 
 	watched.close();
 	producer.close();
@@ -2052,14 +2054,14 @@ async function until(pred: () => boolean): Promise<void> {
 	}
 }
 
-async function runOriginFlow(protocol: string, version?: number) {
+async function runOriginFlow(protocol: string, versions?: string[]) {
 	const pair = createMockTransportPair(protocol);
 	const serverOrigin = new OriginProducer();
 	const clientOrigin = new OriginProducer();
 
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client, consume: clientOrigin }),
-		accept(pair.server, url, { version, publish: serverOrigin.consume() }),
+		accept(pair.server, url, { versions, publish: serverOrigin.consume() }),
 	]);
 
 	// The server publishes into its origin; the wire announces it.
@@ -2085,7 +2087,7 @@ async function runOriginFlow(protocol: string, version?: number) {
 	const remote = await routed(reader, Path.from("test"));
 	if (!remote) throw new Error("expected the origin to route the broadcast");
 	const track = remote.track("video").subscribe().ordered();
-	expect(await track.readString()).toBe("hello");
+	expect(await track.readFrame().then(frameText)).toBe("hello");
 
 	// Unpublishing retracts the entry over the wire and out of the origin.
 	broadcast.close();
@@ -2227,7 +2229,7 @@ test("origin: a request discovers the peer cannot announce before resolving blin
 	const front = request.active.peek();
 	const track = front?.track("chat").subscribe().ordered();
 	if (!track) throw new Error("expected a track");
-	expect(await track.readString()).toBe("found you");
+	expect(await track.readFrame().then(frameText)).toBe("found you");
 	expect(refused()).toBe(1);
 	expect(reader.discovery.peek()).toBe(false);
 
@@ -2423,7 +2425,7 @@ for (const alpn of [Lite.ALPN_06, Lite.ALPN_07]) {
 			expect(request.closed.peek()).toBeUndefined();
 			expect(request.active.peek()).toBe(front);
 			const track = front?.track("after").subscribe().ordered();
-			expect(await track?.readString()).toBe("after");
+			expect(await track?.readFrame().then(frameText)).toBe("after");
 			track?.close();
 
 			// Once the request goes too, the announce request lingers out.
@@ -2630,7 +2632,7 @@ test("origin: overlapping sessions carrying one path fail over", async () => {
 	const remote = await routed(reader, Path.from("redundant"));
 	if (!remote) throw new Error("route black-holed despite a live session");
 	const track = remote.track("chat").subscribe().ordered();
-	expect(await track.readString()).toBe("still here");
+	expect(await track.readFrame().then(frameText)).toBe("still here");
 
 	track.close();
 	remote.close();
@@ -2684,7 +2686,7 @@ test("origin: a standby session answers a fresh request when the answerer dies",
 	const front = fresh.active.peek();
 	const track = front?.track("chat").subscribe().ordered();
 	if (!track) throw new Error("expected a track from the standby");
-	expect(await track.readString()).toBe("from standby");
+	expect(await track.readFrame().then(frameText)).toBe("from standby");
 
 	track.close();
 	fresh.close();
@@ -2746,7 +2748,7 @@ test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
 		const remote = await waitFor(requested.active, (broadcast) => broadcast !== undefined);
 		if (!remote) throw new Error("request did not resolve");
 		const track = remote.track("chat").subscribe().ordered();
-		expect(await track.readString()).toBe("hello");
+		expect(await track.readFrame().then(frameText)).toBe("hello");
 		expect(wireOf(origin.consume()).advertised.peek()?.has(Path.from("live/cam"))).toBe(false);
 		track.close();
 		requested.close();
@@ -2787,14 +2789,14 @@ test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
 		const remote = await waitFor(requested.active, (broadcast) => broadcast !== undefined);
 		if (!remote) throw new Error("request did not resolve");
 		const track = remote.track("chat").subscribe().ordered();
-		await expect(track.readString()).rejects.toBeInstanceOf(Error);
+		await expect(track.readFrame().then(frameText)).rejects.toBeInstanceOf(Error);
 		const job = await serving;
 		expect(job.identity).not.toBe(handle.identity);
 
 		const next = consumer.request(path);
 		const answer = await waitFor(next.active, (broadcast) => broadcast !== undefined && broadcast !== remote);
 		const again = answer?.track("chat").subscribe().ordered();
-		expect(await again?.readString()).toBe("job");
+		expect(await again?.readFrame().then(frameText)).toBe("job");
 
 		again?.close();
 		track.close();
@@ -2835,12 +2837,12 @@ test("a follower through a claim moves onto its job's route on lite-07", async (
 	const remote = await waitFor(followed.active, (broadcast) => broadcast !== undefined);
 	expect(remote?.identity).toBe(handle.identity);
 	const track = remote?.track("chat").subscribe().ordered();
-	await expect(track?.readString()).rejects.toBeInstanceOf(Error);
+	await expect(track?.readFrame().then(frameText)).rejects.toBeInstanceOf(Error);
 	const job = await serving;
 
 	const moved = await waitFor(followed.active, (broadcast) => broadcast?.identity === job.identity);
 	const again = moved?.track("chat").subscribe().ordered();
-	expect(await again?.readString()).toBe("job");
+	expect(await again?.readFrame().then(frameText)).toBe("job");
 	expect(followed.closed.peek()).toBeUndefined();
 
 	again?.close();
@@ -2863,7 +2865,7 @@ const DEATH = SessionCode.app(7);
  */
 async function runSessionDeath(
 	protocol: string,
-	version?: number,
+	versions?: string[],
 	kill: "death" | "remote" | "local" = "death",
 ): Promise<[Error | null, Error | null, Position | undefined]> {
 	using clock = manual();
@@ -2872,7 +2874,7 @@ async function runSessionDeath(
 
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
-		accept(pair.server, url, { version, publish: origin.consume() }),
+		accept(pair.server, url, { versions, publish: origin.consume() }),
 	]);
 
 	const broadcast = publish(origin, Path.from("test"));
@@ -2888,7 +2890,7 @@ async function runSessionDeath(
 	const track = remote.track("video").subscribe();
 	const group = await track.recvGroup();
 	if (!group) throw new Error("missing group");
-	expect(await group.readString()).toBe("head");
+	expect(await group.readFrame().then(frameText)).toBe("head");
 
 	if (kill === "local") client.close();
 	// The track is live, so the drain runs to its deadline and closes anyway.
@@ -2965,7 +2967,7 @@ test("integration: lite draft-05 ends a track with the publisher's reset", async
 	const remote = wireOf(client).consume(Path.from("test"));
 	const track = remote.track("video").subscribe();
 	const group = await track.recvGroup();
-	expect(await group?.readString()).toBe("head");
+	expect(await group?.readFrame().then(frameText)).toBe("head");
 
 	const reset = StreamCode.app(6);
 	for (const producer of served) producer.abort(new StreamError(reset));
@@ -3064,7 +3066,7 @@ test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 
 		const remote = wireOf(client).consume(Path.from("test"));
 		const subscriber = remote.track("video").subscribe();
-		expect(await (await subscriber.recvGroup())?.readString()).toBe("head");
+		expect(await (await subscriber.recvGroup())?.readFrame().then(frameText)).toBe("head");
 		live.resolve();
 		const group = await subscriber.recvGroup();
 		await expect(Promise.resolve(group?.readFrame())).rejects.toBeInstanceOf(FrameTooLarge);
@@ -3139,7 +3141,7 @@ test.each(["qmux-01", "qmux-02"])(
 			const reset = await settled(subscriber.recvGroup(), "the older group");
 			if (!reset) throw new Error("no older group");
 			expect(reset.start).toBe(0n);
-			expect(await settled(reset.readString(), "its first frame")).toBe("a");
+			expect(await settled(reset.readFrame().then(frameText), "its first frame")).toBe("a");
 
 			const newer = hooks.appendNext(producer);
 			newer.writeFrame(textFrame("new"));
@@ -3155,7 +3157,7 @@ test.each(["qmux-01", "qmux-02"])(
 			const fetched = await settled(remote.track("0").fetchGroup(0n), "the fetch of the dropped group");
 			const frames: string[] = [];
 			for (;;) {
-				const frame = await settled(fetched.readString(), "the fetched group");
+				const frame = await settled(fetched.readFrame().then(frameText), "the fetched group");
 				if (frame === undefined) break;
 				frames.push(frame);
 			}

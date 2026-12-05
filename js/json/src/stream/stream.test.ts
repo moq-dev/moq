@@ -31,7 +31,7 @@ test("plaintext roundtrip in order", async () => {
 });
 
 test("compressed roundtrip in order", async () => {
-	const track = new Track.Producer("test").accept({ compression: "deflate" });
+	const track = new Track.Producer("test", { compression: "deflate" });
 	const producer = new Producer<Rec>({ track });
 	for (let n = 0; n < 20; n++) producer.append({ n }, key());
 	producer.finish();
@@ -40,7 +40,7 @@ test("compressed roundtrip in order", async () => {
 });
 
 test("a record whose worst-case slice outgrows the frame cap is refused, leaving the track open", async () => {
-	const track = new Track.Producer("test").accept({ compression: "deflate" });
+	const track = new Track.Producer("test", { compression: "deflate" });
 	const producer = new Producer<string>({ track });
 	// 32 MiB of JSON fits the plain cap, but its DEFLATE bound does not.
 	expect(() => producer.append("x".repeat(32 * 1024 * 1024 - 2), key())).toThrow(
@@ -54,7 +54,7 @@ test("a record whose worst-case slice outgrows the frame cap is refused, leaving
 });
 
 test("the whole log rides one group, never rolled", async () => {
-	const track = new Track.Producer("test").accept({ compression: "deflate" });
+	const track = new Track.Producer("test", { compression: "deflate" });
 	const producer = new Producer<Rec>({ track });
 	for (let n = 0; n < 50; n++) producer.append({ n }, key());
 	producer.finish();
@@ -70,7 +70,7 @@ test("the whole log rides one group, never rolled", async () => {
 test("records with embedded newlines round-trip (JSON escapes the newline)", async () => {
 	// Each record is its own frame (one JSON object), and JSON.stringify escapes control characters,
 	// so a string value containing a newline round-trips cleanly.
-	const track = new Track.Producer("test").accept({ compression: "deflate" });
+	const track = new Track.Producer("test", { compression: "deflate" });
 	const producer = new Producer<{ s: string }>({ track });
 	const value = { s: "line1\nline2\ttab" };
 	for (let i = 0; i < 4; i++) producer.append(value, key());
@@ -91,7 +91,7 @@ test("a second group is reported while the first is still open", async () => {
 	// first, so the read reports that rather than handing back the remainder as a continuous log.
 	// A boundary-only check would never look at the track again while the first group is open, so
 	// this parks forever without the eager check. Written by hand because this producer never rolls.
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI, maxAge: null });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, maxAge: null });
 	const encode = (record: Rec) => new TextEncoder().encode(JSON.stringify(record));
 
 	// Both groups stay open, the way a publisher writing to two at once leaves them.
@@ -116,7 +116,7 @@ test("a second group is reported while the first is still open", async () => {
 
 for (const compress of [false, true]) {
 	test(`schema validation stays inside the read (compress=${compress})`, async () => {
-		const track = new Track.Producer("test").accept({ compression: compress ? "deflate" : "none" });
+		const track = new Track.Producer("test", { compression: compress ? "deflate" : "none" });
 		const producer = new Producer<Rec>({ track });
 		producer.append({ n: 1 }, key());
 		producer.finish();
@@ -197,7 +197,7 @@ test("blocked reads leave nothing behind on the pending group read", async () =>
 });
 
 test("a scale-less log opens its group at the first key, and every record carries it", async () => {
-	const track = new Track.Producer("test").accept({});
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<number>({ track });
 	producer.append(1, Time.Timestamp.unscaled(4n));
 	producer.append(2, Time.Timestamp.unscaled(9n));
@@ -211,7 +211,7 @@ test("a scale-less log opens its group at the first key, and every record carrie
 });
 
 test("each record reads back with its capture timestamp", async () => {
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI, compression: "deflate" });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, compression: "deflate" });
 	const producer = new Producer<number>({ track });
 	producer.append(1, Time.Timestamp.fromMillis(1_000));
 	producer.append(2, Time.Timestamp.fromMillis(2_000));
@@ -228,7 +228,7 @@ test("each record reads back with its capture timestamp", async () => {
 
 for (const compress of [false, true]) {
 	test(`a stream has no record ceiling (compress=${compress})`, async () => {
-		const track = new Track.Producer("test").accept({ compression: compress ? "deflate" : "none" });
+		const track = new Track.Producer("test", { compression: compress ? "deflate" : "none" });
 		const producer = new Producer<Rec>({ track });
 		for (let n = 0; n < 9000; n++) producer.append({ n }, key());
 		producer.finish();
@@ -238,7 +238,7 @@ for (const compress of [false, true]) {
 	});
 
 	test(`a live stream passes several tails and refuses a truncated replay (compress=${compress})`, async () => {
-		const track = new Track.Producer("test").accept({ compression: compress ? "deflate" : "none" });
+		const track = new Track.Producer("test", { compression: compress ? "deflate" : "none" });
 		const producer = new Producer<{ n: number; pad: string }>({ track });
 		const fast = new Consumer<{ n: number; pad: string }>({ track: track.subscribe() });
 		const slow = new Consumer<Rec>({ track: track.subscribe() });

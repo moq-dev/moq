@@ -82,8 +82,12 @@ it("reads a listed include's catalog but no media, keeping its rendition IDs its
 			.ordered();
 		const original = source.relativeBroadcast(selection, undefined)?.track("video").subscribe().ordered();
 		try {
-			expect(await frames?.readString()).toBe("include frames");
-			expect(await original?.readString()).toBe("source frames");
+			expect(await frames?.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload))).toBe(
+				"include frames",
+			);
+			expect(await original?.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload))).toBe(
+				"source frames",
+			);
 		} finally {
 			frames?.close();
 			original?.close();
@@ -450,7 +454,9 @@ it("offers every include's renditions to selection, subscribing only the selecte
 			.subscribe()
 			.ordered();
 		try {
-			expect(await frames?.readString()).toBe("720p");
+			expect(await frames?.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload))).toBe(
+				"720p",
+			);
 			for (const track of [parentHd, low, ladderHd, remote]) expect(track.demand().wanted.peek()).toBe(false);
 		} finally {
 			frames?.close();
