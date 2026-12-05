@@ -5938,6 +5938,14 @@ test("a bounded range keeps a group past max age given up on widening", () => {
 	const edge = hooks.createEmpty(producer, 2n);
 	edge.writeFrame({ payload: enc.encode("2500"), timestamp: Timestamp.fromMillis(2500) });
 	const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(100) }, ranges: [{ end: 1n }] }));
+	// Named at the max age, so a peer reading it is settled however wide its budget.
+	expect(hooks.tryRecvGroup(subscriber, true)).toEqual({
+		kind: "drop",
+		start: 0n,
+		end: 1n,
+		reason: "old",
+		maxAge: 1000,
+	});
 	expect(drainGroups(subscriber)).toEqual([1n]);
 
 	edge.abort();

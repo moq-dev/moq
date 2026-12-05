@@ -3920,6 +3920,14 @@ type Drift = {
 	whole?: Drift;
 };
 
+// The budget `drift` names for group `key`, given up for `stale`: one past the track's max age
+// names at least that bound, so the verdict settles every reader, however wide. Mirrors the Rust
+// `Drift::named_for`.
+function namedFor(drift: Drift, key: bigint, stale: Stale): number {
+	const named = drift.named.at(key);
+	return stale === "maxAge" && drift.bound !== undefined ? Math.max(named, drift.bound) : named;
+}
+
 // Where a reader's fill floor walked (see `Subscriber.#pastBudget`): each step a key every key below
 // which, down to the floor it walked from and not handed out, media time put past the widest budget,
 // with the furthest reach it judged there and how many pieces it walked since the step below. The
@@ -7166,7 +7174,7 @@ export class Subscriber {
 	): (Recv & { kind: "drop" }) | undefined {
 		group.close();
 		const budget = drift.budget.at(group.start);
-		const named = drift.named.at(group.start);
+		const named = namedFor(drift, group.start, stale);
 		let dropped: (Recv & { kind: "drop" }) | undefined;
 		if (dispositions) {
 			dropped = this.#report(group.start, group.start + 1n, staleHole(named));
@@ -8129,14 +8137,18 @@ export class Subscriber {
 			}
 			// Every frame this group could still hold is past the budget, so keep
 			// scanning: one pass walks a whole backlog off rather than replaying it.
-			if (this.#staleAt(group.start, drift)) {
+			const stale = this.#stale(group.start, drift);
+			if (stale) {
 				// Passing it passes the owed keys below it too, which the budget gives up with it, but
 				// for one a wider budget still holds, and for the group a time start below it resolves
 				// to, judged by its own budget.
 				if (this.#waitTimeStart(start, group.start, drift)) return { kind: "idle" };
 				if (this.#waitWider(start, group.start, drift, drift.budget.at(group.start))) return { kind: "idle" };
 				this.#passOwed(start, group.start, drift);
-				this.#giveUp({ start: group.start, end: group.start + 1n }, staleHole(drift.named.at(group.start)));
+				this.#giveUp(
+					{ start: group.start, end: group.start + 1n },
+					staleHole(namedFor(drift, group.start, stale)),
+				);
 				const passed = this.#nextKey;
 				this.#pass(groups, index);
 				// The cursor passed what lies below it, which a fill no longer owes this reader.

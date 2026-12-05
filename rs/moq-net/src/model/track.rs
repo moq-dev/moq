@@ -10791,6 +10791,16 @@ impl Drift {
 		self.naming.as_ref().unwrap_or(&self.budget).at(key)
 	}
 
+	/// The budget to name for group `key`, given up for `stale`: one past the track's max age
+	/// names at least that bound, so the verdict settles every reader, however wide.
+	fn named_for(&self, key: u64, stale: Stale) -> Duration {
+		let named = self.named(key);
+		match (stale, self.bound) {
+			(Stale::MaxAge, Some(bound)) => named.max(bound),
+			_ => named,
+		}
+	}
+
 	/// Whether `hole`, over a run from `start`, settles this reader; see [`settles`].
 	fn settles(&self, start: u64, hole: &Hole) -> bool {
 		settles(&self.budget, &self.coverage, start, hole)
@@ -14265,7 +14275,7 @@ impl Cursor {
 		{
 			self.record
 				.pending
-				.insert(key..end, Pending::own(Hole::stale(drift.named(key))));
+				.insert(key..end, Pending::own(Hole::stale(drift.named_for(key, stale))));
 		}
 		match stale == Stale::MaxAge || drift.bound.is_some_and(|bound| drift.budget.at(key) >= bound) {
 			// A re-offered group stale at the bound is final.
@@ -14357,14 +14367,17 @@ impl Cursor {
 		self.give_up_heads(given_up);
 	}
 
-	/// Whether the budget gave up group `key`, whose head an ordered read waits on, parking
-	/// `waiter` on what may give it up later; see [`TrackState::poll_head_stale`].
-	fn poll_head_stale(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> bool {
+	/// Whether, and why, the budget gave up group `key`, whose head an ordered read waits on,
+	/// parking `waiter` on what may give it up later; see [`TrackState::poll_head_stale`].
+	fn poll_head_stale(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> Option<Stale> {
 		let budget = drift.budget.at(key);
 		let polled = self.poll(waiter, |state| {
 			Poll::Ready(Ok(state.poll_head_stale(key, &self.servable, budget, waiter)))
 		});
-		matches!(polled, Poll::Ready(Ok(Some(_))))
+		match polled {
+			Poll::Ready(Ok(stale)) => stale,
+			_ => None,
+		}
 	}
 
 	/// Write off the heads still asked whose group went stale within this cursor's window,
@@ -14577,13 +14590,13 @@ impl Cursor {
 
 			// Skip a group the budget has given up on and keep scanning, so one poll
 			// walks a whole backlog off rather than handing it out group by group.
-			if ready!(self.poll_stale(group.start, &drift, waiter))?.is_some() {
+			if let Some(stale) = ready!(self.poll_stale(group.start, &drift, waiter))? {
 				// Not counted yet: a conviction is not permanent (the budget can widen,
 				// the edge can be evicted), so the group may still be delivered.
 				// Re-snapshot on every re-examination so the eventual count reflects the
 				// group's latest observed content.
 				self.seek_pending
-					.insert(group.start, (group.content(), drift.named(group.start)));
+					.insert(group.start, (group.content(), drift.named_for(group.start, stale)));
 				floor = group.start.saturating_add(1);
 				continue;
 			}
@@ -14626,13 +14639,16 @@ impl Cursor {
 							floor = key.saturating_add(1);
 							continue;
 						}
-						// The budget gives it up while the fill is out, as [`Self::poll_stale`] would.
-						None if self.poll_head_stale(key, &drift, waiter) => {
-							self.seek_pending.insert(key, (group.content(), drift.named(key)));
+						None => {
+							// The budget gives it up while the fill is out, as [`Self::poll_stale`] would.
+							let Some(stale) = self.poll_head_stale(key, &drift, waiter) else {
+								return Poll::Pending;
+							};
+							self.seek_pending
+								.insert(key, (group.content(), drift.named_for(key, stale)));
 							floor = key.saturating_add(1);
 							continue;
 						}
-						None => return Poll::Pending,
 					}
 				}
 			};
@@ -26149,7 +26165,14 @@ mod test {
 		))
 		.unwrap();
 		let mut subscriber = producer.subscribe(within(Duration::from_millis(100), 1));
+		let waiter = kio::Waiter::noop();
+		assert!(subscriber.poll_drop(&waiter).is_pending());
 		assert_eq!(drain(&mut subscriber), vec![1]);
+		// Named at the max age, so a peer reading it is settled however wide its budget.
+		assert_eq!(
+			subscriber.poll_drop(&waiter),
+			Poll::Ready((0..1, Hole::stale(Duration::from_secs(1))))
+		);
 
 		edge.abort();
 		subscriber.update(within(Duration::from_secs(10), 1)).unwrap();
