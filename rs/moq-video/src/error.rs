@@ -74,10 +74,6 @@ pub enum Error {
 	#[error("capture source unavailable: {0}")]
 	SourceUnavailable(String),
 
-	/// The configured framerate is outside the supported range.
-	#[error("invalid framerate: {0} (must be between 1 and 1,000,000)")]
-	InvalidFramerate(u32),
-
 	/// This encoder can't change its bitrate once open, so it can't follow a
 	/// congestion-control estimate. Encoding continues at the configured rate.
 	#[error("encoder {0} cannot change bitrate while running")]

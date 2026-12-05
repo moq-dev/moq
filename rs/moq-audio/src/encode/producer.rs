@@ -346,7 +346,7 @@ impl Producer {
 	/// Publish a track encoding `input` into `broadcast`, registering its
 	/// rendition in `catalog` immediately.
 	pub fn new<E: CatalogExt>(
-		broadcast: &mut moq_net::broadcast::Producer,
+		broadcast: &moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer<E>,
 		input: Input,
 		options: &Options,
@@ -391,7 +391,7 @@ impl Producer {
 	/// resamples by up to 2000 ppm to stay on it rather than drift from it by the sample count.
 	#[cfg(any(feature = "capture", test))]
 	pub(crate) fn capture<E: CatalogExt>(
-		broadcast: &mut moq_net::broadcast::Producer,
+		broadcast: &moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer<E>,
 		input: Input,
 		options: &Options,
@@ -1117,7 +1117,7 @@ mod tests {
 		let mut requests = broadcast.requests();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog.clone(), input.clone(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog.clone(), input.clone(), &options).unwrap();
 		let name = producer.track_name().to_owned();
 		let track = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
 		let mut reader =
@@ -1151,7 +1151,7 @@ mod tests {
 		};
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog.clone(), input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
 		let name = producer.track_name().to_owned();
 		assert!(catalog.snapshot().audio.renditions.contains_key(&name));
 
@@ -1208,12 +1208,12 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut requests = broadcast.requests();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut other = moq_net::broadcast::Info::new().produce();
+		let other = moq_net::broadcast::Info::new().produce();
 		let claimed = Options {
 			track: Some("audio".into()),
 			..options.clone()
 		};
-		let _claim = Producer::new(&mut other, catalog.clone(), input.clone(), &claimed).unwrap();
+		let _claim = Producer::new(&other, catalog.clone(), input.clone(), &claimed).unwrap();
 
 		let track = broadcast
 			.create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio))
@@ -1265,7 +1265,7 @@ mod tests {
 			..Options::default()
 		};
 		let input = Input::new(44_100, crate::Layout::Stereo);
-		let producer = Producer::new(&mut broadcast, catalog.clone(), input, &options).unwrap();
+		let producer = Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
 		let mut remainder = 0;
 		// A 20 ms packet at this stereo input is 1,764 interleaved samples.
 		for (lost, packets) in [(1_763, 0), (2, 1), (3_527, 3)] {
@@ -1283,7 +1283,7 @@ mod tests {
 			track: Some("audio".into()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog.clone(), Input::default(), &options).unwrap();
 		let reported = || catalog.stats().remove("audio").and_then(|stats| stats.bitrate);
 		assert_eq!(reported(), Some(producer.bitrate().as_bps()));
 
@@ -1310,8 +1310,7 @@ mod tests {
 					.unwrap();
 					let mut producers: Vec<_> = (0..tracks)
 						.map(|_| {
-							Producer::new(&mut broadcast, catalog.clone(), Input::default(), &Options::default())
-								.unwrap()
+							Producer::new(&broadcast, catalog.clone(), Input::default(), &Options::default()).unwrap()
 						})
 						.collect();
 					for producer in &mut producers {
@@ -1367,7 +1366,7 @@ mod tests {
 			moq_mux::catalog::Config::default().with_max_age(Duration::from_secs(1)),
 		)
 		.unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let at = |index: u64| Timestamp::from_micros(1_000_000 + index * 20_000).unwrap();
 		producer.set_active(false, at(0)).unwrap();
 		for index in 0..150 {
@@ -1451,7 +1450,7 @@ mod tests {
 			moq_mux::catalog::Config::default().with_max_age(Duration::from_secs(30)),
 		)
 		.unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let at = |index: u64| Timestamp::from_micros(1_000_000 + index * 20_000).unwrap();
 		producer.set_active(true, at(0)).unwrap();
 		producer
@@ -1494,7 +1493,7 @@ mod tests {
 			moq_mux::catalog::Config::default().with_max_age(Duration::from_secs(30)),
 		)
 		.unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let at = |index: u64| Timestamp::from_micros(1_000_000 + index * 20_000).unwrap();
 		producer.set_active(false, at(0)).unwrap();
 		for index in 0..3 {
@@ -1579,7 +1578,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let at = |index: u64| Timestamp::from_micros(1_000_000 + index * 20_000).unwrap();
 		producer.set_active(false, at(0)).unwrap();
 		for index in 0..150 {
@@ -1615,8 +1614,8 @@ mod tests {
 			track: Some(track.into()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &options("audio")).unwrap();
-		let mut other = Producer::new(&mut broadcast, catalog, Input::default(), &options("other")).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog.clone(), Input::default(), &options("audio")).unwrap();
+		let mut other = Producer::new(&broadcast, catalog, Input::default(), &options("other")).unwrap();
 		let at = |index: u64| Timestamp::from_micros(1_000_000 + index * 20_000).unwrap();
 		producer.set_active(false, at(0)).unwrap();
 		for index in 0..50 {
@@ -1662,7 +1661,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let track = consumer
 			.track("audio")
 			.unwrap()
@@ -1712,7 +1711,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let track = consumer
 			.track("audio")
 			.unwrap()
@@ -1761,7 +1760,7 @@ mod tests {
 	fn raw_history_expires_without_more_capture() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::new(&mut broadcast, catalog, Input::default(), &Options::default()).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, Input::default(), &Options::default()).unwrap();
 		producer.set_active(false, Timestamp::ZERO).unwrap();
 		producer.write(&pcm_frame(&vec![0.1; 1920], 0)).unwrap();
 		assert_eq!(producer.backlog_deadline(), Some(Duration::from_millis(30_020)));
@@ -1782,7 +1781,7 @@ mod tests {
 			track: Some("audio".into()),
 			..Options::default()
 		};
-		let producer = Producer::new(&mut broadcast, catalog, Input::default(), &options).unwrap();
+		let producer = Producer::new(&broadcast, catalog, Input::default(), &options).unwrap();
 		let mut demand = producer.demand();
 
 		assert_eq!(demand.name(), "audio");
@@ -1837,7 +1836,7 @@ mod tests {
 				config: Config::from_input(crate::encode::Codec::Aac, &Input::new(48_000, Layout::Mono)),
 				..Options::default()
 			};
-			let mut producer = Producer::new(&mut broadcast, catalog.clone(), input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
 			assert_eq!(backend.resources(), 1);
 			producer.write(&pcm_frame(&vec![0.1; 4096], 0)).unwrap();
 			assert!(producer.pending.capacity() > 0);
@@ -1891,7 +1890,7 @@ mod tests {
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
 			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let consumer = broadcast.consume();
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			let mut audio = AudioConsumer::new(
 				&consumer,
 				&decoder_config,
@@ -1949,7 +1948,7 @@ mod tests {
 					..Options::default()
 				};
 				options.config.sample_rate = 48_000;
-				let mut producer = Producer::new(&mut broadcast, catalog, input.clone(), &options).unwrap();
+				let mut producer = Producer::new(&broadcast, catalog, input.clone(), &options).unwrap();
 				let track = consumer
 					.track("audio")
 					.unwrap()
@@ -2024,7 +2023,7 @@ mod tests {
 			config: Config::new(48_000, Layout::Mono),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input.clone(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input.clone(), &options).unwrap();
 
 		// Subscribe before the track ends, or there is nothing left to subscribe to.
 		let mut track = moq_mux::container::Consumer::new(
@@ -2078,7 +2077,7 @@ mod tests {
 			track: Some("audio".to_string()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input.clone(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input.clone(), &options).unwrap();
 
 		let mut track = moq_mux::container::Consumer::new(
 			consumer
@@ -2114,7 +2113,7 @@ mod tests {
 			..Options::default()
 		};
 		let mut producer = Producer::new(
-			&mut broadcast,
+			&broadcast,
 			catalog,
 			Input {
 				layout: Layout::Mono,
@@ -2161,7 +2160,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let subscriber = broadcast.consume();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let mut audio = AudioConsumer::new(
 			&subscriber,
 			&decoder_config,
@@ -2242,7 +2241,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let consumer = broadcast.consume();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		let track = consumer
 			.track("audio")
 			.unwrap()
@@ -2380,7 +2379,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let consumer = broadcast.consume();
-		let mut producer = Producer::new(&mut broadcast, catalog, Input::new(48_000, Layout::Mono), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, Input::new(48_000, Layout::Mono), &options).unwrap();
 		let track = consumer
 			.track("audio")
 			.unwrap()
@@ -2431,7 +2430,7 @@ mod tests {
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let subscriber = broadcast.consume();
 		let input = Input::new(48_000, Layout::Mono);
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		// Everything is published before the first read, so the player keeps it all.
 		let decode = DecodeOptions {
 			delay: crate::decode::Delay::default().with_max(Duration::from_secs(60)),
@@ -2491,7 +2490,7 @@ mod tests {
 			track: Some("audio".to_string()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 
 		let track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
 		let mut reader =
@@ -2519,7 +2518,7 @@ mod tests {
 			join: Duration::ZERO,
 			..Options::default()
 		};
-		let Err(err) = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &options) else {
+		let Err(err) = Producer::new(&broadcast, catalog.clone(), Input::default(), &options) else {
 			panic!("a zero join cannot open");
 		};
 		assert!(matches!(err, Error::Unsupported(_)), "unexpected error: {err:?}");
@@ -2544,7 +2543,7 @@ mod tests {
 				join: Duration::from_millis(group_ms),
 				..Options::default()
 			};
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			let mut track = consumer
 				.track("audio")
 				.unwrap()
@@ -2593,7 +2592,7 @@ mod tests {
 			};
 			options.config.layout = Layout::Mono;
 			options.config.frame_duration = Duration::from_micros(frame_us);
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			let mut track = consumer
 				.track("audio")
 				.unwrap()
@@ -2644,7 +2643,7 @@ mod tests {
 				join: Duration::from_millis(100),
 				..Options::default()
 			};
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			let mut track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
 
 			for index in 0..2 {
@@ -2706,7 +2705,7 @@ mod tests {
 				..Options::default()
 			};
 			let stub = crate::encode::backend::stub::install();
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			drop(stub);
 
 			let track = consumer
@@ -2767,7 +2766,7 @@ mod tests {
 				..Options::default()
 			};
 			let stub = crate::encode::backend::stub::install();
-			let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+			let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 			drop(stub);
 
 			let track = consumer
@@ -2827,7 +2826,7 @@ mod tests {
 			..Options::default()
 		};
 		let stub = crate::encode::backend::stub::install();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		drop(stub);
 
 		producer.write(&pcm_frame(&[0.1; 4 * 1024], 1_000_000)).unwrap();
@@ -2859,7 +2858,7 @@ mod tests {
 			..Options::default()
 		};
 		let stub = crate::encode::backend::stub::install();
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 		drop(stub);
 
 		let track = consumer
@@ -2923,7 +2922,7 @@ mod tests {
 			track: Some("audio".to_string()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input, &options).unwrap();
 
 		// A whole second goes out before the first read, so the default budget of zero
 		// would shed all but the last packet and the first PTS read would be the tail's.
@@ -2974,10 +2973,10 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 
-		let first = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &Options::default()).unwrap();
+		let first = Producer::new(&broadcast, catalog.clone(), Input::default(), &Options::default()).unwrap();
 		assert_eq!(first.track_name(), "0.opus");
 
-		let second = Producer::new(&mut broadcast, catalog, Input::default(), &Options::default()).unwrap();
+		let second = Producer::new(&broadcast, catalog, Input::default(), &Options::default()).unwrap();
 		assert_eq!(second.track_name(), "1.opus");
 	}
 
@@ -2989,7 +2988,7 @@ mod tests {
 			track: Some("audio".into()),
 			..Options::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog.clone(), Input::default(), &options).unwrap();
 		let before = catalog.snapshot().audio.renditions["audio"].clone();
 		let bitrate = moq_net::bandwidth::Rate::from_bps(64_000);
 		producer.set_bitrate(bitrate).unwrap();
@@ -3021,7 +3020,7 @@ mod tests {
 				},
 				..Options::default()
 			};
-			let _producer = Producer::new(&mut broadcast, catalog.clone(), Input::default(), &options).unwrap();
+			let _producer = Producer::new(&broadcast, catalog.clone(), Input::default(), &options).unwrap();
 			let published = catalog.snapshot().audio.renditions.remove("audio").unwrap();
 			assert_eq!(published, Encoder::new(&options.config).unwrap().catalog(), "{codec:?}");
 		}
@@ -3039,7 +3038,7 @@ mod tests {
 				..Options::default()
 			};
 			let input = Input::new(rate, crate::Layout::Stereo);
-			let _producer = Producer::new(&mut broadcast, catalog.clone(), input, &options).unwrap();
+			let _producer = Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
 			assert_eq!(catalog.snapshot().audio.renditions["audio"].delay, delay, "{rate} Hz");
 		}
 	}
@@ -3077,7 +3076,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut producer = Producer::capture(&mut broadcast, catalog, input, &options).unwrap();
+		let mut producer = Producer::capture(&broadcast, catalog, input, &options).unwrap();
 		let track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
 		let mut reader =
 			moq_mux::container::Consumer::new(track, moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio));

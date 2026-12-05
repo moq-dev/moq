@@ -116,13 +116,13 @@ struct Published {
 /// Registers the rendition before any samples are read, and returns a handle
 /// that observes the publication plus the [`Driver`] that encodes it.
 pub fn publish_capture<E: CatalogExt>(
-	mut broadcast: moq_net::broadcast::Producer,
+	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer<E>,
 	options: Capture,
 ) -> Result<(Publication, Driver), Error> {
 	let clock = catalog.clock();
 	let input = options.capture.input().clone();
-	let producer = Producer::capture(&mut broadcast, catalog, input, &options.encode)?;
+	let producer = Producer::capture(&broadcast, catalog, input, &options.encode)?;
 	let track_name: Arc<str> = producer.track_name().into();
 	let reservation = options.encode.bandwidth.reserve(&producer.demand(), producer.bitrate());
 	let state = kio::Producer::new(Published {

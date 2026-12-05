@@ -33,7 +33,8 @@ pub(crate) static CAT: LazyLock<gst::DebugCategory> =
 /// `Disconnected` (a drop the reconnect loop is still retrying), so a consumer watching
 /// `notify::status` learns when a connection is newly established or permanently rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, glib::Enum)]
-#[enum_type(name = "GstMoqSinkConnectionStatus")]
+#[enum_type(name = "GstMoqConnectionStatus")]
+#[non_exhaustive]
 pub enum ConnectionStatus {
 	/// No live session: either the first connect is still pending or an established one dropped and a
 	/// reconnect is in flight.

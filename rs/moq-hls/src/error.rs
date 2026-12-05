@@ -134,8 +134,11 @@ pub enum Error {
 	UrlParse(#[from] url::ParseError),
 
 	/// HTTP error while fetching a playlist or segment.
-	#[error("reqwest: {0}")]
-	Reqwest(std::sync::Arc<reqwest::Error>),
+	///
+	/// Opaque, so the HTTP client is not part of this crate's API; [`status`](Self::status) reads
+	/// the status the origin answered with.
+	#[error("http: {0}")]
+	Http(std::sync::Arc<dyn std::error::Error + Send + Sync>),
 
 	/// I/O error while reading a local playlist or segment.
 	#[error("io: {0}")]
@@ -197,7 +200,10 @@ impl Error {
 	/// through to the backoff budget.
 	pub fn status(&self) -> Option<u16> {
 		match self {
-			Self::Reqwest(err) => err.status().map(|status| status.as_u16()),
+			Self::Http(err) => err
+				.downcast_ref::<reqwest::Error>()?
+				.status()
+				.map(|status| status.as_u16()),
 			_ => None,
 		}
 	}
@@ -248,7 +254,7 @@ impl From<reqwest::Error> for Error {
 	fn from(err: reqwest::Error) -> Self {
 		// reqwest prints the full URL in its error, and a playlist or segment URL
 		// routinely carries a signed token in its query.
-		Error::Reqwest(std::sync::Arc::new(err.without_url()))
+		Error::Http(std::sync::Arc::new(err.without_url()))
 	}
 }
 

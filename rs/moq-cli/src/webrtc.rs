@@ -95,7 +95,7 @@ pub async fn connect_import(target: ImportTarget, url: Url, identity: moq_net::I
 		.route(name, moq_net::origin::RouteOptions::hidden().with_identity(identity, 0))
 		.context("failed to create broadcast")?;
 	let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), target.ingest.catalog())?;
-	let client = moq_webrtc::Client::new(moq_webrtc::client::Config::default())?;
+	let client = moq_webrtc::Client::new()?;
 
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "WHEP client pulling");
 	notify_ready();
@@ -131,7 +131,7 @@ pub async fn connect_export(origin: moq_net::origin::Consumer, url: Url, name: S
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "WHIP client pushing");
 	notify_ready();
 
-	let client = moq_webrtc::Client::new(moq_webrtc::client::Config::default())?;
+	let client = moq_webrtc::Client::new()?;
 	client.publish(url, source).await?;
 	Ok(())
 }
