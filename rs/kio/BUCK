@@ -1,0 +1,37 @@
+# Every feature a slice member uses, unified as hakari does for Cargo.
+KIO_FEATURES = ["async", "macros", "manual", "model", "runtime", "serde", "sim"]
+
+KIO_DEPS = [
+    "//rs/kio/macros:kio-macros",
+    "//buck/third-party/rust:crossbeam-epoch",
+    "//buck/third-party/rust:futures",
+    "//buck/third-party/rust:libc",
+    "//buck/third-party/rust:rand",
+    "//buck/third-party/rust:serde",
+    "//buck/third-party/rust:serde_with",
+    "//buck/third-party/rust:smallvec",
+    "//buck/third-party/rust:tokio",
+]
+
+rust_library(
+    name = "kio",
+    srcs = glob(["src/**/*.rs"]) + ["README.md"],
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    features = KIO_FEATURES,
+    deps = KIO_DEPS,
+    visibility = ["PUBLIC"],
+)
+
+rust_test(
+    name = "kio-unittest",
+    srcs = glob(["src/**/*.rs"]) + ["README.md"],
+    crate = "kio",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    features = KIO_FEATURES,
+    deps = KIO_DEPS + [
+        "//rs/test-env:test-env",
+        "//buck/third-party/rust:serde_json",
+    ],
+)

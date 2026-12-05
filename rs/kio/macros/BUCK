@@ -1,0 +1,13 @@
+rust_library(
+    name = "kio-macros",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro = True,
+    deps = [
+        "//buck/third-party/rust:proc-macro2",
+        "//buck/third-party/rust:quote",
+        "//buck/third-party/rust:syn",
+    ],
+    visibility = ["PUBLIC"],
+)
