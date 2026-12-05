@@ -3,6 +3,7 @@ import { closeReason, error, ProtocolViolation, StreamCode, StreamError } from "
 import type * as Path from "../path.ts";
 import { concat, Reader, type Stream, type Writer } from "../stream.ts";
 import type { Deadline } from "../util/deadline.ts";
+import { Budget } from "../util/yield.ts";
 import { type RequestCondition, type RequestKind, toRequestCode } from "./error.ts";
 import { GoAway } from "./goaway.ts";
 import * as Message from "./message.ts";
@@ -85,6 +86,9 @@ export async function refuseReserved(request: RequestStream): Promise<void> {
 	});
 }
 
+/** Shared by every request stream, so many skipping GOAWAYs at once still yield. */
+const goawayBudget = new Budget();
+
 /**
  * Read the type of a request stream's next message, or undefined once the peer finishes.
  * A GOAWAY migrating the request asks nothing of it, so it is skipped.
@@ -97,6 +101,9 @@ export async function nextMessage(reader: Reader, version: IetfVersion): Promise
 			const type = await reader.u53();
 			if (type !== GoAway.id) return type;
 			await GoAway.decode(reader, version);
+			// A peer may send any number of GOAWAYs, so skipping them must not hold the host.
+			const pause = goawayBudget.poll();
+			if (pause !== undefined) await pause;
 		}
 	} catch (err) {
 		throw malformed(err, "request stream message");
