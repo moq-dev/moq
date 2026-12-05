@@ -19,37 +19,103 @@ use crate::media::MoqTimestamp;
 /// Raw PCM sample format, mirroring WebCodecs `AudioData.format`.
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/API/AudioData/format>
-#[derive(Clone, Copy, uniffi::Enum)]
-pub enum MoqAudioSampleFormat {
-	/// Unsigned 8-bit PCM samples, interleaved by channel.
+///
+/// An immutable object so adding a format later does not break callers
+/// switching over a closed enum.
+#[derive(Debug, PartialEq, Eq, Hash, uniffi::Object)]
+#[uniffi::export(Debug, Eq, Hash)]
+pub struct MoqAudioSampleFormat(SampleFormat);
+
+/// The layouts [`MoqAudioSampleFormat`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SampleFormat {
 	U8,
-	/// Signed 16-bit PCM samples, interleaved by channel.
 	S16,
-	/// Signed 32-bit PCM samples, interleaved by channel.
 	S32,
-	/// 32-bit floating-point PCM samples, interleaved by channel.
 	F32,
-	/// Unsigned 8-bit PCM samples, one plane per channel.
 	U8Planar,
-	/// Signed 16-bit PCM samples, one plane per channel.
 	S16Planar,
-	/// Signed 32-bit PCM samples, one plane per channel.
 	S32Planar,
-	/// 32-bit floating-point PCM samples, one plane per channel.
 	F32Planar,
 }
 
-impl From<MoqAudioSampleFormat> for moq_audio::Format {
-	fn from(f: MoqAudioSampleFormat) -> Self {
-		match f {
-			MoqAudioSampleFormat::U8 => Self::U8,
-			MoqAudioSampleFormat::S16 => Self::S16,
-			MoqAudioSampleFormat::S32 => Self::S32,
-			MoqAudioSampleFormat::F32 => Self::F32,
-			MoqAudioSampleFormat::U8Planar => Self::U8Planar,
-			MoqAudioSampleFormat::S16Planar => Self::S16Planar,
-			MoqAudioSampleFormat::S32Planar => Self::S32Planar,
-			MoqAudioSampleFormat::F32Planar => Self::F32Planar,
+#[uniffi::export]
+impl MoqAudioSampleFormat {
+	/// Unsigned 8-bit PCM samples, interleaved by channel.
+	#[uniffi::constructor]
+	pub fn u8() -> Arc<Self> {
+		Arc::new(Self(SampleFormat::U8))
+	}
+
+	/// Signed 16-bit PCM samples, interleaved by channel.
+	#[uniffi::constructor]
+	pub fn s16() -> Arc<Self> {
+		Arc::new(Self(SampleFormat::S16))
+	}
+
+	/// Signed 32-bit PCM samples, interleaved by channel.
+	#[uniffi::constructor]
+	pub fn s32() -> Arc<Self> {
+		Arc::new(Self(SampleFormat::S32))
+	}
+
+	/// 32-bit floating-point PCM samples, interleaved by channel.
+	#[uniffi::constructor]
+	pub fn f32() -> Arc<Self> {
+		Arc::new(Self(SampleFormat::F32))
+	}
+
+	/// Unsigned 8-bit PCM samples, one plane per channel.
+	#[uniffi::constructor]
+	pub fn u8_planar() -> Arc<Self> {
+		Arc::new(Self(SampleFormat::U8Planar))
+	}
+
+	/// Signed 16-bit PCM samples, one plane per channel.
+	#[uniffi::constructor]
+	pub fn s16_planar() -> Arc<Self> {
+		Arc::new(Self(SampleFormat::S16Planar))
+	}
+
+	/// Signed 32-bit PCM samples, one plane per channel.
+	#[uniffi::constructor]
+	pub fn s32_planar() -> Arc<Self> {
+		Arc::new(Self(SampleFormat::S32Planar))
+	}
+
+	/// 32-bit floating-point PCM samples, one plane per channel.
+	#[uniffi::constructor]
+	pub fn f32_planar() -> Arc<Self> {
+		Arc::new(Self(SampleFormat::F32Planar))
+	}
+
+	/// The format's WebCodecs name, such as `f32-planar`.
+	pub fn name(&self) -> String {
+		match self.0 {
+			SampleFormat::U8 => "u8",
+			SampleFormat::S16 => "s16",
+			SampleFormat::S32 => "s32",
+			SampleFormat::F32 => "f32",
+			SampleFormat::U8Planar => "u8-planar",
+			SampleFormat::S16Planar => "s16-planar",
+			SampleFormat::S32Planar => "s32-planar",
+			SampleFormat::F32Planar => "f32-planar",
+		}
+		.to_string()
+	}
+}
+
+impl From<&MoqAudioSampleFormat> for moq_audio::Format {
+	fn from(format: &MoqAudioSampleFormat) -> Self {
+		match format.0 {
+			SampleFormat::U8 => Self::U8,
+			SampleFormat::S16 => Self::S16,
+			SampleFormat::S32 => Self::S32,
+			SampleFormat::F32 => Self::F32,
+			SampleFormat::U8Planar => Self::U8Planar,
+			SampleFormat::S16Planar => Self::S16Planar,
+			SampleFormat::S32Planar => Self::S32Planar,
+			SampleFormat::F32Planar => Self::F32Planar,
 		}
 	}
 }
@@ -100,7 +166,7 @@ impl MoqAudioCodec {
 #[derive(uniffi::Record)]
 pub struct MoqAudioEncoderInput {
 	/// The raw PCM sample layout.
-	pub format: MoqAudioSampleFormat,
+	pub format: Arc<MoqAudioSampleFormat>,
 	/// The number of samples per second.
 	pub sample_rate: u32,
 	/// The channel count, which also names the speaker layout by the
@@ -125,7 +191,7 @@ pub struct MoqAudioEncoderOutput {
 	pub channels: Option<u32>,
 	/// The target bitrate in bits per second, or absent for the codec default.
 	#[uniffi(default = None)]
-	pub bitrate: Option<u32>,
+	pub bitrate: Option<u64>,
 	/// Encoded frame duration. Opus accepts exactly 2.5, 5, 10, 20, 40, or 60 ms;
 	/// 10 ms trades twice the packet rate for lower latency. Absent takes the
 	/// codec's own: 20 ms for Opus and 1024 samples for AAC.
@@ -162,7 +228,7 @@ impl MoqAudioEncoderOutput {
 #[derive(uniffi::Record)]
 pub struct MoqAudioDecoderOutput {
 	/// The raw PCM sample layout.
-	pub format: MoqAudioSampleFormat,
+	pub format: Arc<MoqAudioSampleFormat>,
 	/// `None` delivers samples at the codec's native rate.
 	#[uniffi(default = None)]
 	pub sample_rate: Option<u32>,
@@ -192,6 +258,17 @@ pub struct MoqAudioDecoderOutput {
 	/// played.
 	#[uniffi(default = None)]
 	pub start: Option<crate::media::MoqDecodeStart>,
+}
+
+/// An audio rendition to subscribe to, and how to decode it, for [`MoqAudioConsumer::subscribe`].
+#[derive(uniffi::Record)]
+pub struct MoqAudioTrackConfig {
+	/// The rendition ID in the catalog.
+	pub id: String,
+	/// The rendition configuration, from the catalog.
+	pub rendition: crate::media::MoqAudio,
+	/// The PCM layout and playout to decode to.
+	pub output: MoqAudioDecoderOutput,
 }
 
 /// One audio frame: payload bytes plus a presentation timestamp.
@@ -237,12 +314,14 @@ pub enum MoqAudioRead {
 		/// Where the stopped encoder's media stops.
 		end: MoqTimestamp,
 	},
+	/// A read kind this version of the bindings cannot name yet, carrying no media: read past it.
+	Unknown,
 }
 
 impl MoqAudioRead {
-	/// The binding's read for `read`, or `None` for a kind this binding predates.
-	fn new(read: moq_audio::decode::Read) -> Option<Self> {
-		Some(match read {
+	/// The binding's read for `read`.
+	fn new(read: moq_audio::decode::Read) -> Self {
+		match read {
 			moq_audio::decode::Read::Frame(frame) => Self::Frame { frame: frame.into() },
 			moq_audio::decode::Read::Gap {
 				timestamp, duration, ..
@@ -251,8 +330,8 @@ impl MoqAudioRead {
 				duration: crate::ffi::duration(duration),
 			},
 			moq_audio::decode::Read::End { end, .. } => Self::End { end: end.into() },
-			_ => return None,
-		})
+			_ => Self::Unknown,
+		}
 	}
 }
 
@@ -273,6 +352,10 @@ pub struct MoqAudioEncoderFinished {
 }
 
 /// A codec-only audio encoder, independent of any broadcast.
+///
+/// Submit PCM with [`encode`](Self::encode) and pop packets with [`receive`](Self::receive)
+/// until it returns none, as [`MoqVideoEncoder`](crate::video::MoqVideoEncoder) does. At the
+/// end of input, [`finish`](Self::finish) drains the rest and closes it.
 #[derive(uniffi::Object)]
 pub struct MoqAudioEncoder {
 	inner: std::sync::Mutex<Option<moq_audio::encode::Encoder>>,
@@ -283,7 +366,7 @@ fn encode_config(output: &MoqAudioEncoderOutput) -> Result<moq_audio::encode::Co
 	let layout = moq_audio::Layout::from_channels(output.channels.unwrap_or(2))?;
 	let input = moq_audio::encode::Input::new(sample_rate, layout);
 	let mut config = moq_audio::encode::Config::from_input(output.codec.codec(), &input);
-	config.bitrate = output.bitrate.map(|bps| moq_net::bandwidth::Rate::from_bps(bps.into()));
+	config.bitrate = output.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 	Ok(output.packetize(config))
 }
 
@@ -298,9 +381,11 @@ fn audio_packets(packets: impl IntoIterator<Item = moq_audio::encode::Encoded>) 
 
 #[uniffi::export]
 impl MoqAudioEncoder {
-	/// Create an encoder from codec-side output settings.
+	/// Open a codec-only encoder from codec-side output settings.
+	///
+	/// Async and named `open` to match [`MoqVideoEncoder::open`](crate::video::MoqVideoEncoder::open).
 	#[uniffi::constructor]
-	pub fn new(output: MoqAudioEncoderOutput) -> Result<Arc<Self>, MoqError> {
+	pub async fn open(output: MoqAudioEncoderOutput) -> Result<Arc<Self>, MoqError> {
 		let encoder = moq_audio::encode::Encoder::new(&encode_config(&output)?)?;
 		Ok(Arc::new(Self {
 			inner: std::sync::Mutex::new(Some(encoder)),
@@ -338,7 +423,7 @@ impl MoqAudioEncoder {
 	}
 
 	/// Retune the live encoder in bits per second.
-	pub fn set_bitrate(&self, bitrate: u64) -> Result<(), MoqError> {
+	pub async fn set_bitrate(&self, bitrate: u64) -> Result<(), MoqError> {
 		let mut guard = self.inner.lock().unwrap();
 		guard
 			.as_mut()
@@ -348,7 +433,7 @@ impl MoqAudioEncoder {
 	}
 
 	/// Submit one codec-sized interleaved f32 PCM frame, whose packet `receive` returns.
-	pub fn encode(&self, pcm: Vec<f32>) -> Result<(), MoqError> {
+	pub async fn encode(&self, pcm: Vec<f32>) -> Result<(), MoqError> {
 		let mut guard = self.inner.lock().unwrap();
 		guard.as_mut().ok_or(MoqError::Closed)?.encode(&pcm)?;
 		Ok(())
@@ -365,14 +450,14 @@ impl MoqAudioEncoder {
 
 	/// Mark the end of input, so `receive` returns every packet the codec still holds,
 	/// without padding or closing the encoder.
-	pub fn flush(&self) -> Result<(), MoqError> {
+	pub async fn flush(&self) -> Result<(), MoqError> {
 		let mut guard = self.inner.lock().unwrap();
 		guard.as_mut().ok_or(MoqError::Closed)?.flush()?;
 		Ok(())
 	}
 
 	/// Drain the encoder, optionally padding one final partial frame.
-	pub fn finish(&self, pcm: Vec<f32>) -> Result<MoqAudioEncoderFinished, MoqError> {
+	pub async fn finish(&self, pcm: Vec<f32>) -> Result<MoqAudioEncoderFinished, MoqError> {
 		let encoder = self.inner.lock().unwrap().take().ok_or(MoqError::Closed)?;
 		let finish = encoder.finish(&pcm)?;
 		Ok(MoqAudioEncoderFinished {
@@ -557,7 +642,7 @@ impl MoqAudioProducer {
 			track,
 			bandwidth,
 		} = options;
-		let format = input.format.into();
+		let format = input.format.as_ref().into();
 		let layout = moq_audio::Layout::from_channels(input.channels)?;
 		let mut input = moq_audio::encode::Input::new(input.sample_rate, layout);
 		input.format = format;
@@ -572,7 +657,7 @@ impl MoqAudioProducer {
 		if let Some(channels) = output.channels {
 			options.config.layout = moq_audio::Layout::from_channels(channels)?;
 		}
-		options.config.bitrate = output.bitrate.map(|bps| moq_net::bandwidth::Rate::from_bps(bps.into()));
+		options.config.bitrate = output.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 		options.config = output.packetize(options.config);
 		if output.frame_duration.is_none() && output.codec.codec() == moq_audio::encode::Codec::Aac {
 			// from_input sized this at the input rate. The codec rate may be the
@@ -629,14 +714,9 @@ struct ConsumerInner {
 
 impl ConsumerInner {
 	async fn next(&mut self) -> Result<Option<MoqAudioRead>, MoqError> {
-		loop {
-			let read = self.consumer.read().await;
-			self.delay.store(nanos(self.consumer.delay()), Ordering::Relaxed);
-			let Some(read) = read? else { return Ok(None) };
-			if let Some(read) = MoqAudioRead::new(read) {
-				return Ok(Some(read));
-			}
-		}
+		let read = self.consumer.read().await;
+		self.delay.store(nanos(self.consumer.delay()), Ordering::Relaxed);
+		Ok(read?.map(MoqAudioRead::new))
 	}
 }
 
@@ -711,8 +791,9 @@ fn audio_config(catalog_audio: crate::media::MoqAudio) -> Result<hang::catalog::
 
 #[uniffi::export]
 impl MoqAudioConsumer {
-	/// Subscribe to an audio track. `catalog_audio_config` comes from
-	/// the catalog (see
+	/// Subscribe to an audio rendition and decode it inside the bindings, as
+	/// [`MoqMediaTrackConsumer::subscribe`](crate::media::MoqMediaTrackConsumer::subscribe) reads
+	/// one encoded. The rendition comes from the catalog (see
 	/// [`MoqMediaCatalogConsumer::next`](crate::media::MoqMediaCatalogConsumer::next));
 	/// the codec is inferred from it. A codec, layout, or description the decoder cannot open
 	/// returns [`MoqError::UnsupportedConfig`], so a player can try another rendition.
@@ -720,16 +801,18 @@ impl MoqAudioConsumer {
 	/// A [disabled](crate::media::MoqAudio::enabled) rendition returns [`MoqError::NotFound`]: no
 	/// frames are coming.
 	///
-	/// `id` is the rendition's catalog key. Its [`track`](crate::media::MoqAudio::track), or `id`
-	/// when unset, is subscribed in the broadcast its
+	/// The rendition's [`track`](crate::media::MoqAudio::track), or its `id` when unset, is subscribed in the broadcast its
 	/// [`broadcast`](crate::media::MoqAudio::broadcast) reference names.
 	#[uniffi::constructor]
 	pub async fn subscribe(
 		broadcast: &MoqBroadcastConsumer,
-		id: String,
-		catalog_audio: crate::media::MoqAudio,
-		output: MoqAudioDecoderOutput,
+		config: MoqAudioTrackConfig,
 	) -> Result<Arc<MoqAudioConsumer>, MoqError> {
+		let MoqAudioTrackConfig {
+			id,
+			rendition: catalog_audio,
+			output,
+		} = config;
 		// Reject malformed or unknown codec names before resolving the broadcast reference.
 		// Decoder setup checks recognized codecs after resolution, without a second codec gate.
 		let reference = catalog_audio.broadcast.clone();
@@ -737,7 +820,7 @@ impl MoqAudioConsumer {
 		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
 
 		let mut config = moq_audio::decode::Options::default();
-		config.output.format = output.format.into();
+		config.output.format = output.format.as_ref().into();
 		config.output.sample_rate = output.sample_rate;
 		config.output.layout = output
 			.channels
@@ -874,7 +957,7 @@ mod tests {
 				&catalog,
 				MoqAudioProducerOptions {
 					input: MoqAudioEncoderInput {
-						format: MoqAudioSampleFormat::F32,
+						format: MoqAudioSampleFormat::f32(),
 						sample_rate: 48_000,
 						channels: 1,
 					},
@@ -927,8 +1010,32 @@ mod tests {
 		}
 	}
 
+	/// Sample formats compare and hash by value, and their names are distinct.
 	#[test]
-	fn codec_only_encoder_uses_the_codec_frame_default() {
+	fn sample_formats_name_compare_and_hash_by_value() {
+		let all = [
+			MoqAudioSampleFormat::u8(),
+			MoqAudioSampleFormat::s16(),
+			MoqAudioSampleFormat::s32(),
+			MoqAudioSampleFormat::f32(),
+			MoqAudioSampleFormat::u8_planar(),
+			MoqAudioSampleFormat::s16_planar(),
+			MoqAudioSampleFormat::s32_planar(),
+			MoqAudioSampleFormat::f32_planar(),
+		];
+		let names: std::collections::HashSet<_> = all.iter().map(|format| format.name()).collect();
+		assert_eq!(names.len(), all.len());
+		assert_eq!(MoqAudioSampleFormat::f32_planar().name(), "f32-planar");
+		assert_eq!(std::collections::HashSet::from(all.clone()).len(), all.len());
+		assert_eq!(MoqAudioSampleFormat::s16(), MoqAudioSampleFormat::s16());
+		assert_eq!(
+			moq_audio::Format::from(MoqAudioSampleFormat::s16_planar().as_ref()),
+			moq_audio::Format::S16Planar
+		);
+	}
+
+	#[tokio::test]
+	async fn codec_only_encoder_uses_the_codec_frame_default() {
 		let output = MoqAudioEncoderOutput {
 			codec: MoqAudioCodec::opus(),
 			sample_rate: None,
@@ -936,14 +1043,14 @@ mod tests {
 			bitrate: None,
 			frame_duration: None,
 		};
-		let encoder = MoqAudioEncoder::new(output).unwrap();
+		let encoder = MoqAudioEncoder::open(output).await.unwrap();
 		let samples = encoder.frame_size().unwrap() as usize * 2;
-		encoder.encode(vec![0.0; samples]).unwrap();
+		encoder.encode(vec![0.0; samples]).await.unwrap();
 		assert!(!encoder.receive().unwrap().unwrap().data.is_empty());
 		assert!(encoder.receive().unwrap().is_none(), "one packet per frame");
-		encoder.flush().unwrap();
+		encoder.flush().await.unwrap();
 		assert!(encoder.receive().unwrap().is_none(), "libopus holds nothing");
-		encoder.finish(Vec::new()).unwrap();
+		encoder.finish(Vec::new()).await.unwrap();
 		assert!(matches!(encoder.frame_size(), Err(MoqError::Closed)));
 	}
 
@@ -957,17 +1064,19 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn codec_only_encoder_packetizes_by_frame_duration() {
+	#[tokio::test]
+	async fn codec_only_encoder_packetizes_by_frame_duration() {
 		for (frame_duration, frame_size) in [(None, 960), (Some(10), 480), (Some(20), 960)] {
-			let encoder = MoqAudioEncoder::new(opus_output(frame_duration.map(Duration::from_millis))).unwrap();
+			let encoder = MoqAudioEncoder::open(opus_output(frame_duration.map(Duration::from_millis)))
+				.await
+				.unwrap();
 			assert_eq!(encoder.frame_size().unwrap(), frame_size, "{frame_duration:?} ms");
 		}
 	}
 
-	#[test]
-	fn codec_only_encoder_reports_its_opus_head() {
-		let encoder = MoqAudioEncoder::new(opus_output(None)).unwrap();
+	#[tokio::test]
+	async fn codec_only_encoder_reports_its_opus_head() {
+		let encoder = MoqAudioEncoder::open(opus_output(None)).await.unwrap();
 		let init = encoder.track_init().unwrap();
 		assert_eq!(init.format, crate::media::MoqAudioFormat::opus());
 		assert_eq!(&init.data[..8], b"OpusHead");
@@ -976,15 +1085,15 @@ mod tests {
 		assert_ne!(u16::from_le_bytes([init.data[10], init.data[11]]), 0);
 	}
 
-	#[test]
-	fn codec_only_encoder_retunes_its_bitrate() {
-		let encoder = MoqAudioEncoder::new(opus_output(None)).unwrap();
-		encoder.set_bitrate(32_000).unwrap();
+	#[tokio::test]
+	async fn codec_only_encoder_retunes_its_bitrate() {
+		let encoder = MoqAudioEncoder::open(opus_output(None)).await.unwrap();
+		encoder.set_bitrate(32_000).await.unwrap();
 		let samples = encoder.frame_size().unwrap() as usize * 2;
-		encoder.encode(vec![0.0; samples]).unwrap();
+		encoder.encode(vec![0.0; samples]).await.unwrap();
 		assert!(!encoder.receive().unwrap().unwrap().data.is_empty());
-		encoder.finish(Vec::new()).unwrap();
-		assert!(matches!(encoder.set_bitrate(64_000), Err(MoqError::Closed)));
+		encoder.finish(Vec::new()).await.unwrap();
+		assert!(matches!(encoder.set_bitrate(64_000).await, Err(MoqError::Closed)));
 		assert!(matches!(encoder.track_init(), Err(MoqError::Closed)));
 	}
 }

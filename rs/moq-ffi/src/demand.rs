@@ -13,7 +13,8 @@ use crate::error::MoqError;
 #[derive(uniffi::Object)]
 pub struct MoqTrackDemand {
 	inner: moq_net::track::Demand,
-	// Each poll advances one shared cursor; a parked call never holds it locked.
+	// Each poll advances one shared cursor; a parked call never holds it locked. Waits go
+	// through it, so `cancel` ends them.
 	changes: crate::ffi::Polled<moq_net::track::Demand>,
 }
 
@@ -57,7 +58,14 @@ impl MoqTrackDemand {
 	/// group written answers it, so loop: wait here, then write a group that starts with a
 	/// keyframe or a snapshot.
 	pub async fn refresh(&self) -> Result<(), MoqError> {
-		crate::ffi::run(kio::wait(|waiter| self.inner.poll_refresh(waiter).map(gone))).await
+		self.changes
+			.wait(|demand, waiter| demand.poll_refresh(waiter).map(gone))
+			.await
+	}
+
+	/// Cancel all current and future `wanted_changed()` and `refresh()` calls. Terminal.
+	pub fn cancel(&self) {
+		self.changes.cancel();
 	}
 }
 

@@ -174,12 +174,27 @@ impl Drop for MoqJsonSnapshotProducer {
 	}
 }
 
+/// Refuse a track another broadcast created, whose catalog entry would advertise a track this
+/// broadcast does not carry. A finished track has left its family, so its owner cannot be
+/// checked, and it takes no new records anyway.
+fn same_broadcast(state: &crate::producer::BroadcastProducer, family: Option<&Children>) -> Result<(), MoqError> {
+	match family {
+		Some(family) if family.same(&state.children) => Ok(()),
+		Some(_) => Err(MoqError::Codec {
+			reason: "the track belongs to another broadcast".into(),
+		}),
+		None => Err(MoqError::Codec {
+			reason: "the track already finished".into(),
+		}),
+	}
+}
+
 #[uniffi::export]
 impl MoqJsonSnapshotProducer {
 	/// Publish `track` as a JSON snapshot track (lossy latest-value), advertised in `broadcast`'s catalog.
 	///
-	/// `track` must come from `broadcast`; otherwise the catalog advertises a track the broadcast
-	/// does not carry.
+	/// `track` must be an unfinished track of `broadcast`: any other is refused, and its handle
+	/// stays open.
 	///
 	/// The catalog carries `json.tracks.<name>` (`mode: snapshot`) for as long as the producer
 	/// lives; finishing or dropping it retires the entry. Takes
@@ -193,8 +208,11 @@ impl MoqJsonSnapshotProducer {
 	) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = moq_mux::json::Config::default().with_deltas(config.deltas);
-		let this = track.adopt(|track, _| {
-			let producer = broadcast.with_state(|state| Ok(state.catalog.json_snapshot::<Value>(track, config)?))?;
+		let this = track.adopt(|track, family| {
+			let producer = broadcast.with_state(|state| {
+				same_broadcast(state, family)?;
+				Ok(state.catalog.json_snapshot::<Value>(track, config)?)
+			})?;
 			Ok(Self {
 				inner: Arc::new(std::sync::Mutex::new(Some(producer))),
 				alive: kio::Producer::new(()),
@@ -349,8 +367,8 @@ impl Drop for MoqJsonStreamProducer {
 impl MoqJsonStreamProducer {
 	/// Publish `track` as a JSON stream track (lossless append-log), advertised in `broadcast`'s catalog.
 	///
-	/// `track` must come from `broadcast`; otherwise the catalog advertises a track the broadcast
-	/// does not carry.
+	/// `track` must be an unfinished track of `broadcast`: any other is refused, and its handle
+	/// stays open.
 	///
 	/// The catalog carries `json.tracks.<name>` (`mode: stream`) for as long as the producer
 	/// lives. Takes over `track`, whose handle is closed afterward. Errors if the catalog already
@@ -360,8 +378,11 @@ impl MoqJsonStreamProducer {
 	pub fn new(broadcast: &MoqBroadcastProducer, track: &MoqTrackProducer) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = moq_mux::json::Config::default();
-		track.adopt(|track, _| {
-			let producer = broadcast.with_state(|state| Ok(state.catalog.json_stream::<Value>(track, config)?))?;
+		track.adopt(|track, family| {
+			let producer = broadcast.with_state(|state| {
+				same_broadcast(state, family)?;
+				Ok(state.catalog.json_stream::<Value>(track, config)?)
+			})?;
 			Ok(Self {
 				inner: std::sync::Mutex::new(Some(producer)),
 			})
@@ -622,6 +643,8 @@ pub enum MoqJsonWindowEvent {
 		/// One past the last index skipped.
 		end: u64,
 	},
+	/// An event this version of the bindings cannot name yet: read past it.
+	Unknown,
 }
 
 /// A window event, with the timestamp of the frame that carried it.
@@ -654,11 +677,7 @@ impl MoqJsonWindowTimed {
 				start: range.start,
 				end: range.end,
 			},
-			event => {
-				return Err(MoqError::JsonTrack {
-					reason: format!("unsupported window event: {event:?}"),
-				});
-			}
+			_ => MoqJsonWindowEvent::Unknown,
 		};
 		Ok(Some(Self {
 			event,
