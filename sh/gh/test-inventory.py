@@ -317,8 +317,16 @@ def python_dispatch(text: str) -> tuple[str, list[list[tuple[list[str], str]]]]:
         if keyword.arg == "dest" and isinstance(keyword.value, ast.Constant)
     }
 
+    # `argv` alone is sys's only when imported from it; a `main(argv)` parameter is often sys.argv[1:].
+    imported = any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "sys"
+        and any(alias.name == "argv" and not alias.asname for alias in node.names)
+        for node in ast.walk(tree)
+    )
+
     def subject(node: ast.expr) -> bool:
-        return ast.unparse(node) in ("sys.argv[1]", "argv[1]") or (
+        return ast.unparse(node) in ("sys.argv[1]", *(["argv[1]"] if imported else [])) or (
             isinstance(node, ast.Attribute) and node.attr in dests
         )
 
@@ -347,25 +355,28 @@ def python_dispatch(text: str) -> tuple[str, list[list[tuple[list[str], str]]]]:
             return ["*"]
         return None
 
-    branches: list[tuple[list[str], list[ast.stmt]]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.If) and labels(node.test) is not None:
-            while True:
-                branches.append((labels(node.test), node.body))
-                chained = node.orelse[0] if len(node.orelse) == 1 else None
-                if isinstance(chained, ast.If) and labels(chained.test) is not None:
-                    node = chained
-                    continue
-                if node.orelse:
-                    branches.append((["*"], node.orelse))
-                break
-        elif isinstance(node, ast.Match) and subject(node.subject):
-            found = [(patterns(case.pattern), case.body) for case in node.cases]
-            if all(labels is not None and case.guard is None for (labels, _), case in zip(found, node.cases)):
-                branches = found
-        if branches:
-            break
-    if not branches:
+    def chained(node: ast.If) -> ast.If | None:
+        follow = node.orelse[0] if len(node.orelse) == 1 else None
+        return follow if isinstance(follow, ast.If) and labels(follow.test) is not None else None
+
+    tests = [node for node in ast.walk(tree) if isinstance(node, ast.If) and labels(node.test) is not None]
+    tails = {follow for node in tests if (follow := chained(node))}
+    heads = [node for node in tests if node not in tails]
+    heads += [node for node in ast.walk(tree) if isinstance(node, ast.Match) and subject(node.subject)]
+    # Separate tests on the subcommand leave what runs after them unknown: count every part.
+    if len(heads) != 1:
+        return text, []
+    node = heads[0]
+    branches: list[tuple[list[str] | None, list[ast.stmt]]] = []
+    if isinstance(node, ast.Match):
+        branches = [(patterns(case.pattern) if case.guard is None else None, case.body) for case in node.cases]
+    else:
+        while node:
+            branches.append((labels(node.test), node.body))
+            if node.orelse and not chained(node):
+                branches.append((["*"], node.orelse))
+            node = chained(node)
+    if any(labels is None for labels, _ in branches):
         return text, []
 
     def span(nodes: list[ast.stmt]) -> set[int]:
@@ -470,6 +481,7 @@ class Graph:
         self.files: set[Path] = set()
         # The parts of those files walked: their dispatch branch (None outside it) and build.
         self.walked: set[tuple[Path, tuple[int, int] | None, bool]] = set()
+        self.texts: dict[Path, str] = {}
         self.split: dict[Path, tuple[str, list[list[tuple[list[str], str]]], bool]] = {}
         # Files only another language names, like a test running a script under stubs or the
         # checker naming the runners it knows: reached, but nothing they call is.
@@ -522,16 +534,26 @@ class Graph:
                 self.visit_recipe(recipe.module.recipes[dependency])
         self.queue.append((recipe.called(arguments or []), f"recipe {recipe.path}", recipe.cwd, None, build))
 
+    def read(self, path: Path) -> str:
+        if path not in self.texts:
+            self.texts[path] = path.read_text(errors="replace")
+        return self.texts[path]
+
+    def shell(self, text: str, file: Path | None) -> bool:
+        """Whether text is shell, whose commands are read; other languages only name scripts.
+        A part of a script, such as one dispatch branch, has its file's interpreter."""
+        return shell(self.read(file) if file else text, file)
+
     def parts(self, path: Path) -> tuple[str, list[list[tuple[list[str], str]]], bool]:
         """A script's text outside its dispatch on its first argument, the dispatch's branches,
         and whether it is Python, whose argparse reads options before the subcommand."""
         if path not in self.split:
-            text = path.read_text(errors="replace")
+            text = self.read(path)
             python = path.suffix == ".py" or re.match(r"#!.*\bpython", text) is not None
             if python:
                 self.split[path] = (*python_dispatch(text), True)
             else:
-                self.split[path] = (*(dispatch(text) if shell(text, path) else (text, [])), False)
+                self.split[path] = (*(dispatch(text) if self.shell(text, path) else (text, [])), False)
         return self.split[path]
 
     def select(self, path: Path, arguments: list[list[str]] | None) -> list[tuple[tuple[int, int] | None, str]]:
@@ -573,7 +595,7 @@ class Graph:
         while pending:
             text, file = pending.pop()
             result.append((text, file))
-            runs = shell(text, file)
+            runs = self.shell(text, file)
             bases = self.bases(text, cwd, file)
             arguments = defaultdict(list)
             for words in commands(text) if runs else []:
@@ -608,7 +630,8 @@ class Graph:
     def bases(self, text: str, cwd: Path, file: Path | None) -> list[Path]:
         """The directories a script path in text may be relative to."""
         bases = [cwd, self.root, *([file.parent] if file else [])]
-        # A path after a `cd` is relative to where it went.
+        # A path after a `cd` is relative to where it went, wherever in its file the `cd` is.
+        text = self.read(file) if file else text
         return bases + [(cwd / directory).resolve() for directory in re.findall(r"\bcd\s+([\w./-]+)", text)]
 
     def script(self, match: str, bases: list[Path]) -> Path | None:
@@ -639,7 +662,7 @@ class Graph:
             # The arguments each command that runs a script passes it, and whether it builds only.
             arguments: dict[Path, list[tuple[list[str], bool]]] = defaultdict(list)
             bases = self.bases(text, cwd, file)
-            runs = shell(text, file)
+            runs = self.shell(text, file)
             for words in commands(text) if runs else []:
                 self.runs.append(Run(words, where, cwd, build))
                 for index, word in enumerate(words):
@@ -1293,8 +1316,8 @@ def inventory(root: Path) -> tuple[list[tuple[str, str]], list[str]]:
         if not graph.reaches(path):
             relative = str(path.relative_to(root))
             orphans.append((f"script {relative}", relative))
-    # A module two targets compile reports its ignored tests once.
-    return sorted(set(orphans)), errors
+    # A module two targets compile reports its ignored tests, and their errors, once.
+    return sorted(set(orphans)), list(dict.fromkeys(errors))
 
 
 def benched(chosen: Selection, run: Run, target: Target) -> bool:

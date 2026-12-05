@@ -438,6 +438,41 @@ class InventoryTest(unittest.TestCase):
         self.write("justfile", JUSTFILE + "        python3 sh/orchestrate.py check\n")
         self.assertNotIn("script sh/b.test.py", self.orphans())
 
+        # Code after separate tests on the subcommand runs for any other one, so every part counts.
+        self.write(
+            "sh/orchestrate.py",
+            """
+            import subprocess
+            import sys
+
+            if sys.argv[1] == "lint":
+                sys.exit(0)
+            if sys.argv[1] == "fmt":
+                sys.exit(0)
+            subprocess.run(["python3", "sh/b.test.py"], check=True)
+        """,
+        )
+        self.write("justfile", JUSTFILE + "        python3 sh/orchestrate.py lint\n")
+        self.assertNotIn("script sh/b.test.py", self.orphans())
+
+        # A `main(argv)` parameter is not sys.argv, so its `argv[1]` is no dispatch.
+        self.write(
+            "sh/orchestrate.py",
+            """
+            import subprocess
+            import sys
+
+
+            def main(argv):
+                if argv[1] == "check":
+                    subprocess.run(["python3", "sh/b.test.py"], check=True)
+
+
+            main(sys.argv[1:])
+        """,
+        )
+        self.assertNotIn("script sh/b.test.py", self.orphans())
+
     def test_a_module_two_targets_compile_reports_its_ignored_test_once(self):
         self.write("rs/tool/Cargo.toml", '[package]\nname = "tool"\n')
         self.write("rs/tool/src/lib.rs", "mod shared;\n")
