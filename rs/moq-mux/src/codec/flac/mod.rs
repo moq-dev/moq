@@ -1,10 +1,10 @@
 //! FLAC.
 //!
 //! Parse and serialize the FLAC `STREAMINFO` metadata block (RFC 9639 §8.2),
-//! the codec's configuration record. [`Config::description`] builds the
+//! the codec's configuration record. `Config::description` builds the
 //! WebCodecs `description` (the `fLaC` stream marker followed by the STREAMINFO
 //! block) so a browser can initialize a decoder from the catalog alone.
-//! [`Import`] publishes raw FLAC frames to a moq broadcast.
+//! `Import` publishes raw FLAC frames to a moq broadcast.
 
 mod import;
 
