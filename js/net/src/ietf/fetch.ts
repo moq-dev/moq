@@ -273,7 +273,7 @@ export class FetchOk {
 		}
 		await params.encode(w, version);
 		// Track Properties are the final field, so nothing may follow.
-		await Properties.encode(w, this.properties, version);
+		await Properties.encode(w, this.properties);
 	}
 
 	async encode(w: Writer, version: IetfVersion): Promise<void> {
@@ -288,7 +288,7 @@ export class FetchOk {
 		if (isDraft23(version)) {
 			// EXPIRES is read and ignored, like SUBSCRIBE_OK's.
 			const params = await Parameters.decode(r, version, "fetch-ok");
-			const properties = await Properties.decode(r, version);
+			const properties = await Properties.decode(r);
 			const at = params.largest;
 			const largest = at && { group: at.groupId, object: at.objectId };
 			return new FetchOk({
@@ -302,7 +302,7 @@ export class FetchOk {
 		const endLocation = { group: await r.u62(), object: await r.u62() };
 		// FETCH_OK lists no parameters, so any is a protocol violation.
 		await Parameters.decode(r, version, "fetch-ok");
-		const properties = await Properties.decode(r, version);
+		const properties = await Properties.decode(r);
 		return new FetchOk({ endOfTrack, endLocation, properties });
 	}
 }

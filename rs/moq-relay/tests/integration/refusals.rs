@@ -6,27 +6,9 @@ use std::time::Duration;
 
 use moq_relay::{Config, Relay};
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+use crate::{certificate, client};
 
-fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
-	let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("cert params");
-	let cert = params.self_signed(&key).expect("self-signed cert");
-	let cert_path = dir.join("cert.pem");
-	let key_path = dir.join("key.pem");
-	std::fs::write(&cert_path, cert.pem()).expect("write cert");
-	std::fs::write(
-		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-	)
-	.expect("write key");
-	(cert_path, key_path)
-}
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// QUIC and HTTP on ephemeral ports, `/metrics` on the internal listener, and no
 /// admission configured: each test sets its own. WebSocket is served only when `ws`,
@@ -103,16 +85,6 @@ impl Running {
 			.parse()
 			.expect("refusal count")
 	}
-}
-
-pub(crate) fn client() -> moq_tokio::Client {
-	let mut config = moq_tokio::connect::Config::default();
-	config.tls.insecure = Some(true);
-	config.bind = Some("127.0.0.1:0".parse().expect("parse bind"));
-	config
-		.init(Default::default())
-		.expect("client init")
-		.with_reconnect(false)
 }
 
 /// Dial `url` as a publisher or a subscriber and require the relay to refuse.

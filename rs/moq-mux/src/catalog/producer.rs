@@ -2699,6 +2699,38 @@ mod test {
 		);
 	}
 
+	#[kio::test]
+	async fn text_identity_edits_are_refused_without_changing_the_catalog() {
+		use hang::catalog::{Container, TextConfig, TextFormat};
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let track = broadcast
+			.create_track("captions", catalog.track_info(hang::catalog::PRIORITY.text))
+			.unwrap();
+		let original = TextConfig::new(TextFormat::Vtt);
+		let mut text = catalog
+			.text(
+				track,
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
+				original.clone(),
+			)
+			.unwrap();
+
+		let format = TextConfig::new(TextFormat::Utf8);
+		let mut container = original.clone();
+		container.container = Container::Loc;
+		for changed in [format, container] {
+			assert!(text.set(changed.clone()).is_err(), "accepted {changed:?}");
+			assert_eq!(catalog.snapshot().text.renditions["captions"], original);
+		}
+
+		let mut metadata = original;
+		metadata.label = Some("English".to_string());
+		text.set(metadata.clone()).unwrap();
+		assert_eq!(catalog.snapshot().text.renditions["captions"], metadata);
+	}
+
 	/// A publisher that declares `sync.interval` itself keeps it.
 	#[test]
 	fn a_seeded_interval_stands() {
@@ -3514,38 +3546,6 @@ mod test {
 			matches!(consumer.poll_next(&waiter), Poll::Pending),
 			"releasing the importer must not publish metadata without a track"
 		);
-
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert("audio0".to_string(), AudioConfig::new(AudioCodec::Opus, 48_000, 2));
-		let snapshot = match consumer.poll_next(&waiter) {
-			Poll::Ready(Ok(Some(c))) => c.value,
-			other => panic!("expected a catalog naming the track, got {other:?}"),
-		};
-		assert!(snapshot.audio.renditions.contains_key("audio0"));
-		assert!(snapshot.ext.get("mpegts").is_some());
-	}
-
-	/// A metadata edit after the last reservation released is still an initial publish, so it waits
-	/// for a track too.
-	#[test]
-	fn metadata_after_release_does_not_publish_the_initial_catalog() {
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let config = Config::default().with_catalog(Catalog::<Extra>::default());
-		let mut catalog = Producer::new(&mut broadcast, config).unwrap();
-		let mut consumer: Consumer<Extra> = Consumer::new(catalog.outputs.hang_track.consume());
-		let waiter = kio::Waiter::noop();
-
-		let reserved = catalog.reserve();
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.set_section("mpegts", serde_json::json!({ "programs": [1] }))
-			.unwrap();
-		drop(reserved);
 		catalog
 			.modify(catalog.next_timestamp())
 			.unwrap()
@@ -3553,7 +3553,7 @@ mod test {
 			.unwrap();
 		assert!(
 			matches!(consumer.poll_next(&waiter), Poll::Pending),
-			"a later metadata edit must not publish an empty broadcast"
+			"a metadata edit after release must not publish an empty broadcast"
 		);
 
 		catalog
@@ -3567,6 +3567,7 @@ mod test {
 			other => panic!("expected a catalog naming the track, got {other:?}"),
 		};
 		assert!(snapshot.audio.renditions.contains_key("audio0"));
+		assert!(snapshot.ext.get("mpegts").is_some());
 	}
 
 	/// A live rendition holds its name before its config arrives, which lists no track yet.

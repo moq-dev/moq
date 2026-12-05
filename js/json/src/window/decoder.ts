@@ -1,5 +1,5 @@
-import type * as z from "zod/mini";
 import { parse } from "../parse.ts";
+import type { Schema } from "../schema.ts";
 
 function object(value: unknown, label: string): Record<string, unknown> {
 	if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -54,7 +54,7 @@ export interface Group {
  * @public
  */
 export class Decoder<T> {
-	#schema?: z.ZodMiniType<T>;
+	#schema?: Schema<T>;
 	// The schema failure that ended delivery: the rejected record is already consumed, so reading
 	// on would leave a gap that a later pop covers.
 	#failed?: { error: unknown };
@@ -245,6 +245,6 @@ export namespace Decoder {
 	/** Window decoder options. */
 	export interface Config<T> {
 		/** Validate each record as it is delivered. */
-		schema?: z.ZodMiniType<T>;
+		schema?: Schema<T>;
 	}
 }
