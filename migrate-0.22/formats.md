@@ -340,7 +340,7 @@ Replaces #9924's `@moq/hang` Impact bullets, whose `Catalog.track` argument orde
 
 `Catalog.TrackSchema` and `Catalog.Track` are gone: use `{ name: string }`.
 `Catalog.u8Schema`, `u53Schema`, `nonzeroU53Schema`, `hexSchema`, and `RelativeBroadcastSchema` are no longer exported. `u8()`, `u53()`, `U8`, `U53`, `Hex`, and `RelativeBroadcast` remain.
-`Container.Loc` is hang's own module holding only `Loc.Format`, which decodes to `Container.Frame`, instead of a re-export of `@moq/loc`: `Loc.Producer`, `Loc.Source`, and `Loc.Frame` are gone from it. Write LOC with `@moq/loc`'s `encode(frame)` onto a `@moq/net` track, and use its `decode(bytes)` for the wire alone.
+`Container.Loc` is hang's own module instead of a re-export of `@moq/loc`: `Loc.Producer` and `Loc.Source` are gone. `Loc.Format` decodes a track to `Container.Frame`; for the wire alone, `Loc.encode(frame)` and `Loc.decode(bytes)` handle one `Loc.Frame` (raw timestamp in its timescale), so write LOC with `Loc.encode` onto a `@moq/net` track ([#10683](https://github.com/moq-dev/moq/pull/10683) folded `@moq/loc` in).
 
 ### Disposition
 
@@ -731,4 +731,4 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
   - `moq_json::bench::{diff, Diff}` exists behind the `bench` feature as test support; don't offer it as the replacement for the removed `moq_json::diff`.
 - moq-msf / @moq/msf: release has a backport, [#9288](https://github.com/moq-dev/moq/pull/9288) (98aa7a5763), bounding MSF catalogs at 32 MiB serialized and resolved `initData`, that main never had: main instead shares resolved `initData` (`Arc<str>`, [#7949](https://github.com/moq-dev/moq/pull/7949)), so a catalog over 32 MiB that release refuses would parse on 0.22. Decided 2026-12-01: forward-port a catalog size limit before the cut, by [#10101](https://github.com/moq-dev/moq/pull/10101). moq-msf needs no note, since published 0.5.2 has the same limit. `@moq/msf` needs one, since published 0.3.1 has no byte limit: take it from [#10101](https://github.com/moq-dev/moq/pull/10101)'s Impact into the `js/msf` section, telling publishers to bring existing catalogs within 32 MiB before upgrading readers.
 - moq-archive stays on the experimental 0.0.x line, so its section heading uses the next 0.0.x version, not 0.22.
-- moq-loc and @moq/loc: `## Unreleased` in moq-loc is empty; the cut writes the Missing note above (from #9924's Impact).
+- moq-loc and @moq/loc: retired by [#10683](https://github.com/moq-dev/moq/pull/10683); the cut writes their Missing notes into moq-mux's and `@moq/hang`'s guides, as their sections say.

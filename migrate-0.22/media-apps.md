@@ -803,7 +803,7 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
 - moq-audio, moq-video, and moq-transcode: the 0.0.27 -> 0.1.0 train shipped 2026-09-24 on `release`, before the merge base `d0b086e71b`, and 0.1.10 through 0.1.24 changed no source in these crates. No published version between the merge base and 0.1.24 broke API, so `## Unreleased` diffs cleanly against 0.1.24 and no transition section is needed.
 - moq-vaapi: the `_VAImage`/`_VAImageFormat` "lost `Send`" report is a cargo-semver-checks false positive from #8921 hiding the underscore names behind aliases.
 - `moq-opus` and `kopus` were never published; Opus first published as `kodecs-opus` 0.1.0 from moq-dev/kodecs, so none needs a note.
-- `@moq/video`, `@moq/obs`, and `@moq/libav` are first publishes; `@moq/ui` is private.
+- `@moq/obs` and `@moq/libav` are first publishes; `@moq/ui`, `@moq/video`, and `@moq/browser` are private ([#10683](https://github.com/moq-dev/moq/pull/10683)).
 - The MoQ Boy retirement note has no `MIGRATE.md` to live in: put it in the cut's top-level release notes or `doc/setup/upgrade.md`. The cut also deprecates `@moq/boy` on npm, yanks or deprecates `moq-boy` on crates.io, and removes `@moq/boy`'s trusted-publisher entry.
 - BREAKING.md's #8977 instruction rewrites the publish #7652 entry; the js/publish correction follows it.
 - Three breaks have no PR number and are dispositioned by commit: `fd114eb41f` (moq-video `Control::cut`), `8e7e612d3e` (capture handles), `8c62e88b27` (track demand via `demand()`).

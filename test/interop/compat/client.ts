@@ -23,16 +23,27 @@ const micros = (timestamp: unknown): number =>
 	typeof timestamp === "number" ? timestamp : Math.floor((timestamp as { asMicros(): number }).asMicros());
 type TimestampMicros = Parameters<typeof Moq.Time.Timestamp.fromMicros>[0];
 
-// The released packages hex-decode and load the libav polyfill through `@moq/hang/util`, which the
-// checkout split into `Catalog.Hex` and its private @moq/browser; load whichever exists. The
-// specifier is a variable so the checkout's type-check skips the subpath it no longer has.
+// Released packages up to 0.5 hex-decode and load the libav polyfill through `@moq/hang/util`.
+// From 0.22, hex is `Catalog.Hex` and the polyfill is loaded here from the published @moq/libav
+// (these lanes send Opus alone, so libav's own codecs suffice). The specifier is a variable so the
+// checkout's type-check skips the subpath it no longer has.
 type Util = { Hex: { toBytes(hex: string): Uint8Array }; Libav: { polyfill(): Promise<boolean> } };
 const HANG_UTIL = "@moq/hang/util";
 const { Hex, Libav }: Util =
 	"Hex" in Catalog
-		? { Hex: Catalog.Hex, Libav: (await import("@moq/browser")).Libav }
+		? { Hex: Catalog.Hex, Libav: { polyfill } }
 		: // fallow-ignore-next-line unresolved-import
 			((await import(HANG_UTIL)) as Util);
+
+async function polyfill(): Promise<boolean> {
+	if (globalThis.AudioDecoder) return true;
+	const [{ default: LibAV }, libav] = await Promise.all([
+		import("@moq/libav"),
+		import("@kixelated/libavjs-webcodecs-polyfill"),
+	]);
+	await libav.load({ LibAV, polyfill: true });
+	return true;
+}
 
 // The error namespace was `Error` before the checkout renamed it `Errors`; read whichever exists.
 const Errors = ((Moq as { Errors?: typeof Moq.Errors }).Errors ??

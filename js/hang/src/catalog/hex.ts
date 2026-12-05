@@ -22,7 +22,7 @@ const HEX = /^[0-9a-fA-F]*$/;
  * loudly: `parseInt` stops at the first bad character rather than failing, so `"AU"` would decode
  * to `0x0a` and hand the decoder a plausible-looking buffer of garbage.
  */
-function toBytes(hex: string): Uint8Array {
+function toBytes(hex: string): Uint8Array<ArrayBuffer> {
 	hex = hex.startsWith("0x") ? hex.slice(2) : hex;
 	if (hex.length % 2) {
 		throw new Error("invalid hex string length");
