@@ -1009,51 +1009,6 @@ mod tests {
 		assert!(!late.is_closed());
 	}
 
-	/// A worker claiming `job` behind a lite-07 session, answering each request with a job of
-	/// its own identity whose `video` track carries one finished group, tagged by the job's
-	/// number.
-	struct ColdWorker {
-		origin: moq_net::origin::Producer,
-		jobs: std::sync::Arc<Mutex<Vec<(moq_net::origin::Route, moq_net::track::Producer)>>>,
-		_handler: tokio::task::JoinHandle<()>,
-	}
-
-	impl ColdWorker {
-		fn new() -> Self {
-			let origin = crate::container::test_util::origin();
-			let claim = origin.claim("job", moq_net::origin::RouteOptions::default()).unwrap();
-			let jobs = std::sync::Arc::new(Mutex::new(Vec::new()));
-			let served = jobs.clone();
-			let handler = tokio::spawn(async move {
-				while let Some(request) = claim.requested().await {
-					let job = request.route(moq_net::origin::RouteOptions::hidden()).unwrap();
-					let video = job
-						.broadcast()
-						.create_track(
-							"video",
-							moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
-						)
-						.unwrap();
-					let tag = format!("job{}", served.lock().unwrap().len());
-					let frame =
-						moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), tag.into_bytes());
-					video.append_group(frame).unwrap().finish().unwrap();
-					job.announce().unwrap();
-					served.lock().unwrap().push((job, video));
-				}
-			});
-			Self {
-				origin,
-				jobs,
-				_handler: handler,
-			}
-		}
-
-		fn served(&self) -> usize {
-			self.jobs.lock().unwrap().len()
-		}
-	}
-
 	/// The payload of the first frame `subscriber` delivers.
 	async fn first_frame(subscriber: &mut moq_net::track::Subscriber) -> String {
 		let mut group = subscriber.recv_group().await.unwrap().expect("a group");
@@ -1066,7 +1021,7 @@ mod tests {
 	/// source follows past it onto the job, then holds the job.
 	#[tokio::test(start_paused = true)]
 	async fn a_cold_claims_first_job_is_read_through_a_session() {
-		use crate::container::test_util::Link;
+		use crate::container::test_util::{ColdWorker, Link};
 
 		let timeout = std::time::Duration::from_secs(5);
 		let worker = ColdWorker::new();
@@ -1100,6 +1055,44 @@ mod tests {
 			.expect("the track opens")
 			.expect("the source follows onto the job");
 		assert_eq!(first_frame(&mut subscriber).await, "job1");
+		assert_eq!(worker.served(), 2, "one job serves each path");
+	}
+
+	/// Every way a source opens a track on a cold claim's broadcast follows it onto the job: its
+	/// catalog, and a binding's track, for its own path and for a sibling.
+	#[tokio::test(start_paused = true)]
+	async fn a_cold_claims_catalog_and_tracks_follow_the_job() {
+		use crate::container::test_util::{ColdWorker, Link};
+
+		let timeout = std::time::Duration::from_secs(5);
+		let worker = ColdWorker::new();
+		let viewer = crate::container::test_util::origin();
+		let _link = Link::new(&worker.origin, &viewer).await;
+		let consumer = viewer.consume();
+		let cold = kio::clock::timeout(timeout, consumer.request("job/own", None))
+			.await
+			.expect("the path resolves")
+			.unwrap();
+		let claim = cold.info().identity.clone();
+		let source = Source::new(consumer, cold);
+
+		kio::clock::timeout(timeout, source.catalog::<()>(Default::default()))
+			.await
+			.expect("the catalog opens")
+			.expect("the catalog follows onto the job");
+		assert_ne!(source.broadcast().info().identity, claim, "the source holds the job");
+		let (broadcast, track) = source.bind(None).unwrap().track("video").await.unwrap();
+		assert!(broadcast.is_clone(&source.broadcast()));
+		assert_eq!(first_frame(&mut track.subscribe(None).await.unwrap()).await, "job0");
+
+		let sibling = Relative::new("cam").unwrap();
+		let binding = source.bind(Some(&sibling)).unwrap();
+		let (broadcast, track) = kio::clock::timeout(timeout, binding.track("video"))
+			.await
+			.expect("the sibling's track opens")
+			.expect("the sibling follows onto its job");
+		assert_eq!(first_frame(&mut track.subscribe(None).await.unwrap()).await, "job1");
+		assert!(binding.broadcast().await.unwrap().is_clone(&broadcast), "the binding holds the job");
 		assert_eq!(worker.served(), 2, "one job serves each path");
 	}
 
@@ -1394,4 +1387,3 @@ mod tests {
 			.expect("dot should resolve to the empty root broadcast");
 	}
 }
-

@@ -58,18 +58,12 @@ impl VideoTransform {
 /// A subscription that resolves on first poll, then the live consumer.
 enum SourceState {
 	/// Waiting for the target broadcast (the catalog broadcast, or a cross-broadcast
-	/// reference) to resolve; [`Target::track`] is subscribed once it does.
-	Requesting { binding: crate::Binding, start: Start },
-	/// Waiting for the subscription to resolve (blocks on the publisher's SUBSCRIBE_OK).
-	Subscribing {
-		pending: Box<kio::Pending<moq_net::track::Subscribing>>,
-		media: HangWire,
-		live: bool,
-		/// Hand out only groups from this one.
-		floor: Bound<u64>,
-		/// Where the groups read before ended.
-		reached: Reached,
-		identity: Option<moq_net::broadcast::Consumer>,
+	/// reference) to resolve, then for [`Target::track`]'s subscription to (the publisher's
+	/// SUBSCRIBE_OK), following a cold claim onto its job.
+	Requesting {
+		binding: crate::Binding,
+		start: Start,
+		subscribing: Option<crate::source::Lookup<Box<kio::Pending<moq_net::track::Subscribing>>>>,
 	},
 	/// The resolved consumer, reading frames. Boxed because it's much larger than
 	/// the other variants (clippy `large_enum_variant`).
@@ -121,6 +115,7 @@ impl Target {
 	fn request(&self, source: &crate::Source, media: HangWire) -> SourceState {
 		SourceState::Requesting {
 			binding: source.request_path(&self.path),
+			subscribing: None,
 			start: Start {
 				media,
 				live: false,
@@ -705,10 +700,16 @@ impl ExportSource {
 
 	/// Read the track's normalized media or a clean group boundary.
 	fn poll_track(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Event>>> {
-		// Resolve a cross-broadcast reference into a broadcast before subscribing.
-		if let SourceState::Requesting { binding, start } = &self.state {
-			let broadcast = ready!(binding.poll_broadcast(waiter))?;
-			let identity = binding.sibling().then(|| broadcast.clone());
+		// Resolve a cross-broadcast reference into a broadcast, then the subscription, before
+		// reading any frames.
+		if let SourceState::Requesting {
+			binding,
+			start,
+			subscribing,
+		} = &mut self.state
+		{
+			// A reference that cannot resolve fails the export.
+			ready!(binding.poll_broadcast(waiter))?;
 			let subscription =
 				moq_net::track::Subscription::default().with_ranges([floor_range(start.floor, self.delay)]);
 			// A live start reads from the newest group, so it joins there: history behind the edge
@@ -717,49 +718,39 @@ impl ExportSource {
 				true => self.delay.with_min(Duration::ZERO),
 				false => self.delay,
 			};
-			let subscription = delay.subscription(subscription);
-			let track = match broadcast.track(&self.target.track) {
-				Ok(track) => track,
-				Err(_) if identity.as_ref().is_some_and(|i| i.poll_closed(waiter).is_ready()) => return self.end(),
-				Err(err) => return Poll::Ready(Err(err.into())),
-			};
-			let pending = Box::new(track.subscribe(self.source.subscription(subscription)));
-			let SourceState::Requesting { start, .. } = std::mem::replace(&mut self.state, SourceState::Ended) else {
-				unreachable!("just matched Requesting");
-			};
-			self.state = SourceState::Subscribing {
-				pending,
-				media: start.media,
-				live: start.live,
-				floor: start.floor,
-				reached: start.reached,
-				identity,
-			};
-		}
-
-		// Resolve the subscription before reading any frames.
-		if let SourceState::Subscribing { pending, identity, .. } = &self.state {
-			let mut track = match pending.poll_ok(waiter) {
-				Poll::Ready(Ok(track)) => track,
+			let subscription = self.source.subscription(delay.subscription(subscription));
+			let opened = binding.poll_open(
+				&self.target.track,
+				subscribing,
+				waiter,
+				|track| Box::new(track.subscribe(subscription.clone())),
+				|pending, waiter| pending.poll_ok(waiter).map_err(Into::into),
+			);
+			let (broadcast, mut track) = match opened {
+				Poll::Ready(Ok(opened)) => opened,
+				// The sibling identity going is the rendition's end, whatever its track did.
 				Poll::Ready(Err(_)) | Poll::Pending
-					if identity.as_ref().is_some_and(|i| i.poll_closed(waiter).is_ready()) =>
+					if binding.sibling()
+						&& matches!(binding.poll_broadcast(&kio::Waiter::noop()), Poll::Ready(Ok(held)) if held.poll_closed(waiter).is_ready()) =>
 				{
 					return self.end();
 				}
-				Poll::Ready(Err(err)) => return self.lose(err.into()),
+				Poll::Ready(Err(err)) => return self.lose(err),
 				Poll::Pending => return Poll::Pending,
 			};
+			let identity = binding.sibling().then_some(broadcast);
 			let priority = self.source.control(track.control())?;
-			let SourceState::Subscribing {
-				media,
-				live,
-				floor,
-				reached,
-				identity,
+			let SourceState::Requesting {
+				start: Start {
+					media,
+					live,
+					floor,
+					reached,
+				},
 				..
 			} = std::mem::replace(&mut self.state, SourceState::Ended)
 			else {
-				unreachable!("just matched Subscribing");
+				unreachable!("just matched Requesting");
 			};
 			let bill = match self.source.billed() {
 				true => track.bill(),
@@ -931,7 +922,11 @@ impl ExportSource {
 	#[cfg(test)]
 	fn identity_ended(&self, waiter: &kio::Waiter) -> bool {
 		let identity = match &self.state {
-			SourceState::Subscribing { identity, .. } => identity.as_ref(),
+			SourceState::Requesting {
+				binding,
+				subscribing: Some(crate::source::Lookup::Opening { broadcast, .. }),
+				..
+			} if binding.sibling() => Some(broadcast),
 			SourceState::Active(active) => active.identity.as_ref(),
 			_ => None,
 		};
@@ -1349,6 +1344,41 @@ mod tests {
 		drop(sibling);
 		assert_eq!(read().await, None, "its end ends the rendition");
 		drop(track);
+	}
+
+	/// A rendition whose sibling is a cold on-demand path reached through a session reads the
+	/// job the claim starts, not the claim's broadcast its job supersedes.
+	#[tokio::test(start_paused = true)]
+	async fn a_cold_sibling_rendition_reads_the_job() {
+		use std::time::Duration;
+
+		use crate::container::test_util::{ColdWorker, Link};
+
+		let worker = ColdWorker::new();
+		let _catalog = worker.origin.route("room/pub", Default::default()).unwrap();
+		let viewer = crate::container::test_util::origin();
+		let _link = Link::new(&worker.origin, &viewer).await;
+		let consumer = viewer.consume();
+		let catalog = kio::clock::timeout(Duration::from_secs(5), consumer.request("room/pub", None))
+			.await
+			.expect("the catalog resolves")
+			.unwrap();
+		let source = crate::Source::new(consumer, catalog);
+		let mut export = ExportSource::for_audio(
+			&source,
+			"audio",
+			&audio(Some("../job/cam")),
+			crate::container::Delay::default().with_max(Duration::from_secs(10)),
+		)
+		.unwrap()
+		.unwrap();
+		let frame = kio::clock::timeout(Duration::from_secs(5), kio::wait(|waiter| export.poll_read(waiter)))
+			.await
+			.expect("the read settles")
+			.expect("the rendition follows onto the job")
+			.expect("a frame");
+		assert_eq!(frame.timestamp.as_micros().unwrap(), 0, "the first job's frame");
+		assert_eq!(worker.served(), 1);
 	}
 
 	/// The requested budget must be present on the first SUBSCRIBE, a live start's too. Updating

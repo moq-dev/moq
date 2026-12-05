@@ -421,11 +421,16 @@ impl crate::catalog::Entry<'_, JsonConfig> {
 	/// Errors if the entry declares a mode this build doesn't implement.
 	#[cfg(feature = "async")]
 	pub async fn subscribe<T: DeserializeOwned>(&self, source: &crate::Source) -> crate::Result<Consumer<T>> {
+		// A mode this build doesn't read fails here, never as the track failing.
+		if !matches!(self.config().mode, Mode::Snapshot | Mode::Stream) {
+			return Err(crate::Error::UnsupportedMode(self.config().mode.to_string()));
+		}
 		let binding = source.bind(self.config().broadcast.as_ref())?;
-		let mut subscribe = EntrySubscribe::Binding {
+		let mut subscribe = EntrySubscribe {
 			binding,
 			name: self.config().track(self.name()).to_string(),
 			config: self.config().clone(),
+			lookup: None,
 		};
 		kio::wait(|waiter| subscribe.poll(waiter)).await
 	}
@@ -438,7 +443,11 @@ struct Opening<T> {
 }
 
 enum OpeningState<T> {
-	Snapshot(Option<Box<moq_json::snapshot::Consumer<T>>>),
+	/// A snapshot reads on demand, so it waits only for the track to answer.
+	Snapshot {
+		resolving: moq_net::track::Resolving,
+		consumer: Option<Box<moq_json::snapshot::Consumer<T>>>,
+	},
 	Stream(Box<moq_net::track::Subscribing>),
 }
 
@@ -447,10 +456,10 @@ impl<T: DeserializeOwned> Opening<T> {
 	/// Errors if the entry declares a mode this build doesn't implement.
 	fn new(track: moq_net::track::Consumer, config: &JsonConfig) -> crate::Result<Self> {
 		let state = match &config.mode {
-			Mode::Snapshot => OpeningState::Snapshot(Some(Box::new(moq_json::snapshot::Consumer::new(
-				track,
-				Default::default(),
-			)))),
+			Mode::Snapshot => OpeningState::Snapshot {
+				resolving: track.info().into_inner(),
+				consumer: Some(Box::new(moq_json::snapshot::Consumer::new(track, Default::default()))),
+			},
 			Mode::Stream => OpeningState::Stream(Box::new(track.subscribe(None).into_inner())),
 			other => return Err(crate::Error::UnsupportedMode(other.to_string())),
 		};
@@ -462,7 +471,10 @@ impl<T: DeserializeOwned> Opening<T> {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Consumer<T>>> {
 		let inner = match &mut self.state {
-			OpeningState::Snapshot(consumer) => Inner::Snapshot(consumer.take().expect("resolves once")),
+			OpeningState::Snapshot { resolving, consumer } => {
+				ready!(resolving.poll_ok(waiter))?;
+				Inner::Snapshot(consumer.take().expect("resolves once"))
+			}
 			OpeningState::Stream(subscribing) => {
 				let track = ready!(subscribing.poll_ok(waiter))?;
 				Inner::Stream(Box::new(moq_json::stream::Consumer::new(track, Default::default())))
@@ -477,28 +489,28 @@ impl<T: DeserializeOwned> Opening<T> {
 
 /// [`Entry::subscribe`](crate::catalog::Entry::subscribe): the entry's broadcast, then its track.
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-#[expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")]
-enum EntrySubscribe<T> {
-	Binding {
-		binding: crate::Binding,
-		name: String,
-		config: JsonConfig,
-	},
-	Opening(Opening<T>),
+struct EntrySubscribe<T> {
+	binding: crate::Binding,
+	name: String,
+	config: JsonConfig,
+	lookup: Option<crate::source::Lookup<crate::Result<Opening<T>>>>,
 }
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl<T: DeserializeOwned> EntrySubscribe<T> {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Consumer<T>>> {
-		if let Self::Binding { binding, name, config } = self {
-			let broadcast = ready!(binding.poll_broadcast(waiter))?;
-			// The binding drops as soon as it answers, so its request ends with it.
-			*self = Self::Opening(Opening::new(broadcast.track(name)?, config)?);
-		}
-		let Self::Opening(opening) = self else {
-			unreachable!("bound above");
-		};
-		opening.poll(waiter)
+		let config = &self.config;
+		let (_, consumer) = ready!(self.binding.poll_open(
+			&self.name,
+			&mut self.lookup,
+			waiter,
+			|track| Opening::new(track, config),
+			|opening, waiter| match opening {
+				Ok(opening) => opening.poll(waiter),
+				Err(err) => Poll::Ready(Err(err.clone())),
+			},
+		))?;
+		Poll::Ready(Ok(consumer))
 	}
 }
 
