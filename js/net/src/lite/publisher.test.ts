@@ -2038,8 +2038,8 @@ test("lite draft-07: a stale stream sent whole resets at its header and is not d
 });
 
 // Lite-07: a stale stream reset after its GROUP_END went out may cut the GROUP_END on the wire, so
-// the starts it accounted for are named again, with a skip. The Rust side is checked by
-// `rs/moq-net/verify/subscribe/SubscribeAccountingCutGroupEnd.cfg`.
+// the starts it accounted for are named again, with a skip. Mirrors the Rust
+// `lite07_a_cut_group_end_is_named_again`.
 test("lite draft-07: a reset that cut a GROUP_END names its span's starts again", async () => {
 	const clock = new Manual();
 	const installed = clock.install();

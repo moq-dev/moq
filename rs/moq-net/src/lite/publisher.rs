@@ -13257,6 +13257,68 @@ mod serve_group_test {
 		assert_eq!(holes, vec![("old", 4..6)]);
 	}
 
+	/// A reset that may have cut a GROUP_END after the header arrived names the starts it told
+	/// again, as a skip.
+	#[kio::test]
+	async fn lite07_a_cut_group_end_is_named_again() {
+		let track = track_producer("test");
+		let subscriber = track.subscribe(None);
+		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
+		let mut group = track.append_empty(Timestamp::from_millis(0).unwrap()).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
+			.unwrap();
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		group.finish_at(3).unwrap();
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		// The GROUP_END told 1 and 2, so nothing else names them.
+		assert_eq!(holes(&mut writer, &log).await, []);
+
+		// Group 0's stream reset after its GROUP_END, unacknowledged.
+		run.ctx.outcomes.cut.lock().unwrap().push(1..3);
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		assert_eq!(holes(&mut writer, &log).await, [("skip", 1..3)]);
+	}
+
+	#[kio::test]
+	async fn lite07_a_queued_old_keeps_its_max_age() {
+		let mut track = track_producer("test");
+		let short = Duration::from_millis(100);
+		let long = Duration::from_secs(1);
+		let range = |max| live_at(max, 0, Order::Descending);
+		let (mut run, mut writer, log) = lite07_policy_run(SinkSession::new(Log::default()), &track, &[range(short)]);
+		write_group(&mut track, 0, 0);
+		settle_run(&mut run, &mut writer).await;
+		assert!(run.answer.from().is_some());
+
+		let group = track.create_empty(group::Info { start: 3 }).unwrap();
+		run.open(group.consume(), 0);
+		let mut failed = run.opening.take().unwrap();
+		failed.settle_failed(&StreamError::Old.into());
+		run.ctx.outcomes.cut.lock().unwrap().push(1..3);
+		assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
+		run.update(lite::SubscribeUpdate {
+			wanted_group: None,
+			priority: 0,
+			order: Order::Descending,
+			max_delay: None,
+			ranges: lite::Applied::Edit {
+				retired: Vec::new(),
+				added: Vec::new(),
+				retuned: vec![(0, range(long))],
+			},
+		});
+		settle_run(&mut run, &mut writer).await;
+		let named = responses(&mut writer, &log)
+			.await
+			.into_iter()
+			.find_map(|response| match response {
+				lite::SubscribeResponse::Old(old) if old.groups == (3..4) => Some(old.max_age),
+				_ => None,
+			});
+		assert_eq!(named, Some(short));
+	}
+
 	/// A relay forwards no SKIP over a DROP it already forwarded for the same groups: every
 	/// drop is final on the wire, though the track itself records the skip.
 	#[kio::test]

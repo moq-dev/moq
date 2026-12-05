@@ -16254,11 +16254,13 @@ mod stitch_tests {
 	/// them and their marks, its properties, and its END_OF_GROUP status object.
 	#[kio::test]
 	async fn passthrough_keeps_gaps_properties_and_the_end_across_two_relays() {
-		let objects: [(u64, &[u8], Option<u64>); 4] = [
+		// Object 9 follows an unmarked gap and carries a property the relay doesn't know.
+		let objects: [(u64, &[u8], Option<u64>); 5] = [
 			(6, &[0x3e, 6, 0x22, 1], None),
 			(7, &[], None),
-			(9, &[0x3e, 1], None),
-			(10, &[], Some(super::super::object::END_OF_GROUP)),
+			(9, &[2, 7, 3, 1, 42], None),
+			(10, &[], None),
+			(12, &[], Some(super::super::object::END_OF_GROUP)),
 		];
 		for version in [Version::Draft22, Version::Draft23] {
 			for first in [false, true] {
@@ -19820,6 +19822,7 @@ mod joining_fetch_tests {
 		Retired,
 		Accepted,
 		Receiving,
+		Complete,
 		/// Complete, then the publisher resets the request stream.
 		CompleteReset,
 	}
@@ -19838,6 +19841,7 @@ mod joining_fetch_tests {
 			Retired,
 			Accepted,
 			Receiving,
+			Complete,
 			CompleteReset,
 		] {
 			abandon_group_fetch(Version::Draft18, stage).await;
@@ -19846,7 +19850,7 @@ mod joining_fetch_tests {
 
 	async fn abandon_group_fetch(version: Version, stage: FetchStage) {
 		const GROUP: u64 = 4;
-		let complete = stage == FetchStage::CompleteReset;
+		let complete = matches!(stage, FetchStage::Complete | FetchStage::CompleteReset);
 		let waiting = matches!(
 			stage,
 			FetchStage::Credit | FetchStage::CreditRetired | FetchStage::CreditGranted
@@ -19986,7 +19990,9 @@ mod joining_fetch_tests {
 				if complete {
 					data.close(crate::lite::test_transport::Close::Fin);
 					assert!(matches!(futures::poll!(fill.as_mut()), Poll::Ready(Ok(()))));
-					session.close(crate::lite::test_transport::Close::Reset);
+					if stage == FetchStage::CompleteReset {
+						session.close(crate::lite::test_transport::Close::Reset);
+					}
 					assert!(futures::poll!(run.as_mut()).is_ready());
 					assert!(observed.is_finished());
 					assert!(!observed.is_aborted());

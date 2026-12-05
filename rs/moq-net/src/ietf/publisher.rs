@@ -24364,7 +24364,7 @@ mod compression_tests {
 			group.finish().unwrap();
 			track.finish_at(finish).unwrap();
 
-			for (cap, expect_end) in [(Some(0), None), (Some(33), Some(capped_end))] {
+			for (cap, expect_end) in [(Some(0), None), (Some(33), Some(capped_end)), (None, Some(capped_end))] {
 				let log = Log::default();
 				let mut serve = TrackServe::new(
 					crate::driver::Transport::new(SinkSession::new(log)),
