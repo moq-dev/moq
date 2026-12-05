@@ -3,6 +3,7 @@
  *
  * @module
  */
+import { Duration, type Instant, now } from "@moq/clock";
 import { type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import { StreamCode, StreamError } from "./error.ts";
 import { hooks } from "./internal.ts";
@@ -36,9 +37,14 @@ export interface Info {
 	priority: number;
 }
 
-// One shared buffer bounds payload retention independently of the number of readers.
-const MAX_BUFFERED = 64;
-const MAX_BYTES = 64 * 1024;
+// One shared buffer holds what some consumer has yet to read, only across the hop from a
+// writer to the session that flushes it to the transport: a burst up to Linux's default UDP
+// send buffer, each datagram costing its payload plus ENTRY_COST so empty payloads are bounded
+// too, for at most MAX_AGE, so a reader that stalled resumes live. moq-net's
+// model/datagram.rs holds the same bounds.
+const MAX_BYTES = 212_992;
+const ENTRY_COST = 64;
+const MAX_AGE = Duration.millis(20);
 const MAX_PAYLOAD = 65535;
 
 function priority(value: number): number {
@@ -51,6 +57,18 @@ interface Stored {
 	datagram: Datagram;
 	/** A moq-lite 05/06 sequence or a moq-transport Group ID; `undefined` from a producer. */
 	wire?: bigint;
+	/** The consumers yet to read it: those live when it was written, plus clones since of one that had not. */
+	unread: number;
+	/** When it was written, which MAX_AGE counts from. */
+	written: Instant;
+}
+
+function cost(stored: Stored): number {
+	return stored.datagram.payload.byteLength + ENTRY_COST;
+}
+
+function expired(stored: Stored, at: Instant): boolean {
+	return at.since(stored.written).gt(MAX_AGE);
 }
 
 class State {
@@ -67,6 +85,27 @@ class State {
 		this.offset += BigInt(this.buffer.length);
 		this.buffer = [];
 		this.bytes = 0;
+	}
+
+	/** Drop the oldest datagrams every consumer has read or that expired, then the oldest over the budget, though never the newest. */
+	trim(at: Instant): void {
+		let dropped = 0;
+		while (dropped < this.buffer.length) {
+			const oldest = this.buffer[dropped];
+			const gone = oldest.unread === 0 || expired(oldest, at);
+			if (!gone && (this.bytes <= MAX_BYTES || dropped === this.buffer.length - 1)) break;
+			this.bytes -= cost(oldest);
+			dropped++;
+		}
+		if (dropped === 0) return;
+		this.buffer.splice(0, dropped);
+		this.offset += BigInt(dropped);
+	}
+
+	/** Count a consumer at `cursor` in (`delta` 1) or out (-1) of the held datagrams it has yet to read. */
+	countUnread(cursor: bigint, delta: 1 | -1): void {
+		const start = cursor > this.offset ? Number(cursor - this.offset) : 0;
+		for (let index = start; index < this.buffer.length; index++) this.buffer[index].unread += delta;
 	}
 
 	/** Told as the track ends, before it closes, with whether it finished. */
@@ -136,15 +175,14 @@ export class Producer {
 			if (!properties) throw new Error("datagram track has not been accepted");
 			if (datagram.payload.byteLength > MAX_PAYLOAD) throw new Error("datagram payload too large");
 			const timestamp = rescale(properties, datagram.timestamp);
+			// Nobody to hold it for: a consumer joining later starts past it.
+			if (state.consumers.size === 0) return;
 			// A small view must not pin a peer's larger receive buffer.
 			const payload = new Uint8Array(datagram.payload);
-			state.bytes += payload.byteLength;
-			while (state.buffer.length >= MAX_BUFFERED || (state.buffer.length > 0 && state.bytes > MAX_BYTES)) {
-				state.bytes -= state.buffer[0].datagram.payload.byteLength;
-				state.buffer.shift();
-				state.offset++;
-			}
-			state.buffer.push({ datagram: { timestamp, payload }, wire });
+			const stored = { datagram: { timestamp, payload }, wire, unread: state.consumers.size, written: now() };
+			state.bytes += cost(stored);
+			state.buffer.push(stored);
+			state.trim(stored.written);
 			state.changed.update((revision) => revision + 1);
 		};
 		hooks.writeDatagramWire = (producer, datagram, wire) => push(producer.#state, datagram, wire);
@@ -270,6 +308,7 @@ export class Consumer {
 		this.#cursor = cursor ?? state.offset + BigInt(state.buffer.length);
 		this.#priority = new Signal(value ?? 0);
 		if (state.closed.peek() === undefined || cursor !== undefined) {
+			state.countUnread(this.#cursor, 1);
 			state.consumers.set(this, value ?? undefined);
 			state.updatePriority();
 		}
@@ -316,7 +355,7 @@ export class Consumer {
 		return (await this.#next())?.datagram;
 	}
 
-	async #next(): Promise<Stored | undefined> {
+	async #next(): Promise<Pick<Stored, "datagram" | "wire"> | undefined> {
 		for (;;) {
 			const local = this.#closed.peek();
 			if (local !== undefined) {
@@ -327,9 +366,22 @@ export class Consumer {
 			const closed = state.closed.peek();
 			if (closed instanceof Error) throw closed;
 			this.#cursor = max(this.#cursor, state.offset);
-			const stored = state.buffer[Number(this.#cursor - state.offset)];
-			if (stored) {
+			// Skip what expired, counting out of each datagram passed, and read the first that has not.
+			const at = now();
+			const counted = state.consumers.has(this);
+			let stored: Stored | undefined;
+			for (;;) {
+				const next = state.buffer[Number(this.#cursor - state.offset)];
+				if (!next) break;
 				this.#cursor++;
+				if (counted) next.unread--;
+				if (!expired(next, at)) {
+					stored = next;
+					break;
+				}
+			}
+			if (counted) state.trim(at);
+			if (stored) {
 				// The buffered entry is shared by every reader and charged to the byte bound, so
 				// each reader gets its own envelope and payload to change as it likes.
 				const { timestamp, payload } = stored.datagram;
@@ -344,7 +396,10 @@ export class Consumer {
 	close(error?: Error): void {
 		if (this.#closed.peek() !== undefined) return;
 		this.#closed.set(error ?? null);
-		this.#state.consumers.delete(this);
+		if (this.#state.consumers.delete(this)) {
+			this.#state.countUnread(this.#cursor, -1);
+			this.#state.trim(now());
+		}
 		this.#state.updatePriority();
 	}
 }
