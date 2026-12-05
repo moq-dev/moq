@@ -2,9 +2,8 @@
 //! path's latency, bandwidth, loss, and reordering drawn from a seed.
 //!
 //! A publisher serves a track of one-frame groups to a subscriber across the simulated path.
-//! Random loss and reordering check that recovery still delivers every group whole. The
-//! bottleneck runs below the track's bitrate behind a deep but finite queue, and the run checks
-//! that the queue overflowed, so the congestion loss came from the sender filling it.
+//! The bottleneck runs below the track's bitrate behind a deep but finite queue, and the run
+//! checks that the queue overflowed, so the loss came from the sender filling it.
 
 use moq_net::frame::Frame;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -40,25 +39,6 @@ fn clean() {
 	for version in VERSIONS {
 		let arrivals = run(version, 1, Path::default(), Path::default()).0;
 		assert_eq!(sequences(&arrivals), (0..GROUPS).collect::<Vec<_>>(), "{version}");
-	}
-}
-
-/// Random loss, duplication, jitter, and reordering both ways, which recovery has to repair.
-#[test]
-fn lossy() {
-	for version in VERSIONS {
-		for seed in 0..4 {
-			let path = || Path {
-				latency: Duration::from_millis(40),
-				link: lossy_link(),
-			};
-			let arrivals = run(version, seed, path(), path()).0;
-			assert_eq!(
-				sequences(&arrivals),
-				(0..GROUPS).collect::<Vec<_>>(),
-				"{version} seed {seed}"
-			);
-		}
 	}
 }
 

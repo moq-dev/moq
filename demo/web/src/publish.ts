@@ -476,7 +476,7 @@ viz.run((effect) => {
 
 	effect.spawn(async () => {
 		for (;;) {
-			const next = await effect.race(reader.read());
+			const next = await effect.race([reader.read()]);
 			if (!next?.value) break;
 
 			frames++;

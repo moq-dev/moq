@@ -347,7 +347,7 @@ export class Encoder {
 
 		effect.spawn(async () => {
 			for (;;) {
-				const next = await effect.race(reader.read());
+				const next = await effect.race([reader.read()]);
 				if (!next?.value) break;
 
 				const format = capture.out.format.peek();
@@ -517,7 +517,7 @@ export class Encoder {
 				if (!effect.get(demanded)) return;
 
 				let reservation: Moq.Bandwidth.Reservation | undefined;
-				effect.subscribe(this.#config, (config) => {
+				effect.watch(this.#config, (config) => {
 					const bitrate = config?.catalog.bitrate;
 					if (bitrate === undefined) return;
 					if (!reservation) reservation = allocator.reserve(track.demand(), bitrate);
@@ -609,7 +609,7 @@ export class Encoder {
 				} finally {
 					frame.close();
 				}
-				await effect.race(encoder.flush());
+				await effect.race([encoder.flush()]);
 				if (superseded.aborted) return;
 				if (failure) throw failure;
 				encoder.close();

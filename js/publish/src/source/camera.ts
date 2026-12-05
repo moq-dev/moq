@@ -111,11 +111,11 @@ export class Camera {
 			// device list here and not while healthy, where a rerun would restart a working capture
 			// for unrelated device churn.
 			const spent = this.device.out.available.peek();
-			effect.subscribe(this.device.out.available, (available) => {
+			effect.watch(this.device.out.available, (available) => {
 				if (available !== spent) this.#retry.refund();
 			});
 			const permitted = this.device.out.permission.peek();
-			effect.subscribe(this.device.out.permission, (granted) => {
+			effect.watch(this.device.out.permission, (granted) => {
 				if (granted && !permitted) this.#retry.refund();
 			});
 			return;
@@ -146,7 +146,7 @@ export class Camera {
 
 			let stream: MediaStream | undefined;
 			try {
-				stream = await effect.race(media);
+				stream = await effect.race([media]);
 			} catch (error) {
 				// Either outcome reruns this effect, which reports a spent budget as `ended`.
 				if (!effect.abort.aborted) this.#retry.rejected(error);

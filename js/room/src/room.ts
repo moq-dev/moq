@@ -81,7 +81,7 @@ export class Room {
 			effect.cleanup(() => announced.close());
 
 			let local = this.in.identity.peek();
-			effect.subscribe(this.in.identity, (next) => {
+			effect.watch(this.in.identity, (next) => {
 				const previous = local;
 				local = next;
 				if (previous) this.#reconcile(previous, next);
@@ -103,7 +103,7 @@ export class Room {
 		effect: Effect,
 	): Promise<void> {
 		for (;;) {
-			const update = await effect.race(announced.next());
+			const update = await effect.race([announced.next()]);
 			if (!update) break;
 
 			// What lies beneath the prefix names the participant.

@@ -657,7 +657,7 @@ export class Broadcast {
 			let finished = false;
 			try {
 				for (;;) {
-					const update = await effect.race(fetchNext());
+					const update = await effect.race([fetchNext()]);
 					// A finished catalog means the publisher ended the broadcast. It keeps serving its tail
 					// until it closes or is withdrawn, which reruns this, so keep playing it, and read
 					// offline once `tail` has nothing left. One that ended empty has nothing to play.

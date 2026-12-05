@@ -155,7 +155,7 @@ const dispose = el.signals.run((effect) => {
     effect.cleanup(() => consumer.close());
     effect.spawn(async () => {
         for (;;) {
-            const state = await effect.race(consumer.latest());
+            const state = await effect.race([consumer.latest()]);
             if (state === undefined) break;
             console.log("metadata", state.value);
         }

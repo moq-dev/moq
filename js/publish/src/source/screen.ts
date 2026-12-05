@@ -105,7 +105,7 @@ export class Screen {
 		effect.spawn(async () => {
 			let media: MediaStream | undefined;
 			try {
-				media = await effect.race(pending);
+				media = await effect.race([pending]);
 			} catch (error) {
 				if (abort.aborted) return;
 				this.#state.set(ended(error));

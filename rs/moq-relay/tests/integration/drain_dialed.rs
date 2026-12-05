@@ -15,13 +15,10 @@ use moq_net::origin::{Cost, RouteKind};
 use moq_net::stats::{Registry, Routes, Withdrawal};
 use moq_relay::{Config, Relay, shutdown};
 
+use crate::timed;
+
 /// Only a hang reaches it.
 const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
 
 /// One relay running on the test runtime.
 struct Node {
