@@ -1365,13 +1365,12 @@ async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
 		ranges,
 	};
 	let consumer = track.consume(Some(subscription(1, None))).unwrap();
-	let joined = |min: u64, end: Option<u64>| Range {
-		start: Start::Live {
+	let joined = |min: u64, end: Option<u64>| {
+		Range::from(Start::Live {
 			min: Some(Duration::from_secs(min)),
 			max: None,
-		},
-		end,
-		..Default::default()
+		})
+		.with_end(end)
 	};
 	assert_eq!(consumer.control.subscription().ranges, [joined(1, None)]);
 
@@ -10453,11 +10452,7 @@ async fn range_times_select_the_containing_groups() {
 	};
 	assert_eq!(
 		migrated.resolve().unwrap(),
-		moq_net::track::Range {
-			start: moq_net::track::Start::Time(1_500),
-			end: Some(1_999),
-			..Default::default()
-		}
+		moq_net::track::Range::from(moq_net::track::Start::Time(1_500)).with_end(1_999)
 	);
 	// An exclusive end at 0 asked for nothing: an empty list, unlike the omitted default.
 	assert_eq!(starts(subscription(Some(Vec::new()))).await, Vec::<u64>::new());

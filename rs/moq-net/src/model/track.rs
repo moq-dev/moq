@@ -10496,22 +10496,17 @@ pub(crate) struct Opening<'a, V> {
 /// directly from a [`Producer`] for an in-process track. Carries this
 /// subscriber's [`Subscription`] preferences, which feed the producer's aggregate.
 ///
-/// # Local cursor vs wire preference
+/// # Ranges
 ///
-/// Group bounds exist at two levels:
+/// [`Subscription::ranges`], set via [`Self::update`], are both a **request to the publisher**
+/// and **this subscriber's read filter**. The publisher sees the union across every live
+/// subscriber, but each subscriber reads only the groups its own ranges cover, resolved where
+/// it is served: a live join placed by its [`Start::Live`] lag behind the latest group (or at
+/// the first to arrive, before any exists), again whenever the ranges are replaced.
 ///
-/// - [`Subscription::ranges`], set via [`Self::update`], are both a **request to the
-///   publisher** and **this subscriber's read filter**. The publisher sees the union across
-///   every live subscriber, but each subscriber reads only the groups its own ranges cover,
-///   resolved where it is served: a live join placed by its [`Start::Live`] lag behind the latest
-///   group (or at the first to arrive, before any exists), again whenever the ranges are
-///   replaced.
-/// - [`Self::with_range`] narrows **this subscriber's reads** further, without changing the
-///   publisher's demand.
-///
-/// A group outside either is held rather than skipped past, so widening either one later
-/// makes it available again. Within both, a live join's `max` decides what it
-/// still delivers, measured against the track's live edge; a history range delivers every group.
+/// A group outside them is held rather than skipped past, so widening them later makes it
+/// available again. Within them, a live join's `max` decides what it still delivers, measured
+/// against the track's live edge; a history range delivers every group.
 pub struct Subscriber {
 	name: Arc<str>,
 	// The broadcast this track belongs to; see [`Self::broadcast`].
@@ -14889,18 +14884,15 @@ impl Subscriber {
 	/// The budget remains attached to a returned group: if it stalls while newer data
 	/// advances, its pending frame read ends with `Error::Stream(StreamError::Old)`.
 	///
-	/// Honors the group range set by [`Self::with_range`]: a group beyond the cap is
-	/// passed without blocking in-range groups that arrive behind it, and holds nothing
-	/// here. Raising the cap, or widening the ranges, offers the groups it newly covers
-	/// that the cache still holds, newest first unless [`Order::Ascending`]. Widening the
+	/// Widening the ranges offers the groups they newly cover that the cache still holds,
+	/// newest first unless [`Order::Ascending`]. Widening the
 	/// budget offers the cached groups it skipped as stale and now covers the same way.
 	/// Once the track finishes, a reader with nothing left in range ends.
 	///
 	/// A reader whose [`Subscription::ranges`] all end ends too, once every group in them
 	/// was handed out, dropped, skipped as stale, or given up as unfillable, rather than
 	/// waiting for an update to widen them: a reader that wants more keeps a range open. A
-	/// [`Self::with_range`] cap never ends a read, since it may rise again, and a group it
-	/// keeps out stays owed. A track an origin serves from whichever of its routes is up ends
+	/// track an origin serves from whichever of its routes is up ends
 	/// the same way, once no route it left may still deliver a group in range.
 	/// Later reads return `Ok(None)` immediately too. Widening the ranges with
 	/// [`Self::update`] resumes reading the newly covered groups without replaying any.
@@ -16361,10 +16353,20 @@ impl Subscriber {
 	///
 	/// A local filter, not a request: it tells the publisher nothing, so groups outside it
 	/// are still delivered and simply not returned. To change what is requested, set
-	/// [`Subscription::ranges`] via [`Self::update`]. See [Local cursor vs wire
-	/// preference](Self#local-cursor-vs-wire-preference). One exception: on a track served
+	/// [`Subscription::ranges`] via [`Self::update`]. See [Ranges](Self#ranges). One exception: on a track served
 	/// across route changes, lowering the floor asks the serving route again for the groups
 	/// it newly covers within those ranges, since the route that delivered them may be gone.
+	#[cfg(not(feature = "test-support"))]
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
+		self.set_range(groups);
+		self
+	}
+
+	/// Behind the `test-support` feature: a test's door, not an API. See the crate-private
+	/// `with_range` it exposes.
+	#[cfg(feature = "test-support")]
+	#[doc(hidden)]
 	pub fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
 		self.set_range(groups);
 		self
@@ -16528,7 +16530,8 @@ impl Subscriber {
 		Ok(())
 	}
 
-	/// Poll for the track's largest location within [`Self::with_range`]: the current one, then each newer one, and `None` once the track ends.
+	/// Poll for the track's largest location: the current one, then each newer one, and `None`
+	/// once the track ends.
 	///
 	/// The largest is the newest group at the newest frame (0 while empty), as
 	/// the source reported it and its live feed delivered since, so nothing reports until
@@ -17013,10 +17016,8 @@ impl Ordered {
 	/// The next group with a higher key than any previously returned, or a gap this reader
 	/// gave up on (see [Gaps](Self#gaps)).
 	///
-	/// Honors the group range set by [`Subscriber::with_range`] before [`Subscriber::ordered`]:
-	/// a group past the cap stays in the producer's cache and becomes eligible again if
-	/// the cap rises or is removed. Ranges that all end end the read once they are
-	/// accounted for, as for [`Subscriber::poll_recv_group`].
+	/// Ranges that all end end the read once they are accounted for, as for
+	/// [`Subscriber::poll_recv_group`].
 	/// Later reads return `Ok(None)` immediately too; widening the ranges with
 	/// [`Self::update`] resumes reading above the end the read passed (or the cap, when that
 	/// was lower), so a group created below that end afterward is never handed out.
@@ -17357,7 +17358,7 @@ impl Ordered {
 		self.inner.poll_finished(waiter)
 	}
 
-	/// The largest location within [`Subscriber::with_range`]; see [`Subscriber::poll_largest`].
+	/// The track's largest location; see [`Subscriber::poll_largest`].
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_largest(&mut self, waiter: &kio::Waiter) -> Poll<Option<Position>> {
 		self.inner.poll_largest(waiter)

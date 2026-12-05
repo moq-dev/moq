@@ -337,11 +337,10 @@ fn table_subscription(ask: &serde_json::Value) -> Subscription {
 	let ranges = match ask.get("ranges").and_then(serde_json::Value::as_array) {
 		Some(ranges) => ranges
 			.iter()
-			.map(|range| Range {
-				start: start(range),
-				end: range.get("end").and_then(serde_json::Value::as_u64),
-				order: moq_net::track::Order::Ascending,
-				..Default::default()
+			.map(|range| {
+				Range::from(start(range))
+					.with_end(range.get("end").and_then(serde_json::Value::as_u64))
+					.with_order(moq_net::track::Order::Ascending)
 			})
 			.collect(),
 		None => vec![Range::ALL.with_order(moq_net::track::Order::Ascending)],

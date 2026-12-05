@@ -1066,19 +1066,17 @@ pub(crate) unsafe fn parse_subscription(
 		let ranges = ranges
 			.iter()
 			.map(|range| {
-				Ok(moq_net::track::Range {
-					start: match range.start_present {
-						true => moq_net::track::Start::Time(parse_range_time(&range.start)?),
-						false => moq_net::track::Start::Oldest,
-					},
-					end: range.end_present.then(|| parse_range_time(&range.end)).transpose()?,
-					priority: range.priority,
-					order: match range.order {
-						v if v == moq_order::MOQ_ORDER_DESCENDING as u32 => moq_net::track::Order::Descending,
-						v if v == moq_order::MOQ_ORDER_ASCENDING as u32 => moq_net::track::Order::Ascending,
-						_ => return Err(Error::InvalidCode),
-					},
+				Ok(moq_net::track::Range::from(match range.start_present {
+					true => moq_net::track::Start::Time(parse_range_time(&range.start)?),
+					false => moq_net::track::Start::Oldest,
 				})
+				.with_end(range.end_present.then(|| parse_range_time(&range.end)).transpose()?)
+				.with_priority(range.priority)
+				.with_order(match range.order {
+					v if v == moq_order::MOQ_ORDER_DESCENDING as u32 => moq_net::track::Order::Descending,
+					v if v == moq_order::MOQ_ORDER_ASCENDING as u32 => moq_net::track::Order::Ascending,
+					_ => return Err(Error::InvalidCode),
+				}))
 			})
 			.collect::<Result<Vec<_>, Error>>()?;
 		out = out.with_ranges(ranges);

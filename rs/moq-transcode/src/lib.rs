@@ -1194,11 +1194,8 @@ mod tests {
 		})
 		.await;
 
-		let past = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-			start: moq_net::track::Start::Time(3),
-			end: Some(4),
-			..Default::default()
-		}]);
+		let past = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(3)).with_end(4)]);
 		let rung = consumer.track("video/120p").unwrap();
 		let _subscriber = rung.subscribe(past).await.unwrap();
 
@@ -1265,11 +1262,8 @@ mod tests {
 		})
 		.await;
 
-		let past = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-			start: moq_net::track::Start::Time(3),
-			end: Some(4),
-			..Default::default()
-		}]);
+		let past = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(3)).with_end(4)]);
 		let rung = consumer.track("video/120p").unwrap();
 		let _subscriber = rung.subscribe(past).await.unwrap();
 

@@ -3364,11 +3364,7 @@ fn subscription_ranges_parse() {
 	};
 	assert_eq!(
 		parse(&[span], false).unwrap(),
-		vec![moq_net::track::Range {
-			start: moq_net::track::Start::Time(1_500),
-			end: Some(1_999),
-			..Default::default()
-		}]
+		vec![moq_net::track::Range::from(moq_net::track::Start::Time(1_500)).with_end(1_999)]
 	);
 	assert_eq!(parse(&[], false).unwrap(), Vec::new());
 	assert_eq!(
@@ -5819,11 +5815,10 @@ fn a_group_request_nobody_reads_is_withdrawn() {
 	let dynamic = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), group_cb.ptr) });
 
 	let ascending = |start, end: Option<u64>| {
-		moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-			start: moq_net::track::Start::Time(start),
-			end,
-			..Default::default()
-		}
+		moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(
+			start,
+		))
+		.with_end(end)
 		.with_order(moq_net::track::Order::Ascending)])
 	};
 	let mut reader = {
@@ -6024,11 +6019,8 @@ fn a_rejected_group_request_binds_only_its_readers() {
 		drop(producer.clone().finish().unwrap());
 	}
 	let subscribe = || {
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-			start: moq_net::track::Start::Time(6),
-			end: Some(6),
-			..Default::default()
-		}]);
+		let subscription = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(6)).with_end(6)]);
 		let mut state = State::lock();
 		let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
 		producer.subscribe(subscription)

@@ -157,20 +157,12 @@ fn at(key: u64) -> Timestamp {
 
 /// The groups from the one containing `start` through the one containing `end`.
 fn span(start: u64, end: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(start),
-		end: Some(end),
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(start)).with_end(end)
 }
 
 /// The groups from the one containing `start` onward.
 fn from(start: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(start),
-		end: None,
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(start))
 }
 
 /// Fanout sizes spanning a direct viewer, a small room, and a large room.

@@ -153,15 +153,13 @@ fn range_time(timestamp: MoqTimestamp) -> Result<u64, MoqError> {
 impl MoqRange {
 	/// This range as moq-net reads it.
 	pub(crate) fn resolve(self) -> Result<moq_net::track::Range, MoqError> {
-		Ok(moq_net::track::Range {
-			start: match self.start {
-				Some(start) => moq_net::track::Start::Time(range_time(start)?),
-				None => moq_net::track::Start::Oldest,
-			},
-			end: self.end.map(range_time).transpose()?,
-			priority: self.priority,
-			order: self.order.map_or_else(Default::default, Into::into),
+		Ok(moq_net::track::Range::from(match self.start {
+			Some(start) => moq_net::track::Start::Time(range_time(start)?),
+			None => moq_net::track::Start::Oldest,
 		})
+		.with_end(self.end.map(range_time).transpose()?)
+		.with_priority(self.priority)
+		.with_order(self.order.map_or_else(Default::default, Into::into)))
 	}
 }
 
