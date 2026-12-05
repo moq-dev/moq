@@ -84,7 +84,7 @@ pub struct Config {
 	pub stats: stats::Config,
 
 	/// Group cache sizing. Targets 10% of memory free unless `cache.capacity` or
-	/// `cache.headroom` says otherwise; `cache.headroom = "0"` removes that bound.
+	/// `cache.headroom` says otherwise; `cache.headroom = "none"` removes that bound.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub cache: cache::Config,
@@ -157,34 +157,8 @@ struct Cli {
 /// flattens it has its own spec, so `Config::spec()` would hand back the wrong
 /// one and read as though it were theirs.
 pub fn spec() -> &'static usage_rs::spec::Spec<'static> {
-	static SPEC: std::sync::OnceLock<usage_rs::spec::Spec<'static>> = std::sync::OnceLock::new();
-	SPEC.get_or_init(|| {
-		let base = Cli::spec();
-		// `[connect]` is the shared client fragment, flattened whole; its `url` and `tokens`
-		// still parse so [`Config::resolve`] can refuse them, but help no longer offers them.
-		let flags = base
-			.root
-			.flags
-			.iter()
-			.map(|meta| usage_rs::spec::FlagMeta {
-				hide: meta.hide || meta.flag.longs.iter().any(|long| REFUSED_CONNECT.contains(long)),
-				..*meta
-			})
-			.collect::<Vec<_>>();
-		let root = usage_rs::spec::CommandMeta {
-			flags: flags.leak(),
-			..*base.root
-		};
-		usage_rs::spec::Spec {
-			root: Box::leak(Box::new(root)),
-			..*base
-		}
-	})
+	Cli::spec()
 }
-
-/// The `[connect]` flags a relay refuses: cluster dials take their peers and
-/// credentials from `[cluster]`.
-const REFUSED_CONNECT: [&str; 2] = ["connect", "connect-token"];
 
 /// Every setting the relay merges, as its flags declare them.
 pub(crate) const fn registry() -> usage_rs::config::Registry {
@@ -376,7 +350,6 @@ impl Config {
 	pub(crate) fn resolve(mut self) -> anyhow::Result<Resolved> {
 		let deprecated = self.deprecated();
 		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
-		self.check_connect()?;
 		// Here rather than at an endpoint, since io_uring workers and lazily built
 		// dial clients would otherwise check `[quic]` late or never. `[limits.peer.quic]`
 		// is checked by `Cluster::new`, which embedders call directly.
@@ -404,33 +377,6 @@ impl Config {
 			.clone();
 		self.connect.implementation = Some(implementation);
 		Ok(Resolved(self))
-	}
-
-	/// Refuse the `[connect]` keys a cluster dial has no use for.
-	///
-	/// The relay flattens the whole client fragment as the template for cluster dials,
-	/// but a peer's address and credential come from `[cluster]`: a URL here would be
-	/// read by nothing, and tokens here would reach every peer, LAN ones included.
-	fn check_connect(&self) -> anyhow::Result<()> {
-		let mut refused = Vec::new();
-		if self.connect.url.is_some() {
-			refused.push(
-				"--connect / MOQ_CONNECT / connect.url: name the peers to dial with \
-				 --cluster-connect / MOQ_CLUSTER_CONNECT / cluster.connect",
-			);
-		}
-		if !self.connect.tokens.is_empty() {
-			refused.push(
-				"--connect-token / MOQ_CONNECT_TOKEN / connect.tokens: give peers a credential with \
-				 --cluster-token / MOQ_CLUSTER_TOKEN / cluster.token, or a `token` on a cluster.connect peer",
-			);
-		}
-		anyhow::ensure!(
-			refused.is_empty(),
-			"moq-relay does not read these settings; remove them and try again:\n  {}",
-			refused.join("\n  ")
-		);
-		Ok(())
 	}
 
 	/// Refuse worker options that need a worker group, or a build, this relay lacks.
@@ -621,23 +567,32 @@ mod tests {
 		let path = dir.path().join("limits.toml");
 		std::fs::write(&path, "[limits.client]\nannounces = 7\n[limits.peer]\nannounces = 90\n").unwrap();
 		let config = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()]).unwrap();
-		assert_eq!(config.limits.client.resolve().announces, 7);
-		assert_eq!(config.limits.peer.resolve().announces, 90);
+		assert_eq!(config.limits.client.resolve().unwrap().announces, 7);
+		assert_eq!(config.limits.peer.resolve().unwrap().announces, 90);
 		// Clients are bounded by default; a peer link carrying every publisher is not.
-		assert_eq!(config.limits.client.resolve().live_edges, Some(256 << 20));
-		assert_eq!(config.limits.peer.resolve().live_edges, None);
+		assert_eq!(config.limits.client.resolve().unwrap().live_edges, Some(256 << 20));
+		assert_eq!(config.limits.peer.resolve().unwrap().live_edges, None);
 		let config = Config::parse([
 			std::ffi::OsString::from("moq-relay"),
-			path.into(),
+			path.clone().into(),
 			"--limits-client-announces=0".into(),
-			"--limits-client-live-edges=0".into(),
+			"--limits-client-live-edges=none".into(),
 			"--limits-peer-live-edges=1024".into(),
 		])
 		.unwrap();
-		assert_eq!(config.limits.client.resolve().announces, 0);
-		assert_eq!(config.limits.peer.resolve().announces, 90);
-		assert_eq!(config.limits.client.resolve().live_edges, None);
-		assert_eq!(config.limits.peer.resolve().live_edges, Some(1024));
+		assert_eq!(config.limits.client.resolve().unwrap().announces, 0);
+		assert_eq!(config.limits.peer.resolve().unwrap().announces, 90);
+		assert_eq!(config.limits.client.resolve().unwrap().live_edges, None);
+		assert_eq!(config.limits.peer.resolve().unwrap().live_edges, Some(1024));
+		// The released zero for no bound fails loudly rather than shedding every live edge.
+		let config = Config::parse([
+			std::ffi::OsString::from("moq-relay"),
+			path.into(),
+			"--limits-client-live-edges=0".into(),
+		])
+		.unwrap();
+		let err = config.limits.client.resolve().unwrap_err().to_string();
+		assert!(err.contains("none"), "{err}");
 	}
 
 	/// `[limits.peer.quic]` mirrors `[quic]`'s keys without touching `[quic]` itself.
@@ -812,34 +767,29 @@ mod tests {
 		}
 	}
 
-	/// What the refusal says for `[connect]`'s URL and its tokens.
-	const REFUSED_URL: &str = "--connect / MOQ_CONNECT / connect.url: name the peers to dial with \
-	                           --cluster-connect / MOQ_CLUSTER_CONNECT / cluster.connect";
-	const REFUSED_TOKENS: &str = "--connect-token / MOQ_CONNECT_TOKEN / connect.tokens: give peers a credential \
-	                              with --cluster-token / MOQ_CLUSTER_TOKEN / cluster.token";
-
-	/// `[connect]`'s URL and tokens stop the relay from a flag or the file, naming
-	/// what replaces each, while the rest of `[connect]` still resolves.
+	/// The relay's `[connect]` is only the dial template: a URL or tokens there, from a
+	/// flag or the file, fail to parse, since cluster peers and their credentials come
+	/// from `[cluster]`. The rest of `[connect]` still resolves.
 	#[test]
-	fn connect_url_and_tokens_refuse_to_boot() {
+	fn connect_url_and_tokens_are_unknown() {
 		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_CONNECT_TOKEN"]).isolate() {
 			return;
 		}
-		let refusal = |config: Config| config.resolve().expect_err("must refuse").to_string();
-
-		let flags = Config::parse(["moq-relay", "--connect", "https://peer.example/"]).unwrap();
-		let err = refusal(flags);
-		assert!(err.contains(REFUSED_URL) && !err.contains("connect.tokens"), "{err}");
-		let flags = Config::parse(["moq-relay", "--connect-token", "secret"]).unwrap();
-		let err = refusal(flags);
-		assert!(err.contains(REFUSED_TOKENS) && !err.contains("connect.url"), "{err}");
+		assert!(Config::parse(["moq-relay", "--connect", "https://peer.example/"]).is_err());
+		assert!(Config::parse(["moq-relay", "--connect-token", "secret"]).is_err());
 
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("relay.toml");
-		std::fs::write(&path, "[connect]\nurl = 'https://peer.example/'\ntokens = ['secret']\n").unwrap();
-		let file = Config::parse([std::ffi::OsString::from("moq-relay"), path.into()]).unwrap();
-		let err = refusal(file);
-		assert!(err.contains(REFUSED_URL) && err.contains(REFUSED_TOKENS), "{err}");
+		for section in [
+			"[connect]\nurl = 'https://peer.example/'\n",
+			"[connect]\ntokens = ['secret']\n",
+		] {
+			std::fs::write(&path, section).unwrap();
+			let err = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()])
+				.expect_err("must refuse")
+				.to_string();
+			assert!(err.contains("unknown field"), "{section}: {err}");
+		}
 
 		let rest = Config::parse([
 			"moq-relay",
@@ -853,27 +803,12 @@ mod tests {
 			"ca.pem",
 		])
 		.unwrap();
-		rest.resolve().expect("the dial template's other keys still resolve");
+		rest.resolve().expect("the dial template's keys resolve");
 	}
 
-	/// The same refusal from the environment, the half a deployment most often uses.
+	/// `--help` offers the dial template's flags but no target to dial.
 	#[test]
-	fn connect_env_refuses_to_boot() {
-		if !test_env::Env::default()
-			.set("MOQ_CONNECT", "https://peer.example/")
-			.set("MOQ_CONNECT_TOKEN", "secret")
-			.isolate()
-		{
-			return;
-		}
-		let config = Config::parse(["moq-relay"]).unwrap();
-		let err = config.resolve().expect_err("must refuse").to_string();
-		assert!(err.contains(REFUSED_URL) && err.contains(REFUSED_TOKENS), "{err}");
-	}
-
-	/// `--help` no longer offers the two refused `[connect]` flags, and still lists the rest.
-	#[test]
-	fn help_omits_the_refused_connect_flags() {
+	fn help_omits_the_connect_target_flags() {
 		let argv = [std::ffi::OsStr::new("--help")];
 		let err = Cli::parse_from(&argv).unwrap_err();
 		let help = moq_tokio::cli::answer(spec(), Cli::command(), &argv, err)

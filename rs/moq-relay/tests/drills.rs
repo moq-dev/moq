@@ -324,17 +324,19 @@ fn quic() -> moq_tokio::quic::Config {
 
 /// [`client`], with `quic` as its transport tuning.
 fn client_over(url: &url::Url, quic: moq_tokio::quic::Config) -> moq_tokio::Client {
-	let mut config = dial();
-	config.url = Some(url.clone());
-	config.init(quic).expect("client init")
+	let mut target = moq_tokio::connect::Dial::default();
+	target.config = dial();
+	target.target.url = Some(url.clone());
+	target.init(quic).expect("client init")
 }
 
 /// [`client_over`], speaking only `version`.
 fn client_on(url: &url::Url, quic: moq_tokio::quic::Config, version: moq_net::Version) -> moq_tokio::Client {
-	let mut config = dial();
-	config.url = Some(url.clone());
-	config.version = vec![version];
-	config.init(quic).expect("client init")
+	let mut target = moq_tokio::connect::Dial::default();
+	target.config = dial();
+	target.config.version = vec![version];
+	target.target.url = Some(url.clone());
+	target.init(quic).expect("client init")
 }
 
 /// How a drill's clients, and a relay dialing a peer, connect: trusting the
@@ -1665,7 +1667,6 @@ async fn a_stale_peer_link_drains_its_routes_until_heard() {
 	let subscriber = moq_tokio::origin::spawn();
 	let mut announced = subscriber.consume().routes();
 	let mut dialing = dial();
-	dialing.url = Some(edge.url());
 	dialing.version = vec![lite07];
 	let _subscribe = kio::clock::timeout(
 		TIMEOUT,

@@ -58,7 +58,7 @@ async fn follow(
 	out: &mut (impl AsyncWrite + Unpin),
 ) -> anyhow::Result<()> {
 	let url = moq
-		.client
+		.target
 		.url
 		.clone()
 		.context("`announced` dials a relay: pass --connect <url>")?;
@@ -71,10 +71,7 @@ async fn follow(
 		.with_context(|| format!("failed to scope to `{prefix}`"))?;
 
 	// Subscribe-only: this session reads and never publishes.
-	let client = net
-		.client(moq.client.clone())?
-		.with_subscriber(origin.clone())
-		.with_reconnect(false);
+	let client = net.client(&moq)?.with_subscriber(origin.clone()).with_reconnect(false);
 	let connection = client.connect(url).await.context("failed to connect")?;
 
 	let mut announced = origin.consume().announced();
@@ -216,7 +213,7 @@ mod tests {
 
 			let (moq, _) = parse(&connect, &[]);
 			let publisher = net()
-				.client(moq.client.clone())
+				.client(&moq)
 				.expect("client")
 				.with_publisher(origin.consume())
 				.with_reconnect(false)

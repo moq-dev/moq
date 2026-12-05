@@ -236,7 +236,7 @@ impl Fixture {
 			response.json().await.expect("list body")
 		} else {
 			let _ = response.text().await;
-			List { sessions: Vec::new() }
+			List::default()
 		};
 		(status, list)
 	}

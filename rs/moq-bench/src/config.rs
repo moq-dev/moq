@@ -88,7 +88,7 @@ pub struct Config {
 	/// The MoQ client (QUIC/TLS) configuration.
 	#[usage(flatten)]
 	#[serde(default)]
-	pub client: moq_tokio::connect::Config,
+	pub client: moq_tokio::connect::Dial,
 
 	/// QUIC transport tuning (`--quic-*`).
 	#[usage(flatten)]
@@ -441,8 +441,11 @@ tls.insecure = true
 		let config = Config::parse_and_merge(args).unwrap();
 		assert_eq!(config.connections(), Range::new(100, 100));
 		assert_eq!(config.fps(), Range::new(24, 60));
-		assert_eq!(config.client.url.as_ref().unwrap().as_str(), "https://example.com/");
-		assert_eq!(config.client.tls.insecure, Some(true));
+		assert_eq!(
+			config.client.target.url.as_ref().unwrap().as_str(),
+			"https://example.com/"
+		);
+		assert_eq!(config.client.config.tls.insecure, Some(true));
 
 		// CLI flag wins over the TOML value.
 		let args = vec![
@@ -457,7 +460,7 @@ tls.insecure = true
 		assert_eq!(config.connections(), Range::new(5, 10));
 		// Untouched TOML field is still intact.
 		assert_eq!(config.fps(), Range::new(24, 60));
-		assert_eq!(config.client.tls.insecure, Some(false));
+		assert_eq!(config.client.config.tls.insecure, Some(false));
 	}
 
 	#[test]
@@ -489,7 +492,7 @@ url = "https://example.com"
 		assert!(err.to_string().contains("report"), "unexpected error: {err}");
 	}
 
-	/// `main` reads `client.url` as a plain field, which a released
+	/// `main` reads `client.target.url` as a plain field, which a released
 	/// `--client-connect` never reaches. Refuse the run and name `--connect`, rather
 	/// than fail the `--connect is required` check the operator thinks they passed.
 	#[test]
@@ -659,7 +662,7 @@ url = "https://example.com"
 		])
 		.unwrap();
 		assert_eq!(
-			config.client.url.as_ref().unwrap().as_str(),
+			config.client.target.url.as_ref().unwrap().as_str(),
 			"https://from-file.example/"
 		);
 		let source = config
@@ -679,7 +682,7 @@ url = "https://example.com"
 		])
 		.unwrap();
 		assert_eq!(
-			config.client.url.as_ref().unwrap().as_str(),
+			config.client.target.url.as_ref().unwrap().as_str(),
 			"https://from-cli.example/"
 		);
 		assert!(

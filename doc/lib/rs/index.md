@@ -115,7 +115,7 @@ already queued, then `Client::close` sends the QUIC close. Runnable examples:
 URLs may be `https://` (QUIC or WebTransport, with a WebSocket fallback),
 `moql://`/`moqt://` (raw QUIC), `ws://`/`wss://` (WebSocket), or
 `tcp://`/`tls://`/`unix://` (qmux). Put credentials in
-`connect::Config::tokens` rather than the URL: the first rides SETUP (and
+`Client::with_credentials` (or a `connect::Dial`'s `tokens`) rather than the URL: the first rides SETUP (and
 `?jwt=` while an offered version needs it), each other widens the grant in band,
 and `Connection::tokens().set(...)` replaces them before they expire, with
 `answered().await` reporting the relay's verdict. A `?jwt=`
