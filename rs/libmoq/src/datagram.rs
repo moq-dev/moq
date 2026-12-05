@@ -106,6 +106,9 @@ pub unsafe extern "C" fn moq_publish_datagrams_demand(
 
 /// Read a datagram demand watcher's current aggregate priority.
 ///
+/// Once the track is freed, it reads the priority last delivered to the watcher's callback,
+/// until that callback's terminal call.
+///
 /// # Safety
 /// `present` and `out` must point to writable values.
 #[unsafe(no_mangle)]

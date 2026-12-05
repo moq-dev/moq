@@ -45,6 +45,7 @@ impl<T> Clone for Producer<T> {
 impl<T> Producer<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
+		let _hold = kio::hold();
 		self.inner.lock().unwrap().track.inner.subscribe()
 	}
 
@@ -88,6 +89,7 @@ impl<T: Serialize> Producer<T> {
 	///
 	/// Returns the encoded size of the frame written.
 	pub fn append(&mut self, value: &T, at: moq_net::Timestamp) -> Result<usize> {
+		let _hold = kio::hold();
 		self.inner.lock().unwrap().append(value, at)
 	}
 
@@ -96,6 +98,7 @@ impl<T: Serialize> Producer<T> {
 	/// Clones sharing the track see it ended: their next [`append`](Self::append) fails. A log a
 	/// failed append already ended can't finish, so it fails with that append's cause.
 	pub fn finish(self) -> Result<Finished<T>> {
+		let _hold = kio::hold();
 		self.inner.lock().unwrap().finish()?;
 		Ok(Finished {
 			inner: self.inner,
@@ -123,6 +126,7 @@ pub struct Finished<T> {
 impl<T> Finished<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
+		let _hold = kio::hold();
 		self.inner.lock().unwrap().track.inner.subscribe()
 	}
 
@@ -141,6 +145,10 @@ impl<T> Producer<T> {
 }
 
 /// Shared publishing state behind [`Producer`]'s `Arc<Mutex>`.
+///
+/// A call that may wake a reader (a write, a subscribe, a track ending) opens a [`kio::hold`]
+/// before locking: a reader polled inline by its wake may call back into a clone of the producer,
+/// so its wake goes out only once the lock is released.
 ///
 /// The track and the encoder are separate fields so a [`Pending`](super::Pending) record (which
 /// borrows the encoder) and the write that consumes it (which borrows the track) don't contend for
@@ -265,5 +273,32 @@ impl Track {
 		group?;
 		track?;
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A first record that fails to encode releases the track while the producer is locked, and the
+	/// reader waiting for that record, polled inline by its wake, must find the lock free.
+	#[test]
+	fn a_failed_first_record_wakes_its_reader_unlocked() {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default())
+			.unwrap();
+		let mut reader = track.subscribe(None);
+		// A map with non-string keys can't be represented as JSON, so serialization fails.
+		let mut producer = Producer::<std::collections::BTreeMap<(u8, u8), u8>>::new(track, Config::default());
+		let (waiter, reentry) = crate::state::reentrant(producer.inner.clone());
+		assert!(reader.poll_recv_group(&waiter).is_pending());
+
+		let bad = std::collections::BTreeMap::from([((1, 2), 3)]);
+		assert!(producer.append(&bad, moq_net::Timestamp::unscaled(0)).is_err());
+		assert!(
+			reentry.reentered(),
+			"the reader was not woken, or was woken under the lock"
+		);
 	}
 }

@@ -270,6 +270,19 @@ test("finishing returns a log that appends nothing", async () => {
 	expect(await drain(track.subscribe())).toEqual([0]);
 });
 
+// Mirrors the Rust `appending_after_finish_fails_without_aborting`: a stale append is refused
+// without turning the completed log into a failed one.
+test("appending after finish fails without failing the log", async () => {
+	const track = new Track.Producer("test");
+	const producer = new Producer<Rec>({ track });
+	producer.append({ n: 0 }, key());
+	producer.finish();
+
+	expect(() => producer.append({ n: 1 }, key())).toThrow("track is closed");
+	expect(() => producer.finish()).not.toThrow();
+	expect(await drain(track.subscribe())).toEqual([0]);
+});
+
 test("closing a producer ends readers short, and a later finish changes nothing", async () => {
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });

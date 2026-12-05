@@ -68,6 +68,7 @@ impl<T> Producer<T> {
 
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
+		let _hold = kio::hold();
 		self.inner.lock().unwrap().track.inner.subscribe()
 	}
 
@@ -95,6 +96,7 @@ impl<T> Producer<T> {
 	/// A no-op when the window is already empty, and clamped to what it holds, so a caller can trim
 	/// unconditionally.
 	pub fn pop(&mut self, count: u64, at: moq_net::Timestamp) -> Result<()> {
+		let _hold = kio::hold();
 		self.inner.lock().unwrap().pop(count, at)
 	}
 
@@ -103,6 +105,7 @@ impl<T> Producer<T> {
 	/// Idempotent: cutting when no group is open does nothing. A caller that stores complete groups
 	/// cuts after its edits, so every edit so far sits in a group no later frame can extend.
 	pub fn cut(&mut self) -> Result<()> {
+		let _hold = kio::hold();
 		self.inner.lock().unwrap().cut()
 	}
 
@@ -120,6 +123,7 @@ impl<T> Producer<T> {
 	/// beside the edits. Errors once the track is finished or closed.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_refresh(&self, waiter: &kio::Waiter) -> std::task::Poll<Result<()>> {
+		let _hold = kio::hold();
 		self.inner.lock().unwrap().poll_refresh(waiter)
 	}
 
@@ -128,6 +132,7 @@ impl<T> Producer<T> {
 	/// Clones sharing the track see it ended: their edits fail with [`moq_net::Error::Closed`]. A
 	/// finish that fails gives up the open group instead, and those clones then report its cause.
 	pub fn finish(self) -> Result<Finished<T>> {
+		let _hold = kio::hold();
 		self.inner.lock().unwrap().finish()?;
 		Ok(Finished {
 			inner: self.inner,
@@ -139,6 +144,7 @@ impl<T> Producer<T> {
 impl<T: Serialize> Producer<T> {
 	/// Append a record at `at` (see [`Timed::at`](crate::Timed::at)).
 	pub fn push(&mut self, value: &T, at: moq_net::Timestamp) -> Result<()> {
+		let _hold = kio::hold();
 		self.inner.lock().unwrap().push(value, at)
 	}
 }
@@ -161,6 +167,7 @@ pub struct Finished<T> {
 impl<T> Finished<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
+		let _hold = kio::hold();
 		self.inner.lock().unwrap().track.inner.subscribe()
 	}
 
@@ -181,6 +188,10 @@ impl<T> Finished<T> {
 }
 
 /// Shared publishing state behind [`Producer`]'s `Arc<Mutex>`.
+///
+/// A call that may wake a reader (a write, a subscribe, a track ending) opens a [`kio::hold`]
+/// before locking: a reader polled inline by its wake may call back into a clone of the producer,
+/// so its wake goes out only once the lock is released.
 ///
 /// The track and the encoder are separate fields so a [`Pending`](super::Pending) frame (which
 /// borrows the encoder) and the write that consumes it (which borrows the track) don't contend for
@@ -525,6 +536,42 @@ mod tests {
 		// The first group finished; the one the failed write published was given up before the
 		// reader took it, so it is never handed out.
 		assert_eq!(read, 1);
+	}
+
+	/// A failed finish releases the track while the producer is locked, and the reader waiting for
+	/// the next group, polled inline by its wake, must find the lock free.
+	#[test]
+	fn a_failed_finish_wakes_its_reader_unlocked() {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default())
+			.unwrap();
+		let mut reader = track.subscribe(None);
+		let mut producer = Producer::<Value>::new(track, Config::default());
+		producer
+			.push(&json!({ "n": 1 }), moq_net::Timestamp::unscaled(1))
+			.unwrap();
+
+		// Swap in a group whose track already dropped, which can't finish.
+		let other = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("other", moq_net::track::Info::default())
+			.unwrap();
+		let aborted = other
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
+			.unwrap();
+		drop(other);
+		let open = producer.inner.lock().unwrap().track.group.replace(aborted);
+		let _finished = open.expect("an open group").finish().unwrap();
+
+		let (waiter, reentry) = crate::state::reentrant(producer.inner.clone());
+		assert!(matches!(reader.poll_recv_group(&waiter), Poll::Ready(Ok(Some(_)))));
+		assert!(reader.poll_recv_group(&waiter).is_pending());
+		assert!(producer.clone().finish().is_err());
+		assert!(
+			reentry.reentered(),
+			"the reader was not woken, or was woken under the lock"
+		);
 	}
 
 	/// A finish that fails releases the track, so a reader waiting past the last group ends while

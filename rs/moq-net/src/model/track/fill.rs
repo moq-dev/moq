@@ -523,14 +523,12 @@ impl FillState {
 		self.generation
 	}
 
-	/// Retire every handler as a renewal hands the track to the next producer, as if the last
-	/// one left: what they never took ends, and the next producer's handles serve what follows.
+	/// Retire every handler as a renewal hands the track to the next producer. What they never
+	/// took stays queued for the next producer's handles, the renewal's own among them, and ends
+	/// as at any last handler leaving if those go too, or with the track if the renewal fails.
 	pub(super) fn retire(&mut self) {
 		self.generation += 1;
 		self.handlers = 0;
-		for id in std::mem::take(&mut self.queue) {
-			self.end(id);
-		}
 	}
 
 	/// Count a handler of `generation` out. The last one leaving drops what it never took, so

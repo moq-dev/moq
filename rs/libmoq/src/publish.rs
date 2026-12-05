@@ -1964,15 +1964,37 @@ impl Drop for Datagrams {
 		for watcher in self.watchers.drain(..) {
 			if let Some(watcher) = watcher.upgrade() {
 				// Dropped once the slot is unlocked, since ending the track wakes its watcher.
-				let producer = watcher.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+				let producer = watcher
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner)
+					.producer
+					.take();
 				drop(producer);
 			}
 		}
 	}
 }
 
-/// A demand watcher's producer clone, `None` once the track's handle went.
-type Watched = std::sync::Mutex<Option<moq_net::datagram::Producer>>;
+/// What a demand watcher reads its track through.
+type Watched = std::sync::Mutex<Watch>;
+
+struct Watch {
+	/// The watcher's producer clone, `None` once the track's handle went.
+	producer: Option<moq_net::datagram::Producer>,
+	/// The priority the watcher last delivered (or is delivering), which a callback reads once the
+	/// handle went: the task may still deliver an event it captured before then.
+	delivered: Option<i8>,
+}
+
+impl Watch {
+	/// The track's priority while its handle is held, else the one last delivered.
+	fn priority(&self) -> Option<i8> {
+		match &self.producer {
+			Some(producer) => producer.priority(),
+			None => self.delivered,
+		}
+	}
+}
 
 struct DatagramRequest {
 	request: moq_net::datagram::Request,
@@ -2092,8 +2114,11 @@ impl Publish {
 
 	pub fn datagrams_demand(&mut self, track: Id, callback: OnStatus) -> Result<Id, Error> {
 		let entry = self.datagrams.get_mut(track).ok_or(Error::TrackNotFound)?;
-		let watched = Arc::new(Watched::new(Some(entry.producer.clone())));
 		let priority = entry.producer.priority();
+		let watched = Arc::new(Watched::new(Watch {
+			producer: Some(entry.producer.clone()),
+			delivered: priority,
+		}));
 		entry.watchers.retain(|watcher| watcher.strong_count() > 0);
 		entry.watchers.push(Arc::downgrade(&watched));
 		let alive = entry.alive.consume();
@@ -2106,6 +2131,10 @@ impl Publish {
 			let res = crate::ffi::run(async move {
 				let mut priority = priority;
 				loop {
+					watched
+						.lock()
+						.unwrap_or_else(std::sync::PoisonError::into_inner)
+						.delivered = priority;
 					callback.call(match priority {
 						Some(_) => moq_demand::MOQ_DEMAND_WANTED as i32,
 						None => moq_demand::MOQ_DEMAND_UNWANTED as i32,
@@ -2117,7 +2146,7 @@ impl Publish {
 					 next = kio::wait(|waiter| {
 						 let mut watched = watched.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 						 // Emptied only as `alive` closes, which wakes this task to end.
-						 let Some(producer) = watched.as_mut() else {
+						 let Some(producer) = watched.producer.as_mut() else {
 							 return std::task::Poll::Pending;
 						 };
 						 loop {
@@ -2141,8 +2170,8 @@ impl Publish {
 
 	pub fn datagram_demand_priority(&self, id: Id) -> Result<Option<i8>, Error> {
 		let entry = self.datagram_demand.get(id).ok_or(Error::NotFound)?;
-		let producer = entry.producer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-		Ok(producer.as_ref().ok_or(Error::TrackNotFound)?.priority())
+		let watch = entry.producer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		Ok(watch.priority())
 	}
 
 	pub fn datagram_demand_close(&mut self, id: Id) -> Result<(), Error> {

@@ -2885,7 +2885,8 @@ mod test {
 	}
 
 	/// A renewal retires the outgoing producer's fill handler: its loop ends rather than taking a
-	/// fill meant for the next producer, whose own handler serves it.
+	/// fill meant for the next producer, and its writes no longer land. A fetch it never took
+	/// stays queued for the next producer's handler.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_renewal_retires_the_outgoing_fill_handler() {
@@ -2897,22 +2898,43 @@ mod test {
 		let _reader = reader.await.unwrap();
 		track.append_next().unwrap().finish().unwrap();
 		let old = track.requests();
+		let fetching = consumer.track("video").unwrap();
+		let early = kio::clock::sim::spawn(async move { fetching.fetch_group(7, None).await });
+		// Queued, and taken by nobody before the producer drops.
+		kio::clock::sim::yield_now().await;
 		let waiting = old.requested_fill();
 		drop(track);
 
 		assert!(matches!(waiting.await, Ok(None)), "the old loop ends");
-		let next = dynamic.assert_request().accept(crate::track::Info::timed());
+		// Taken before the accept, as a handler serving fetches does, so the queued one waits for it.
+		let request = dynamic.assert_request();
+		let fills = request.requests();
+		let next = request.accept(crate::track::Info::timed());
 		next.append_next().unwrap().finish().unwrap();
 		next.append_next().unwrap().finish().unwrap();
-		let fills = next.requests();
-		let fetch = consumer.track("video").unwrap().fetch_group(9, None);
 		let fill = fills.requested_fill().await.unwrap().expect("a live track");
-		assert_eq!(fill.start().group, 9);
+		assert_eq!(fill.start().group, 7, "the queued fetch carried over");
+		fill.accept(7, None).unwrap().expect("a fresh group").finish().unwrap();
+		drop(fill);
+		assert_eq!(early.await.unwrap().unwrap().start, 7);
+
 		assert!(
 			matches!(old.requested_fill().await, Ok(None)),
 			"the old handler takes none"
 		);
-		drop((fill, fetch));
+		old.skip_groups(9..10);
+		assert!(
+			matches!(
+				old.create_group(Frame::new(crate::Timestamp::from_millis(9).unwrap(), &b"x"[..])),
+				Err(Error::Dropped)
+			),
+			"a retired handler writes nothing"
+		);
+		fills
+			.create_group(Frame::new(crate::Timestamp::from_millis(9).unwrap(), &b"y"[..]))
+			.expect("the retired handler's skip did not land")
+			.finish()
+			.unwrap();
 	}
 
 	/// A fill handler taken from a request ends with the request's rejection, rather than keeping

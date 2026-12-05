@@ -51,6 +51,9 @@ export class Producer<T> {
 	 */
 	append(value: T, at: Moq.Time.Timestamp): void {
 		if (this.#failed) throw this.#failed;
+		// A stale append to an ended log is the caller's mistake, not a hole in the log: refused
+		// before the track does, it can't record a failure that would fail a completed log's finish.
+		if (this.#closed) throw new Error("track is closed");
 		// Encode first: the group opens with its first record, and the record stays uncommitted until
 		// the write lands.
 		let record: Pending;

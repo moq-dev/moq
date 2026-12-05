@@ -1021,12 +1021,17 @@ mod test {
 			end.map(|end| end.map(|group| group.map(|_| ())))
 		);
 
-		// What the producer still answers reports the released track.
+		// What the producer still answers reports the released track: a late subscriber reads it as
+		// the first reader did.
 		assert!(producer.demand().closed().now_or_never().is_some());
 		let mut late = producer.consume();
 		assert!(matches!(
 			late.poll_recv_group(&kio::Waiter::noop()),
-			Poll::Ready(Err(_))
+			Poll::Ready(Ok(Some(_)))
+		));
+		assert!(matches!(
+			late.poll_recv_group(&kio::Waiter::noop()),
+			Poll::Ready(Err(moq_net::Error::Unroutable))
 		));
 	}
 

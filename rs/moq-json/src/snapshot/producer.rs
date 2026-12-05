@@ -56,6 +56,7 @@ impl<T> Clone for Producer<T> {
 impl<T> Producer<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
+		let _hold = kio::hold();
 		take(&self.inner).track.inner.subscribe()
 	}
 
@@ -101,6 +102,7 @@ impl<T: Serialize> Producer<T> {
 	/// beside the updates. Errors once the track is closed.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_refresh(&self, waiter: &kio::Waiter) -> std::task::Poll<Result<()>> {
+		let _hold = kio::hold();
 		take(&self.inner).poll_refresh(waiter)
 	}
 
@@ -109,6 +111,7 @@ impl<T: Serialize> Producer<T> {
 	/// Returns the encoded size of the frame written, or `None` if the value is unchanged from the
 	/// previous publish and nothing was written.
 	pub fn update(&mut self, value: &T, at: moq_net::Timestamp) -> Result<Option<usize>> {
+		let _hold = kio::hold();
 		take(&self.inner).update(value, at)
 	}
 
@@ -179,7 +182,7 @@ impl<T: Serialize> Producer<T> {
 		};
 
 		Ok(Guard {
-			inner,
+			inner: Some(inner),
 			value,
 			dirty: false,
 			at,
@@ -196,6 +199,7 @@ impl<T: Serialize> Producer<T> {
 	/// schedule without tracking what has been published since the last one. Inert when deltas are
 	/// disabled, where every frame already gets its own group.
 	pub fn cut(&mut self) -> Result<()> {
+		let _hold = kio::hold();
 		take(&self.inner).cut()
 	}
 
@@ -205,6 +209,7 @@ impl<T: Serialize> Producer<T> {
 	/// [`update`](Self::update) fails. A finish that fails stops the producer with the cause, which
 	/// those clones then report.
 	pub fn finish(self) -> Result<Finished<T>> {
+		let _hold = kio::hold();
 		take(&self.inner).finish()?;
 		Ok(Finished {
 			inner: self.inner,
@@ -232,6 +237,7 @@ pub struct Finished<T> {
 impl<T> Finished<T> {
 	/// Create a subscriber for the underlying track.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
+		let _hold = kio::hold();
 		take(&self.inner).track.inner.subscribe()
 	}
 
@@ -251,7 +257,8 @@ impl<T> Finished<T> {
 /// caller can act on the failure itself. A panic while the guard is held skips publication, so a
 /// torn edit is discarded instead of reaching the wire.
 pub struct Guard<'a, T: Serialize> {
-	inner: MutexGuard<'a, Inner<T>>,
+	/// Taken only as the guard drops, to unlock before the wakes held while publishing go out.
+	inner: Option<MutexGuard<'a, Inner<T>>>,
 	value: T,
 	dirty: bool,
 	at: moq_net::Timestamp,
@@ -264,7 +271,11 @@ impl<T: Serialize> Guard<'_, T> {
 	/// mutated. Unlike a drop, a failure here leaves the track open: the caller has the error and
 	/// decides what to do with it.
 	pub fn commit(mut self) -> Result<()> {
-		self.publish()
+		let _hold = kio::hold();
+		let result = self.publish();
+		// Unlock while the publish's wakes are still held.
+		drop(self);
+		result
 	}
 
 	/// Publish a dirty value once, clearing the dirty flag so it isn't published again.
@@ -275,7 +286,8 @@ impl<T: Serialize> Guard<'_, T> {
 		self.dirty = false;
 
 		// We already hold the lock, so publish through the held guard rather than re-locking.
-		self.inner.update(&self.value, self.at)?;
+		let inner = self.inner.as_mut().expect("locked until the guard drops");
+		inner.update(&self.value, self.at)?;
 		Ok(())
 	}
 }
@@ -297,18 +309,26 @@ impl<T: Serialize> DerefMut for Guard<'_, T> {
 
 impl<T: Serialize> Drop for Guard<'_, T> {
 	fn drop(&mut self) {
-		if std::thread::panicking() {
-			// The in-flight copy may be torn; keep the last value that reached the wire.
-			return;
-		}
-		if let Err(err) = self.publish() {
+		let _hold = kio::hold();
+		// The in-flight copy may be torn by a panic; keep the last value that reached the wire.
+		if !std::thread::panicking()
+			&& let Err(err) = self.publish()
+		{
 			tracing::error!(%err, "failed to publish JSON value on guard drop, stopping the producer");
-			self.inner.fail(err);
+			if let Some(inner) = self.inner.as_mut() {
+				inner.fail(err);
+			}
 		}
+		// Unlock while the publish's wakes, and the released track's, are still held.
+		self.inner = None;
 	}
 }
 
 /// Shared publishing state behind [`Producer`]'s `Arc<Mutex>`.
+///
+/// A call that may wake a reader (a write, a subscribe, a track ending) opens a [`kio::hold`]
+/// before locking: a reader polled inline by its wake may call back into a clone of the producer,
+/// so its wake goes out only once the lock is released.
 ///
 /// The track and the encoder are separate fields so a [`Pending`](super::Pending) frame (which
 /// borrows the encoder) and the write that consumes it (which borrows the track) don't contend for
@@ -564,6 +584,64 @@ mod tests {
 	use serde_json::{Value, json};
 
 	use super::*;
+
+	/// A publish wakes a reader waiting for the next group, which, polled inline by its wake, must
+	/// find the producer unlocked: after a commit, and after a guard's failed publish on drop releases
+	/// the track.
+	#[test]
+	fn a_guard_wakes_its_reader_unlocked() {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default())
+			.unwrap();
+		let mut reader = track.subscribe(None);
+		let mut producer = Producer::<Value>::new(track, Config::default());
+		let (waiter, reentry) = crate::state::reentrant(producer.inner.clone());
+		assert!(reader.poll_recv_group(&waiter).is_pending());
+
+		let mut guard = producer.modify(moq_net::Timestamp::unscaled(0)).unwrap();
+		*guard = json!({ "n": 1 });
+		guard.commit().unwrap();
+		assert!(reentry.reentered(), "the commit's wake was not delivered once unlocked");
+
+		let (waiter, reentry) = crate::state::reentrant(producer.inner.clone());
+		assert!(matches!(reader.poll_recv_group(&waiter), Poll::Ready(Ok(Some(_)))));
+		assert!(reader.poll_recv_group(&waiter).is_pending());
+		*producer.modify(moq_net::Timestamp::unscaled(1)).unwrap() =
+			json!({ "big": "x".repeat(crate::MAX_GROUP_BYTES as usize + 1) });
+		assert!(
+			reentry.reentered(),
+			"the release's wake was not delivered once unlocked"
+		);
+	}
+
+	/// A released track is still the track a caller's own producer clone serves, so a later
+	/// subscriber reads what that clone writes rather than a track that already ended.
+	#[test]
+	fn a_released_track_still_serves_a_retained_clone() {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default())
+			.unwrap();
+		let raw = track.clone();
+		let mut producer = Producer::<Value>::new(track, Config::default());
+		producer
+			.update(&json!({ "n": 1 }), moq_net::Timestamp::unscaled(0))
+			.unwrap();
+		*producer.modify(moq_net::Timestamp::unscaled(1)).unwrap() =
+			json!({ "big": "x".repeat(crate::MAX_GROUP_BYTES as usize + 1) });
+		assert!(producer.modify(moq_net::Timestamp::unscaled(1)).is_err());
+
+		// The failure gave up the open group, so a late subscriber finds nothing yet, but the track
+		// is still open: it reads what the retained clone writes next.
+		let waiter = kio::Waiter::noop();
+		let mut late = producer.consume();
+		assert!(late.poll_recv_group(&waiter).is_pending());
+		let _group = raw
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
+			.unwrap();
+		assert!(matches!(late.poll_recv_group(&waiter), Poll::Ready(Ok(Some(_)))));
+	}
 
 	/// A previous group already ended short fails the next snapshot, which gives up the group it just
 	/// published rather than leaving it to drop.

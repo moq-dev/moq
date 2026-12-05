@@ -2569,9 +2569,10 @@ fn freeing_watched_datagrams_frees_their_name_at_once() {
 	let reopened = {
 		let mut state = State::lock();
 		state.publish.datagrams_free(Id::try_from(track).unwrap()).unwrap();
+		// The watcher still reads the priority it delivered, until its terminal callback.
 		assert!(matches!(
 			state.publish.datagram_demand_priority(Id::try_from(watcher).unwrap()),
-			Err(Error::TrackNotFound)
+			Ok(None)
 		));
 		state
 			.publish
@@ -2581,6 +2582,83 @@ fn freeing_watched_datagrams_frees_their_name_at_once() {
 	assert_eq!(demand_cb.recv_terminal(), 0);
 
 	assert_eq!(moq_publish_datagrams_free(u32::from(reopened)), 0);
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// A demand callback reads the priority it reports, even when the track was freed before the
+/// watcher's task first ran and delivered the event it captured.
+#[test]
+fn a_demand_callback_reads_its_priority_after_the_track_is_freed() {
+	use crate::ffi::OnStatus;
+
+	/// What the callback saw: its code, then the priority query's return code and result.
+	struct Query {
+		watcher: std::sync::atomic::AtomicU32,
+		tx: mpsc::Sender<(i32, i32, bool, i8)>,
+	}
+
+	extern "C" fn query(user_data: *mut c_void, code: i32) {
+		let query = unsafe { &*(user_data as *const Query) };
+		let (mut present, mut priority) = (false, 0);
+		let ret = match code > 0 {
+			true => unsafe {
+				moq_datagram_demand_priority(
+					query.watcher.load(std::sync::atomic::Ordering::SeqCst),
+					&mut present,
+					&mut priority,
+				)
+			},
+			false => 0,
+		};
+		let _ = query.tx.send((code, ret, present, priority));
+	}
+
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"datagram-freed-demand");
+	let name = b"events";
+	let track = id(unsafe { moq_publish_datagrams(broadcast, name.as_ptr().cast(), name.len(), std::ptr::null()) });
+	let consume = consume_local(broadcast);
+	let dg_cb = Callback::new();
+	let _consumer = id(unsafe {
+		moq_consume_datagrams(
+			consume,
+			name.as_ptr() as *const c_char,
+			name.len(),
+			5,
+			Some(channel_callback),
+			dg_cb.ptr,
+		)
+	});
+	wait_datagram_reader(track);
+
+	let (tx, rx) = mpsc::channel();
+	let user_data = Box::into_raw(Box::new(Query {
+		watcher: Default::default(),
+		tx,
+	}));
+	{
+		// One lock hold, so the watcher's task first runs after the track is gone. Its callback's
+		// query takes the same lock, so it always reads after the free.
+		let _runtime = crate::ffi::RUNTIME.enter();
+		let mut state = State::lock();
+		let callback = unsafe { OnStatus::new(user_data.cast(), Some(query)) }.unwrap();
+		let watcher = state
+			.publish
+			.datagrams_demand(Id::try_from(track).unwrap(), callback)
+			.unwrap();
+		unsafe { &*user_data }
+			.watcher
+			.store(u32::from(watcher), std::sync::atomic::Ordering::SeqCst);
+		state.publish.datagrams_free(Id::try_from(track).unwrap()).unwrap();
+	}
+
+	assert_eq!(rx.recv().unwrap(), (moq_demand::MOQ_DEMAND_WANTED as i32, 0, true, 5));
+	assert_eq!(rx.recv().unwrap().0, 0, "then the terminal callback");
+	drop(unsafe { Box::from_raw(user_data) });
+	assert!(dg_cb.recv_terminal() < 0, "the freed track ends its reader");
+
+	assert_eq!(moq_consume_close(consume), 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }

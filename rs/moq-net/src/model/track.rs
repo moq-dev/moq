@@ -5529,7 +5529,7 @@ impl TrackState {
 	/// finish whole; see [`group::Producer::skip`].
 	pub(super) fn skip_group(producer: &kio::Producer<Self>, key: u64) {
 		if let Some(end) = key.checked_add(1) {
-			Writer(producer).skip_received(key..end);
+			Writer(producer, None).skip_received(key..end);
 		}
 	}
 
@@ -6191,9 +6191,23 @@ impl Drop for Hold {
 
 /// Group creation at any start, shared by [`Producer`] (crate-internal copies and tests) and
 /// [`Requests`], the only public way to create a group below the head.
-struct Writer<'a>(&'a kio::Producer<TrackState>);
+/// Writes into a track: as its producer, or as a [`Requests`] handle of the handler generation
+/// it names, which a renewal retiring it refuses, checked under each write's lock.
+struct Writer<'a>(&'a kio::Producer<TrackState>, Option<u64>);
 
 impl Writer<'_> {
+	/// The track's lock, refused with [`Error::Dropped`] to a handler a renewal retired.
+	fn modify(&self) -> Result<kio::Mut<'_, TrackState>> {
+		let state = TrackState::modify(self.0)?;
+		match self
+			.1
+			.is_some_and(|generation| state.fills.read().generation() != generation)
+		{
+			true => Err(Error::Dropped),
+			false => Ok(state),
+		}
+	}
+
 	/// `timestamp` in the track's timescale, for a group's first frame of `size` bytes:
 	/// refused before the group exists, so a refused frame leaves no group behind.
 	fn first_frame(&self, timestamp: Timestamp, size: u64) -> Result<Timestamp> {
@@ -6201,7 +6215,7 @@ impl Writer<'_> {
 			return Err(Error::FrameTooLarge);
 		}
 		// A request not yet accepted has no timescale to place the frame by.
-		TrackState::modify(self.0)?
+		self.modify()?
 			.info
 			.as_ref()
 			.ok_or(Error::Stream(StreamError::NotFound))?
@@ -6274,7 +6288,7 @@ impl Writer<'_> {
 		if info.start == u64::MAX {
 			return Err(coding::BoundsExceeded.into());
 		}
-		let mut state = TrackState::modify(self.0)?;
+		let mut state = self.modify()?;
 		if !passed.is_empty() {
 			let cached = state.skip_groups(passed.clone());
 			state.charge_debt();
@@ -6374,7 +6388,7 @@ impl Writer<'_> {
 	/// Skip `groups`, returning the cached keys it left alone, since a copy finished them
 	/// whole.
 	fn skip_received(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
-		let Ok(mut state) = TrackState::modify(self.0) else {
+		let Ok(mut state) = self.modify() else {
 			return RangeSet::new();
 		};
 		let cached = state.skip_groups(groups);
@@ -6392,7 +6406,7 @@ impl Writer<'_> {
 		if groups.is_empty() {
 			return;
 		}
-		let Ok(mut state) = TrackState::modify(self.0) else {
+		let Ok(mut state) = self.modify() else {
 			return;
 		};
 		writers.retain(|group| !state.lookup.get(&group.start).is_some_and(Slot::finished_whole));
@@ -6426,7 +6440,7 @@ impl Writer<'_> {
 			return runs;
 		}
 		let error = Error::Stream(hole.error());
-		let (runs, open): (_, Vec<group::Handle>) = match TrackState::modify(self.0) {
+		let (runs, open): (_, Vec<group::Handle>) = match self.modify() {
 			Ok(mut state) => {
 				let stale = hole.stale_budget().is_some();
 				let mut left = RangeSet::new();
@@ -6587,7 +6601,7 @@ impl Producer {
 
 	/// The group creation this producer shares with its [`Requests`].
 	fn writer(&self) -> Writer<'_> {
-		Writer(&self.state)
+		Writer(&self.state, None)
 	}
 
 	/// [`Requests::create_group`] without holding a handle: for tests of a cache that takes
@@ -7699,12 +7713,9 @@ impl Requests {
 	/// The writer for an accepted request: before [`Request::accept`] mints its producer, a
 	/// fill may have installed provisional info, which is no publisher's to write under.
 	fn writer(&self) -> Result<Writer<'_>> {
-		// A handle a renewal retired writes nothing into the next producer's track.
-		if self.fills.read().generation() != self.generation {
-			return Err(Error::Dropped);
-		}
 		match self.state.read().minted() {
-			true => Ok(Writer(&self.state)),
+			// A handle a renewal retired writes nothing into the next producer's track.
+			true => Ok(Writer(&self.state, Some(self.generation))),
 			false => Err(Error::Stream(StreamError::NotFound)),
 		}
 	}
@@ -7814,10 +7825,11 @@ impl Requests {
 	/// created there later is served. Unlike a group, a drop needs no track info, so it lands
 	/// before the request is accepted too.
 	pub fn drop_groups(&self, groups: ops::Range<u64>) {
-		if let Ok(mut state) = TrackState::modify(&self.state) {
+		let writer = Writer(&self.state, Some(self.generation));
+		if let Ok(mut state) = writer.modify() {
 			state.record_settled(groups.clone());
 		}
-		Writer(&self.state).give_up(groups, Hole::Drop);
+		writer.give_up(groups, Hole::Drop);
 	}
 
 	/// Declare that the track will never hold `groups`, at any start, as
@@ -7826,7 +7838,7 @@ impl Requests {
 	/// Unlike a group, a skip needs no track info, so it lands before the request is accepted
 	/// too.
 	pub fn skip_groups(&self, groups: ops::Range<u64>) {
-		Writer(&self.state).skip_received(groups);
+		Writer(&self.state, Some(self.generation)).skip_received(groups);
 	}
 }
 

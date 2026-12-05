@@ -511,6 +511,11 @@ pub struct Producer<E: CatalogExt = ()> {
 
 	current: Arc<Mutex<State<E>>>,
 
+	/// A passive handle on the hang track, so opening a reader never takes the edit lock (a caller
+	/// may do so while it holds a [`Guard`]) and keeps no track producer alive. Once a failure
+	/// drops the track, readers opened from it see [`Dropped`](moq_net::Error::Dropped).
+	reader: moq_net::track::Consumer,
+
 	/// Keeps the broadcast open while the catalog is, so a publisher may hand its own handle to a
 	/// media producer and drop it. Declared after `current`, so the last clone drops the catalog
 	/// tracks before closing the broadcast under them.
@@ -539,6 +544,7 @@ impl<E: CatalogExt> Clone for Producer<E> {
 			report: self.report.clone(),
 			broadcast: self.broadcast.clone(),
 			current: self.current.clone(),
+			reader: self.reader.clone(),
 			intervals: self.intervals.clone(),
 			max_age: self.max_age,
 			bandwidth: self.bandwidth.clone(),
@@ -689,6 +695,7 @@ impl<E: CatalogExt> Producer<E> {
 		// Disable deltas for now to stay byte-compatible with consumers that only read snapshots.
 		let json_config = moq_json::snapshot::Config::default().with_deltas(false);
 		let hang = moq_json::snapshot::Producer::new(hang_track.clone(), json_config);
+		let reader = hang_track.consume();
 
 		Ok(Self {
 			report,
@@ -711,6 +718,7 @@ impl<E: CatalogExt> Producer<E> {
 				revisions: Default::default(),
 				msf: Msf::default(),
 			})),
+			reader,
 			intervals: Default::default(),
 			max_age: config.max_age,
 			bandwidth: config.bandwidth,
@@ -823,11 +831,13 @@ impl<E: CatalogExt> Producer<E> {
 	/// The catalog for an edit no caller times, such as a rendition's config or a measured estimate,
 	/// published at [`next_timestamp`](Self::next_timestamp) under the lock.
 	pub(crate) fn edit(&mut self) -> crate::Result<Guard<'_, E>> {
+		let hold = kio::hold();
 		let state = take(&self.current);
 		state.outputs.open()?;
 
 		Ok(Guard {
 			state,
+			_hold: hold,
 			updated: false,
 			stamp: Stamp::Unstamped,
 		})
@@ -1070,6 +1080,9 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// Publish the buffered snapshot once, if buffering has just finished with a change staged.
 	pub(super) fn flush_if_ready(&mut self) {
+		// Declared first so it drops last: the publish, or the failure dropping the tracks, wakes
+		// readers only once the lock is released, so one woken inline can reach the catalog.
+		let _hold = kio::hold();
 		let mut state = take(&self.current);
 		// Nothing was staged (e.g. every stream was ignored): stay unpublished so a later change
 		// still triggers the first emit, rather than publishing an empty catalog now.
@@ -1285,12 +1298,10 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// Create a consumer for this catalog, receiving updates as they're published.
 	///
-	/// Fails with [`Dropped`](moq_net::Error::Dropped) once a failed publish dropped the catalog
-	/// tracks, which is what their readers see too.
+	/// Safe to call while a [`Guard`] is held. Once a failed publish dropped the catalog tracks, the
+	/// consumer ends with [`Dropped`](moq_net::Error::Dropped).
 	pub fn consume(&self) -> Result<Consumer<E>, moq_net::Error> {
-		let state = take(&self.current);
-		let tracks = state.outputs.tracks().ok_or(moq_net::Error::Dropped)?;
-		Ok(Consumer::new(tracks.hang_track.consume()))
+		Ok(Consumer::new(self.reader.clone()))
 	}
 
 	/// A handle on the catalog tracks, for tests to read them directly.
@@ -1356,6 +1367,10 @@ impl<E: CatalogExt> Producer<E> {
 /// [`commit`](Self::commit) when the caller can act on the failure itself.
 pub struct Guard<'a, E: CatalogExt = ()> {
 	state: MutexGuard<'a, State<E>>,
+	/// Holds back the wakes a publish or a failure (dropping the tracks) causes until `state`
+	/// unlocks, which it does first as the earlier field: a reader woken inline may reach the
+	/// catalog through a clone, which would deadlock on the held lock.
+	_hold: kio::Hold,
 	updated: bool,
 	stamp: Stamp<E>,
 }
@@ -2270,12 +2285,133 @@ mod test {
 				handle.modify(handle.next_timestamp()),
 				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
 			));
-			assert!(matches!(handle.consume(), Err(moq_net::Error::Dropped)));
+			let mut reader = handle.consume().unwrap();
+			assert!(matches!(
+				reader.poll_next(&waiter),
+				Poll::Ready(Err(crate::Error::Moq(moq_net::Error::Dropped)))
+			));
 		}
 		assert!(matches!(
 			copy.finish(),
 			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
 		));
+	}
+
+	/// A waker that, like a reader polled inline, reaches the catalog through a clone when woken,
+	/// recording whether the catalog lock was free so a regression fails instead of deadlocking.
+	struct Reentrant {
+		catalog: Producer<Extra>,
+		woken: Mutex<Vec<bool>>,
+	}
+
+	impl std::task::Wake for Reentrant {
+		fn wake(self: Arc<Self>) {
+			self.wake_by_ref();
+		}
+
+		fn wake_by_ref(self: &Arc<Self>) {
+			let free = self.catalog.current.try_lock().is_ok();
+			if free {
+				self.catalog.snapshot();
+				self.catalog.consume().unwrap();
+			}
+			// Not `unwrap`: a panic in a wake running from a destructor would abort the test.
+			self.woken.lock().unwrap_or_else(|p| p.into_inner()).push(free);
+		}
+	}
+
+	impl Reentrant {
+		fn assert_woken_unlocked(&self) {
+			let woken = self.woken.lock().unwrap();
+			assert!(!woken.is_empty(), "the reader was never woken");
+			assert!(woken.iter().all(|&free| free), "woken under the catalog lock");
+		}
+	}
+
+	/// A catalog reader parked on a waker that re-enters the catalog when woken.
+	fn reentrant(catalog: &Producer<Extra>) -> (Arc<Reentrant>, Consumer<Extra>, kio::Waiter) {
+		let wake = Arc::new(Reentrant {
+			catalog: catalog.clone(),
+			woken: Mutex::default(),
+		});
+		let waiter = kio::Waiter::new(std::task::Waker::from(wake.clone()));
+		let mut reader = catalog.consume().unwrap();
+		assert!(reader.poll_next(&waiter).is_pending());
+		(wake, reader, waiter)
+	}
+
+	/// The failure dropping the catalog tracks wakes their readers only after the guard unlocks, so a
+	/// reader woken inline can reach the catalog through a clone.
+	#[test]
+	fn a_failed_edit_wakes_readers_after_unlocking() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let config = Config::default().with_catalog(Catalog::<Extra>::default());
+		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
+		let (wake, mut reader, waiter) = reentrant(&catalog);
+
+		catalog
+			.modify(catalog.next_timestamp())
+			.unwrap()
+			.set_section("big", "x".repeat(crate::jitter::MAX_BYTES + 1).into())
+			.unwrap();
+
+		wake.assert_woken_unlocked();
+		assert!(matches!(
+			reader.poll_next(&waiter),
+			Poll::Ready(Err(crate::Error::Moq(moq_net::Error::Dropped)))
+		));
+	}
+
+	/// The same for a buffered initial publish that fails when its last reservation resolves.
+	#[test]
+	fn a_failed_initial_publish_wakes_readers_after_unlocking() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let config = Config::default().with_catalog(Catalog::<Extra>::default());
+		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
+		let (wake, mut reader, waiter) = reentrant(&catalog);
+
+		let reserved = catalog.reserve();
+		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		guard.video.renditions.insert("video0".to_string(), h264_config());
+		guard
+			.set_section("big", "x".repeat(crate::jitter::MAX_BYTES + 1).into())
+			.unwrap();
+		guard.commit().unwrap();
+		assert!(wake.woken.lock().unwrap().is_empty(), "buffered, so nothing published");
+
+		drop(reserved);
+		wake.assert_woken_unlocked();
+		assert!(matches!(
+			reader.poll_next(&waiter),
+			Poll::Ready(Err(crate::Error::Moq(moq_net::Error::Dropped)))
+		));
+	}
+
+	/// A reader opened through a clone while a guard is held needs no lock, and sees the edit.
+	#[test]
+	fn a_reader_opens_while_a_guard_is_held() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let copy = catalog.clone();
+
+		let mut reader = None;
+		catalog
+			.mutate(
+				|c| {
+					c.audio
+						.renditions
+						.insert("audio0".to_string(), AudioConfig::new(AudioCodec::Opus, 48_000, 2));
+					reader = Some(copy.consume().unwrap());
+				},
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+
+		let next = reader.unwrap().poll_next(&kio::Waiter::noop());
+		let Poll::Ready(Ok(Some(published))) = next else {
+			panic!("expected the published catalog, got {next:?}");
+		};
+		assert!(published.value.audio.renditions.contains_key("audio0"));
 	}
 
 	/// A commit the hang track refuses leaves MSF to publish on the retry, even when the MSF
