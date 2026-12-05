@@ -527,7 +527,8 @@ A fixed lease never changes; a `lease::Producer` the application keeps
 re-checks, updates, and revokes on its own clock. Revoking a connection's
 lease with `lease::Reason::Reconnect` asks the session to move to a fresh one
 instead, such as when a bound on its lifetime is reached or its credential must
-be presented again, and `revoke` returns `Reconnect` as the lease's end. The
+be presented again, and `revoke` returns `Reconnect` as the lease's end unless
+the session closed it first, in which case it returns the session's reason. The
 relay sends a GOAWAY pointing back at itself and keeps serving the session on
 its current grant, as a shutdown drains it, until the client leaves or the
 drain deadline passes: `drain_timeout` from the revocation, or the deadline of

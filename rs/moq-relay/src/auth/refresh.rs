@@ -48,6 +48,9 @@ pub(super) struct Refresh {
 	pacer: Option<Pacer>,
 	/// The caps of the union of every live credential, which the connection holds.
 	caps: Caps,
+	/// Whether [`ended`](Self::ended) returned because the connection lease asked for
+	/// a reconnect, rather than because its last credential ended with one.
+	reconnecting: bool,
 }
 
 type Verified = (auth::Request, Result<lease::Consumer, super::Error>);
@@ -160,6 +163,7 @@ impl Refresh {
 			next: 0,
 			pacer: lease.pacer.clone(),
 			caps,
+			reconnecting: false,
 		};
 		// The same root, mounts, link, role, and cap checks a refreshed grant passes.
 		if !this.valid(&initial.grant) {
@@ -209,6 +213,12 @@ impl Refresh {
 		);
 		self.withdrawals.push(watch);
 		credential.watches.withdrawal = Some(handle);
+	}
+
+	/// Whether the connection lease asked the session to reconnect, which
+	/// [`ended`](Self::ended) then returned as [`lease::Reason::Reconnect`].
+	pub(super) fn reconnecting(&self) -> bool {
+		self.reconnecting
 	}
 
 	/// The caps the connection is held to.
@@ -509,6 +519,7 @@ impl Refresh {
 				Event::Changed(id, Change::Ended(lease::Reason::Reconnect), _)
 					if self.credentials.get(&id).is_some_and(|credential| credential.initial) =>
 				{
+					self.reconnecting = true;
 					return lease::Reason::Reconnect;
 				}
 				Event::Changed(id, change, _) => {
@@ -1295,6 +1306,36 @@ mod tests {
 		let (_owner, _registry, client, session, lease, _token) = renewed(&clock, consumer).await;
 		let (_trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
 		let mut supervising = tokio::spawn(crate::connection::supervise(session, lease, shutdown.serve(), None));
+		replacement.revoke(lease::Reason::Reconnect);
+		assert!(
+			!settles_pending(&mut supervising).await,
+			"the attachment's reconnect drained the session"
+		);
+		assert!(
+			!matches!(
+				client.draining().poll(&kio::Waiter::noop()),
+				std::task::Poll::Ready(Ok(_))
+			),
+			"a GOAWAY was sent"
+		);
+		client.closed().await;
+	}
+
+	/// A connection lease revoked with a reconnect after its grant expired has already
+	/// left the session, so an attachment that then ends with a reconnect too is only
+	/// withdrawn: the session closes without a drain.
+	#[tokio::test(start_paused = true)]
+	async fn an_expired_connection_reconnect_does_not_drain_its_attachment() {
+		let clock = manual();
+		let (replacement, consumer) = lease::Producer::new(grant("a", 3000));
+		let (owner, _registry, client, session, lease, _token) = renewed(&clock, consumer).await;
+		let (_trigger, shutdown) = crate::shutdown::Observer::new(Duration::from_secs(5));
+		let mut supervising = tokio::spawn(crate::connection::supervise(session, lease, shutdown.serve(), None));
+		assert_eq!(owner.revoke(lease::Reason::Reconnect), lease::Reason::Reconnect);
+		assert!(
+			settles_pending(&mut supervising).await,
+			"the expired connection lease still ended the session"
+		);
 		replacement.revoke(lease::Reason::Reconnect);
 		assert!(
 			!settles_pending(&mut supervising).await,

@@ -579,11 +579,15 @@ impl Lease {
 
 	/// Whether `reason`, from [`ended`](Self::ended), asks the session to drain: the
 	/// connection lease revoked with [`lease::Reason::Reconnect`]. An in-band credential
-	/// revoked with it is only withdrawn, like any other revocation.
+	/// revoked with it is only withdrawn, like any other revocation, and so is one
+	/// that ends with it after the connection lease already left the session.
 	pub(crate) fn reconnects(&self, reason: &lease::Reason) -> bool {
-		use futures::FutureExt;
-
-		*reason == lease::Reason::Reconnect && self.consumer.closed().now_or_never() == Some(lease::Reason::Reconnect)
+		*reason == lease::Reason::Reconnect
+			&& match &self.refresh {
+				Some(refresh) => refresh.reconnecting(),
+				// A gateway's only credential is the connection lease.
+				None => true,
+			}
 	}
 
 	/// Resolve once the lease has ended and the decider heard; see
