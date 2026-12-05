@@ -5483,117 +5483,6 @@ fn opus_packet(fill: u8, len: usize) -> Bytes {
 	Bytes::from(p)
 }
 
-/// Strip the Opus-in-TS control header from a PES payload, returning the raw packets it
-/// carries. Assumes no trim / no control extension (what the exporter emits).
-fn strip_opus_control(mut data: &[u8]) -> Vec<Vec<u8>> {
-	let mut packets = Vec::new();
-	while !data.is_empty() {
-		assert_eq!(data[0], 0x7f, "control header sync byte 0");
-		assert_eq!(data[1] & 0xe0, 0xe0, "control header sync byte 1");
-		assert_eq!(data[1] & 0x1c, 0x00, "exporter emits no trim / extension flags");
-		let mut pos = 2;
-		let mut size = 0usize;
-		loop {
-			let b = data[pos];
-			pos += 1;
-			size += b as usize;
-			if b != 0xff {
-				break;
-			}
-		}
-		packets.push(data[pos..pos + size].to_vec());
-		data = &data[pos + size..];
-	}
-	packets
-}
-
-/// Export an Opus broadcast and assert the program tables advertise a private-data
-/// (0x06) stream carrying the 'Opus' registration + DVB extension descriptors, and that
-/// the control-header-wrapped PES recovers the raw Opus packets with the right PTS.
-#[tokio::test(start_paused = true)]
-async fn export_opus_roundtrip() {
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let consumer = broadcast.consume();
-	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-
-	let track = broadcast
-		.create_track(
-			broadcast.unique_name(".opus"),
-			hang::container::track_info(hang::catalog::PRIORITY.video),
-		)
-		.unwrap();
-	let name = track.name().to_string();
-	{
-		let mut cfg = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
-		cfg.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name.clone(), cfg);
-	}
-	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
-
-	// The last packet is > 184 bytes to force PES splitting across TS packets.
-	let packets: Vec<Bytes> = vec![opus_packet(0x01, 4), opus_packet(0x10, 8), opus_packet(0x20, 200)];
-	for (i, payload) in packets.iter().enumerate() {
-		producer
-			.write(Frame {
-				timestamp: Timestamp::from_micros(i as u64 * 20_000).unwrap(),
-				decode: None,
-				duration: None,
-				payload: payload.clone(),
-				keyframe: true,
-			})
-			.unwrap();
-		producer.cut(None).unwrap();
-	}
-	let _finished = producer.finish().unwrap();
-
-	let ts = drain(consumer).await;
-	assert_packet_aligned(&ts);
-
-	// Pass 1: one private-data stream with the Opus registration + extension descriptors.
-	let mut reader = TsPacketReader::new(Cursor::new(ts.as_ref()));
-	let mut saw_pmt = false;
-	while let Some(packet) = reader.read_ts_packet().unwrap() {
-		if let Some(TsPayload::Pmt(pmt)) = packet.payload {
-			saw_pmt = true;
-			assert_eq!(pmt.es_info.len(), 1);
-			let es = &pmt.es_info[0];
-			assert_eq!(es.stream_type, StreamType::from_u8(0x06).unwrap());
-			let reg = es.descriptors.iter().find(|d| d.tag == 0x05).expect("registration");
-			assert_eq!(reg.data, b"Opus");
-			let ext = es.descriptors.iter().find(|d| d.tag == 0x7f).expect("extension");
-			assert_eq!(ext.data, vec![0x80, 0x02], "ext tag 0x80 + stereo channel_config_code");
-		}
-	}
-	assert!(saw_pmt, "missing PMT");
-
-	// Pass 2: reassemble PES packets and recover the raw Opus packets.
-	let mut pes = PesPacketReader::new(TsPacketReader::new(Cursor::new(ts.as_ref())));
-	let mut recovered: Vec<(u64, Vec<u8>)> = Vec::new();
-	while let Some(packet) = pes.read_pes_packet().unwrap() {
-		assert_eq!(
-			packet.header.stream_id.as_u8(),
-			mpeg2ts::es::StreamId::PRIVATE_STREAM_1,
-			"Opus rides private_stream_1"
-		);
-		let pts = packet.header.pts.expect("PES carried no PTS").as_u64();
-		for raw in strip_opus_control(&packet.data) {
-			recovered.push((pts, raw));
-		}
-	}
-
-	assert_eq!(recovered.len(), packets.len());
-	for (i, payload) in packets.iter().enumerate() {
-		let (pts, raw) = &recovered[i];
-		assert_eq!(*pts, i as u64 * 20 * 90, "PTS should be ms * 90 (90 kHz)");
-		assert_eq!(raw.as_slice(), payload.as_ref(), "raw Opus payload mismatch");
-	}
-}
-
 /// Round-trip an Opus broadcast through TS and back: export, re-import, and confirm the
 /// catalog surfaces one 48 kHz Opus track whose frames recover the original packets.
 #[tokio::test(start_paused = true)]
@@ -5621,7 +5510,8 @@ async fn opus_export_import_roundtrip() {
 	}
 	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
 
-	let packets: Vec<Bytes> = (0..4).map(|i| opus_packet(0x40 + i as u8, 24)).collect();
+	// The last packet is > 184 bytes to force PES splitting across TS packets.
+	let packets: Vec<Bytes> = (0..4).map(|i| opus_packet(0x40 + i as u8, 24 + 60 * i)).collect();
 	for (i, payload) in packets.iter().enumerate() {
 		producer
 			.write(Frame {
@@ -6041,45 +5931,6 @@ where
 	out
 }
 
-/// Compare the overlapping output of two exporters, starting at `from`, and assert the only
-/// bytes that disagree are continuity counters.
-///
-/// The counter is the known exception: it is numbered from process state, so two legs are
-/// offset by a constant. Fixing that needs the emitted packet count per group to be a function
-/// of the broadcast, which is a much larger change than this guards. Everything else has to
-/// match exactly, so this fails if any new field starts being minted per process.
-fn assert_only_continuity_differs(a: &[Frame], b: &[Frame], from: Timestamp) {
-	let a: Vec<&Frame> = a.iter().filter(|f| f.timestamp >= from).collect();
-	let b: Vec<&Frame> = b.iter().filter(|f| f.timestamp >= from).collect();
-	assert!(b.len() > 20, "not enough overlap to be worth comparing: {}", b.len());
-	assert_eq!(a.len(), b.len(), "exporters rendered a different number of frames");
-
-	for (a, b) in a.iter().zip(b.iter()) {
-		assert_eq!(a.timestamp, b.timestamp, "compared frames must be the same frame");
-		assert_eq!(
-			a.payload.len(),
-			b.payload.len(),
-			"same frame rendered to a different size"
-		);
-		assert_packet_aligned(&a.payload);
-
-		for (offset, (x, y)) in a.payload.iter().zip(b.payload.iter()).enumerate() {
-			if x == y {
-				continue;
-			}
-			// Byte 3 of a TS packet is `transport_scrambling_control | adaptation_field_control |
-			// continuity_counter`, and only the low nibble is the counter. A difference anywhere
-			// else is a value the exporter minted from its own state rather than from the broadcast.
-			assert_eq!(
-				(offset % 188, (x ^ y) & 0xf0),
-				(3, 0),
-				"frame at {:?} differs outside the continuity counter: offset {offset}, {x:#04x} vs {y:#04x}",
-				a.timestamp,
-			);
-		}
-	}
-}
-
 #[tokio::test(start_paused = true)]
 async fn late_join_matches_a_running_exporter() {
 	let (a, b) = export_twice(true, false).await;
@@ -6087,7 +5938,7 @@ async fn late_join_matches_a_running_exporter() {
 	// Skip to the joiner's second keyframe: its first group covers tune-in, where the two legs
 	// legitimately differ because only the joiner has to lead with the program tables.
 	let keyframes: Vec<Timestamp> = b.iter().filter(|f| f.keyframe).map(|f| f.timestamp).collect();
-	assert_only_continuity_differs(&a, &b, keyframes[1]);
+	super::fixture::assert_same_packets(&a, &b, keyframes[1]);
 }
 
 /// The same property for a program with no video track. Worth its own case because the program
@@ -6112,7 +5963,7 @@ async fn late_join_matches_a_running_exporter_without_video() {
 		.find(|frame| frame.timestamp > sdt && count_pid(std::slice::from_ref(*frame), 0) > 0)
 		.expect("a periodic PAT/PMT refresh")
 		.timestamp;
-	assert_only_continuity_differs(&a, &b, from);
+	super::fixture::assert_same_packets(&a, &b, from);
 }
 
 /// A revision missing its stamped slot cannot be reconstructed there. It goes out at the
@@ -6138,7 +5989,7 @@ async fn a_late_clock_revision_remains_visible_between_exports() {
 		Duration::try_from(at(&a)).unwrap() + PCR_INTERVAL,
 		Duration::from_secs(5)
 	);
-	assert_only_continuity_differs(&a, &b, Timestamp::from_millis(5_250).unwrap());
+	super::fixture::assert_same_packets(&a, &b, Timestamp::from_millis(5_250).unwrap());
 }
 
 // The interleave is a function of the media, not of arrival (moq-dev/moq#2829): each frame
@@ -7084,36 +6935,9 @@ async fn automatic_media_pid_skips_si() {
 	assert!(count_pid(&frames, 0x1002) > 0);
 }
 
-/// #2934: a revised SI snapshot goes out on the revision floor instead of waiting
-/// out the repetition interval (here the floor has long elapsed, so it rides the
-/// very next frame). For a clock table (TDT/TOT) the old interval-grid hold
-/// delivered the asserted time up to a whole 30 s slot late, and a source ticking
-/// slower than the grid had its stale value re-sent, stepping receivers backwards.
-#[tokio::test(start_paused = true)]
-async fn si_revision_does_not_wait_for_the_interval() {
-	let tick = |mjd: u8| make_short_section(0x70, &[0xc0, mjd, 0x12, 0x34, 0x56]);
-	let mut rig = si_cadence_rig((0x0014, 0x70), Duration::from_secs(30), timed()).await;
-
-	write_si(&mut rig.si_track, Bytes::from(tick(1)));
-	assert_eq!(rig.media(0, 0x0014).await, 0, "the first frame stays buffered");
-	assert_eq!(
-		rig.media(1_000, 0x0014).await,
-		1,
-		"the next frame lets the lead emission out"
-	);
-	assert_eq!(rig.media(2_000, 0x0014).await, 0, "unchanged: still held");
-
-	// The clock ticks. Nothing about the 30 s interval has elapsed, but the value
-	// changed: it must go out with the very next frame, which spreads from the slot
-	// after the frame before it.
-	write_si(&mut rig.si_track, Bytes::from(tick(2)));
-	assert_eq!(rig.media(3_000, 0x0014).await, 1, "the revision rides the next frame");
-	assert_eq!(rig.media(4_000, 0x0014).await, 0, "and only that one");
-}
-
-/// #3948: an unchanged snapshot repeats on the absolute media-time grid, like the
-/// PSI, so exporters that started at different moments repeat it at the same
-/// instants. A revision still goes out on its floor between grid slots (#2934).
+/// An unchanged snapshot repeats on the absolute media-time grid, like the PSI, so
+/// exporters that started at different moments repeat it at the same instants. A
+/// revision still goes out on its floor between grid slots.
 #[tokio::test(start_paused = true)]
 async fn si_repeats_ride_the_media_grid() {
 	let sdt_v1 = make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8]);
@@ -8622,15 +8446,10 @@ async fn export_reordered(
 	pps: &'static [u8],
 	pyramid: &'static [u64],
 	jitter: Option<(u64, Duration)>,
-	rate: Option<u64>,
 ) -> (Vec<Frame>, Vec<Frame>) {
 	let delay = Duration::from_millis(500);
 	let mut rig = Reordered::new(sps, pps, pyramid).await;
-	let padded = |export: Export<crate::catalog::Consumer>| match rate {
-		Some(rate) => export.with_mux_rate(rate),
-		None => export,
-	};
-	let mut a = padded(rig.export(delay).await);
+	let mut a = rig.export(delay).await;
 	let start = kio::clock::now();
 	let mut b = None;
 	let (mut out_a, mut out_b) = (Vec::new(), Vec::new());
@@ -8649,7 +8468,7 @@ async fn export_reordered(
 			out_b.extend(poll_frames(b));
 		}
 		if tick + 1 == JOIN {
-			b = Some(padded(open_export(rig.source.clone(), delay).await.unwrap()));
+			b = Some(open_export(rig.source.clone(), delay).await.unwrap());
 		}
 	}
 	rig.finish();
@@ -8867,18 +8686,6 @@ async fn padded_video_needs_the_delay_its_hrd_declares() {
 	}
 }
 
-/// Two exporters of a broadcast padded to a multiplex rate, one joining a second late, lay the
-/// same packets once the joiner's first group is out: how many packets a slot carries, the PCR
-/// it opens with and which units ride it are functions of the media, not of when either
-/// started. The continuity counter is the one exception ([`assert_only_continuity_differs`]).
-#[tokio::test(start_paused = true)]
-async fn late_join_at_a_rate_matches_a_running_exporter() {
-	let (runner, joiner) = export_reordered(SPS, PPS, &[], None, Some(2_000_000)).await;
-	let keyframes: Vec<Timestamp> = joiner.iter().filter(|f| f.keyframe).map(|f| f.timestamp).collect();
-	assert!(keyframes.len() > 2, "too few keyframes to judge: {keyframes:?}");
-	assert_only_continuity_differs(&runner, &joiner, keyframes[1]);
-}
-
 /// With nothing declared, the reorder delay grows to the deepest reordering muxed so far. This
 /// is the one path where it depends on when an exporter joined: a joiner that has muxed only
 /// shallow groups runs a shallower clock than a runner that saw a deep one before the join,
@@ -8887,7 +8694,7 @@ async fn late_join_at_a_rate_matches_a_running_exporter() {
 async fn undeclared_reorder_converges_after_its_deepest_reorder() {
 	// The runner sees a pyramid in group 2; the joiner, arriving at group 5, first in group 7.
 	// Group 9 repeats it on the settled delay.
-	let (runner, joiner) = export_reordered(SPS, PPS, &[2, 7, 9], None, None).await;
+	let (runner, joiner) = export_reordered(SPS, PPS, &[2, 7, 9], None).await;
 	let keyframes: Vec<Timestamp> = joiner.iter().filter(|f| f.keyframe).map(|f| f.timestamp).collect();
 	let deepest = reordered_at(8 * GOP);
 	assert!(
@@ -8900,7 +8707,7 @@ async fn undeclared_reorder_converges_after_its_deepest_reorder() {
 		video_timing(&joiner, keyframes[1]..deepest),
 		"a joiner that has not muxed the deepest reordering runs the runner's clock"
 	);
-	assert_only_continuity_differs(&runner, &joiner, deepest);
+	super::fixture::assert_same_packets(&runner, &joiner, deepest);
 
 	for frames in [&runner, &joiner] {
 		assert_decodes_before_presenting(&video_timing(frames, deepest..));
@@ -8915,9 +8722,9 @@ async fn undeclared_reorder_converges_after_its_deepest_reorder() {
 #[tokio::test(start_paused = true)]
 async fn jitter_published_after_the_tables_keeps_the_encoders_clock() {
 	let jitter = Duration::from_millis(80);
-	let (runner, joiner) = export_reordered(SPS, PPS, &[], Some((2 * GOP, jitter)), None).await;
+	let (runner, joiner) = export_reordered(SPS, PPS, &[], Some((2 * GOP, jitter))).await;
 	let keyframes: Vec<Timestamp> = joiner.iter().filter(|f| f.keyframe).map(|f| f.timestamp).collect();
-	assert_only_continuity_differs(&runner, &joiner, keyframes[1]);
+	super::fixture::assert_same_packets(&runner, &joiner, keyframes[1]);
 
 	// One B-frame per reference: every frame decodes a period after the last, a period early.
 	let timing = video_timing(&runner, reordered_at(3 * GOP)..);

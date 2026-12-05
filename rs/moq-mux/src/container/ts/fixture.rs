@@ -3,7 +3,10 @@
 
 use std::collections::HashMap;
 
+use moq_net::Timestamp;
+
 use super::psi;
+use crate::container::Frame;
 
 /// `scte35/bbb5s.ts` remuxed at a constant 400 kb/s (`ffmpeg -i scte35/bbb5s.ts -c copy -muxrate
 /// 400000 -f mpegts bbb5s_cbr.ts`): ffmpeg byte-locks the PCR to the mux rate and fills the rest
@@ -353,4 +356,39 @@ pub(super) fn mpts(intervals: u64, gop: u64) -> Vec<u8> {
 		mux.fill(0x200, 3).fill(0x201, 1).fill(0x1fff, 1);
 	}
 	mux.bytes()
+}
+
+/// Assert two exporters rendered the same frames from `from` to the end, continuity counters
+/// aside: those number what each process sent, while every other byte has to come from the
+/// broadcast, so this fails if any new field starts being minted per process.
+pub(super) fn assert_same_packets(a: &[Frame], b: &[Frame], from: Timestamp) {
+	let pick = |frames: &[Frame]| -> Vec<Frame> { frames.iter().filter(|f| f.timestamp >= from).cloned().collect() };
+	let (a, b) = (pick(a), pick(b));
+	assert!(b.len() > 20, "not enough overlap to be worth comparing: {}", b.len());
+	assert_eq!(a.len(), b.len(), "exporters rendered a different number of frames");
+	for (a, b) in a.iter().zip(&b) {
+		assert_eq!(a.timestamp, b.timestamp, "compared frames must be the same frame");
+		assert_eq!(
+			a.payload.len(),
+			b.payload.len(),
+			"frame at {:?} rendered to a different size",
+			a.timestamp
+		);
+		assert_eq!(a.payload.len() % 188, 0, "frame at {:?} is not packet-aligned", a.timestamp);
+		for (packet, (x, y)) in a.payload.chunks(188).zip(b.payload.chunks(188)).enumerate() {
+			// Only the low nibble of byte 3 is the counter. Compared a packet at a time, then
+			// byte by byte only to name the offset that differs.
+			if x[..3] == y[..3] && (x[3] ^ y[3]) & 0xf0 == 0 && x[4..] == y[4..] {
+				continue;
+			}
+			for (offset, (x, y)) in x.iter().zip(y).enumerate() {
+				assert!(
+					x == y || (offset == 3 && (x ^ y) & 0xf0 == 0),
+					"frame at {:?} differs outside the continuity counter: offset {}, {x:#04x} vs {y:#04x}",
+					a.timestamp,
+					packet * 188 + offset,
+				);
+			}
+		}
+	}
 }

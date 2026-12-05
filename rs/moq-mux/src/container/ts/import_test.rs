@@ -803,7 +803,7 @@ fn assert_legal(ts: &[u8], stimulus: &[u8]) {
 		ts.as_chunks::<188>()
 			.0
 			.iter()
-			.filter_map(|pkt| pcr(pkt))
+			.filter_map(pcr)
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(clocks(ts), clocks(stimulus), "a PCR went missing");

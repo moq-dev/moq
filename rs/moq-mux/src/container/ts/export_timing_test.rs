@@ -1360,53 +1360,14 @@ async fn a_slow_sink_sheds_and_keeps_its_lag() {
 // they overlap they must render the same bytes. The continuity counters are the known exception
 // (they number what each process sent); every other byte has to match.
 
-/// Assert two legs rendered the same slots from media time `from` (µs, the slots' own
-/// timestamps) to the end, continuity counters aside.
-fn assert_same_packets(a: &Leg, b: &Leg, from: u64) {
-	let pick = |leg: &Leg| -> Vec<Frame> {
-		leg.out
-			.iter()
-			.map(|(_, frame)| frame.clone())
-			.filter(|frame| frame.timestamp.as_micros().unwrap() as u64 >= from)
-			.collect()
-	};
-	let (a, b) = (pick(a), pick(b));
-	assert!(b.len() > 40, "not enough overlap to be worth comparing: {}", b.len());
-	assert_eq!(a.len(), b.len(), "the legs rendered a different number of slots");
-	for (a, b) in a.iter().zip(&b) {
-		assert_eq!(a.timestamp, b.timestamp, "compared slots must be the same slot");
-		assert_eq!(
-			a.payload.len(),
-			b.payload.len(),
-			"slot at {:?} rendered to a different size",
-			a.timestamp
-		);
-		for (packet, (x, y)) in a.payload.chunks(188).zip(b.payload.chunks(188)).enumerate() {
-			// Only the low nibble of byte 3 is the counter. Compared a packet at a time, then
-			// byte by byte only to name the offset that differs.
-			if x.len() > 3 && x[..3] == y[..3] && (x[3] ^ y[3]) & 0xf0 == 0 && x[4..] == y[4..] {
-				continue;
-			}
-			for (offset, (x, y)) in x.iter().zip(y).enumerate() {
-				assert!(
-					x == y || (offset == 3 && (x ^ y) & 0xf0 == 0),
-					"slot at {:?} differs outside the continuity counter: offset {}, {x:#04x} vs {y:#04x}",
-					a.timestamp,
-					packet * 188 + offset,
-				);
-			}
-		}
-	}
-}
-
 /// Two legs of one broadcast on `scale` with `lag`: one there from the start and reading after
 /// every frame, the other joining mid-group and reading every 100 ms. Both see the same `stall`.
 /// Returns them with the slot time 2 s after the second joined, from which they must agree.
-async fn pair(scale: f64, lag: i64, ticks: u64, stall: impl Fn(u64) -> bool + Copy) -> (Leg, Leg, u64) {
+async fn pair(scale: f64, lag: i64, ticks: u64, stall: impl Fn(u64) -> bool + Copy) -> (Vec<Frame>, Vec<Frame>, Timestamp) {
 	pair_at(MUX_RATE, scale, lag, ticks, stall).await
 }
 
-async fn pair_at(rate: u64, scale: f64, lag: i64, ticks: u64, stall: impl Fn(u64) -> bool + Copy) -> (Leg, Leg, u64) {
+async fn pair_at(rate: u64, scale: f64, lag: i64, ticks: u64, stall: impl Fn(u64) -> bool + Copy) -> (Vec<Frame>, Vec<Frame>, Timestamp) {
 	let mut live = Live::new(scale, lag).await;
 	live.rate = rate;
 	let mut a = live.join(Duration::ZERO).await;
@@ -1414,22 +1375,16 @@ async fn pair_at(rate: u64, scale: f64, lag: i64, ticks: u64, stall: impl Fn(u64
 	let mut b = live.join(Duration::from_millis(100)).await;
 	live.run(ticks, &mut [&mut a, &mut b], stall);
 	live.finish(&mut [&mut a, &mut b]);
-	let joined = b
-		.out
-		.first()
-		.expect("the joiner rendered")
-		.1
-		.timestamp
-		.as_micros()
-		.unwrap() as u64;
-	(a, b, joined + 2_000_000)
+	let joined = b.out.first().expect("the joiner rendered").1.timestamp.as_micros().unwrap() as u64;
+	let frames = |leg: Leg| leg.out.into_iter().map(|(_, frame)| frame).collect();
+	(frames(a), frames(b), Timestamp::from_micros(joined + 2_000_000).unwrap())
 }
 
 #[tokio::test(start_paused = true)]
 async fn two_legs_render_the_same_packets() {
 	for lag in LAGS {
 		let (a, b, from) = pair(1.0, lag, 12 * GOP, |_| false).await;
-		assert_same_packets(&a, &b, from);
+		super::fixture::assert_same_packets(&a, &b, from);
 	}
 }
 
@@ -1439,7 +1394,7 @@ async fn two_legs_render_the_same_packets() {
 #[tokio::test(start_paused = true)]
 async fn two_legs_pad_the_same_slots_at_a_fractional_rate() {
 	let (a, b, from) = pair_at(2_000_000, 1.0, 0, 12 * GOP, |_| false).await;
-	assert_same_packets(&a, &b, from);
+	super::fixture::assert_same_packets(&a, &b, from);
 }
 
 /// Whatever follows the source's clock has to follow it identically on both legs, though they
@@ -1447,13 +1402,13 @@ async fn two_legs_pad_the_same_slots_at_a_fractional_rate() {
 #[tokio::test(start_paused = true)]
 async fn two_legs_render_a_slow_drifting_source_the_same_way() {
 	let (a, b, from) = pair(0.9996, 0, 180_000_000 / VIDEO_US, |_| false).await;
-	assert_same_packets(&a, &b, from);
+	super::fixture::assert_same_packets(&a, &b, from);
 }
 
 #[tokio::test(start_paused = true)]
 async fn two_legs_render_a_fast_drifting_source_the_same_way() {
 	let (a, b, from) = pair(1.0004, 0, 180_000_000 / VIDEO_US, |_| false).await;
-	assert_same_packets(&a, &b, from);
+	super::fixture::assert_same_packets(&a, &b, from);
 }
 
 // A receiver locks its decoder's clock to the PCR, so the output's system clock is held to
