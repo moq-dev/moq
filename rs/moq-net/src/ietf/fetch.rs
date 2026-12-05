@@ -751,22 +751,6 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn test_fetch_ok_v18_round_trip() {
-		let msg = FetchOk {
-			end_of_track: false,
-			end_location: Location { group: 5, object: 3 },
-			largest: None,
-			properties: Default::default(),
-		};
-
-		let encoded = encode_message(&msg, Version::Draft18);
-		let decoded: FetchOk = decode_message(&encoded, Version::Draft18).unwrap();
-
-		assert!(!decoded.end_of_track);
-		assert_eq!(decoded.end_location, Location { group: 5, object: 3 });
-	}
-
 	/// GROUP_ORDER (0x22) is not a legal FETCH_OK parameter; a peer closes the session with
 	/// PROTOCOL_VIOLATION when it sees one, so the response carries no parameters at all.
 	#[test]

@@ -180,7 +180,6 @@ impl Bucket {
 mod tests {
 	use super::*;
 	use moq_net::bandwidth::Rate;
-	use socket2::SockRef;
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 	#[kio::test]
@@ -222,6 +221,22 @@ mod tests {
 		assert_eq!(bucket.credit / BYTE, 500);
 	}
 
+	/// Receive buffer sizing stays with TCP: a fixed `SO_RCVBUF` near the burst was rejected
+	/// for `Receive`. Read from the source because the reported size can't show a rewrite on
+	/// every host: macOS autotunes even an explicitly set buffer as data arrives.
+	#[test]
+	fn receive_never_sizes_the_socket_buffer() {
+		let (code, _) = include_str!("receive.rs")
+			.split_once("#[cfg(test)]\nmod tests")
+			.expect("the test module follows the code");
+		for setter in ["recv_buffer_size", "RCVBUF"] {
+			assert!(
+				!code.contains(setter),
+				"the receive path sets its buffer through {setter}"
+			);
+		}
+	}
+
 	#[tokio::test]
 	async fn receive_follows_the_limit_after_the_stream_is_open() {
 		use std::sync::Arc;
@@ -242,15 +257,12 @@ mod tests {
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
 		let (stream, _) = listener.accept().await.unwrap();
-		SockRef::from(&stream).set_recv_buffer_size(32 * 1024).unwrap();
-		let initial = SockRef::from(&stream).recv_buffer_size().unwrap();
 		let limit = Limit::default();
 		let mut receive = Receive::new(stream, limit.clone());
 		peer.write_all(b"handshake").await.unwrap();
 		let mut handshake = [0; 9];
 		receive.read_exact(&mut handshake).await.unwrap();
 		assert_eq!(&handshake, b"handshake");
-		assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), initial);
 
 		limit.set(Cap::new(Rate::from_bps(8)));
 		peer.write_all(b"media").await.unwrap();
@@ -258,7 +270,6 @@ mod tests {
 		tokio::time::pause();
 		let mut media = [0; 5];
 		assert_eq!(receive.read(&mut media).await.unwrap(), 1);
-		assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), initial);
 
 		let mut next = Box::pin(receive.read(&mut media[1..]));
 		assert!(futures::poll!(&mut next).is_pending(), "the burst is spent");
@@ -277,6 +288,5 @@ mod tests {
 		);
 		remainder.await.unwrap();
 		assert_eq!(&media, b"media");
-		assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), initial);
 	}
 }

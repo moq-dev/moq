@@ -1052,7 +1052,7 @@ mod probe {
 		eprintln!("[crate] decode via moq_video::decode::Decoder, then scale its device");
 
 		let mut catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
@@ -1117,7 +1117,7 @@ mod probe {
 		eprintln!("[ladder] one decoder + {RUNGS} GPU-resize and hardware-encode rungs on one device");
 
 		let mut catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,

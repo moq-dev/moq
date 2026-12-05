@@ -1518,7 +1518,7 @@ mod tests {
 		let source = moq_net::broadcast::Info::default().produce();
 		let broadcast = source.consume();
 		let config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -2358,7 +2358,12 @@ mod tests {
 	/// segment) answers what it never produced as missing rather than as a server error.
 	#[tokio::test(start_paused = true)]
 	async fn a_retired_rung_ends_its_track_as_not_found() {
-		let (rung, _source, retire) = idle_rung();
+		let (rung, source, retire) = idle_rung();
+		// Held open with no groups, so the shared feed waits on it rather than dying with NotFound
+		// as soon as its decoder opens, which would end the rung before it is retired.
+		let _video = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
 		let output = moq_net::broadcast::Info::default().produce();
 		let mut dynamic = output.requests();
 		let view = output.consume();

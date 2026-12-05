@@ -100,7 +100,7 @@ discovery.run((effect) => {
 
 	effect.spawn(async () => {
 		for (;;) {
-			const event = await effect.race(nodes.next());
+			const event = await effect.race([nodes.next()]);
 			if (!event) break;
 			const node = event.node;
 
@@ -149,7 +149,7 @@ function subscribeNode(effect: Signals.Effect, origin: Net.Origin.Reader, path: 
 			for (;;) {
 				let update: Stats.BucketUpdate | undefined;
 				try {
-					update = await instance.race(bucket.next());
+					update = await instance.race([bucket.next()]);
 				} catch (err) {
 					console.warn("stats: bucket track failed", node, err);
 					update = { kind: "ended" };

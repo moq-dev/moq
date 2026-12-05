@@ -155,14 +155,14 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 	// Publish the derivative through one origin and consume the source through
 	// another, over a single auto-reconnecting session.
 	let url = moq
-		.client
+		.target
 		.url
 		.clone()
 		.context("`transcode` requires a relay: pass --connect <url>")?;
 	let publish = moq_tokio::origin::spawn();
 	let remote = moq_tokio::origin::spawn();
 	let session = net
-		.client(moq.client.clone())?
+		.client(&moq)?
 		.with_publisher(&publish)
 		.with_subscriber(remote.clone())
 		.connect(url)

@@ -2082,29 +2082,26 @@ mod tests {
 		}
 	}
 
+	/// Every version gates on the SETUP stream before starting, so the path is known at
+	/// authorization time. An empty path is valid on the wire and means the same as omitting
+	/// it, so a client that wants the root doesn't have to special-case the parameter; a
+	/// client that omits the role is bidirectional.
 	#[kio::test]
-	async fn handshake_reads_ietf_path() {
-		// Every draft gates on the SETUP stream before starting, so the
-		// path is known at authorization time just like lite-05.
-		for (alpn, version) in [(ALPN_18, ietf::Version::Draft18), (ALPN_22, ietf::Version::Draft22)] {
-			let session = FakeSession::new(alpn, [ietf_setup(version, Some("/team/room"))]);
+	async fn handshake_reads_the_path() {
+		let room = Some("/team/room");
+		for (alpn, setup, want) in [
+			(ALPN_18, ietf_setup(ietf::Version::Draft18, room), "/team/room"),
+			(ALPN_22, ietf_setup(ietf::Version::Draft22, room), "/team/room"),
+			(ALPN_22, ietf_setup(ietf::Version::Draft22, None), ""),
+			(ALPN_22, ietf_setup(ietf::Version::Draft22, Some("")), ""),
+			(ALPN_LITE_05, lite05_setup(room, None, None), "/team/room"),
+			(ALPN_LITE_05, lite05_setup(None, None, None), ""),
+			(ALPN_LITE_05, lite05_setup(Some(""), None, None), ""),
+		] {
+			let session = FakeSession::new(alpn, [setup]);
 			let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-			assert_eq!(request.path(), "/team/room", "{alpn}");
+			assert_eq!((request.path(), request.role()), (want, None), "{alpn}");
 		}
-	}
-
-	#[kio::test]
-	async fn handshake_ietf_without_path_is_empty() {
-		let session = FakeSession::new(ALPN_22, [ietf_setup(ietf::Version::Draft22, None)]);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "");
-	}
-
-	#[kio::test]
-	async fn handshake_ietf_empty_path_is_accepted() {
-		let session = FakeSession::new(ALPN_22, [ietf_setup(ietf::Version::Draft22, Some(""))]);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "");
 	}
 
 	/// Encode a lite-05 GROUP uni stream header (just the `DataType::Group` tag).
@@ -2117,30 +2114,6 @@ mod tests {
 			)
 			.unwrap();
 		buf
-	}
-
-	#[kio::test]
-	async fn handshake_reads_lite05_path() {
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(Some("/team/room"), None, None)]);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "/team/room");
-		assert_eq!(request.role(), None, "a client that omits the role is bidirectional");
-	}
-
-	#[kio::test]
-	async fn handshake_lite05_without_path_is_empty() {
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "");
-	}
-
-	#[kio::test]
-	async fn handshake_lite05_empty_path_is_accepted() {
-		// An empty path is valid on the wire and means the same as omitting it, so a
-		// client that wants the root doesn't have to special-case the parameter.
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(Some(""), None, None)]);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "");
 	}
 
 	#[kio::test]

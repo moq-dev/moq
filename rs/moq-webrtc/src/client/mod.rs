@@ -73,6 +73,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_mux::catalog::Stream as _;
 
 	#[tokio::test]
 	async fn http_error_redacts_url() {

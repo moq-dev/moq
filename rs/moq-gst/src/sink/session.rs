@@ -499,7 +499,7 @@ async fn forward_registered(
 					// The closed phase tells a stop from a give-up. A stop is what `Session::stop` asked
 					// for: its abort cannot cancel a poll already in flight, so the loop's end can reach
 					// the task before the task ends. The loop closes its phase before its channel.
-					let Phase::Closed { failure: Some(err) } = monitor.state().phase else {
+					let Phase::Closed { failure: Some(err), .. } = monitor.state().phase else {
 						return;
 					};
 					// The reconnect loop stopped on a terminal error (a first session that never became

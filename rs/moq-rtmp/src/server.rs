@@ -2542,7 +2542,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1e,
-			inline: false,
+			in_band: false,
 		};
 
 		let mut catalog = moq_mux::catalog::hang::Catalog::default();
@@ -2559,7 +2559,7 @@ mod tests {
 					profile_space: 0,
 					profile_idc: 1,
 					profile_compatibility_flags: [0x60, 0, 0, 0],
-					tier_flag: false,
+					tier: hang::catalog::Tier::Main,
 					level_idc: 120,
 					constraint_flags: [0x90, 0, 0, 0, 0, 0],
 				},

@@ -82,6 +82,7 @@ mod tests {
 
 	use crate::codec::{Bridge, Frame, Track};
 	use crate::{Client, Server, server};
+	use moq_mux::catalog::Stream as _;
 
 	const TIMEOUT: Duration = Duration::from_secs(10);
 	const OPUS_PACKET: &[u8] = &[0xfc, 0xff, 0xfe];
@@ -100,10 +101,9 @@ mod tests {
 
 	/// Subscribe to the first Opus rendition in `broadcast`'s catalog.
 	async fn opus_output(broadcast: &moq_net::broadcast::Consumer) -> Track {
-		let catalog_track = broadcast
-			.track(hang::Catalog::DEFAULT_NAME)
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::new(broadcast, moq_mux::catalog::CatalogFormat::Hang)
+			.await
 			.expect("output catalog track");
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog_track);
 		let catalog = kio::clock::timeout(TIMEOUT, catalogs.next())
 			.await
 			.expect("output catalog timed out")
@@ -605,7 +605,7 @@ mod tests {
 				async move {
 					let mut request =
 						server::whip::Request::new(&origin, moq_net::Path::from_static("ingested"), &offer);
-					request.ingest.rate = Some(rate);
+					request.rate = Some(rate);
 					let response = server::whip::accept(&server, request).await.unwrap();
 					let answer = response.answer.clone();
 					sessions.send(tokio::spawn(response.run())).await.unwrap();

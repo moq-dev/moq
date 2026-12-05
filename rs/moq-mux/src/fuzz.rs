@@ -16,7 +16,7 @@ use std::task::Poll;
 use bytes::Bytes;
 
 pub use crate::allocation::{Counting, Usage, measure};
-use crate::import::{ContainerFormat, ContainerInit, Demuxer, TrackStream, VideoFormat, VideoInit};
+use crate::import::{ContainerFormat, ContainerInit, Demuxer, StreamFormat, TrackStream, VideoInit};
 
 /// One fuzz target body: it returns whether the input was accepted, which is what [`seeds`] is
 /// checked against.
@@ -151,7 +151,7 @@ pub fn cmaf(data: &[u8]) -> bool {
 }
 
 /// The codecs [`annexb`] splits, selected by the leading byte modulo their count.
-const STREAMS: &[VideoFormat] = &[VideoFormat::H264, VideoFormat::H265, VideoFormat::Av01];
+const STREAMS: &[StreamFormat] = &[StreamFormat::H264, StreamFormat::H265, StreamFormat::Av01];
 
 /// A raw byte stream of unknown frame boundaries: H.264 or H.265 Annex-B, or AV1 OBUs.
 ///

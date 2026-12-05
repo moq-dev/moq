@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use moq_audio::{Format, Frame, Layout, decode, encode};
+use moq_mux::catalog::Stream as _;
 use moq_net::Timestamp;
 
 fn sine_f32_interleaved(freq: f32, sample_rate: u32, channels: u32, frames: usize) -> Vec<f32> {
