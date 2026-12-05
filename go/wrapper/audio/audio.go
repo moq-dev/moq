@@ -304,8 +304,16 @@ func (e *Encoder) Receive() (*Packet, error) { return e.inner.Receive() }
 func (e *Encoder) Flush(ctx context.Context) error { return bridge.CallErr(ctx, nil, e.inner.Flush) }
 
 // Finish pads an optional partial frame, drains the codec, and closes the encoder.
+//
+// ctx is checked only before the drain starts: the drain closes the encoder, so its packets are
+// returned even if ctx ends meanwhile, since nothing could recover them afterward.
 func (e *Encoder) Finish(ctx context.Context, pcm []float32) (EncoderFinish, error) {
-	return bridge.Call(ctx, nil, func(ctx context.Context) (EncoderFinish, error) { return e.inner.Finish(ctx, pcm) })
+	if err := ctx.Err(); err != nil {
+		return EncoderFinish{}, err
+	}
+	return bridge.Call(context.WithoutCancel(ctx), nil, func(ctx context.Context) (EncoderFinish, error) {
+		return e.inner.Finish(ctx, pcm)
+	})
 }
 
 // Close releases the encoder, dropping any packet not yet received.
