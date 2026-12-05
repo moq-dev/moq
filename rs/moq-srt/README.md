@@ -65,7 +65,8 @@ AES, keyed from a 10 to 79 byte passphrase. It is chosen per connection, so an
 accept loop can pick it from the stream id before the handshake completes. A
 caller with the wrong passphrase, or with none, is refused during the handshake,
 and so is an encrypted caller accepted without one when it advertises its key
-size (`pbkeylen`). `Client` encrypts its call with the same fields.
+size (`pbkeylen`). One that advertises none (libsrt's default) and is accepted
+without a passphrase still panics the listener, a known gap. `Client` encrypts its call with the same fields.
 
 ## CLI
 

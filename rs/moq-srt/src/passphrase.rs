@@ -12,7 +12,7 @@ use crate::{Error, Result};
 /// stream's keys from it, so a caller without it can neither publish nor play.
 ///
 /// SRT takes 10 to 79 bytes. Its [`Debug`](fmt::Debug) output hides the text.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Passphrase(options::Passphrase);
 
 impl Passphrase {
@@ -44,10 +44,6 @@ impl TryFrom<String> for Passphrase {
 
 	fn try_from(text: String) -> Result<Self> {
 		let len = text.len();
-		if !(Self::MIN..=Self::MAX).contains(&len) {
-			return Err(Error::InvalidPassphrase(len));
-		}
-		// srt-protocol checks the same bounds, so it can't refuse what passed above.
 		text.try_into().map(Self).map_err(|_| Error::InvalidPassphrase(len))
 	}
 }

@@ -24,7 +24,9 @@
 //!
 //! A connection encrypts with the [`Import::passphrase`] or [`Export::passphrase`] it was
 //! accepted with, which an embedder may pick per connection from its stream id. A caller whose
-//! encryption does not match is refused during the handshake.
+//! encryption does not match is refused during the handshake, except an encrypted caller that
+//! advertises no key size (libsrt without `pbkeylen`) accepted without a passphrase, which
+//! still panics srt-protocol and takes the listener down.
 //!
 //! Beyond the listener, [`Client`] is the *dial-out* role: name a remote SRT
 //! listener and either [`Client::publish`] a MoQ broadcast to it (restream MoQ

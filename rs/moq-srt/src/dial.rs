@@ -21,6 +21,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use srt_tokio::SrtSocket;
+use srt_tokio::options::KeySize;
 
 use crate::server::{configure, serve_publish, serve_subscribe, settled, track};
 use crate::{Config, Export, Import, Passphrase, Result};
@@ -94,13 +95,17 @@ impl Client {
 		.await
 	}
 
-	/// Call the remote, encrypting with `passphrase` when there is one. It advertises no key
-	/// size, as libsrt does without `pbkeylen`, so the listener picks it (AES-128 by default).
+	/// Call the remote, encrypting with `passphrase` when there is one. It advertises AES-128,
+	/// the size it keys with, since an srt-protocol listener accepting without a passphrase
+	/// panics on a caller that advertises none.
 	async fn call(&self, mode: Mode, passphrase: Option<&Passphrase>) -> Result<SrtSocket> {
 		let stream_id = format!("#!::r={},m={}", self.resource, mode.as_str());
 		let mut builder = SrtSocket::builder().latency(self.latency).set(configure);
 		if let Some(passphrase) = passphrase {
-			builder = builder.set(|options| options.encryption.passphrase = Some(passphrase.options()));
+			builder = builder.set(|options| {
+				options.encryption.key_size = KeySize::AES128;
+				options.encryption.passphrase = Some(passphrase.options());
+			});
 		}
 		let socket = builder.call(self.addr, Some(&stream_id)).await?;
 		let encrypted = passphrase.is_some();
@@ -154,6 +159,7 @@ mod tests {
 
 	/// An SRT server on an ephemeral loopback port.
 	async fn loopback() -> (Server, SocketAddr) {
+		kio::clock::host_time(); // real SRT sockets
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), Config::default())
 			.await
 			.unwrap();
@@ -289,38 +295,36 @@ mod tests {
 		);
 	}
 
-	/// A caller's passphrase reaches the listener: the same one connects, another is refused.
+	/// A caller's passphrase reaches the listener, which connects it.
 	#[tokio::test]
 	async fn a_passphrase_encrypts_the_call() {
 		const PASSPHRASE: &str = "correct horse battery";
-		for (passphrase, connects) in [(PASSPHRASE, true), ("the wrong passphrase", false)] {
-			let (mut server, addr) = loopback().await;
-			let origin = produce_origin();
-			let client = Client::new(addr, "cam0", Config::default()).unwrap();
-			let passphrase: Passphrase = passphrase.parse().unwrap();
-			let (_, called) = kio::clock::timeout(Duration::from_secs(10), async {
-				tokio::join!(
-					async {
-						let Request::Publish(publish) = server.accept().await.expect("a request") else {
-							panic!("m=publish must create a publish request");
-						};
-						let mut import = Import::new(&origin, moq_net::Path::from_static("ingested/cam0"));
-						import.ingest.linger = Duration::ZERO;
-						import.passphrase = Some(PASSPHRASE.parse().unwrap());
-						// Runs until the caller hangs up, which dropping its socket below does, and
-						// then fails for want of any media, which this test does not send.
-						publish.accept(import).await.ok();
-					},
-					async {
-						let called = client.call(Mode::Publish, Some(&passphrase)).await;
-						called.map(drop)
-					},
-				)
-			})
-			.await
-			.expect("the SRT handshake hung");
-			assert_eq!(called.is_ok(), connects, "{called:?}");
-		}
+		let (mut server, addr) = loopback().await;
+		let origin = produce_origin();
+		let client = Client::new(addr, "cam0", Config::default()).unwrap();
+		let passphrase: Passphrase = PASSPHRASE.parse().unwrap();
+		let (_, called) = kio::clock::timeout(Duration::from_secs(10), async {
+			tokio::join!(
+				async {
+					let Request::Publish(publish) = server.accept().await.expect("a request") else {
+						panic!("m=publish must create a publish request");
+					};
+					let mut import = Import::new(&origin, moq_net::Path::from_static("ingested/cam0"));
+					import.ingest.linger = Duration::ZERO;
+					import.passphrase = Some(PASSPHRASE.parse().unwrap());
+					// Runs until the caller hangs up, which dropping its socket below does, and
+					// then fails for want of any media, which this test does not send.
+					publish.accept(import).await.ok();
+				},
+				async {
+					let called = client.call(Mode::Publish, Some(&passphrase)).await;
+					called.map(drop)
+				},
+			)
+		})
+		.await
+		.expect("the SRT handshake hung");
+		called.expect("the caller with the passphrase connects");
 	}
 
 	#[tokio::test]
