@@ -164,7 +164,8 @@ impl Handle {
 				return Poll::Ready(());
 			};
 			// The lookup is lazy: the query installs the identity, and reads pin to it through
-			// the query, since End may refuse any lookup made after this one.
+			// the query, since End may refuse any lookup made after this one. One already refused
+			// is not followed: its broadcast ended before anything here asked, as a restart's does.
 			let Ok(track) = broadcast.track(name) else {
 				return Poll::Ready(());
 			};
@@ -187,6 +188,11 @@ impl Handle {
 		}
 		query.answered = true;
 		Poll::Ready(())
+	}
+
+	/// A capture is waiting on the binding, which may still move off the pinned broadcast.
+	fn capturing(&self) -> bool {
+		self.track.as_ref().is_some_and(|query| !query.answered)
 	}
 }
 
@@ -230,15 +236,18 @@ impl Media {
 	/// Register the bound broadcast's close and retain its track before new lookups are refused.
 	fn poll_sync(&self, waiter: &kio::Waiter, window: &segments::Producer) -> Arc<moq_mux::Binding> {
 		let mut handle = self.handle.lock().expect("media lock poisoned");
-		if let Poll::Ready(Ok(broadcast)) = handle.binding.poll_broadcast(waiter) {
-			if !self.lazy {
-				let _ = handle.poll_capture(&self.track, waiter);
-			}
-			if self.sibling && broadcast.poll_closed(waiter).is_ready() {
-				// End and Restart both drain only the pinned identity. Looking its path up again
-				// could serve a replacement under the old track's rows.
-				window.end();
-			}
+		if !self.lazy && handle.binding.poll_broadcast(waiter).is_ready() {
+			let _ = handle.poll_capture(&self.track, waiter);
+		}
+		// Read after the capture, which may have moved the pin onto a cold claim's job.
+		if let Poll::Ready(Ok(broadcast)) = handle.binding.poll_broadcast(waiter)
+			&& self.sibling
+			&& !handle.capturing()
+			&& broadcast.poll_closed(waiter).is_ready()
+		{
+			// End and Restart both drain only the pinned identity. Looking its path up again
+			// could serve a replacement under the old track's rows.
+			window.end();
 		}
 		handle.binding.clone()
 	}

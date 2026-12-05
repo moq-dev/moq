@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The first master playlist request on a cold on-demand path serves the job the claim started instead of failing on the claim's broadcast. A `Broadcaster` ends rather than serve another identity that took its path over before its catalog answered, since its URLs name the identity it started on.
+
 ## [0.5.11](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.10...moq-hls-v0.5.11) - 2026-10-05
 
 ### Other

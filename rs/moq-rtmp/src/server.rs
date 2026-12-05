@@ -780,7 +780,11 @@ impl<S: Stream> Play<S> {
 
 		// Resolve the catalog and reject the play up front if the client can't handle its
 		// codecs, before telling the viewer playback started.
-		let mut check = moq_mux::catalog::Consumer::new(&broadcast, CatalogFormat::default())
+		// Through the source the export reads, so a cold claim is followed onto its job once and
+		// both catalog reads answer from it.
+		let source = moq_mux::Source::new(origin.clone(), broadcast);
+		let mut check = source
+			.catalog::<()>(CatalogFormat::default())
 			.await
 			.map_err(|e| anyhow::anyhow!("init catalog check: {e}"))?;
 		let catalog = tokio::select! {
@@ -818,7 +822,6 @@ impl<S: Stream> Play<S> {
 		// subscription narrowed to what the client can play. It reads the broadcast the
 		// check resolved, so a publisher that reconnected since then doesn't split the
 		// catalog from its media.
-		let source = moq_mux::Source::new(origin.clone(), broadcast);
 		let stream = source
 			.catalog::<()>(CatalogFormat::default())
 			.await

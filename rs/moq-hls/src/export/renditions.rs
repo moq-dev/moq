@@ -190,10 +190,8 @@ impl kio::Task for Hold {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		if let Holding::Binding = self.state {
-			let Ok(broadcast) = std::task::ready!(self.binding.poll_broadcast(waiter)) else {
-				return Poll::Ready(());
-			};
-			let Ok(track) = broadcast.track(&self.track) else {
+			// Through the binding, so a cold claim's job serves the hold.
+			let Ok((broadcast, track)) = std::task::ready!(self.binding.poll_track(&self.track, waiter)) else {
 				return Poll::Ready(());
 			};
 			// Demand the export makes for itself rather than for a client, so a metered source

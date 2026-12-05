@@ -93,6 +93,9 @@ impl<O: Output> Media<O> {
 		// for it to close and reopen. Each sink adapts its own rate and layout.
 		let device = tokio::sync::OnceCell::new();
 		let mut playing = None;
+		// The source playing, which may have followed a cold claim onto the job the follower
+		// hands out next.
+		let mut source: Option<moq_mux::Source> = None;
 
 		loop {
 			tokio::select! {
@@ -106,6 +109,11 @@ impl<O: Output> Media<O> {
 						Err(moq_net::Error::Closed) => return Ok(()),
 						Err(err) => return Err(err).context("failed to follow the broadcast"),
 					};
+					if playing.is_some()
+						&& source.as_ref().is_some_and(|source| source.broadcast().info().identity == broadcast.info().identity)
+					{
+						continue;
+					}
 					tracing::info!(
 						broadcast = %self.broadcast,
 						identity = ?broadcast.info().identity,
@@ -121,7 +129,9 @@ impl<O: Output> Media<O> {
 					self.output.send(Event::Wake);
 					let media = self.clone();
 					let device = &device;
-					playing = Some(Box::pin(async move { media.play_broadcast(broadcast, device).await }));
+					let playing_source = moq_mux::Source::new(self.origin.clone(), broadcast);
+					source = Some(playing_source.clone());
+					playing = Some(Box::pin(async move { media.play_broadcast(playing_source, device).await }));
 				}
 				result = async { playing.as_mut().expect("guarded").await }, if playing.is_some() => {
 					playing = None;
@@ -138,10 +148,9 @@ impl<O: Output> Media<O> {
 	/// Play the identity handed out by the follower until its catalog and tracks end.
 	async fn play_broadcast(
 		&self,
-		broadcast: moq_net::broadcast::Consumer,
+		source: moq_mux::Source,
 		device: &tokio::sync::OnceCell<O::Speaker>,
 	) -> anyhow::Result<()> {
-		let source = moq_mux::Source::new(self.origin.clone(), broadcast.clone());
 		let format = self.args.catalog_format(&self.broadcast);
 		let mut echo = self
 			.echo

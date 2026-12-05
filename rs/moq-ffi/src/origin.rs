@@ -244,6 +244,8 @@ impl MoqAnnounceEvent {
 pub struct MoqFollowing {
 	reads: Polled<moq_net::origin::Following>,
 	origin: moq_net::origin::Consumer,
+	/// Followed for an explicit identity, so each broadcast handed out stays on it.
+	held: bool,
 	driver: Background,
 }
 
@@ -382,6 +384,7 @@ impl MoqOriginConsumer {
 		let _guard = crate::ffi::enter();
 		self.driver.check()?;
 		let identity = identity.map(|identity| identity.0.clone());
+		let held = identity.is_some();
 		// Following checks the permission eagerly, so an unreachable path fails here rather
 		// than surfacing later as a `Closed` the caller can't tell from the origin ending.
 		let inner = self.inner.follow(path.as_str(), identity)?;
@@ -389,6 +392,7 @@ impl MoqOriginConsumer {
 		Ok(Arc::new(MoqFollowing {
 			reads: Polled::new(inner).supervised(self.driver.clone()),
 			origin: self.inner.clone(),
+			held,
 			driver: self.driver.clone(),
 		}))
 	}
@@ -409,6 +413,7 @@ impl MoqOriginConsumer {
 		identity: Option<Arc<MoqIdentity>>,
 	) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let identity = identity.map(|identity| identity.0.clone());
+		let held = identity.is_some();
 		let broadcast = self
 			.driver
 			.watch(async { Ok(self.inner.request(path.as_str(), identity).await?) })
@@ -417,6 +422,7 @@ impl MoqOriginConsumer {
 			broadcast,
 			self.inner.clone(),
 			self.driver.clone(),
+			held,
 		)))
 	}
 }
@@ -723,6 +729,7 @@ impl MoqFollowing {
 				broadcast,
 				self.origin.clone(),
 				self.driver.clone(),
+				self.held,
 			))
 		}))
 	}

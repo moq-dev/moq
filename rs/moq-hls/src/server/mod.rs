@@ -495,19 +495,27 @@ impl Server {
 				return unserved(Unserved::NotLive);
 			}
 		};
+		// Refused before subscribing to anything (see `Config::named`).
+		if self.inner.config.named && !named(&broadcast) {
+			return Err(Unserved::Minted);
+		}
 		// A cold on-demand path resolves through a peer's claim, whose broadcast the job it starts
 		// supersedes: the catalog answering through a binding follows the claim onto the job. A
 		// catalog that fails is left to the broadcaster, which retries it on what the path holds.
+		// The answered track stays held until the broadcaster subscribes, which reuses its info.
 		let source = moq_mux::Source::new(self.inner.origin.consume(), broadcast);
-		if let Ok(binding) = source.bind(None) {
-			let _ = kio::clock::timeout_at(deadline, binding.track(hang::Catalog::DEFAULT_NAME)).await;
-		}
+		let _catalog = match source.bind(None) {
+			Ok(binding) => kio::clock::timeout_at(deadline, binding.track(hang::Catalog::DEFAULT_NAME))
+				.await
+				.ok()
+				.and_then(Result::ok),
+			Err(_) => None,
+		};
 		let broadcast = source.broadcast();
 		// A stream that ended as it resolved has nothing to serve but a tail.
 		if broadcast.is_closed() {
 			return unserved(Unserved::NotLive);
 		}
-		// Refused before subscribing to anything (see `Config::named`).
 		if self.inner.config.named && !named(&broadcast) {
 			return Err(Unserved::Minted);
 		}

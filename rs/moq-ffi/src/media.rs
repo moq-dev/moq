@@ -1973,7 +1973,12 @@ impl MoqMediaCatalogConsumer {
 		broadcast
 			.driver
 			.watch(async {
-				let track = broadcast.inner.track(hang::catalog::Catalog::DEFAULT_NAME)?;
+				// Through the broadcast's source, which follows a cold claim onto its job and settles
+				// the identity its renditions then read.
+				let (_, track) = broadcast
+					.binding(None)?
+					.track(hang::catalog::Catalog::DEFAULT_NAME)
+					.await?;
 				// Resolve on the consumer's own subscription, so a refusal of it fails here.
 				let mut consumer = hang::catalog::Consumer::new(track, delay);
 				kio::wait(|waiter| consumer.poll_info(waiter)).await?;

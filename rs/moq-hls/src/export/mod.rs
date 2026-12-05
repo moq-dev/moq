@@ -168,6 +168,10 @@ impl Drop for Guard {
 impl Broadcaster {
 	/// Start tracking the own renditions of `source`'s catalog broadcast, once the returned
 	/// [`Driver`] runs.
+	///
+	/// Its URLs name that broadcast's identity, so it ends rather than serve another identity
+	/// that took the path over before its catalog answered, as a cold on-demand claim's job
+	/// does: follow the path and start a broadcaster on the job.
 	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
 		Self::start(source, config, None)
 	}
@@ -678,6 +682,14 @@ impl kio::Task for WatchCatalog {
 				}
 				Watch::Resolving(binding) => {
 					self.state = match ready!(binding.poll_track(hang::Catalog::DEFAULT_NAME, waiter)) {
+						// Every URL names the identity the watcher started on, so another identity
+						// that took the path over, as a cold claim's job does, is another stream:
+						// a follower serves it under its own token.
+						Ok((broadcast, _)) if broadcast.info().identity != self.broadcast().info().identity => {
+							tracing::debug!("broadcast catalog answered by another identity, ending");
+							self.renditions.close();
+							return Poll::Ready(());
+						}
 						Ok((broadcast, _)) => {
 							self.broadcast = Some(broadcast);
 							self.subscribe()

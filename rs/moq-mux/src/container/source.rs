@@ -729,12 +729,14 @@ impl ExportSource {
 				|track| Box::new(track.subscribe(subscription.clone())),
 				|pending, waiter| pending.poll_ok(waiter).map_err(Into::into),
 			);
+			// A re-request still out may yet move the pin off a closed broadcast.
+			let asking = matches!(subscribing, Some(crate::source::Lookup::Asking { .. }));
 			let (broadcast, mut track) = match opened {
 				Poll::Ready(Ok(opened)) => opened,
 				// The sibling identity going is the rendition's end, whatever its track did.
 				Poll::Ready(Err(_)) | Poll::Pending
 					if binding.sibling()
-						&& matches!(binding.poll_broadcast(&kio::Waiter::noop()), Poll::Ready(Ok(held)) if held.poll_closed(waiter).is_ready()) =>
+						&& !asking && matches!(binding.poll_broadcast(&kio::Waiter::noop()), Poll::Ready(Ok(held)) if held.poll_closed(waiter).is_ready()) =>
 				{
 					return self.end();
 				}

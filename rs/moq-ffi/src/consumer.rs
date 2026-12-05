@@ -232,6 +232,12 @@ pub struct MoqBroadcastConsumer {
 	/// sibling broadcast, and only an origin can fetch one; a standalone broadcast (a local
 	/// producer's `consume`) has none, so such a rendition is unresolvable rather than wrong.
 	pub(crate) origin: Option<moq_net::origin::Consumer>,
+	/// Every read of this broadcast and the siblings its catalog names, sharing one pin per path:
+	/// a cold on-demand claim is followed onto its job until a track answers, and never after.
+	/// `None` for a standalone broadcast.
+	source: Option<moq_mux::Source>,
+	/// Resolved for an explicit identity, so its own path never moves onto another.
+	held: bool,
 	pub(crate) driver: Background,
 }
 
@@ -239,10 +245,17 @@ impl MoqBroadcastConsumer {
 	/// Wrap a standalone broadcast, with no origin to resolve cross-broadcast references against.
 	#[cfg(test)]
 	pub(crate) fn new(inner: moq_net::broadcast::Consumer) -> Self {
+		Self::standalone(inner, Background::default())
+	}
+
+	/// Wrap a broadcast read without an origin, such as a local producer's.
+	pub(crate) fn standalone(inner: moq_net::broadcast::Consumer, driver: Background) -> Self {
 		Self {
 			inner,
 			origin: None,
-			driver: Background::default(),
+			source: None,
+			held: false,
+			driver,
 		}
 	}
 
@@ -252,15 +265,29 @@ impl MoqBroadcastConsumer {
 	/// `origin` must be the cursor that named `inner`: the broadcast's path is stamped per
 	/// cursor, and a reference resolves against that path, so an origin rooted elsewhere would
 	/// read a legal reference as escaping (or worse, resolve it to the wrong broadcast).
+	///
+	/// `held` keeps reads on `inner`'s own identity, for a broadcast resolved for an explicit one.
 	pub(crate) fn routed(
 		inner: moq_net::broadcast::Consumer,
 		origin: moq_net::origin::Consumer,
 		driver: Background,
+		held: bool,
 	) -> Self {
 		Self {
+			source: Some(moq_mux::Source::new(origin.clone(), inner.clone())),
 			inner,
 			origin: Some(origin),
+			held,
 			driver,
+		}
+	}
+
+	/// The broadcast this one's own tracks are read from: the job a cold claim moved onto once a
+	/// rendition or the catalog followed it there.
+	fn current(&self) -> moq_net::broadcast::Consumer {
+		match &self.source {
+			Some(source) if !self.held => source.broadcast(),
+			_ => self.inner.clone(),
 		}
 	}
 
@@ -278,14 +305,19 @@ impl MoqBroadcastConsumer {
 	}
 
 	/// The binding a catalog rendition's `broadcast` reference names.
-	fn binding(&self, reference: Option<&str>) -> Result<moq_mux::Binding, MoqError> {
+	pub(crate) fn binding(&self, reference: Option<&str>) -> Result<moq_mux::Binding, MoqError> {
 		// A caller-supplied string, refused unless it is spelled as a catalog's reference must be.
 		let reference = reference
 			.map(moq_net::path::Relative::new)
 			.transpose()
 			.map_err(moq_net::Error::from)?;
-		Ok(match self.origin.clone() {
-			Some(origin) => moq_mux::Source::new(origin, self.inner.clone()).bind(reference.as_ref())?,
+		Ok(match &self.source {
+			Some(source)
+				if self.held && source.resolve_reference(reference.as_ref()) == source.resolve_reference(None) =>
+			{
+				moq_mux::Binding::new(self.inner.clone())
+			}
+			Some(source) => source.bind(reference.as_ref())?,
 			// A standalone broadcast has no sibling to name: only its own broadcast resolves.
 			None => match reference.filter(|reference| !reference.is_empty()) {
 				None => moq_mux::Binding::new(self.inner.clone()),
@@ -329,16 +361,16 @@ impl MoqBroadcastConsumer {
 	/// Errors if this broadcast came from a local producer rather than an origin, since a
 	/// standalone broadcast has no sibling to name. A sibling nothing announces yet is waited for,
 	/// so a late one resolves once it is announced; cancel the call to give up on it.
+	///
+	/// It resolves the broadcast without waiting for a track, so on a cold on-demand path it may
+	/// answer the claim a peer resolved it through. Raw track reads on it then fail once the job
+	/// the claim started announces; the rendition-based consumers follow the claim onto the job.
 	pub async fn resolve(&self, rendition: MoqRendition) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let (reference, _, _) = rendition.into_parts();
 		let broadcast = self.resolve_broadcast(reference.as_deref()).await?;
 		Ok(Arc::new(match self.origin.clone() {
-			Some(origin) => Self::routed(broadcast, origin, self.driver.clone()),
-			None => Self {
-				inner: broadcast,
-				origin: None,
-				driver: self.driver.clone(),
-			},
+			Some(origin) => Self::routed(broadcast, origin, self.driver.clone(), false),
+			None => Self::standalone(broadcast, self.driver.clone()),
 		}))
 	}
 
@@ -359,6 +391,8 @@ impl MoqBroadcastConsumer {
 	///
 	/// Frames are returned as plain byte payloads with no codec or container parsing.
 	/// `subscription` tunes delivery priority, group range, and staleness; omit for defaults.
+	/// It reads the identity this broadcast's catalog or renditions settled on, the job a cold
+	/// on-demand claim started once one of them followed it there.
 	pub async fn subscribe_track(
 		&self,
 		name: String,
@@ -367,7 +401,7 @@ impl MoqBroadcastConsumer {
 		self.driver
 			.watch(async {
 				let subscription = subscription.map(moq_net::track::Subscription::try_from).transpose()?;
-				let track = self.inner.track(&name)?.subscribe(subscription).await?;
+				let track = self.current().track(&name)?.subscribe(subscription).await?;
 				Ok(Arc::new(MoqTrackConsumer::new(track, self.driver.clone())))
 			})
 			.await
@@ -388,7 +422,7 @@ impl MoqBroadcastConsumer {
 		self.driver
 			.watch(async {
 				let subscription = subscription.map(moq_net::track::Subscription::try_from).transpose()?;
-				let track = self.inner.meta(&name)?.subscribe(subscription).await?;
+				let track = self.current().meta(&name)?.subscribe(subscription).await?;
 				Ok(Arc::new(MoqMetaConsumer::new(track, self.driver.clone())))
 			})
 			.await
@@ -408,7 +442,7 @@ impl MoqBroadcastConsumer {
 		self.driver
 			.watch(async {
 				let options = options.map(moq_net::group::Fetch::from);
-				let track = self.inner.track(&name).map_err(map_fetch_error)?;
+				let track = self.current().track(&name).map_err(map_fetch_error)?;
 				let group = track.fetch_group(start, options).await.map_err(map_fetch_error)?;
 				Ok(Arc::new(MoqGroupConsumer::new(group, self.driver.clone())))
 			})
