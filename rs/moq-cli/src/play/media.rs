@@ -1983,13 +1983,13 @@ mod tests {
 		backpressure.set_latency(Duration::from_millis(100), Duration::from_secs(2));
 		let mut write = |index: u64| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_millis(index * 20).unwrap(),
-					decode: None,
-					duration: None,
-					payload: vec![0; 960 * 4].into(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_millis(index * 20).unwrap(),
+						vec![0; 960 * 4],
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		};
 		for index in 0..3u64 {
@@ -2719,13 +2719,14 @@ mod tests {
 			if at % 20 == 0 && at < 1_200 {
 				let index = at / 20;
 				video
-					.write(moq_mux::container::Frame {
-						timestamp: moq_net::Timestamp::from_millis(at).unwrap(),
-						decode: None,
-						duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
-						keyframe: index == 0,
-						payload: Bytes::from_static(b"picture"),
-					})
+					.write(
+						moq_mux::container::Frame::new(
+							moq_net::Timestamp::from_millis(at).unwrap(),
+							Bytes::from_static(b"picture"),
+						)
+						.with_keyframe(index == 0)
+						.with_duration(Some(moq_net::Timestamp::from_millis(20).unwrap())),
+					)
 					.unwrap();
 				// Audio stops after 200 ms; its backlog lands in one late burst at 800 ms.
 				if !(10..=40).contains(&index) {
@@ -2863,12 +2864,13 @@ mod tests {
 			moq_mux::container::Consumer::new(subscriber, Wire::legacy(moq_mux::container::Kind::Video)),
 			Buffered(Vec::new(), Default::default()),
 		));
-		let picture = |index: u64, keyframe: bool| moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_millis(index * 20).unwrap(),
-			decode: None,
-			duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
-			keyframe,
-			payload: Bytes::from_static(b"picture"),
+		let picture = |index: u64, keyframe: bool| {
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_millis(index * 20).unwrap(),
+				Bytes::from_static(b"picture"),
+			)
+			.with_duration(moq_net::Timestamp::from_millis(20).unwrap())
+			.with_keyframe(keyframe)
 		};
 		for index in 0..3 {
 			let mut pcm = packet(index, 0.25);
@@ -3013,15 +3015,15 @@ mod tests {
 				.finish()
 				.await;
 		});
-		let pcm = |micros: u64, samples: usize, sample: f32| moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			duration: Some(moq_net::Timestamp::from_scale(samples as u64, 44_100).unwrap()),
-			keyframe: true,
-			payload: std::iter::repeat_n(sample.to_le_bytes(), samples)
-				.flatten()
-				.collect::<Vec<_>>()
-				.into(),
+		let pcm = |micros: u64, samples: usize, sample: f32| {
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(micros).unwrap(),
+				std::iter::repeat_n(sample.to_le_bytes(), samples)
+					.flatten()
+					.collect::<Vec<_>>(),
+			)
+			.with_keyframe(true)
+			.with_duration(Some(moq_net::Timestamp::from_scale(samples as u64, 44_100).unwrap()))
 		};
 		for index in 0..4 {
 			producer.write(pcm(index * 23_220, 1024, 0.25)).unwrap();
@@ -3170,12 +3172,13 @@ mod tests {
 			moq_mux::container::Consumer::new(subscriber, Wire::legacy(moq_mux::container::Kind::Video)),
 			Passthrough(None),
 		));
-		let picture = |millis: u64, keyframe: bool| moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_millis(millis).unwrap(),
-			decode: None,
-			duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
-			keyframe,
-			payload: Bytes::from_static(b"picture"),
+		let picture = |millis: u64, keyframe: bool| {
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_millis(millis).unwrap(),
+				Bytes::from_static(b"picture"),
+			)
+			.with_keyframe(keyframe)
+			.with_duration(Some(moq_net::Timestamp::from_millis(20).unwrap()))
 		};
 		let mut video = Some(video);
 		let mut _finished = None;
@@ -3236,13 +3239,11 @@ mod tests {
 		let payload: Vec<u8> = std::iter::repeat_n(sample.to_le_bytes(), PACKET as usize)
 			.flatten()
 			.collect();
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_scale(index * PACKET, SAMPLE_RATE as u64).unwrap(),
-			decode: None,
-			duration: None,
-			payload: Bytes::from(payload),
-			keyframe: true,
-		}
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_scale(index * PACKET, SAMPLE_RATE as u64).unwrap(),
+			Bytes::from(payload),
+		)
+		.with_keyframe(true)
 	}
 
 	fn media(origin: &moq_net::origin::Producer, delay: Duration, output: Recorder) -> Media<Recorder> {
@@ -3289,7 +3290,7 @@ mod tests {
 					// An unknown bitrate ranks below a known one without falsifying PCM metadata.
 					catalog.audio.renditions.get_mut("low").unwrap().bitrate = None;
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		for index in 10..40 {
@@ -3323,7 +3324,7 @@ mod tests {
 					config.broadcast = Some(moq_net::path::Relative::new("./portrait").unwrap());
 					catalog.video.renditions.insert("tall".to_string(), config);
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		let mut audio = rendition(broadcast.broadcast(), &catalog, "audio");
@@ -3360,7 +3361,7 @@ mod tests {
 				|catalog| {
 					catalog.audio.renditions.insert("high".to_string(), config);
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 
@@ -3590,7 +3591,7 @@ mod tests {
 					|catalog| {
 						catalog.audio.renditions.insert("main".to_string(), config);
 					},
-					catalog.next_timestamp(),
+					None,
 				)
 				.unwrap();
 		};
@@ -3859,7 +3860,7 @@ mod tests {
 				|catalog| {
 					catalog.audio.renditions.get_mut("audio").unwrap().bitrate = Some(u64::from(SAMPLE_RATE) * 32);
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		let _finished = audio.finish().unwrap();
@@ -4086,19 +4087,13 @@ mod tests {
 			encoder.encode(&frame).unwrap();
 			while let Some(encoded) = encoder.receive().unwrap() {
 				producer
-					.write(moq_mux::container::Frame {
-						timestamp: encoded.timestamp,
-						decode: None,
-						duration: None,
-						payload: encoded.payload,
-						keyframe: index == 0,
-					})
+					.write(moq_mux::container::Frame::new(encoded.timestamp, encoded.payload).with_keyframe(index == 0))
 					.unwrap();
 			}
 		}
 		let _finished = producer.finish().unwrap();
 		let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,

@@ -184,15 +184,6 @@ pub enum Error {
 	#[error("rendition is not published")]
 	NotPublished,
 
-	/// A FLV video frame resolved to a negative presentation timestamp.
-	#[error("negative FLV video presentation timestamp: dts={dts_ms}ms composition_time={composition_time_ms}ms")]
-	NegativeFlvPts {
-		/// The FLV tag decode timestamp in milliseconds.
-		dts_ms: u64,
-		/// The signed FLV composition-time offset in milliseconds.
-		composition_time_ms: i32,
-	},
-
 	/// A timestamp cannot be mapped between the broadcast clock and the wall: PTS zero would land
 	/// before the moq epoch (2020) or after now, the host's wall clock was unset so the clock has no
 	/// mapping, or a catalog root `clock` would change or clear the producer's fixed clock.
@@ -208,7 +199,7 @@ pub enum Error {
 	///
 	/// The root is the consumer's authorized subtree, so such a reference is an attempt to
 	/// name content the consumer cannot reach. It rejects the whole catalog
-	/// ([`catalog::hang::Consumer`](crate::catalog::hang::Consumer)) rather than the one
+	/// ([`catalog::Consumer`](crate::catalog::Consumer)) rather than the one
 	/// rendition, and is also what a direct [`Source::resolve`](crate::Source::resolve) /
 	/// [`Source::subscribe_track`](crate::Source::subscribe_track) reports.
 	#[error("broadcast reference escapes the root: {0}")]
@@ -225,34 +216,6 @@ pub enum Error {
 	/// A capture instant is ahead of the broadcast clock's now, or before its epoch.
 	#[error("capture time is outside the broadcast clock")]
 	InvalidCapture,
-
-	/// A transport stream passthrough's catalog extension carries no `mpegts` section to list its
-	/// track in.
-	#[error("a passthrough lists its track in the `mpegts` section, which the catalog extension does not carry")]
-	NoMpegtsSection,
-
-	/// A transport stream passthrough was fed packets other than 188 bytes.
-	///
-	/// A 192-byte source (BDAV M2TS, a four-byte timestamp before each packet) or a 204-byte one
-	/// (Reed-Solomon parity after each) is refused rather than reframed, since dropping those bytes
-	/// would break the byte identity passthrough exists for.
-	#[error("transport stream uses {0}-byte packets; passthrough carries 188-byte packets only")]
-	TsPacketSize(usize),
-
-	/// A passthrough object did not contain whole TS packets on the sync-byte grid.
-	#[error("MPEG-TS object must contain whole 188-byte packets starting with sync bytes")]
-	InvalidTsObject,
-
-	/// The clock PID carried no PCR across more bytes than a group may hold.
-	///
-	/// Those bytes cannot be timed, and holding them for a PCR that may never come is unbounded.
-	#[error("no PCR on PID {pid} for {bytes} bytes")]
-	PcrGap {
-		/// The clock PID.
-		pid: u16,
-		/// The bytes waiting on a PCR.
-		bytes: u64,
-	},
 
 	/// Another publisher identity replaced a followed broadcast, and stitching was off.
 	#[error("another publisher identity replaced broadcast `{0}`; enable stitch to follow it as a program switch")]

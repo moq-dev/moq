@@ -201,7 +201,7 @@ fn in_band_entries_without_parameter_sets_keep_visual_dimensions() {
 			(None, None)
 		);
 		assert!(
-			matches!(&config.codec, hang::catalog::VideoCodec::H264(h264) if h264.inline)
+			matches!(&config.codec, hang::catalog::VideoCodec::H264(h264) if h264.in_band)
 				|| matches!(&config.codec, hang::catalog::VideoCodec::H265(h265) if h265.in_band)
 		);
 	}
@@ -1873,7 +1873,7 @@ fn avc3_imports_in_band() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.coded_width = Some(320);
 	config.coded_height = Some(240);
@@ -1903,7 +1903,7 @@ fn avc3_imports_in_band() {
 	let VideoCodec::H264(h264) = &video.codec else {
 		panic!("expected H.264, got {}", video.codec);
 	};
-	assert!(h264.inline, "avc3 carries its parameter sets in band");
+	assert!(h264.in_band, "avc3 carries its parameter sets in band");
 	assert_eq!(video.codec.to_string(), "avc3.42c01f");
 	assert_eq!(video.description.as_deref(), Some(AVCC));
 	assert_eq!((video.coded_width, video.coded_height), (Some(320), Some(240)));
@@ -3236,7 +3236,7 @@ async fn a_moov_with_nothing_selected_releases_its_reservation() {
 					hang::catalog::JsonConfig::new(hang::catalog::Mode::Snapshot),
 				);
 			},
-			catalog.next_timestamp(),
+			None,
 		)
 		.unwrap();
 	assert_eq!(clocks.drain().len(), 1, "no reservation still gates the catalog");
@@ -4191,7 +4191,7 @@ fn avc1_init(sps: &'static [u8], color: Option<hang::catalog::Color>) -> bytes::
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x0a,
-		inline: false,
+		in_band: false,
 	});
 	config.coded_width = Some(64);
 	config.coded_height = Some(64);

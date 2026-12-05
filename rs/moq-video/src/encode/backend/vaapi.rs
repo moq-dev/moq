@@ -837,7 +837,7 @@ mod hardware_tests {
 		let mut source = encode::Encoder::new(&config).expect("hardware source encoder");
 		assert_eq!(source.name(), NAME, "run on a VA-API host without NVIDIA");
 		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x4d,
 			constraints: 0,
 			level: 40,

@@ -98,7 +98,7 @@ fn publish(origin: &origin::Producer, identity: &Identity, tag: &str) -> Publish
 				audio.broadcast = Some(moq_net::path::Relative::new("./media").unwrap());
 				catalog.audio.renditions.insert("audio".into(), audio);
 			},
-			catalog.next_timestamp(),
+			None,
 		)
 		.unwrap();
 	Published {
@@ -216,7 +216,7 @@ async fn replacement(version: &str) {
 		.catalog
 		.mutate(
 			|catalog| catalog.audio.renditions.get_mut("audio").unwrap().bitrate = Some(64_000),
-			first.catalog.next_timestamp(),
+			None,
 		)
 		.unwrap();
 	let later = catalog.next().await.unwrap().unwrap().value;
@@ -356,7 +356,7 @@ impl Worker {
 									audio.broadcast = Some(moq_net::path::Relative::new("./media").unwrap());
 									catalog.audio.renditions.insert("audio".into(), audio);
 								},
-								catalog.next_timestamp(),
+								None,
 							)
 							.unwrap();
 						(Some(catalog), None)

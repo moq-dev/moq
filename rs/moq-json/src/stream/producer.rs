@@ -157,9 +157,6 @@ impl<T> Producer<T> {
 
 /// Shared publishing state behind [`Producer`]'s `Arc<Mutex>`.
 ///
-/// The track and the encoder are separate fields so a [`Pending`](super::Pending) record (which
-/// borrows the encoder) and the write that consumes it (which borrows the track) don't contend for
-/// one `&mut self`.
 struct Inner<T> {
 	track: Track,
 	encoder: Encoder<T>,
@@ -167,7 +164,6 @@ struct Inner<T> {
 
 impl<T: Serialize> Inner<T> {
 	fn append(&mut self, value: &T, at: moq_net::Timestamp) -> Result<usize> {
-		// Split the borrow so `record` can hold the encoder while `track` is written through.
 		let Inner { track, encoder } = self;
 
 		// A timestamp that doesn't match the track, or that its scale can't hold, is refused before
@@ -175,8 +171,7 @@ impl<T: Serialize> Inner<T> {
 		let at = track.inner.info().rescale(at)?;
 
 		// Encode first, so a value that can't be serialized doesn't publish an empty group that
-		// subscribers would advance into and wait on. Opening the group afterwards is safe because
-		// `record` guards the window: any failure below drops it uncommitted.
+		// subscribers would advance into and wait on.
 		let record = match encoder.encode(value) {
 			Ok(record) => record,
 			// Refused before encoding, so nothing is missing from the log and nothing desynced.
@@ -191,11 +186,8 @@ impl<T: Serialize> Inner<T> {
 		};
 
 		let published = track.group.is_some();
-		if let Err(err) = track.write(at, record.payload()) {
-			// The record never reached the wire either way.
-			drop(record);
-
-			// What differs is whether a consumer could have seen the group. A write failure means the
+		if let Err(err) = track.write(at, &record) {
+			// The record never reached the wire either way. What differs is whether a consumer could have seen the group. A write failure means the
 			// group is already live, so the record is a hole in the log, and a second group would hand
 			// consumers that gap dressed up as a complete log. End the track, which is what keeps "a
 			// stream is one group" a real invariant rather than the usual case.
@@ -210,9 +202,7 @@ impl<T: Serialize> Inner<T> {
 			return Err(err.into());
 		}
 
-		let size = record.payload().len();
-		record.commit();
-		Ok(size)
+		Ok(record.len())
 	}
 
 	fn finish(&mut self) -> Result<()> {
