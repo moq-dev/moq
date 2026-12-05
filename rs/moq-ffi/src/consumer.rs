@@ -304,11 +304,12 @@ impl MoqBroadcastConsumer {
 		&self.inner
 	}
 
-	/// The broadcast its reads use now: the job a cold claim handed off to, once a read followed
-	/// it there. For a synchronous lookup, which cannot wait for the path to be asked again.
+	/// The broadcast its reads use now, held for good: the job a cold claim handed off to, once a
+	/// read followed it there. For a synchronous lookup, which cannot wait for the path to be
+	/// asked again, and reads it so the broadcast's end no longer follows another identity.
 	pub(crate) fn current(&self) -> moq_net::broadcast::Consumer {
 		match &self.source {
-			Some(source) => source.broadcast(),
+			Some(source) => source.settle(),
 			None => self.inner.clone(),
 		}
 	}
@@ -336,6 +337,15 @@ impl MoqBroadcastConsumer {
 			.map(moq_net::path::Relative::new)
 			.transpose()
 			.map_err(moq_net::Error::from)?)
+	}
+
+	/// The binding of its own path when it was resolved through an origin, whose opens follow a
+	/// cold on-demand claim onto its job.
+	pub(crate) fn routed_binding(&self) -> Result<Option<moq_mux::Binding>, MoqError> {
+		Ok(match &self.source {
+			Some(source) => Some(source.bind(None)?),
+			None => None,
+		})
 	}
 
 	/// The binding a catalog rendition's `broadcast` reference names.

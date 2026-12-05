@@ -266,8 +266,10 @@ impl Media {
 		if !self.lazy && handle.binding.poll_broadcast(waiter).is_ready() {
 			let _ = handle.poll_capture(&self.track, waiter);
 		}
-		// Closed for good: a cold claim's broadcast closing hands off to its job instead.
-		if self.sibling && handle.binding.poll_closed(waiter).is_ready() {
+		// Closed for good: a cold claim's broadcast closing hands off to its job instead. A refused
+		// lookup is not an end: the read surfaces it.
+		let resolved = matches!(handle.binding.poll_broadcast(waiter), Poll::Ready(Ok(_)));
+		if self.sibling && resolved && handle.binding.poll_closed(waiter).is_ready() {
 			// End and Restart both drain only the pinned identity. Looking its path up again
 			// could serve a replacement under the old track's rows.
 			window.end();

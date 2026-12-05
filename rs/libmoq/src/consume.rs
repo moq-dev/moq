@@ -168,7 +168,9 @@ pub(crate) fn resolve(
 		return Ok(moq_mux::Binding::new(broadcast));
 	};
 	let origin = origin.ok_or_else(|| Error::UnresolvableBroadcast(reference.as_str().to_string()))?;
-	Ok(moq_mux::Source::new(origin.inner, broadcast).bind(Some(&reference))?)
+	// The catalog's own broadcast is held, since it supplied the rendition's config; a sibling
+	// still follows a cold claim.
+	Ok(moq_mux::Source::pinned(origin.inner, broadcast).bind(Some(&reference))?)
 }
 
 /// A raw track task also accepts subscription updates and refreshes while it is running.

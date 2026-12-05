@@ -275,7 +275,33 @@ impl MoqJsonValue {
 /// Consumes a JSON snapshot track, yielding each reconstructed state or skipping to the newest.
 #[derive(uniffi::Object)]
 pub struct MoqJsonSnapshotConsumer {
-	reads: Polled<moq_json::snapshot::Consumer<Value>>,
+	reads: Polled<Snapshot>,
+}
+
+/// A snapshot track's reader, once its track answers.
+enum Snapshot {
+	/// Opening through the broadcast's binding, which follows a cold on-demand claim onto its job.
+	Opening(
+		moq_mux::binding::Open<moq_mux::binding::Track>,
+		moq_json::snapshot::consumer::Config,
+	),
+	Reading(moq_json::snapshot::Consumer<Value>),
+}
+
+impl Snapshot {
+	fn poll_reading(
+		&mut self,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<&mut moq_json::snapshot::Consumer<Value>, MoqError>> {
+		if let Self::Opening(open, config) = self {
+			let (_, track) = ready!(open.poll_ok(waiter))?;
+			*self = Self::Reading(moq_json::snapshot::Consumer::new(track, config.clone()));
+		}
+		match self {
+			Self::Reading(consumer) => Poll::Ready(Ok(consumer)),
+			Self::Opening(..) => unreachable!("opened above"),
+		}
+	}
 }
 
 #[uniffi::export]
@@ -283,8 +309,8 @@ impl MoqJsonSnapshotConsumer {
 	/// Subscribe to the track `name` on `broadcast` and read it as a JSON snapshot track (lossy
 	/// latest-value).
 	///
-	/// On a cold on-demand path it reads the job the claim started only once another read of
-	/// `broadcast` followed the claim there, since it opens without waiting.
+	/// On a cold on-demand path, its first read follows the claim onto the job it started, as
+	/// every read of `broadcast` does.
 	///
 	/// The consumer owns its subscription, at `config`'s priority and delay (null for priority 0 and
 	/// a zero delay): a read waits for it to resolve and fails if it cannot. Reads a compressed
@@ -297,9 +323,12 @@ impl MoqJsonSnapshotConsumer {
 	) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = config.map(Into::into).unwrap_or_default();
-		let consumer = moq_json::snapshot::Consumer::<Value>::new(broadcast.current().track(&name)?, config);
+		let snapshot = match broadcast.routed_binding()? {
+			Some(binding) => Snapshot::Opening(binding.track(&name).into_inner(), config),
+			None => Snapshot::Reading(moq_json::snapshot::Consumer::new(broadcast.inner.track(&name)?, config)),
+		};
 		Ok(Arc::new(Self {
-			reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
+			reads: Polled::new(snapshot).supervised(broadcast.driver.clone()),
 		}))
 	}
 
@@ -309,7 +338,10 @@ impl MoqJsonSnapshotConsumer {
 	pub async fn next(&self) -> Result<Option<MoqJsonValue>, MoqError> {
 		let value = self
 			.reads
-			.wait(|consumer, waiter| Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?)))
+			.wait(|snapshot, waiter| {
+				let consumer = ready!(snapshot.poll_reading(waiter))?;
+				Poll::Ready(Ok(ready!(consumer.poll_next(waiter))?))
+			})
 			.await?;
 		MoqJsonValue::new(value)
 	}
@@ -320,7 +352,10 @@ impl MoqJsonSnapshotConsumer {
 	pub async fn latest(&self) -> Result<Option<MoqJsonValue>, MoqError> {
 		let value = self
 			.reads
-			.wait(|consumer, waiter| Poll::Ready(Ok(ready!(consumer.poll_latest(waiter))?)))
+			.wait(|snapshot, waiter| {
+				let consumer = ready!(snapshot.poll_reading(waiter))?;
+				Poll::Ready(Ok(ready!(consumer.poll_latest(waiter))?))
+			})
 			.await?;
 		MoqJsonValue::new(value)
 	}
