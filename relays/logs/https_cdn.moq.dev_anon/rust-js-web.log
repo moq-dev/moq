@@ -10,13 +10,11 @@
 [page] announced: broadcast=moq-radio/test/my-music-dev/tags/vocaloid active=true
 [page] announced: broadcast=moq-radio/test/my-music-dev/tags/xenoblade active=true
 [page] announced: broadcast=sc-4028207da4ce805de31e3e3996bdce39 active=true
-[page] announced: broadcast=sc-bcd72619e9cfa08151c0459fbf7c16a7 active=true
-[page] announced: broadcast=sc-ee06186976de570ec15ca9c9286f4766 active=true
-[page] announced: broadcast=smoke-rust-4176-16747.hang active=true
-[page] subscribe start: id=0 broadcast=smoke-rust-4176-16747.hang track=catalog.json
+[page] announced: broadcast=smoke-rust-4176-25390.hang active=true
+[page] subscribe start: id=0 broadcast=smoke-rust-4176-25390.hang track=catalog.json
 [page] announced: broadcast=sp-blume-town-test active=true
-[page] subscribe ok: id=0 broadcast=smoke-rust-4176-16747.hang track=catalog.json
-[page] received catalog hang smoke-rust-4176-16747.hang {video: Object, audio: Object, archive: Object, clock: Object}
-[page] subscribe start: id=1 broadcast=smoke-rust-4176-16747.hang track=0.avc3
-[page] subscribe ok: id=1 broadcast=smoke-rust-4176-16747.hang track=0.avc3
-decoded 21 frames from smoke-rust-4176-16747.hang (vite)
+[page] subscribe ok: id=0 broadcast=smoke-rust-4176-25390.hang track=catalog.json
+[page] received catalog hang smoke-rust-4176-25390.hang {video: Object, audio: Object, archive: Object, clock: Object}
+[page] subscribe start: id=1 broadcast=smoke-rust-4176-25390.hang track=0.avc3
+[page] subscribe ok: id=1 broadcast=smoke-rust-4176-25390.hang track=0.avc3
+decoded 19 frames from smoke-rust-4176-25390.hang (vite)
