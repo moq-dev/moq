@@ -216,7 +216,10 @@ impl Source {
 	/// The catalog broadcast, the one at this source's path.
 	pub fn broadcast(&self) -> moq_net::broadcast::Consumer {
 		let pins = self.pins.lock().expect("pins poisoned");
-		pins.get(&self.path).expect("the own path is always held").broadcast.clone()
+		pins.get(&self.path)
+			.expect("the own path is always held")
+			.broadcast
+			.clone()
 	}
 
 	/// Subscribe to this broadcast's catalog.
@@ -478,7 +481,7 @@ pub(crate) enum Lookup<P> {
 	Asking {
 		from: moq_net::broadcast::Consumer,
 		error: crate::Error,
-		requesting: moq_net::origin::Requesting,
+		requesting: Box<moq_net::origin::Requesting>,
 	},
 }
 
@@ -600,7 +603,11 @@ impl Binding {
 					mut requesting,
 				} => match requesting.poll_ok(waiter) {
 					Poll::Pending => {
-						*lookup = Some(Lookup::Asking { from, error, requesting });
+						*lookup = Some(Lookup::Asking {
+							from,
+							error,
+							requesting,
+						});
 						return Poll::Pending;
 					}
 					Poll::Ready(Ok(next)) if next.info().identity != from.info().identity => {
@@ -658,7 +665,7 @@ impl Binding {
 		Ok(Some(Lookup::Asking {
 			from: broadcast,
 			error,
-			requesting: pinned.origin.request(pinned.path.clone(), None).into_inner(),
+			requesting: Box::new(pinned.origin.request(pinned.path.clone(), None).into_inner()),
 		}))
 	}
 
@@ -929,7 +936,10 @@ mod tests {
 		let source = Source::new(consumer, first.clone());
 		assert!(source.broadcast().is_clone(&first));
 		assert!(source.resolve(None).await.unwrap().is_clone(&first));
-		source.subscribe_track(None, "video").await.expect("the held broadcast's track answers");
+		source
+			.subscribe_track(None, "video")
+			.await
+			.expect("the held broadcast's track answers");
 		assert!(
 			source.subscribe_track(None, "late").await.is_err(),
 			"the replacement's track is never read"
@@ -952,10 +962,21 @@ mod tests {
 		let _late = new.broadcast().create_track("late", None).unwrap();
 		settle().await;
 		let source = Source::new(consumer, first.clone());
-		let (broadcast, track) = source.request_catalog().track("late").await.expect("the replacement answers");
-		assert_ne!(broadcast.info().identity, first.info().identity, "another identity answers");
+		let (broadcast, track) = source
+			.request_catalog()
+			.track("late")
+			.await
+			.expect("the replacement answers");
+		assert_ne!(
+			broadcast.info().identity,
+			first.info().identity,
+			"another identity answers"
+		);
 		assert_eq!(track.name(), "late");
-		assert!(source.broadcast().is_clone(&broadcast), "the source holds the replacement");
+		assert!(
+			source.broadcast().is_clone(&broadcast),
+			"the source holds the replacement"
+		);
 
 		// The replacement is settled, so a track it lacks fails rather than moving again.
 		let _third = origin.route("live", Default::default()).unwrap();
@@ -973,7 +994,10 @@ mod tests {
 		settle().await;
 		let source = resolved(&origin, "live").await;
 		let first = source.broadcast();
-		assert!(source.subscribe_track(None, "missing").await.is_err(), "nothing carries it");
+		assert!(
+			source.subscribe_track(None, "missing").await.is_err(),
+			"nothing carries it"
+		);
 		assert!(source.broadcast().is_clone(&first));
 	}
 
@@ -1101,7 +1125,10 @@ mod tests {
 			.expect("the sibling's track opens")
 			.expect("the sibling follows onto its job");
 		assert_eq!(first_frame(&mut track.subscribe(None).await.unwrap()).await, "job1");
-		assert!(binding.broadcast().await.unwrap().is_clone(&broadcast), "the binding holds the job");
+		assert!(
+			binding.broadcast().await.unwrap().is_clone(&broadcast),
+			"the binding holds the job"
+		);
 		assert_eq!(worker.served(), 2, "one job serves each path");
 	}
 
