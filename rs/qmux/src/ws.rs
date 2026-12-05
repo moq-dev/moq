@@ -1,11 +1,15 @@
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 
 use crate::protocol::validate_protocol;
 use crate::transport::WsTransport;
 use kuic::Side;
 use moq_net::transport::Address;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::{Config, Driver, Error, Session, Version, alpn};
 
@@ -74,7 +78,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 	/// the socket itself. A server that kept a handle on the accepted connection
 	/// can attach it here and get the kernel's RTT (and, on Linux, delivery rate and byte counts)
 	/// instead of only QMux's own `QX_PING` measurement, and keep the kernel's unsent
-	/// queue to about one congestion window. See `TcpStats` (Linux and macOS).
+	/// queue to about one congestion window. See [`tcp::stats`](crate::tcp::stats).
 	pub fn with_socket_stats(mut self, stats: crate::SharedSocketStats) -> Self {
 		self.socket_stats = Some(stats);
 		self
@@ -87,17 +91,17 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 	/// arrived, so its stream and datagram limits are known. Fails when the subprotocol
 	/// names no QMux version, or with [`Error::HandshakeTimeout`] if the parameters never
 	/// arrive.
-	pub async fn connect(self) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	pub async fn connect(self) -> Result<(Session, Driver<Transport<T>>), Error> {
 		self.start(Side::Client).await
 	}
 
 	/// Wrap as a server-side session once it is established, as with
 	/// [`connect`](Self::connect).
-	pub async fn accept(self) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	pub async fn accept(self) -> Result<(Session, Driver<Transport<T>>), Error> {
 		self.start(Side::Server).await
 	}
 
-	async fn start(self, side: Side) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	async fn start(self, side: Side) -> Result<(Session, Driver<Transport<T>>), Error> {
 		let (version, protocol) = alpn::parse(Some(&self.alpn))?;
 		let config = self.session.clone().with_negotiated(version, protocol);
 		// Before any bytes go out, so a bad config never reaches the peer.
@@ -111,7 +115,70 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 		if let Some(stats) = self.socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		transport.start(side, config).await
+		transport.start(side, config, Transport).await
+	}
+}
+
+/// A WebSocket carrying a session over `T`, the transport a WebSocket session's [`Driver`] runs.
+pub struct Transport<T = Dialed>(WsTransport<WebSocketStream<T>>);
+
+crate::transport::forward!(Transport<T>, AsyncRead + AsyncWrite + Unpin);
+
+/// The socket a [`Client`] dials: TCP, under TLS for `wss://`.
+pub struct Dialed(Socket);
+
+enum Socket {
+	Plain(TcpStream),
+	Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for Dialed {
+	fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+		match &mut self.0 {
+			Socket::Plain(io) => Pin::new(io).poll_read(cx, buf),
+			Socket::Tls(io) => Pin::new(io.as_mut()).poll_read(cx, buf),
+		}
+	}
+}
+
+impl AsyncWrite for Dialed {
+	fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+		match &mut self.0 {
+			Socket::Plain(io) => Pin::new(io).poll_write(cx, buf),
+			Socket::Tls(io) => Pin::new(io.as_mut()).poll_write(cx, buf),
+		}
+	}
+
+	fn poll_write_vectored(
+		mut self: Pin<&mut Self>,
+		cx: &mut Context<'_>,
+		bufs: &[std::io::IoSlice<'_>],
+	) -> Poll<std::io::Result<usize>> {
+		match &mut self.0 {
+			Socket::Plain(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+			Socket::Tls(io) => Pin::new(io.as_mut()).poll_write_vectored(cx, bufs),
+		}
+	}
+
+	fn is_write_vectored(&self) -> bool {
+		match &self.0 {
+			Socket::Plain(io) => io.is_write_vectored(),
+			Socket::Tls(io) => io.is_write_vectored(),
+		}
+	}
+
+	fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+		match &mut self.0 {
+			Socket::Plain(io) => Pin::new(io).poll_flush(cx),
+			Socket::Tls(io) => Pin::new(io.as_mut()).poll_flush(cx),
+		}
+	}
+
+	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+		match &mut self.0 {
+			Socket::Plain(io) => Pin::new(io).poll_shutdown(cx),
+			Socket::Tls(io) => Pin::new(io.as_mut()).poll_shutdown(cx),
+		}
 	}
 }
 
@@ -186,16 +253,7 @@ impl Client {
 
 	/// Connect to a WebSocket server, negotiating an advertised `(alpn, version)`, and
 	/// return the session once it is established.
-	pub async fn connect(
-		&self,
-		url: &str,
-	) -> Result<
-		(
-			Session,
-			Driver<WsTransport<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>>,
-		),
-		Error,
-	> {
+	pub async fn connect(&self, url: &str) -> Result<(Session, Driver<Transport>), Error> {
 		use tungstenite::{client::IntoClientRequest, http};
 
 		for (a, _) in &self.protocols {
@@ -219,24 +277,11 @@ impl Client {
 
 		let ws_config = capped(&self.session);
 
-		// `true` disables Nagle: records are already batched, see `Server::accept`.
-		let (ws_stream, response) = {
-			let connector = match (
-				&self.tls,
-				request
-					.uri()
-					.scheme_str()
-					.is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss")),
-			) {
-				(Some(tls), _) => Some(tokio_tungstenite::Connector::Rustls(tls.clone())),
-				(None, true) => Some(tokio_tungstenite::Connector::Rustls(platform_tls()?)),
-				(None, false) => None,
-			};
-			let upgrade = tokio_tungstenite::connect_async_tls_with_config(request, Some(ws_config), true, connector);
-			crate::config::within(deadline, upgrade)
-				.await?
-				.map_err(Error::websocket)?
-		};
+		let (socket, socket_stats) = self.dial(request.uri(), deadline).await?;
+		let upgrade = tokio_tungstenite::client_async_with_config(request, socket, Some(ws_config));
+		let (ws_stream, response) = crate::config::within(deadline, upgrade)
+			.await?
+			.map_err(Error::websocket)?;
 
 		let negotiated = response
 			.headers()
@@ -256,17 +301,45 @@ impl Client {
 			.clone()
 			.with_negotiated(version, protocol)
 			.until(deadline)?;
-		let tcp = match ws_stream.get_ref() {
-			MaybeTlsStream::Plain(tcp) => Some(tcp),
-			MaybeTlsStream::Rustls(tls) => Some(tls.get_ref().0),
-			_ => None,
-		};
-		let socket_stats = tcp.map(crate::tcp::adopt).transpose()?.flatten();
 		let mut transport = WsTransport::new(ws_stream, Address::Uri);
 		if let Some(stats) = socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		transport.start(Side::Client, config).await
+		transport.start(Side::Client, config, Transport).await
+	}
+
+	/// Open the connection `uri` names by `deadline`: TCP, under TLS for `wss://`. Nagle is off,
+	/// since records are already batched (see [`Server::accept`]).
+	async fn dial(
+		&self,
+		uri: &tungstenite::http::Uri,
+		deadline: Option<kio::clock::Instant>,
+	) -> Result<(Dialed, Option<crate::SharedSocketStats>), Error> {
+		use tungstenite::error::UrlError;
+		let url = |err: UrlError| Error::websocket(tungstenite::Error::Url(err));
+		let secure = match uri.scheme_str() {
+			Some(scheme) if scheme.eq_ignore_ascii_case("wss") => true,
+			Some(scheme) if scheme.eq_ignore_ascii_case("ws") => false,
+			_ => return Err(url(UrlError::UnsupportedUrlScheme)),
+		};
+		// An IPv6 literal keeps its brackets in the URI, but neither DNS nor SNI takes them.
+		let host = uri.host().ok_or_else(|| url(UrlError::NoHostName))?;
+		let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+		let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+
+		let tcp = crate::config::within(deadline, TcpStream::connect((host, port))).await??;
+		let stats = crate::tcp::adopt(&tcp)?;
+		if !secure {
+			return Ok((Dialed(Socket::Plain(tcp)), stats));
+		}
+		let tls = match &self.tls {
+			Some(tls) => tls.clone(),
+			None => platform_tls()?,
+		};
+		let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| Error::InvalidServerName)?;
+		let connect = tokio_rustls::TlsConnector::from(tls).connect(name, tcp);
+		let tls = crate::config::within(deadline, connect).await??;
+		Ok((Dialed(Socket::Tls(Box::new(tls))), stats))
 	}
 }
 
@@ -356,7 +429,7 @@ impl Server {
 	pub async fn accept<T: AsyncRead + AsyncWrite + Unpin>(
 		&self,
 		socket: T,
-	) -> Result<(Session, Driver<WsTransport<WebSocketStream<T>>>), Error> {
+	) -> Result<(Session, Driver<Transport<T>>), Error> {
 		use std::sync::{Arc, Mutex};
 		use tungstenite::{handshake::server, http};
 
@@ -447,7 +520,7 @@ impl Server {
 			.clone()
 			.with_negotiated(version, protocol)
 			.until(deadline)?;
-		WsTransport::new(ws, Address::Uri).start(Side::Server, config).await
+		WsTransport::new(ws, Address::Uri).start(Side::Server, config, Transport).await
 	}
 }
 

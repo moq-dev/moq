@@ -34,13 +34,13 @@ pub struct Limits {
 	///
 	/// Stream data and datagram payload both count. Credit already granted cannot be withdrawn,
 	/// so a lowered cap is reached once the peer spends it, and a datagram past the cap is dropped.
-	/// A cap set at construction counts the initial window as credit already granted. A QMux
-	/// connection ignores it.
+	/// A cap set at construction counts the initial window as credit already granted. QMux
+	/// refuses a cap, since it never paces.
 	pub receive_rate: Option<Rate>,
 	/// Cap on what this side sends, counting every ack-eliciting packet, retransmissions and loss
 	/// probes included
 	///
-	/// Set at construction, it counts the handshake too. A QMux connection ignores it.
+	/// Set at construction, it counts the handshake too. QMux refuses a cap, since it never paces.
 	pub send_rate: Option<Rate>,
 	/// How long the peer may go unheard before a probe goes out, by default derived from the
 	/// effective idle timeout (see [`transport::ping_interval`](crate::transport::ping_interval))

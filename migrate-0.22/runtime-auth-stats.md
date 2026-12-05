@@ -605,10 +605,10 @@ tokio::spawn(driver);
 `ws::Server` does. With none set, it accepts only the bare `qmux-0X` ALPNs. Move ALPNs you set
 on the rustls config to those builders.
 
-#### `TcpStats` is Linux and macOS only ([#6855](https://github.com/moq-dev/moq/pull/6855))
+#### `TcpStats` is replaced by `tcp::stats` ([#6855](https://github.com/moq-dev/moq/pull/6855), [#10684](https://github.com/moq-dev/moq/pull/10684))
 
-`qmux::TcpStats` was on every Unix; it now exists only on Linux and macOS. Elsewhere, omit
-socket statistics or supply your own `SocketStats`.
+`qmux::TcpStats` is no longer public. `qmux::tcp::stats(&stream)` returns the same statistics
+as a `SharedSocketStats` on every platform: `Some` on Linux and macOS, `None` elsewhere.
 
 ### Disposition
 
