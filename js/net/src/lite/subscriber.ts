@@ -3846,7 +3846,7 @@ export class Subscriber {
 	async #peerProbeLevel(peerSetup: Signal<Setup | undefined>, scope: Effect): Promise<ProbeLevel | undefined> {
 		let setup = peerSetup.peek();
 		while (setup === undefined) {
-			setup = await scope.race(Signal.race(peerSetup));
+			setup = await scope.race([Signal.race(peerSetup)]);
 			if (setup === undefined) return;
 		}
 		return setup.probe;
@@ -3881,10 +3881,10 @@ export class Subscriber {
 				return;
 			}
 			scope.cleanup(() => stream.close());
-			await scope.race(stream.writer.u53(StreamId.Probe));
+			await scope.race([stream.writer.u53(StreamId.Probe)]);
 			if (target && increase) this.#sendTarget(stream, target, scope);
 			for (;;) {
-				const probe = await scope.race(Probe.decodeMaybe(stream.reader, this.version));
+				const probe = await scope.race([Probe.decodeMaybe(stream.reader, this.version)]);
 				if (!probe) break;
 				// Lite-03 carries no RTT; newer drafts retract it with a zero.
 				const prev = this.#probe.peek();

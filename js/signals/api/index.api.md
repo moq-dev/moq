@@ -29,31 +29,37 @@ export type Dispose = () => void;
 export class Effect {
 	constructor(fn?: (effect: Effect) => void);
 	get abort(): AbortSignal;
-	animate(fn: (now: DOMHighResTimeStamp) => void): void;
+	animate(fn: (now: number) => void): void;
 	cleanup(fn: Dispose): void;
 	close(): void;
 	get closed(): Promise<void>;
 	computed<T>(fn: (effect: Effect) => T): Computed<T>;
-	event<K extends keyof HTMLElementEventMap>(target: HTMLElement, type: K, listener: (this: HTMLElement, ev: HTMLElementEventMap[K]) => void, options?: boolean | AddEventListenerOptions): void;
-	event<K extends keyof SVGElementEventMap>(target: SVGElement, type: K, listener: (this: SVGElement, ev: SVGElementEventMap[K]) => void, options?: boolean | AddEventListenerOptions): void;
-	event<K extends keyof DocumentEventMap>(target: Document, type: K, listener: (this: Document, ev: DocumentEventMap[K]) => void, options?: boolean | AddEventListenerOptions): void;
-	event<K extends keyof WindowEventMap>(target: Window, type: K, listener: (this: Window, ev: WindowEventMap[K]) => void, options?: boolean | AddEventListenerOptions): void;
-	event<K extends keyof WebSocketEventMap>(target: WebSocket, type: K, listener: (this: WebSocket, ev: WebSocketEventMap[K]) => void, options?: boolean | AddEventListenerOptions): void;
-	event<K extends keyof XMLHttpRequestEventMap>(target: XMLHttpRequest, type: K, listener: (this: XMLHttpRequest, ev: XMLHttpRequestEventMap[K]) => void, options?: boolean | AddEventListenerOptions): void;
-	event<K extends "change">(target: MediaQueryList, type: K, listener: (this: MediaQueryList, ev: MediaQueryListEventMap[K]) => void, options?: boolean | AddEventListenerOptions): void;
-	event<K extends keyof AnimationEventMap>(target: Animation, type: K, listener: (this: Animation, ev: AnimationEventMap[K]) => void, options?: boolean | AddEventListenerOptions): void;
-	event<K extends keyof EventSourceEventMap>(target: EventSource, type: K, listener: (this: EventSource, ev: EventSourceEventMap[K]) => void, options?: boolean | AddEventListenerOptions): void;
-	event(target: EventTarget, type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions): void;
+	event<T extends EventTargetLike, K extends string>(target: T, type: K, listener: (event: EventOf<T, K>) => void, options?: boolean | EventOptions): void;
 	get<T>(signal: Getter<T>): T;
 	getAll<S extends readonly Getter<unknown>[]>(signals: [...S]): { [K in keyof S]: Exclude<GetterType<S[K]>, false | 0 | "" | null | undefined> } | undefined;
 	interval(fn: () => void, period: Duration): void;
 	proxy<T>(dst: Setter<T>, src: Getter<T>): void;
-	race<const T extends readonly unknown[]>(...values: T): Promise<Awaited<T[number]> | undefined>;
+	race<const T extends readonly unknown[]>(values: T): Promise<Awaited<T[number]> | undefined>;
 	run(fn: (effect: Effect) => void): Dispose;
 	set<S extends Setter<unknown>>(signal: S, value: SetterType<S>, ...args: undefined extends SetterType<S> ? [cleanup?: SetterType<S>] : [cleanup: SetterType<S>]): void;
 	spawn(fn: () => Promise<void>): void;
-	subscribe<T>(signal: Getter<T>, fn: (value: T) => void): void;
 	timer(fn: () => void, duration: Duration): void;
+	watch<T>(signal: Getter<T>, fn: (value: T) => void): void;
+}
+
+export type EventOf<T, K extends string> = T extends { [P in `on${K}`]: ((event: infer E) => unknown) | null } ? E : T extends {
+	addEventListener(type: string, listener: infer L, ...rest: never[]): unknown;
+} ? L extends ((event: infer E) => unknown) ? E : never : never;
+
+export interface EventOptions {
+	capture?: boolean;
+	once?: boolean;
+	passive?: boolean;
+	signal?: AbortSignal;
+}
+
+export interface EventTargetLike {
+	addEventListener(type: string, listener: never, options?: boolean | EventOptions): void;
 }
 
 export interface GetPromise<T> extends Getter<T | undefined>, PromiseLike<T> {}
@@ -74,7 +80,7 @@ export type GetterValues<S extends readonly Getter<unknown>[]> = { [K in keyof S
 
 export type Inputs<I extends SignalMap> = { [K in keyof I]?: GetterInit<GetterType<I[K]>> };
 
-export class Once<T> implements GetPromise<T> {
+export class Once<T extends NonNullable<unknown> | null> implements GetPromise<T> {
 	constructor();
 	readonly [GETTER_BRAND]: true;
 	changed(): Promise<T | undefined>;

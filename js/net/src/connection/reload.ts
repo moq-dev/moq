@@ -525,7 +525,7 @@ export class Reload {
 				pending = true;
 				try {
 					const at = now();
-					const stats = await effect.race(connection.stats());
+					const stats = await effect.race([connection.stats()]);
 					if (stats) {
 						this.#sample.set({ ...stats, at });
 						this.#estimate.set(stats.estimatedSendRate);
@@ -718,7 +718,7 @@ export class Reload {
 						const waiting = new AbortController();
 						const waits: unknown[] = [Signal.race(acceptance), connection.closed, connection.draining];
 						if (auth.silent) waits.push(sleep(bar, { signal: waiting.signal }).catch(() => {}));
-						await effect.race(...waits).finally(() => waiting.abort());
+						await effect.race(waits).finally(() => waiting.abort());
 						if (signal.aborted) return;
 					}
 					if (
@@ -739,7 +739,7 @@ export class Reload {
 					const probing = new AbortController();
 					const probe = this.#probe(connection, dialing, probing.signal);
 					const first = await effect
-						.race(connection.closed, connection.draining, probe)
+						.race([connection.closed, connection.draining, probe])
 						.finally(() => probing.abort());
 					// The peer's GOAWAY wins over a probe that got through in the same turn, so its
 					// redirect is never lost.
@@ -1240,7 +1240,7 @@ export function pumpAnnounced(effect: Effect, upstream: Announce.Routes, produce
 	effect.cleanup(retract);
 	// A new upstream owes its own initial set, and the retractions of the one before.
 	producer.behind();
-	effect.subscribe(upstream.synced, (synced) => {
+	effect.watch(upstream.synced, (synced) => {
 		if (!synced) producer.behind();
 		else if (upstream.closed.peek() === undefined) producer.synced();
 	});
@@ -1248,7 +1248,7 @@ export function pumpAnnounced(effect: Effect, upstream: Announce.Routes, produce
 	effect.spawn(async () => {
 		try {
 			for (;;) {
-				const entry = await effect.race(upstream.next());
+				const entry = await effect.race([upstream.next()]);
 				if (!entry || !live || producer.closed.peek() !== undefined) break;
 				if (entry.kind === "end" || entry.kind === "offline") active.delete(entry.prefix);
 				else active.set(entry.prefix, entry);

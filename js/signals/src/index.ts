@@ -434,7 +434,7 @@ class Changed<T> implements GetPromise<Awaited<T>> {
  * {@link GetPromise} so they can observe/await but not settle it. `T` must not include `undefined`
  * (that is the pending sentinel).
  */
-export class Once<T> implements GetPromise<T> {
+export class Once<T extends NonNullable<unknown> | null> implements GetPromise<T> {
 	#signal = new Signal<T | undefined>(undefined);
 
 	/** Marks this as a readable across package instances. */
@@ -722,6 +722,38 @@ function getterShaped(value: unknown): boolean {
  */
 export type Inputs<I extends SignalMap> = { [K in keyof I]?: GetterInit<GetterType<I[K]>> };
 
+/** Listener options for {@link Effect.event}; a `signal` is merged with the effect's own. */
+export interface EventOptions {
+	capture?: boolean;
+	once?: boolean;
+	passive?: boolean;
+	signal?: AbortSignal;
+}
+
+/** Any object with a DOM-style `addEventListener`: an element, `window`, a `WebSocket`, or an `EventTarget`. */
+export interface EventTargetLike {
+	// `never` accepts every target's listener type: their overloads differ, and only the call is typed.
+	addEventListener(type: string, listener: never, options?: boolean | EventOptions): void;
+}
+
+/**
+ * The event `T` dispatches for `type` `K`: its `on<K>` handler's argument, else the argument of its generic
+ * `addEventListener(type: string, listener)` overload, which inference picks as the last one.
+ */
+export type EventOf<T, K extends string> = T extends { [P in `on${K}`]: ((event: infer E) => unknown) | null }
+	? E
+	: T extends { addEventListener(type: string, listener: infer L, ...rest: never[]): unknown }
+		? L extends (event: infer E) => unknown
+			? E
+			: never
+		: never;
+
+// The animation frame API, present on browser and worker globals but not in Node or Bun's types.
+interface AnimationFrames {
+	requestAnimationFrame(fn: (now: number) => void): number;
+	cancelAnimationFrame(id: number): void;
+}
+
 /**
  * Runs a function that reads signals via `effect.get(...)` and reruns whenever
  * any of them change. Registers cleanup, timers, and event listeners that are
@@ -950,18 +982,19 @@ export class Effect {
 	}
 
 	/** Runs `fn` on the next animation frame, unless the effect reruns or closes first. */
-	animate(fn: (now: DOMHighResTimeStamp) => void) {
+	animate(fn: (now: number) => void) {
 		if (this.#dispose === undefined) {
 			console.warn("Effect.animate called when closed, ignoring");
 			return;
 		}
 
-		let animate: number | undefined = requestAnimationFrame((now) => {
+		const frames = globalThis as unknown as AnimationFrames;
+		let animate: number | undefined = frames.requestAnimationFrame((now) => {
 			fn(now);
 			animate = undefined;
 		});
 		this.cleanup(() => {
-			if (animate !== undefined) cancelAnimationFrame(animate);
+			if (animate !== undefined) frames.cancelAnimationFrame(animate);
 		});
 	}
 
@@ -1048,9 +1081,9 @@ export class Effect {
 	}
 
 	/** Runs `fn` with the signal's value now and again whenever it changes, scoped to this effect. */
-	subscribe<T>(signal: Getter<T>, fn: (value: T) => void) {
+	watch<T>(signal: Getter<T>, fn: (value: T) => void) {
 		if (this.#dispose === undefined) {
-			console.warn("Effect.subscribe called when closed, ignoring");
+			console.warn("Effect.watch called when closed, ignoring");
 			return;
 		}
 
@@ -1060,81 +1093,16 @@ export class Effect {
 		});
 	}
 
-	/** Adds an {@link HTMLElement} listener, removed automatically when the effect reruns or closes. */
-	event<K extends keyof HTMLElementEventMap>(
-		target: HTMLElement,
+	/**
+	 * Adds a listener to any DOM-style event target, removed automatically when the effect reruns or
+	 * closes. The event is typed from the target's `on<type>` handler (`MouseEvent` for an element's
+	 * `"click"`), falling back to the target's generic listener event for types it has no handler for.
+	 */
+	event<T extends EventTargetLike, K extends string>(
+		target: T,
 		type: K,
-		listener: (this: HTMLElement, ev: HTMLElementEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed SVGElement listener, removed when the effect reruns or closes. */
-	event<K extends keyof SVGElementEventMap>(
-		target: SVGElement,
-		type: K,
-		listener: (this: SVGElement, ev: SVGElementEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed Document listener, removed when the effect reruns or closes. */
-	event<K extends keyof DocumentEventMap>(
-		target: Document,
-		type: K,
-		listener: (this: Document, ev: DocumentEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed Window listener, removed when the effect reruns or closes. */
-	event<K extends keyof WindowEventMap>(
-		target: Window,
-		type: K,
-		listener: (this: Window, ev: WindowEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed WebSocket listener, removed when the effect reruns or closes. */
-	event<K extends keyof WebSocketEventMap>(
-		target: WebSocket,
-		type: K,
-		listener: (this: WebSocket, ev: WebSocketEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed XMLHttpRequest listener, removed when the effect reruns or closes. */
-	event<K extends keyof XMLHttpRequestEventMap>(
-		target: XMLHttpRequest,
-		type: K,
-		listener: (this: XMLHttpRequest, ev: XMLHttpRequestEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed MediaQueryList listener, removed when the effect reruns or closes. */
-	event<K extends keyof MediaQueryListEventMap>(
-		target: MediaQueryList,
-		type: K,
-		listener: (this: MediaQueryList, ev: MediaQueryListEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed Animation listener, removed when the effect reruns or closes. */
-	event<K extends keyof AnimationEventMap>(
-		target: Animation,
-		type: K,
-		listener: (this: Animation, ev: AnimationEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a typed EventSource listener, removed when the effect reruns or closes. */
-	event<K extends keyof EventSourceEventMap>(
-		target: EventSource,
-		type: K,
-		listener: (this: EventSource, ev: EventSourceEventMap[K]) => void,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	/** Adds a listener for any event on any target, removed when the effect reruns or closes. */
-	event(
-		target: EventTarget,
-		type: string,
-		listener: EventListenerOrEventListenerObject,
-		options?: boolean | AddEventListenerOptions,
-	): void;
-	event(
-		target: EventTarget,
-		type: string,
-		listener: EventListenerOrEventListenerObject,
-		options?: boolean | AddEventListenerOptions,
+		listener: (event: EventOf<T, K>) => void,
+		options?: boolean | EventOptions,
 	): void {
 		if (this.#dispose === undefined) {
 			console.warn("Effect.event called when closed, ignoring");
@@ -1147,10 +1115,10 @@ export class Effect {
 			typeof options !== "boolean" && options?.signal
 				? AbortSignal.any([effectSignal, options.signal])
 				: effectSignal;
-		const merged: AddEventListenerOptions =
+		const merged: EventOptions =
 			typeof options === "boolean" ? { capture: options, signal } : { ...options, signal };
 
-		target.addEventListener(type, listener, merged);
+		target.addEventListener(type, listener as never, merged);
 	}
 
 	/**
@@ -1241,7 +1209,7 @@ export class Effect {
 	 * Settles with the first of `values`, like the free {@link race}, or resolves `undefined` once the
 	 * current run is torn down. Either way it drops every listener it registered.
 	 */
-	race<const T extends readonly unknown[]>(...values: T): Promise<Awaited<T[number]> | undefined> {
+	race<const T extends readonly unknown[]>(values: T): Promise<Awaited<T[number]> | undefined> {
 		return raceUntil(values, this.#abort.signal);
 	}
 
@@ -1256,7 +1224,7 @@ export class Effect {
 	 * with {@link Signal.mutate} still reaches `dst`, which holds the same object.
 	 */
 	proxy<T>(dst: Setter<T>, src: Getter<T>): void {
-		this.subscribe(src, (value) => dst.set(value, true));
+		this.watch(src, (value) => dst.set(value, true));
 	}
 }
 

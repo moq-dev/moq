@@ -13,9 +13,6 @@
 	"exports": {
 		".": "./src/index.ts"
 	},
-	"bin": {
-		"moq-auth": "./src/cli.ts"
-	},
 	"scripts": {
 		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
 		"check": "bun check --no-script && bun check --no-script -p examples/tsconfig.json",
@@ -25,7 +22,6 @@
 	"dependencies": {
 		"@moq/clock": "workspace:^",
 		"@moq/net": "workspace:^",
-		"commander": "^15.1.0",
 		"jose": "^6.2.18",
 		"zod": "^4.6.7"
 	},
