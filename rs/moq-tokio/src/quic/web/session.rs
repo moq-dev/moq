@@ -366,6 +366,15 @@ impl Session {
 			self.close.set(self.map_error(err));
 			return;
 		}
+		if self.web().is_none() {
+			// Raw QUIC mode: no capsule needed. The connection decides which close stands,
+			// including an endpoint close it has yet to take, so record the one it took.
+			self.conn.close(code.into(), reason);
+			if let Some(err) = self.conn.close_reason() {
+				self.close.set(self.map_error(err));
+			}
+			return;
+		}
 		let err = Error::Connection(crate::quic::driver::connection::Error::LocallyClosed {
 			code: code.into(),
 			reason: reason.to_string(),
@@ -395,9 +404,6 @@ impl Session {
 					session.close_with_capsule(send, capsule, code, timeout, critical).await;
 				}));
 			}
-		} else {
-			// Raw QUIC mode: no capsule needed.
-			self.conn.close(code.into(), reason);
 		}
 	}
 
