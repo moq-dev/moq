@@ -21,16 +21,8 @@ use super::Version;
 /// the value is a bare varint.
 pub const SOLICIT: u64 = 0x40B5A;
 
-/// What the peer declared, if anything.
-///
-/// The three states are distinct, and the difference between the last two is what makes
-/// the requirement enforceable:
-///
-/// - `None`: no option at all. The peer has never heard of the extension, so it cannot
-///   have honored ours and an unsolicited advertisement from it is expected.
-/// - `Some(false)`: an explicit 0. No requirement of its own, but writing the option at
-///   all proves it implements this, so it is held to ours.
-/// - `Some(true)`: advertisements to it must be solicited, and likewise held to ours.
+/// What the peer declared, if anything: `Some(true)` when advertisements to it must be
+/// solicited.
 pub fn from_setup(params: &super::Parameters, _version: Version) -> Result<Option<bool>, DecodeError> {
 	Ok(params
 		.get_varint(super::ParameterVarInt::Solicit)
@@ -72,8 +64,7 @@ mod tests {
 	}
 
 	/// An explicit 0 asks for the same treatment an absent option does, but it is not the
-	/// same statement: writing the option proves the peer implements this, which is what
-	/// lets us hold it to our own declaration.
+	/// same statement: writing the option proves the peer implements this.
 	#[test]
 	fn zero_is_a_declaration_not_an_absence() {
 		let mut params = super::super::Parameters::default();

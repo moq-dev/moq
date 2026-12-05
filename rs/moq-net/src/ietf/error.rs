@@ -120,10 +120,6 @@ pub(crate) mod session {
 
 	/// The peer sent an AUTHORITY it may not send, such as a server sending one at all.
 	pub(crate) const INVALID_AUTHORITY: SessionError = SessionError::Unknown(0x19);
-
-	/// The peer left more unacknowledged REQUEST_UPDATEs outstanding on one request stream
-	/// than the MAX_REQUEST_UPDATES it was advertised (draft-22 section 9.1.7).
-	pub(crate) const TOO_MANY_REQUEST_UPDATES: SessionError = SessionError::Unknown(0x1b);
 }
 
 /// The code to close the session with.
@@ -634,7 +630,6 @@ mod tests {
 			(session::AUTH_TOKEN_CACHE_OVERFLOW, 0x13),
 			(session::UNKNOWN_AUTH_TOKEN_ALIAS, 0x17),
 			(session::INVALID_AUTHORITY, 0x19),
-			(session::TOO_MANY_REQUEST_UPDATES, 0x1b),
 		] {
 			assert_eq!(to_session_code(&err), code);
 			assert_eq!(from_session_code(code), err);
