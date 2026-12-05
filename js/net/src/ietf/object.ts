@@ -89,25 +89,12 @@ export function encodeObjectProperties(
 	return parts.length > 0 ? concat(parts) : undefined;
 }
 
-/** Encode the Properties block of an object naming `gap` Group IDs just below its own as never produced. */
-export function encodeGroupGap(gap: bigint, version: IetfVersion): Uint8Array {
-	return concat([encodeVarint(PRIOR_GROUP_ID_GAP, version), encodeVarint(gap, version)]);
-}
-
 /**
  * Decode an object's Properties block, consuming all of it, for the Prior Group ID Gap and
  * Timestamp Tie, outside or inside Immutable Properties. Every other property is skipped.
  */
 export function decodeObjectProperties(c: Cursor): DecodedObjectProperties {
 	return decodeProperties(c, false);
-}
-
-/**
- * Decode an object's Properties block, consuming all of it, for the Prior Group ID Gap, outside
- * or inside Immutable Properties. Every other property is skipped.
- */
-export function decodeGroupGap(c: Cursor): bigint | undefined {
-	return decodeProperties(c, false).groupGap;
 }
 
 function decodeProperties(c: Cursor, immutable: boolean): DecodedObjectProperties {

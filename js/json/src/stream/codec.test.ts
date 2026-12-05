@@ -14,22 +14,18 @@ test("roundtrip in order", () => {
 	const encoder = new Encoder<Rec>({});
 	const decoder = new Decoder<Rec>({});
 	for (let n = 0; n < 20; n += 1) {
-		const record = encoder.encode({ n });
-		expect(decoder.decode(record.payload)).toEqual({ n });
-		record.commit();
+		expect(decoder.decode(encoder.encode({ n }))).toEqual({ n });
 	}
 });
 
 // A record carries no shared state, so a dropped one leaves a gap in the log rather than an
 // undecodable stream, and the encoder keeps going.
-test("an uncommitted record does not stop the encoder", () => {
+test("a dropped record does not stop the encoder", () => {
 	const encoder = new Encoder<Rec>({});
 	encoder.encode({ n: 0 });
 
-	const record = encoder.encode({ n: 1 });
 	const decoder = new Decoder<Rec>({});
-	expect(decoder.decode(record.payload)).toEqual({ n: 1 });
-	record.commit();
+	expect(decoder.decode(encoder.encode({ n: 1 }))).toEqual({ n: 1 });
 });
 
 // `JSON.stringify` yields undefined for a top-level undefined, function, or symbol. Framing that
@@ -88,6 +84,21 @@ test("stream schema validates on both sides", () => {
 	const encoder = new Encoder<Rec>({ schema });
 	const decoder = new Decoder<Rec>({ schema });
 	expect(() => encoder.encode({ n: "bad" } as unknown as Rec)).toThrow();
-	expect(decoder.decode(encoder.encode({ n: 1 }).payload)).toEqual({ n: 1 });
+	expect(decoder.decode(encoder.encode({ n: 1 }))).toEqual({ n: 1 });
 	expect(() => decoder.decode(new TextEncoder().encode('{"n":"bad"}'))).toThrow();
+});
+
+test("any validator with a parse method is a schema", () => {
+	const schema = {
+		parse(value: unknown): Rec {
+			const n = (value as { n?: unknown } | null)?.n;
+			if (typeof n !== "number") throw new TypeError("n must be a number");
+			return { n };
+		},
+	};
+	const encoder = new Encoder<Rec>({ schema });
+	const decoder = new Decoder<Rec>({ schema });
+	expect(() => encoder.encode({ n: "bad" } as unknown as Rec)).toThrow(TypeError);
+	expect(decoder.decode(encoder.encode({ n: 1 }))).toEqual({ n: 1 });
+	expect(() => decoder.decode(new TextEncoder().encode('{"n":"bad"}'))).toThrow(TypeError);
 });

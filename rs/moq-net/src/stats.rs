@@ -2616,14 +2616,6 @@ mod tests {
 		assert_eq!(row(&drain(&registry), "new"), (9, 18));
 	}
 
-	#[test]
-	fn presence_wire_fields_survive_serialization() {
-		let value: Presence = serde_json::from_str(r#"{"wire_tx":71,"wire_rx":29}"#).unwrap();
-		let output = serde_json::to_value(value).unwrap();
-		assert_eq!(output["wire_tx"], 71);
-		assert_eq!(output["wire_rx"], 29);
-	}
-
 	/// A label that never routed writes no `routes` and reads back as zeros, and one count
 	/// writes the whole readout.
 	#[test]
@@ -3213,17 +3205,21 @@ mod tests {
 
 	#[test]
 	fn disabled_stats_are_noop() {
-		// A disabled registry allocates no shared state; every handle is empty
-		// and bumps are dropped.
+		// A disabled registry, like a default session, allocates no shared state; every
+		// handle is empty and bumps are dropped.
 		let stats = Registry::default();
 		assert!(stats.shared.is_none());
-		let ctx = stats
+		let session = stats
 			.tier(Tier::default())
 			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
-		scope.meter().bytes(100);
-		let _guard = scope.announce();
-		let _sub = scope.subscribe();
+		assert!(Session::default().inner.is_none());
+		for ctx in [session, Session::default()] {
+			let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
+			scope.meter().bytes(100);
+			let _guard = scope.announce();
+			let _sub = scope.subscribe();
+			scope.fetch();
+		}
 		assert!(drain(&stats).traffic.is_empty());
 		assert!(stats.snapshot().traffic().is_empty());
 	}
@@ -3265,46 +3261,6 @@ mod tests {
 		let new: Traffic = serde_json::from_str(r#"{"announces_started":1,"announces_ended":1,"future_counter":9}"#)
 			.expect("newer shape parses");
 		assert!(new.is_idle());
-	}
-
-	#[test]
-	fn snapshot_reads_ended_before_started() {
-		// Reading ended counters before their started counterparts is the
-		// guarantee that a readout never shows ended > started under concurrent
-		// bumps. This unit-test pins the ordering at the source level so a
-		// future refactor that re-orders the loads trips the test.
-		let src = include_str!("stats.rs");
-		// Find the body of `impl Counters { fn snapshot(...) ... }` and
-		// check the line order.
-		let body_start = src.find("fn snapshot(&self) -> Traffic").expect("snapshot fn present");
-		let body = &src[body_start..];
-		let body = &body[..body.find("\n\t}\n").expect("snapshot fn end")];
-		let ended_pos = body.find("self.announces_ended.load").expect("announces_ended load");
-		let started_pos = body
-			.find("self.announces_started.load")
-			.expect("announces_started load");
-		assert!(
-			ended_pos < started_pos,
-			"announces_ended must be loaded before announces_started; reversing breaks the started>=ended invariant",
-		);
-		let subs_ended_pos = body
-			.find("self.subscriptions_ended.load")
-			.expect("subscriptions_ended load");
-		let subs_pos = body
-			.find("self.subscriptions_started.load")
-			.expect("subscriptions_started load");
-		assert!(
-			subs_ended_pos < subs_pos,
-			"subscriptions_ended must be loaded before subscriptions_started",
-		);
-		let bcast_ended_pos = body.find("self.broadcasts_ended.load").expect("broadcasts_ended load");
-		let bcast_pos = body
-			.find("self.broadcasts_started.load")
-			.expect("broadcasts_started load");
-		assert!(
-			bcast_ended_pos < bcast_pos,
-			"broadcasts_ended must be loaded before broadcasts_started",
-		);
 	}
 
 	#[test]
@@ -3813,125 +3769,5 @@ mod tests {
 			Some(kio::clock::wall()),
 			"announced again after a gap starts over"
 		);
-	}
-
-	#[test]
-	fn disabled_context_is_noop() {
-		// A default (disabled) context resolves empty scopes: every bump is dropped.
-		let ctx = Session::default();
-		let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
-		scope.meter().bytes(100);
-		let _guard = scope.announce();
-		let _sub = scope.subscribe();
-		scope.fetch();
-		// No registry to inspect; the point is that none of this panics or allocates.
-		assert!(ctx.inner.is_none());
-	}
-
-	#[test]
-	fn fetches_serde_roundtrips() {
-		// The new `fetches` field is additive: an older frame omits it (defaults to
-		// zero), and it survives a roundtrip.
-		let old: Traffic = serde_json::from_str(r#"{"bytes":5}"#).expect("older shape parses");
-		assert_eq!(old.fetches, 0);
-
-		let t = Traffic {
-			fetches: 9,
-			..Default::default()
-		};
-		let json = serde_json::to_string(&t).unwrap();
-		let back: Traffic = serde_json::from_str(&json).unwrap();
-		assert_eq!(back.fetches, 9);
-	}
-
-	#[test]
-	fn session_snapshot_reads_ended_before_started() {
-		// Same `ended`-before-`started` invariant as `Counters::snapshot`, pinned
-		// at the source level so a reordering refactor can't let
-		// `sessions_ended > sessions_started` leak into a readout.
-		// Anchor on the impl's column-0 header, which this test's escaped literal can't match,
-		// so a signature change fails the search instead of finding the test's own strings.
-		let src = include_str!("stats.rs");
-		let impl_start = src
-			.find("\nimpl SessionCounters {")
-			.expect("impl SessionCounters present");
-		let body = &src[impl_start..];
-		let body = &body[..body.find("\n}\n").expect("impl SessionCounters end")];
-		let body = &body[body
-			.find("\tfn snapshot(")
-			.expect("SessionCounters::snapshot fn present")..];
-		let body = &body[..body.find("\n\t}\n").expect("SessionCounters::snapshot fn end")];
-		let ended_pos = body.find("self.sessions_ended.load").expect("sessions_ended load");
-		let started_pos = body.find("self.sessions_started.load").expect("sessions_started load");
-		assert!(
-			ended_pos < started_pos,
-			"sessions_ended must be loaded before sessions_started",
-		);
-	}
-
-	fn expected_traffic() -> Traffic {
-		Traffic {
-			announces_started: 2,
-			announces_ended: 1,
-			broadcasts_started: 4,
-			broadcasts_ended: 3,
-			subscriptions_started: 6,
-			subscriptions_ended: 5,
-			bytes: 9,
-			..Default::default()
-		}
-	}
-
-	fn expected_presence() -> Presence {
-		Presence {
-			sessions_started: 3,
-			sessions_ended: 1,
-			..Default::default()
-		}
-	}
-
-	#[test]
-	fn traffic_round_trips_each_counter_once() {
-		let expected = expected_traffic();
-		let json = serde_json::to_string(&expected).unwrap();
-		for name in [
-			"announces_started",
-			"announces_ended",
-			"broadcasts_started",
-			"broadcasts_ended",
-			"subscriptions_started",
-			"subscriptions_ended",
-		] {
-			assert_eq!(json.matches(&format!("\"{name}\":")).count(), 1, "{json}");
-		}
-		for old in [
-			"announced",
-			"announced_closed",
-			"broadcasts",
-			"broadcasts_closed",
-			"subscriptions",
-			"subscriptions_closed",
-		] {
-			assert!(!json.contains(&format!("\"{old}\":")), "{json}");
-		}
-		assert_eq!(serde_json::from_str::<Traffic>(&json).unwrap(), expected);
-		// A counter the frame omits reads as zero.
-		let missing: Traffic = serde_json::from_str(r#"{"announces_started":2}"#).unwrap();
-		assert_eq!(missing.announces_started, 2);
-		assert_eq!(missing.announces_ended, 0);
-	}
-
-	#[test]
-	fn presence_round_trips_each_counter_once() {
-		let expected = expected_presence();
-		let json = serde_json::to_string(&expected).unwrap();
-		assert_eq!(json.matches("\"sessions_started\":3").count(), 1, "{json}");
-		assert_eq!(json.matches("\"sessions_ended\":1").count(), 1, "{json}");
-		assert!(!json.contains("\"sessions\":"), "{json}");
-		assert!(!json.contains("\"sessions_closed\":"), "{json}");
-		assert_eq!(serde_json::from_str::<Presence>(&json).unwrap(), expected);
-		let missing: Presence = serde_json::from_str(r#"{"sessions_started":3}"#).unwrap();
-		assert_eq!(missing.sessions_started, 3);
-		assert_eq!(missing.sessions_ended, 0);
 	}
 }

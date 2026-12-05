@@ -405,9 +405,15 @@ function fillRun(range: WireRange): Run | undefined {
 	return start === undefined || end === undefined ? undefined : { start, end };
 }
 
-function sameRuns(a: readonly Run[], b: readonly Run[]): boolean {
-	return a.length === b.length && a.every((run, i) => run.start === b[i].start && run.end === b[i].end);
+// Whether two lists hold the same items in order: values by identity, flat records field by field.
+function sameList<T>(a: readonly T[], b: readonly T[], same: (x: T, y: T) => boolean = Object.is): boolean {
+	return a.length === b.length && a.every((x, i) => same(x, b[i]));
 }
+
+const sameRun = (x: Run, y: Run) => x.start === y.start && x.end === y.end;
+
+const sameJoin = (x: JoinAsk, y: JoinAsk) =>
+	x.min === y.min && x.end === y.end && x.budget === y.budget && x.since === y.since;
 
 /** Subscribe to the peer and own its receive-side protocol tasks.
  * @internal
@@ -3222,10 +3228,10 @@ export class Subscriber {
 				current === undefined ||
 				(refresh === undefined &&
 					priority === sentPriority &&
-					sameRuns(fillGroups, sentFills) &&
+					sameList(fillGroups, sentFills, sameRun) &&
 					(fillGroups.length === 0 || fills?.order === sentFillOrder) &&
-					sameAsks(asks, sentAsks) &&
-					sameJoins(joins, sentJoins) &&
+					sameList(asks, sentAsks) &&
+					sameList(joins, sentJoins, sameJoin) &&
 					this.#sameSubscription(current, lastSent))
 			) {
 				// Each wake releases the quiet signals too, including when termination wins.
@@ -3478,7 +3484,13 @@ export class Subscriber {
 		for (const run of runs) insertRun(feed, run.start, run.end);
 		const next = { start: pending ? undefined : start, requested: entry.floor, feed };
 		const last = entry.declared;
-		if (last && last.start === next.start && last.requested === next.requested && sameRuns(last.feed, feed)) return;
+		if (
+			last &&
+			last.start === next.start &&
+			last.requested === next.requested &&
+			sameList(last.feed, feed, sameRun)
+		)
+			return;
 		entry.declared = next;
 		hooks.startTrack(entry.track, next);
 	}
@@ -3846,7 +3858,7 @@ export class Subscriber {
 	async #peerProbeLevel(peerSetup: Signal<Setup | undefined>, scope: Effect): Promise<ProbeLevel | undefined> {
 		let setup = peerSetup.peek();
 		while (setup === undefined) {
-			setup = await scope.race(Signal.race(peerSetup));
+			setup = await scope.race([Signal.race(peerSetup)]);
 			if (setup === undefined) return;
 		}
 		return setup.probe;
@@ -3881,10 +3893,10 @@ export class Subscriber {
 				return;
 			}
 			scope.cleanup(() => stream.close());
-			await scope.race(stream.writer.u53(StreamId.Probe));
+			await scope.race([stream.writer.u53(StreamId.Probe)]);
 			if (target && increase) this.#sendTarget(stream, target, scope);
 			for (;;) {
-				const probe = await scope.race(Probe.decodeMaybe(stream.reader, this.version));
+				const probe = await scope.race([Probe.decodeMaybe(stream.reader, this.version)]);
 				if (!probe) break;
 				// Lite-03 carries no RTT; newer drafts retract it with a zero.
 				const prev = this.#probe.peek();
@@ -4267,30 +4279,11 @@ function restates(version: Version, update: SubscribeUpdate, live: SubscribeUpda
 	);
 }
 
-// Whether two lists of live joins asked are the same.
-function sameJoins(a: readonly JoinAsk[], b: readonly JoinAsk[]): boolean {
-	return (
-		a.length === b.length &&
-		a.every(
-			(join, i) =>
-				join.min === b[i].min &&
-				join.end === b[i].end &&
-				join.budget === b[i].budget &&
-				join.since === b[i].since,
-		)
-	);
-}
-
 // The range a copy asks its upstream to place time start `time` with: the group containing it
 // alone, so it delivers nothing another range does not, and readers starting there share it.
 // Mirrors the Rust `probe`.
 function probe(time: bigint): WireRange {
 	return { start: { time }, end: { time } };
-}
-
-// Whether two lists of asks, each a time, are the same.
-function sameAsks(a: readonly bigint[], b: readonly bigint[]): boolean {
-	return a.length === b.length && a.every((time, i) => time === b[i]);
 }
 
 // Whether the live range `range`, once answered, starts at or past group `start`, which the live feed

@@ -126,7 +126,7 @@ export class Screen {
 		effect.spawn(async () => {
 			let media: MediaStream | undefined;
 			try {
-				media = await effect.race(pending);
+				media = await effect.race([pending]);
 			} catch (error) {
 				if (abort.aborted) return;
 				// The spec reports a refused or dismissed picker as NotAllowedError, and nothing else does.

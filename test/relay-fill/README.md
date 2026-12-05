@@ -1,6 +1,6 @@
 # Relay fills
 
-`just test relay-fill` puts a JavaScript relay (`relay.ts`) between a Rust publisher and a
+`just test js-peers` puts a JavaScript relay (`relay.ts`) between a Rust publisher and a
 Rust subscriber, over real WebSocket/QMux sessions on lite-05, lite-06, and lite-07. The
 relay's copy FETCHes upstream the groups a Rust reader behind it misses:
 

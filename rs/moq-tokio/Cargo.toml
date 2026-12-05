@@ -117,9 +117,6 @@ criterion = { package = "bench-harness", path = "../bench-harness" }
 # be driven with synthetic daemon events.
 flume = "0.12"
 kio = { path = "../kio", features = ["manual", "sim"] }
-# The integration tests build congestion controllers directly, including the candidates the
-# real-socket comparisons run.
-kongest = { path = "../kongest", features = ["lab"] }
 # A bufferbloated path for the receive-credit tests and benchmark.
 moq-shaper = { path = "../moq-shaper" }
 # The tests drive the QUIC driver directly and run sessions on the simulator. Only

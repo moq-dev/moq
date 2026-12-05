@@ -150,6 +150,16 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
+    "moq-archive-fuzz" = rec {
+      packageId = "moq-archive-fuzz";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "moq-archive-fuzz";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
     "moq-audio" = rec {
       packageId = "moq-audio";
       build = internal.buildRustCrateWithFeatures {
@@ -284,6 +294,16 @@ rec {
       packageId = "moq-loc";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-loc";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
+    "moq-loc-fuzz" = rec {
+      packageId = "moq-loc-fuzz";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "moq-loc-fuzz";
       };
 
       # Debug support which might change between releases.
@@ -18225,6 +18245,36 @@ rec {
             packageId = "workspace-hack";
           }
         ];
+        features = {
+        };
+        resolvedDefaultFeatures = [ "fuzz" ];
+      };
+      "moq-archive-fuzz" = rec {
+        crateName = "moq-archive-fuzz";
+        version = "0.0.0";
+        edition = "2024";
+        crateBin = [
+          {
+            name = "archive";
+            path = "fuzz_targets/archive.rs";
+            requiredFeatures = [ ];
+          }
+        ];
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ../rs/moq-archive/fuzz;
+        };
+        dependencies = [
+          {
+            name = "libfuzzer-sys";
+            packageId = "libfuzzer-sys";
+          }
+          {
+            name = "moq-archive";
+            packageId = "moq-archive";
+            features = [ "fuzz" ];
+          }
+        ];
 
       };
       "moq-audio" = rec {
@@ -20182,6 +20232,36 @@ rec {
             packageId = "workspace-hack";
           }
         ];
+        features = {
+        };
+        resolvedDefaultFeatures = [ "fuzz" ];
+      };
+      "moq-loc-fuzz" = rec {
+        crateName = "moq-loc-fuzz";
+        version = "0.0.0";
+        edition = "2024";
+        crateBin = [
+          {
+            name = "loc";
+            path = "fuzz_targets/loc.rs";
+            requiredFeatures = [ ];
+          }
+        ];
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ../rs/moq-loc/fuzz;
+        };
+        dependencies = [
+          {
+            name = "libfuzzer-sys";
+            packageId = "libfuzzer-sys";
+          }
+          {
+            name = "moq-loc";
+            packageId = "moq-loc";
+            features = [ "fuzz" ];
+          }
+        ];
 
       };
       "moq-msf" = rec {
@@ -20484,6 +20564,11 @@ rec {
           {
             name = "mkv";
             path = "fuzz_targets/mkv.rs";
+            requiredFeatures = [ ];
+          }
+          {
+            name = "mp4_repair";
+            path = "fuzz_targets/mp4_repair.rs";
             requiredFeatures = [ ];
           }
           {
@@ -21974,11 +22059,6 @@ rec {
               "manual"
               "sim"
             ];
-          }
-          {
-            name = "kongest";
-            packageId = "kongest";
-            features = [ "lab" ];
           }
           {
             name = "moq-shaper";

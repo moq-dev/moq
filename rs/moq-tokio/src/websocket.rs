@@ -156,17 +156,7 @@ impl SocketStats {
 	/// Capture `stream`'s statistics, or `None` where this platform exposes none or the
 	/// read fails.
 	pub fn new(stream: &tokio::net::TcpStream) -> Option<Self> {
-		#[cfg(any(target_os = "linux", target_os = "macos"))]
-		{
-			qmux::TcpStats::new(stream)
-				.ok()
-				.map(|stats| Self(std::sync::Arc::new(stats)))
-		}
-		#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-		{
-			let _ = stream;
-			None
-		}
+		qmux::tcp::stats(stream).map(Self)
 	}
 }
 
@@ -233,7 +223,7 @@ impl Setup {
 ///
 /// It is `Send` when the IO is. Dropping it first ends the session.
 #[must_use = "the session makes no progress unless its driver is polled"]
-pub struct Driver<T>(qmux::Driver<qmux::transport::WsTransport<tokio_tungstenite::WebSocketStream<T>>>);
+pub struct Driver<T>(qmux::Driver<qmux::ws::Transport<T>>);
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Future for Driver<T> {
 	type Output = ();

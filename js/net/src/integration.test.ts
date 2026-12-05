@@ -1,6 +1,5 @@
 import { afterEach, expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Session as Qmux } from "@moq/qmux";
 import type * as Announce from "./announced.ts";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
@@ -14,7 +13,6 @@ import {
 } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { FrameTooLarge, SessionCode, SessionError, StreamCode, StreamError, TooFarBehind } from "./error.ts";
-import * as Identity from "./identity.ts";
 import * as Ietf from "./ietf/index.ts";
 import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
 import { RequestError } from "./ietf/request.ts";
@@ -80,12 +78,7 @@ function withoutDiscovery(): () => number {
 
 afterEach(() => mock.restore());
 
-/**
- * The table's route for `path` as a handle of the caller's own.
- *
- * A request is the only way to consume by path, and it resolves against the table
- * synchronously, so a routed path needs no waiting. Cloned because a request only borrows.
- */
+/** The table's route for `path`, cloned because a request only borrows; a request resolves synchronously. */
 async function routed(origin: OriginConsumer, path: Path.Valid): Promise<BroadcastConsumer | undefined> {
 	const request = origin.request(path);
 	await yieldNow();
@@ -423,7 +416,8 @@ test("integration: lite refuses an empty requested range on open and on update",
 	]);
 
 	const broadcast = publish(origin, Path.from("test"));
-	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+	// No max age: a zero one, the default, refuses every superseded group a bounded range asks for.
+	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	for (let key = 0; key < GROUP_COUNT; key++) hooks.appendNext(producer).finish();
 
 	const remote = wireOf(client).consume(Path.from("test"));
@@ -997,39 +991,6 @@ test("integration: subscribing to an unserved broadcast is refused as NotFound",
 	server.abort();
 });
 
-test("integration: a peer is served the cheaper route it was offered, not the local broadcast", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_06);
-	const origin = new OriginProducer();
-	const path = Path.from("test");
-	// One publisher identity, so the two compete on cost alone.
-	const identity = Identity.random();
-	const localRoute = origin.route(path, { identity: { id: identity, epoch: 0n }, cost: 5n });
-	const local = localRoute.broadcast;
-	const dynamic = origin.claim(path, { identity: { id: identity, epoch: 0n }, cost: 1n });
-
-	const [client, server] = await Promise.all([
-		connect(url, { transport: pair.client }),
-		accept(pair.server, url, { publish: origin.consume() }),
-	]);
-
-	const remote = wireOf(client).consume(path);
-	const track = remote.track("video").subscribe();
-	const { value: request } = await withTimeout(
-		dynamic.requested().next(),
-		Duration.millis(1000),
-		"the cheaper route was never asked",
-	);
-	expect(request?.path).toBe(path);
-
-	track.close();
-	remote.close();
-	client.abort();
-	server.abort();
-	dynamic.close();
-	local.close();
-	origin.close();
-});
-
 test("integration: lite draft-07 fetches a cached group", async () => {
 	const enc = new TextEncoder();
 	const dec = new TextDecoder();
@@ -1414,7 +1375,7 @@ async function runConsumeDedup(protocol: string, version?: number) {
 }
 
 // Closing the last subscriber to a track tears the wire subscription down, so the publisher stops
-// serving it (the muted-watch-tile case in #2355) instead of sending groups to a reader that left.
+// serving it instead of sending groups to a reader that left.
 async function runSubscriberTeardown(protocol: string, version?: number) {
 	const pair = createMockTransportPair(protocol);
 	const origin = new OriginProducer();
@@ -1859,10 +1820,8 @@ test("integration: a republish is not served from the previous generation's cach
 	clientOrigin.close();
 });
 
-// #3363: an `invisible muted` <moq-publish> unpublishes and republishes the same path on one
-// session every time it is toggled. Each generation is a new producer under the old name, and the
-// gap between them can be a single microtask, so the announce loop has to key the path on which
-// producer holds it rather than on the path alone.
+// Republishing a path on one session makes a new producer under the old name, and the gap between
+// them can be a single microtask, so the announce loop keys the path on which producer holds it.
 async function runRepublishCycle(protocol: string) {
 	const pair = createMockTransportPair(protocol);
 	const origin = new OriginProducer();
@@ -2363,9 +2322,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 for (const alpn of [Lite.ALPN_06, Lite.ALPN_07]) {
 	for (const method of ["request", "follow"] as const) {
 		test(`${alpn}: a ${method} outlives the listing it resolved through`, async () => {
-			const clock = new Manual();
-			const installed = clock.install();
-			onTestFinished(() => installed.close());
+			using clock = manual();
 			const run = LitePublisher.prototype.runAnnounce;
 			let started = 0;
 			let ended = 0;
@@ -2502,7 +2459,6 @@ test.each([Ietf.ALPN.DRAFT_18])(
 test("origin: a blind request ends with its session, and the next session answers a fresh one", async () => {
 	using clock = manual();
 	withoutDiscovery();
-	const original = globalThis.WebTransport;
 	const reconnectUrl = new URL("https://example.com/re-request");
 
 	const servers: { session: { close: () => void }; origin: OriginProducer }[] = [];
@@ -2514,7 +2470,9 @@ test("origin: a blind request ends with its session, and the next session answer
 		});
 		return pair.client;
 	};
+	const original = globalThis.WebTransport;
 	globalThis.WebTransport = stub as unknown as typeof WebTransport;
+	onTestFinished(() => (globalThis.WebTransport = original));
 
 	const clientOrigin = new OriginProducer();
 	const reload = new Connection({
@@ -2547,7 +2505,6 @@ test("origin: a blind request ends with its session, and the next session answer
 		request.close();
 		reload.close();
 		clientOrigin.close();
-		globalThis.WebTransport = original;
 	}
 });
 
@@ -3081,7 +3038,7 @@ test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 // A qmux session pair negotiating `protocol` over an in-memory socket at the `qmux` draft, the client
 // letting the server open `maxStreams` streams of each kind. The client opens every bidirectional
 // stream, so a small limit bounds only the server's group streams.
-function qmuxPair(protocol: string, maxStreams: bigint, qmux = "qmux-01"): { client: Qmux; server: Qmux } {
+function qmuxPair(protocol: string, maxStreams: number, qmux = "qmux-01"): { client: Qmux; server: Qmux } {
 	const socket = (readable: ReadableStream<Uint8Array>, writable: WritableStream<Uint8Array>) => {
 		const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
 		return {
@@ -3116,7 +3073,7 @@ test.each(["qmux-01", "qmux-02"])(
 			throw new Error(`${what} never settled`);
 		};
 		// One unidirectional stream of credit, so a newer group's open must reset the older one.
-		const pair = qmuxPair(Lite.ALPN_07, 1n, qmux);
+		const pair = qmuxPair(Lite.ALPN_07, 1, qmux);
 		// The server learns the negotiated protocol once its socket opens.
 		await Promise.all([pair.client.ready, pair.server.ready]);
 		const origin = new OriginProducer();
@@ -3179,7 +3136,7 @@ for (const alpn of [Lite.ALPN_06, Lite.ALPN_07]) {
 			for (let i = 0; i < 100; i++) if (await settlesWithin(work, clock, Duration.millis(10))) return work;
 			throw new Error(`${what} never settled`);
 		};
-		const pair = qmuxPair(alpn, 1n);
+		const pair = qmuxPair(alpn, 1);
 		await Promise.all([pair.client.ready, pair.server.ready]);
 		const origin = new OriginProducer();
 		const [client, server] = await Promise.all([

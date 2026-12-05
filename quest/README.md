@@ -107,8 +107,10 @@ internal or additive work building on m3 joins m3).
 
 A change is breaking when it is an API break or a wire change, as
 [Releases](/RELEASE.md#releases) defines them. The test is whether it would need a breaking
-release if it landed right after the cut, so a change to lite-07-wip or to a
-`main`-only API the cut would publish counts. Until the `0.22.0` cut, a
+release if it landed right after the cut, so a change to the next wip version
+(lite-08-wip) or to a `main`-only API the cut would publish counts. Decided
+2026-12-04 (maintainer): with lite-07 final, this rule names lite-08-wip
+instead of lite-07-wip. Until the `0.22.0` cut, a
 non-urgent fix that breaks joins m2 (and a non-breaking fix joins m3 unless
 the cut or lite-07 finalization needs it, which puts it in m2). After the
 `0.22.0` cut (2026-12-04 model), non-urgent breaking API or wire fixes join
@@ -199,7 +201,8 @@ in m0, as above, moving its quest there if the open epic already holds it.
 Every other flake, such as one `main`'s merge queue, a local run, or a
 signal-only suite finds, becomes a child of the open `test-flakes-N` epic, or
 of a fresh one carrying the last epic's rules from git history when none is
-open, except that an Interop flake goes to
+open (the last, [test-flakes-5](https://github.com/moq-dev/moq/blob/bd9dc30c4d889a4a062d51df73f9d1654d049135/quest/m3/test-flakes-5/README.md), closed 2026-12-05 with no children left),
+except that an Interop flake goes to
 [interop green](/quest/m3/interop-green/README.md), as above. That epic lives in m3 since 2026-12-01 (maintainer, `/quest-import` of
 [moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)), when
 test-flakes-5 moved there. Skills that plan follow-ups plan a reported flake

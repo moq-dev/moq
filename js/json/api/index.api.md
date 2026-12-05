@@ -5,7 +5,6 @@ import { Duration } from "@moq/clock";
 import { Time } from "@moq/net";
 import { Timed } from "@moq/net";
 import { Track } from "@moq/net";
-import { ZodMiniType } from "zod/mini";
 
 export class DuplicateKey extends Error {
 	constructor();
@@ -15,12 +14,16 @@ export class MissingSnapshot extends Error {
 	constructor();
 }
 
+export interface Schema<T> {
+	parse(value: unknown): T;
+}
+
 export namespace Snapshot {
 	export interface Config<T> {
 		deltas?: boolean;
 		initial?: T;
 		maxGroupBytes?: number;
-		schema?: ZodMiniType<T>;
+		schema?: Schema<T>;
 	}
 	export namespace Consumer {
 		export type Config<T> = Pick<Snapshot.Config<T>, "schema"> & {
@@ -54,7 +57,6 @@ export namespace Snapshot {
 		update(value: T): Snapshot.Pending | undefined;
 		get value(): T | undefined;
 	}
-	export interface Finished {}
 	export { MissingSnapshot };
 	export interface Pending extends Snapshot.Encoded {
 		commit(): void;
@@ -68,7 +70,7 @@ export namespace Snapshot {
 		constructor(config: Snapshot.Producer.Config<T>);
 		abort(err: Error): void;
 		cut(): void;
-		finish(): Snapshot.Finished;
+		finish(): void;
 		mutate(fn: (value: T) => void, at: Time.Timestamp): void;
 		update(value: T, at: Time.Timestamp): void;
 	}
@@ -76,7 +78,7 @@ export namespace Snapshot {
 
 export namespace Stream {
 	export interface Config<T = unknown> {
-		schema?: ZodMiniType<T>;
+		schema?: Schema<T>;
 	}
 	export namespace Consumer {
 		export type Config<T> = Stream.Config<T> & {
@@ -95,12 +97,7 @@ export namespace Stream {
 	}
 	export class Encoder<T> {
 		constructor(config?: Stream.Config<T>);
-		encode(value: T): Stream.Pending;
-	}
-	export interface Finished {}
-	export interface Pending {
-		commit(): void;
-		payload: Uint8Array;
+		encode(value: T): Uint8Array;
 	}
 	export namespace Producer {
 		export type Config<T> = Stream.Config<T> & {
@@ -111,7 +108,7 @@ export namespace Stream {
 		constructor(config: Stream.Producer.Config<T>);
 		abort(err: Error): void;
 		append(value: T, at: Time.Timestamp): void;
-		finish(): Stream.Finished;
+		finish(): void;
 	}
 	export class Rolled extends Error {
 		constructor();
@@ -139,7 +136,7 @@ export namespace Window {
 	}
 	export namespace Decoder {
 		export interface Config<T> {
-			schema?: ZodMiniType<T>;
+			schema?: Schema<T>;
 		}
 	}
 	export class Decoder<T> {
@@ -175,13 +172,6 @@ export namespace Window {
 	} | {
 		skip: Window.Span;
 	};
-	export interface Finished<T> {
-		abort(err: Error): void;
-		readonly end: number;
-		readonly offset: number;
-		readonly range: Window.Span;
-		readonly window: T[];
-	}
 	export interface Group {
 		decode(payload: Uint8Array): void;
 	}
@@ -198,7 +188,7 @@ export namespace Window {
 		abort(err: Error): void;
 		cut(): void;
 		get end(): number;
-		finish(): Window.Finished<T>;
+		finish(): void;
 		get offset(): number;
 		pop(count: number, at: Time.Timestamp): void;
 		push(value: T, at: Time.Timestamp): void;
