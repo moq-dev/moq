@@ -2066,6 +2066,7 @@ export class Session {
 	 *  set this to roughly the bandwidth-delay product (RTT × estimated
 	 *  throughput) to keep the pipe full while leaving as much queued data as
 	 *  possible reprioritizable by the send scheduler. */
+	// fallow-ignore-next-line unused-class-member
 	setSendBufferSize(bytes: number) {
 		this.#sendBufferSize = sendBufferSize(bytes);
 		this.#wss?.setHighWaterMark?.(this.#sendBufferSize);
@@ -2073,11 +2074,13 @@ export class Session {
 	}
 
 	/** Always `"default"`: the underlying TCP connection does its own congestion control. */
+	// fallow-ignore-next-line unused-class-member
 	get congestionControl(): "default" {
 		return "default";
 	}
 
 	/** Always `"reliable-only"`: datagrams ride the WebSocket, so nothing is unreliable. */
+	// fallow-ignore-next-line unused-class-member
 	get reliability() {
 		return "reliable-only" as const;
 	}
