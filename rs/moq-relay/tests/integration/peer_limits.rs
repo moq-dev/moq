@@ -8,6 +8,8 @@ use futures::FutureExt;
 use moq_relay::{Config, Relay};
 use moq_tokio::quic::driver;
 
+use crate::certificate;
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The viewer stream limit. Small, so a peer's widened one is unmistakable.
@@ -16,27 +18,6 @@ const VIEWER_STREAMS: u64 = 4;
 const PROBE: usize = 16;
 /// The [`bare_server`] idle timeout.
 pub(crate) const BARE_IDLE: Duration = Duration::from_secs(300);
-
-/// A self-signed certificate on disk.
-fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
-	let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("cert params");
-	let cert = params.self_signed(&key).expect("self-signed cert");
-	let cert_path = dir.join("cert.pem");
-	let key_path = dir.join("key.pem");
-	std::fs::write(&cert_path, cert.pem()).expect("write cert");
-	std::fs::write(
-		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-	)
-	.expect("write key");
-	(cert_path, key_path)
-}
 
 pub(crate) fn config(dir: &std::path::Path) -> Config {
 	let (cert, key) = certificate(dir);

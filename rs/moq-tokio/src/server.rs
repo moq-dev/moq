@@ -400,7 +400,6 @@ impl Server {
 		if let Some(addr) = config.tcp.bind.filter(|_| build_streams) {
 			let tls = match config.tcp.tls == Some(true) {
 				true => Some(TcpTls::new(
-					&config,
 					&versions,
 					tls.clone().expect("TLS stream needs an identity"),
 				)?),
@@ -423,7 +422,7 @@ impl Server {
 			unix_allow,
 		);
 
-		let tls_stream = tls.map(|tls| TcpTls::new(&config, &versions, tls)).transpose()?;
+		let tls_stream = tls.map(|tls| TcpTls::new(&versions, tls)).transpose()?;
 
 		let mut moq = config.server()?.with_stats(stats);
 		if let Some(window) = window {
@@ -913,11 +912,7 @@ struct TcpTls {
 impl TcpTls {
 	// The same certificate resolver and client-certificate policy as the QUIC
 	// listeners, so CA roots mean the same on `tls://`.
-	fn new(
-		_config: &crate::listen::Config,
-		versions: &moq_net::Versions,
-		serve: crate::tls::Serve,
-	) -> crate::Result<Self> {
+	fn new(versions: &moq_net::Versions, serve: crate::tls::Serve) -> crate::Result<Self> {
 		let alpn = stream_versions(versions)
 			.alpns()
 			.iter()
