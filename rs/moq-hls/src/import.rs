@@ -1373,6 +1373,7 @@ fn bump_discontinuity(sequence: u64) -> Result<u64> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_mux::catalog::Stream as _;
 	use std::path::{Path, PathBuf};
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2554,13 +2555,12 @@ mod tests {
 	fn write_synth(dir: &Path, muxer: &moq_mux::container::fmp4::Muxer, prefix: &str, stamps: &[u64]) {
 		std::fs::write(dir.join(format!("{prefix}init.mp4")), muxer.init().unwrap().unwrap()).unwrap();
 		for (index, &micros) in stamps.iter().enumerate() {
-			let frame = moq_mux::container::Frame {
-				timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-				decode: None,
-				duration: Some(moq_net::Timestamp::from_micros(20_000).unwrap()),
-				payload: Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
-				keyframe: true,
-			};
+			let frame = moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(micros).unwrap(),
+				Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
+			)
+			.with_keyframe(true)
+			.with_duration(Some(moq_net::Timestamp::from_micros(20_000).unwrap()));
 			let fragment = muxer.fragment(index as u32, &[frame], None).unwrap();
 			std::fs::write(dir.join(format!("{prefix}{index}.m4s")), fragment).unwrap();
 		}

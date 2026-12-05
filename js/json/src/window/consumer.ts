@@ -27,7 +27,8 @@ export class Consumer<T> {
 	#codec?: Group;
 	// Timestamp of the frame whose events the decoder is draining.
 	#at?: Moq.Time.Timestamp;
-	#reading = false;
+	// The read in flight: reads share the group and decoder, so each starts once the last settles.
+	#reading: Promise<unknown> = Promise.resolve();
 	#closed = false;
 
 	constructor(config: Consumer.Config<T>) {
@@ -63,16 +64,15 @@ export class Consumer<T> {
 		this.#track.close();
 	}
 
-	/** Get the next event and its frame's timestamp, or `undefined` once the track ends. */
+	/**
+	 * Get the next event and its frame's timestamp, or `undefined` once the track ends. Overlapping
+	 * reads take turns in call order.
+	 */
 	next(): Promise<Moq.Timed<Event<T>> | undefined> {
 		// A closed consumer has ended, even while a canceled read is still unwinding.
 		if (this.#closed) return Promise.resolve(undefined);
-		if (this.#reading) throw new Error("multiple calls to next not supported");
-		this.#reading = true;
-		return this.#read()
-			.finally(() => {
-				this.#reading = false;
-			})
+		const read = this.#reading
+			.then(() => this.#read())
 			.then(
 				// A read the close interrupted ends quietly, even with a record in hand or a failed
 				// track, so this check settles last.
@@ -82,6 +82,8 @@ export class Consumer<T> {
 					throw err;
 				},
 			);
+		this.#reading = read.catch(() => undefined);
+		return read;
 	}
 
 	async #read(): Promise<Moq.Timed<Event<T>> | undefined> {

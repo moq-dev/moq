@@ -21,7 +21,7 @@ use crate::{Error, Result, Server, abort::AbortOnDrop, listen::Socket as ShardSo
 ///
 /// let mut server = moq_tokio::server::Config::default();
 /// server.listen = listen;
-/// let workers = worker::Workers::bind(server, worker::Config::new(8))?;
+/// let workers = worker::Workers::bind(server, worker::Config::new(std::num::NonZeroU16::new(8).unwrap()))?;
 /// println!("listening on {}", workers.local_addr());
 ///
 /// // The group owns the threads, so keep it alive as long as you want the

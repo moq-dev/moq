@@ -2,6 +2,7 @@
 //! - import `--listen` = WHIP server (accept publishes); `--connect` = WHEP client (pull).
 //! - export `--listen` = WHEP server (serve plays); `--connect` = WHIP client (push).
 
+use moq_mux::catalog::Stream as _;
 use std::net::SocketAddr;
 
 use anyhow::Context;
@@ -59,7 +60,7 @@ pub struct Listen {
 pub async fn listen_import(target: ImportTarget, listen: Listen) -> anyhow::Result<()> {
 	let publisher = scope_producer(&target.origin, &target.name)?;
 	let server = bind(&listen).await?;
-	serve(server.publish_router(publisher, target.ingest), "WHIP", listen).await
+	serve(server.publish_router(publisher, target.ingest, None), "WHIP", listen).await
 }
 
 /// WHEP server: serve WebRTC plays of `name` from the Origin (export).

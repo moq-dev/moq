@@ -800,8 +800,7 @@ pub struct moq_datagram {
 /// Publisher-side raw track properties.
 ///
 /// A null [moq_publish_track] `info` pointer uses the moq-net defaults, including a zero max
-/// age, but with a microsecond timescale, and so does a zero-initialized struct. Set
-/// `timescale_present` with a zero `timescale` for a scale-less track.
+/// age and no timescale, and so does a zero-initialized struct. Set `timescale` for a timed track.
 #[repr(C)]
 pub struct moq_track_info {
 	/// Priority, used to break ties between subscriptions of equal subscriber priority.
@@ -816,12 +815,10 @@ pub struct moq_track_info {
 	/// served.
 	pub max_age_unlimited: bool,
 
-	/// Per-frame timescale in ticks per second, or zero for a scale-less track, whose frames
-	/// carry an unscaled key (`has_scale` false) instead of a time. Ignored unless
-	/// `timescale_present` is set.
+	/// Per-frame timescale in ticks per second, such as 1000000 for microseconds, or zero, the
+	/// default, for a scale-less track, whose frames carry an unscaled key (`has_scale` false)
+	/// instead of a time.
 	pub timescale: u64,
-	/// Whether `timescale` is set. When false, a microsecond timescale applies.
-	pub timescale_present: bool,
 
 	/// A joining subscriber asks for a new group once the newest group's bytes after its
 	/// first frame exceed `refresh` times that frame. `0` asks once any frame follows the first.
@@ -859,17 +856,14 @@ impl TryFrom<&moq_track_info> for moq_net::track::Info {
 	type Error = Error;
 
 	fn try_from(info: &moq_track_info) -> Result<Self, Self::Error> {
-		// Raw tracks default to a microsecond timescale; an explicit one below overrides it.
+		let timescale = match info.timescale {
+			0 => None,
+			scale => Some(moq_net::Timescale::new(scale)?),
+		};
 		let mut out = moq_net::track::Info::default()
-			.with_timescale(moq_net::Timescale::MICRO)
+			.with_timescale(timescale)
 			.with_priority(info.priority)
 			.with_max_age((!info.max_age_unlimited).then(|| std::time::Duration::from_micros(info.max_age_us)));
-		if info.timescale_present {
-			out = out.with_timescale(match info.timescale {
-				0 => None,
-				scale => Some(moq_net::Timescale::new(scale)?),
-			});
-		}
 		let refresh = moq_net::track::Refresh::default()
 			.with_ratio(info.refresh_present.then_some(info.refresh))
 			.with_interval(
@@ -2462,7 +2456,7 @@ pub unsafe extern "C" fn moq_origin_claim(
 /// The broadcast a route owns, to fill with the `moq_publish_*` functions.
 ///
 /// Returns the same positive broadcast handle on every call, or a negative code:
-/// `MOQ_ERROR_BROADCAST_NOT_FOUND` once [moq_publish_close] ended the broadcast.
+/// `MOQ_ERROR_NOT_FOUND` once [moq_publish_close] ended the broadcast.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_route_broadcast(route: u32) -> i32 {
 	ffi::enter(move || {
@@ -3783,15 +3777,14 @@ pub unsafe extern "C" fn moq_publish_track(
 	})
 }
 
-/// Raw track info from an optional C struct, defaulting to a microsecond timescale.
+/// Raw track info from an optional C struct, NULL meaning the defaults.
 ///
 /// # Safety
 /// - `info` must be NULL or a valid pointer to a [moq_track_info] struct.
 pub(crate) unsafe fn parse_track_info(info: *const moq_track_info) -> Result<moq_net::track::Info, Error> {
-	// Default raw tracks to a microsecond timescale even when no info is given.
 	match unsafe { info.as_ref() } {
 		Some(info) => moq_net::track::Info::try_from(info),
-		None => Ok(moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO)),
+		None => Ok(moq_net::track::Info::default()),
 	}
 }
 
@@ -4160,11 +4153,11 @@ pub unsafe extern "C" fn moq_track_request_requests(
 
 /// Accept a track request as a raw track, resolving the waiting subscribers.
 ///
-/// Consumes the request handle. `info` is as in [moq_publish_track]: NULL for the
-/// microsecond default. Returns a non-zero track handle usable with every
+/// Consumes the request handle. `info` is as in [moq_publish_track]: NULL or zeroed is an
+/// untimed track, so set `timescale` for a timed one. Returns a non-zero track handle usable with every
 /// `moq_publish_track_*` function, or a negative code on failure. Once the request's
 /// broadcast closed, the track ends with `UNROUTABLE` and the call fails with
-/// `MOQ_ERROR_BROADCAST_NOT_FOUND`.
+/// `MOQ_ERROR_NOT_FOUND`.
 ///
 /// A track asked for again, because its handle was freed while read, must be accepted with the
 /// `info` it was published with, which its readers hold: another ends the track, and writes
@@ -4513,9 +4506,8 @@ pub unsafe extern "C" fn moq_publish_json_snapshot(
 		let broadcast = ffi::parse_id(broadcast)?;
 		let name = unsafe { ffi::parse_str(name, name_len)? };
 		let config = unsafe { config.as_ref() }.ok_or(Error::InvalidPointer)?;
-		let entry = moq_mux::json::Config::default();
-		let options = moq_mux::json::Options::default().with_deltas(config.deltas);
-		State::lock().publish.json_snapshot(broadcast, name, entry, options)
+		let entry = moq_mux::json::Config::default().with_deltas(config.deltas);
+		State::lock().publish.json_snapshot(broadcast, name, entry)
 	})
 }
 

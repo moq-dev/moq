@@ -188,13 +188,9 @@ impl<T> Drop for Pending<'_, T> {
 ///
 /// ```ignore
 /// if let Some(frame) = encoder.update(&value)? {
-///     container.write(moq_mux::container::Frame {
-///         timestamp,
-///         decode: None,
-///         duration: None,
-///         payload: frame.payload.clone(),
-///         keyframe: frame.keyframe,
-///     })?; // an early return here drops `frame`, resetting the encoder
+///     container.write(
+///         moq_mux::container::Frame::new(timestamp, frame.payload.clone()).with_keyframe(frame.keyframe),
+///     )?; // an early return here drops `frame`, resetting the encoder
 ///     frame.commit();
 /// }
 /// ```

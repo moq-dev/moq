@@ -156,10 +156,10 @@ if producer.close().is_err() { inspect(&producer.read()); }
   > endpoint instead of one per connection.
 - "Workers are unpinned by default (#5688)": `with_pin` is removed. Replace the second sentence and the example with:
   > Set the `pin` field to keep pinning; `worker::Config::auto()` sizes the group to the
-  > process's cores.
+  > process's cores. The count is a `NonZeroU16` ([#10684](https://github.com/moq-dev/moq/pull/10684)).
   >
   > ```rust
-  > let mut workers = moq_tokio::worker::Config::new(8);
+  > let mut workers = moq_tokio::worker::Config::new(std::num::NonZeroU16::new(8).unwrap());
   > workers.pin = true;
   > ```
 - "Accepted sessions return their driver task (#5562)": drop. `server::Request::ok()` returns `Session` again ([#6529](https://github.com/moq-dev/moq/pull/6529)), as in 0.19.38.
@@ -197,7 +197,8 @@ available. The default features are now `env-filter`, `toml`, and `watch`.
 #### `Client::connect` returns `Connecting`, and `Status` is gone ([#9979](https://github.com/moq-dev/moq/pull/9979), [#9150](https://github.com/moq-dev/moq/pull/9150), [#8370](https://github.com/moq-dev/moq/pull/8370), [#8954](https://github.com/moq-dev/moq/pull/8954))
 
 `Client::connect` returns a `Connecting` that resolves to the `Connection` once the first
-session is established, and `Client::publish` and `consume` return `Option<Connecting>`.
+session is established. `Client::publish` and `consume` are removed: call
+`client.with_publisher(origin).connect(url)` or `client.with_subscriber(origin).connect(url)`.
 `Connection::established()` and `poll_established()` are removed. Take a monitor or a
 persistent handle (`allocator()`, `tokens()`, ...) from the `Connecting` before awaiting it,
 and call `Connecting::abort` to stop the dial.
@@ -211,7 +212,8 @@ let connection = client.connect(url).await?;
 
 `Status`, `Connection::status()`, and `poll_status()` are removed. Watch
 `connection.monitor().state_changed(revision)` and match `connection::Phase`, whose variants
-carry their data (`Phase::Connected { transport, version }`, `Phase::Disconnected { failure }`).
+carry their data (`Phase::Connected { transport, version, .. }`, `Phase::Disconnected { failure, .. }`).
+`Phase` and its variants are `#[non_exhaustive]`, so a match also needs a `_` arm.
 
 `Restart` is `moq_net::reconnect::Restart`, re-exported: `Restart::Wait` is removed, so use
 `Restart::Handoff` or `Redial`. `connection::Goaway` is `connection::Handover`, the type of
@@ -605,10 +607,10 @@ tokio::spawn(driver);
 `ws::Server` does. With none set, it accepts only the bare `qmux-0X` ALPNs. Move ALPNs you set
 on the rustls config to those builders.
 
-#### `TcpStats` is Linux and macOS only ([#6855](https://github.com/moq-dev/moq/pull/6855))
+#### `TcpStats` is replaced by `tcp::stats` ([#6855](https://github.com/moq-dev/moq/pull/6855), [#10684](https://github.com/moq-dev/moq/pull/10684))
 
-`qmux::TcpStats` was on every Unix; it now exists only on Linux and macOS. Elsewhere, omit
-socket statistics or supply your own `SocketStats`.
+`qmux::TcpStats` is no longer public. `qmux::tcp::stats(&stream)`, given a tokio `TcpStream`, returns the same statistics
+as a `SharedSocketStats` on every platform: `Some` on Linux and macOS, `None` elsewhere.
 
 ### Disposition
 
@@ -631,8 +633,10 @@ socket statistics or supply your own `SocketStats`.
   > `Duration` in `idleTimeout`, or `null` to disable it: `{ idleTimeout: Duration.secs(30) }`.
   > New `handshakeTimeout` (a `Duration`, default 10 s, or `null` to wait indefinitely) bounds
   > how long `ready` waits for the peer's transport parameters. Durations must be positive;
-  > zero is refused. Set `maxDatagramFrameSize` to a positive bigint or `null` to disable it,
-  > replacing zero. Removed or unknown config keys throw `Unsupported QMux config setting`, and
+  > zero is refused. Sizes and counts (`maxStreams`, `receiveWindow`, `streamReceiveWindow`,
+  > `maxRecordSize`, `maxDatagramFrameSize`) are safe-integer numbers, not bigints: write
+  > `65536`, not `65536n`. Set `maxDatagramFrameSize` to a positive number or `null` to disable
+  > it, replacing zero. Removed or unknown config keys throw `Unsupported QMux config setting`, and
   > malformed values are refused before transport setup; an optional field set to `undefined`
   > uses its default.
 
@@ -885,13 +889,11 @@ None.
 
 - `Key.generate(alg)` no longer assigns a random `kid`. Pass one (`Key.generate(alg, kid)`)
   where a key set selects by `kid`.
-- `moq-auth generate` writes base64url (`--base64` is removed), and `--out` defaults to
-  stdout. `--public` on an HS key errors. Every reader auto-detects base64url keys.
-- `moq-auth sign` writes an `exp` an hour out by default: `--ttl` changes the lifetime,
-  `--expires` pins it, and `--unbounded` writes none.
-- `moq-auth verify` prints the token payload (`exp`, `iat`, ...), not the parsed claims.
-- `--publish` and `--subscribe` take prefixes and refuse wildcards: write `foo/**` as `foo`
-  and `**` as `""`.
+- The `moq-auth` bin and its `commander` dependency are removed ([#10695](https://github.com/moq-dev/moq/pull/10695)):
+  use `moq auth generate`, `sign`, and `verify` from the `moq` CLI. They write base64url keys
+  (every reader auto-detects them), sign an `exp` an hour out by default, and take prefixes
+  without wildcards: write `foo/**` as `foo` and `**` as `""`. `moq auth verify` checks no
+  connection path: call `Claims.authorize(await Key.verify(key, token), path)` for that.
 
 The package depends on `zod` (`zod/mini`) and `@moq/net` instead of `@zod/mini` and
 `@moq/pattern`.
@@ -998,7 +1000,7 @@ Rust API:
 - New readers: `consume::Consumer::{totals, presence, prefix}` and
   `aggregate::Consumer::{totals, bucket, presence, prefix}`, yielding `TotalsFrame`,
   `PresenceFrame`, `PrefixFrame`, and (for `bucket`) each tier's `Bucket`. Track names:
-  `totals_track()` (a `&'static str`), `presence_track(label)`, `prefix_track(path)`,
+  `TOTALS_TRACK` (a `&'static str`), `presence_track(label)`, `prefix_track(path)`,
   `bucket_track(bucket, &epoch)`, and `parse_bucket_track(name)`.
 - `consume::Consumer::new(broadcast)` takes no config.
 - `parse_node_path(prefix, path)` drops `depth` and returns the node as `Option<Path>`.
@@ -1040,11 +1042,13 @@ instead of panicking. `aggregate::Consumer::new(origin, config)` likewise return
 `moq_stats::Result<Consumer>`, failing with `Error::ZeroGrace` for a zero `grace`.
 
 `produce::Config::prefix` is a `moq_net::Prefix`, and `with_prefix` takes one, so a prefix
-holding `*` is refused when parsed. `produce::Config::node` is an `Option<moq_net::Path>`.
+holding `*` is refused when parsed, and an empty one fails `Producer::new` with
+`Error::EmptyPrefix`. `produce::Config::node` is an `Option<moq_net::Path>`.
+`produce::Config::new(origin)` takes the origin it publishes into; `with_origin` and `Default` are
+removed. Use `Producer::disabled()` for a producer that publishes nothing, such as when stats are off.
 
 ```rust
-let config = moq_stats::produce::Config::new()
-	.with_origin(origin)
+let config = moq_stats::produce::Config::new(origin)
 	.with_prefix(".stats".parse()?);
 let (producer, publisher) = moq_stats::Producer::new(config)?;
 tokio::spawn(publisher.run());

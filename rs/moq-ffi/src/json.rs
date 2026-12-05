@@ -207,12 +207,11 @@ impl MoqJsonSnapshotProducer {
 		config: MoqJsonSnapshotConfig,
 	) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let options = moq_mux::json::Options::default().with_deltas(config.deltas);
-		let config = moq_mux::json::Config::default();
+		let config = moq_mux::json::Config::default().with_deltas(config.deltas);
 		let this = track.adopt(|track, family| {
 			let producer = broadcast.with_state(|state| {
 				same_broadcast(state, family)?;
-				Ok(state.catalog.json_snapshot::<Value>(track, config, options)?)
+				Ok(state.catalog.json_snapshot::<Value>(track, config)?)
 			})?;
 			Ok(Self {
 				inner: Arc::new(std::sync::Mutex::new(Some(producer))),
