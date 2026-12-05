@@ -91,11 +91,9 @@ pub(crate) struct Forward {
 
 /// The congestion control algorithm for a QUIC connection.
 ///
-/// A new algorithm joins as a variant named after it.
-#[derive(
-	Clone, Copy, Debug, Default, PartialEq, Eq, Hash, usage_rs::ValueEnum, serde::Serialize, serde::Deserialize,
-)]
-#[usage(ignore_case)]
+/// A new algorithm moq-tokio ships joins as a variant named after it. An application's own
+/// controller runs through [`CongestionControl::Custom`].
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum CongestionControl {
@@ -109,6 +107,72 @@ pub enum CongestionControl {
 	Cubic,
 	/// No congestion control and no pacing, for tests and controlled links.
 	Unlimited,
+	/// An application's own controller, built by its [`kongest::Factory`] for every connection.
+	///
+	/// Rust only: it has no CLI, TOML, or environment spelling, and serializing a config
+	/// holding it fails. Two values are equal, and hash alike, only when they hold the same
+	/// `Arc`.
+	///
+	/// The controller gets the built-in ones' per-packet inputs, with two limits: moq-tokio
+	/// never enables peer receive timestamps, so [`kongest::Acked::received`] is always `None`,
+	/// and kongest's probe hooks (`Controller::paces_probe`, `on_probe_target`) stay behind its
+	/// `lab` feature, so the controller can't size native bandwidth probes.
+	#[serde(skip)]
+	Custom(std::sync::Arc<dyn kongest::Factory + Send + Sync>),
+}
+
+impl CongestionControl {
+	/// The algorithm names a text form accepts, with each one's CLI help.
+	const NAMED: [(&'static str, Self, &'static str); 3] = [
+		(
+			"bbr",
+			Self::Bbr,
+			"BBR v3, the default: tracks the measured delivery rate and RTT instead of waiting for loss, which keeps queues short and the send rate steady enough for an encoder to track.",
+		),
+		(
+			"cubic",
+			Self::Cubic,
+			"CUBIC: grows until it drops packets, so the send rate sawtooths. Throughput-oriented, and the default on most stacks.",
+		),
+		(
+			"unlimited",
+			Self::Unlimited,
+			"No congestion control and no pacing, for tests and controlled links.",
+		),
+	];
+}
+
+/// Written by hand because [`CongestionControl::Custom`] has no text form, which the derive
+/// can't express: only the named algorithms are words.
+impl usage_rs::argv::spec::ValueEnum for CongestionControl {
+	const CHOICES: &'static [&'static str] = &[Self::NAMED[0].0, Self::NAMED[1].0, Self::NAMED[2].0];
+	const DETAILS: &'static [usage_rs::argv::spec::ChoiceMeta<'static>] = &[
+		usage_rs::argv::spec::ChoiceMeta {
+			value: Self::NAMED[0].0,
+			help: Some(Self::NAMED[0].2),
+			hide: false,
+			aliases: &[],
+		},
+		usage_rs::argv::spec::ChoiceMeta {
+			value: Self::NAMED[1].0,
+			help: Some(Self::NAMED[1].2),
+			hide: false,
+			aliases: &[],
+		},
+		usage_rs::argv::spec::ChoiceMeta {
+			value: Self::NAMED[2].0,
+			help: Some(Self::NAMED[2].2),
+			hide: false,
+			aliases: &[],
+		},
+	];
+	const IGNORE_CASE: bool = true;
+
+	fn from_choice(value: &str) -> Option<Self> {
+		Self::NAMED
+			.into_iter()
+			.find_map(|(name, algorithm, _)| name.eq_ignore_ascii_case(value).then_some(algorithm))
+	}
 }
 
 /// Parses the same spellings the CLI and TOML accept (`bbr`, `cubic`, `unlimited`), case-insensitively.
@@ -121,6 +185,42 @@ impl std::str::FromStr for CongestionControl {
 	}
 }
 
+impl std::fmt::Debug for CongestionControl {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Bbr => f.write_str("Bbr"),
+			Self::Cubic => f.write_str("Cubic"),
+			Self::Unlimited => f.write_str("Unlimited"),
+			// The pointer is what equality compares.
+			Self::Custom(factory) => f.debug_tuple("Custom").field(&std::sync::Arc::as_ptr(factory)).finish(),
+		}
+	}
+}
+
+/// Compares [`CongestionControl::Custom`] by its `Arc`'s pointer, since a factory has no value
+/// to compare.
+impl PartialEq for CongestionControl {
+	fn eq(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::Custom(a), Self::Custom(b)) => std::sync::Arc::ptr_eq(a, b),
+			_ => std::mem::discriminant(self) == std::mem::discriminant(other),
+		}
+	}
+}
+
+impl Eq for CongestionControl {}
+
+/// Hashes [`CongestionControl::Custom`] by its `Arc`'s pointer, agreeing with [`PartialEq`].
+impl std::hash::Hash for CongestionControl {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		std::mem::discriminant(self).hash(state);
+		if let Self::Custom(factory) = self {
+			// The data address only, as `Arc::ptr_eq` compares.
+			std::sync::Arc::as_ptr(factory).cast::<()>().hash(state);
+		}
+	}
+}
+
 /// The controller factory a QUIC transport config holds, so every runtime builds the same one.
 impl From<CongestionControl> for std::sync::Arc<dyn kongest::Factory + Send + Sync> {
 	fn from(algorithm: CongestionControl) -> Self {
@@ -128,6 +228,7 @@ impl From<CongestionControl> for std::sync::Arc<dyn kongest::Factory + Send + Sy
 			CongestionControl::Bbr => std::sync::Arc::new(kongest::bbr3::Config::default()),
 			CongestionControl::Cubic => std::sync::Arc::new(kongest::cubic::Config::default()),
 			CongestionControl::Unlimited => std::sync::Arc::new(kongest::Unlimited),
+			CongestionControl::Custom(factory) => factory,
 		}
 	}
 }
@@ -669,7 +770,7 @@ impl Config {
 			qmux_idle_timeout: self.idle_timeout.map_or(Some(DEFAULT_QMUX_IDLE_TIMEOUT), Into::into),
 			ping_interval,
 			mtu_discovery: self.mtu_discovery.unwrap_or(false),
-			congestion_control: self.congestion_control.unwrap_or_default(),
+			congestion_control: self.congestion_control.clone().unwrap_or_default(),
 			receive_window: self.receive_window.unwrap_or(DEFAULT_RECEIVE_WINDOW),
 			stream_receive_window: self.stream_receive_window.unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW),
 			send_window: self.send_window.unwrap_or(DEFAULT_SEND_WINDOW),
@@ -858,9 +959,9 @@ mod tests {
 			("unlimited", CongestionControl::Unlimited),
 		] {
 			let quic = parse(&["--quic-congestion-control", word]);
-			assert_eq!(quic.congestion_control, Some(algorithm));
+			assert_eq!(quic.congestion_control, Some(algorithm.clone()));
 			let quic: Config = toml::from_str(&format!("congestion_control = \"{word}\"")).expect("parse");
-			assert_eq!(quic.congestion_control, Some(algorithm));
+			assert_eq!(quic.congestion_control, Some(algorithm.clone()));
 			assert_eq!(word.to_uppercase().parse(), Ok(algorithm));
 		}
 		assert_eq!(Resolved::default().congestion_control, CongestionControl::Bbr);
@@ -886,6 +987,54 @@ mod tests {
 				assert!(err.contains(name), "{family}: {err}");
 			}
 		}
+	}
+
+	/// An application's own controller has no text form: no CLI, TOML, or `FromStr` word
+	/// names it, the CLI lists only the named algorithms, and serializing it fails rather than
+	/// writing a named one.
+	#[test]
+	fn custom_congestion_control_has_no_text_form() {
+		use usage_rs::argv::spec::ValueEnum;
+
+		assert_eq!(CongestionControl::CHOICES, ["bbr", "cubic", "unlimited"]);
+		let details: Vec<_> = CongestionControl::DETAILS.iter().map(|detail| detail.value).collect();
+		assert_eq!(details, CongestionControl::CHOICES);
+
+		for word in ["custom", "Custom"] {
+			assert!(try_parse(&["--quic-congestion-control", word]).is_err(), "{word}");
+			assert!(
+				toml::from_str::<Config>(&format!("congestion_control = \"{word}\"")).is_err(),
+				"{word}"
+			);
+			assert!(word.parse::<CongestionControl>().is_err(), "{word}");
+		}
+
+		let mut quic = Config {
+			congestion_control: Some(CongestionControl::Unlimited),
+			..Default::default()
+		};
+		assert!(toml::to_string(&quic).is_ok());
+		quic.congestion_control = Some(CongestionControl::Custom(std::sync::Arc::new(kongest::Unlimited)));
+		assert!(toml::to_string(&quic).is_err());
+	}
+
+	/// `Custom` compares and hashes by its `Arc`, so a clone matches and another factory doesn't.
+	#[test]
+	fn custom_congestion_control_compares_by_pointer() {
+		use std::hash::BuildHasher;
+
+		let state = std::hash::RandomState::new();
+		let hash = |value: &CongestionControl| state.hash_one(value);
+
+		let one = CongestionControl::Custom(std::sync::Arc::new(kongest::Unlimited));
+		let other = CongestionControl::Custom(std::sync::Arc::new(kongest::cubic::Config::default()));
+		assert_eq!(one, one.clone());
+		assert_eq!(hash(&one), hash(&one.clone()));
+		assert_ne!(one, other);
+		assert_ne!(one, CongestionControl::Unlimited);
+		assert_eq!(CongestionControl::Cubic, CongestionControl::Cubic);
+		assert_eq!(hash(&CongestionControl::Cubic), hash(&CongestionControl::Cubic));
+		assert_ne!(CongestionControl::Cubic, CongestionControl::Bbr);
 	}
 
 	/// Every old role-prefixed spelling parses into a hidden field and is reported,
