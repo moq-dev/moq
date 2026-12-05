@@ -8311,13 +8311,13 @@ fn implementation_prefixes_the_library() {
 /// Configured tokens reach the dial in order, and an empty one fails it.
 #[test]
 fn tokens_reach_the_dial() {
-	assert!(parsed(&client_config()).connect.tokens.is_empty());
+	assert!(parsed(&client_config()).tokens.is_empty());
 
 	let mut config = client_config();
 	let tokens = [moq_str("a"), moq_str("b")];
 	config.tokens = tokens.as_ptr();
 	config.tokens_len = tokens.len();
-	let parsed = parsed(&config).connect.tokens;
+	let parsed = parsed(&config).tokens;
 	assert_eq!(
 		parsed.iter().map(|token| token.as_str()).collect::<Vec<_>>(),
 		["a", "b"]

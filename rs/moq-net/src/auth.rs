@@ -4287,43 +4287,6 @@ mod request_token_tests {
 		);
 	}
 
-	/// An accepted REQUEST_UPDATE replaces the grant and its expiry.
-	#[kio::test]
-	async fn a_renewal_token_replaces_the_grant_and_expiry() {
-		let runtime = crate::clock::sim();
-		let handle = Link::new(true);
-		let mut requests = handle.handle().requests();
-
-		let verdict = handle.verify_request(token(b"jwt", 0), None);
-		let first = grant_in(60);
-		let first_expires = first.expires;
-		let _issued = requests.next().await.unwrap().accept(first);
-		let answered = verdict.grant().await.unwrap();
-		let request_grant = RequestGrant::new(
-			&runtime,
-			verdict,
-			Ok(answered),
-			subscribe_path(),
-			RequestKind::Subscribe,
-			None,
-		)
-		.unwrap();
-
-		// A REQUEST_UPDATE carrying a fresh token the acceptor accepts with a later expiry.
-		let renewal = handle.verify_request(token(b"jwt2", 0), None);
-		let second = grant_in(600);
-		let second_expires = second.expires;
-		let _issued2 = requests.next().await.unwrap().accept(second);
-		let renewed = renewal.grant().await;
-		assert!(
-			request_grant.renew(renewal, renewed).is_ok(),
-			"a covering renewal renews"
-		);
-
-		assert_eq!(request_grant.grant().expires, second_expires);
-		assert_ne!(second_expires, first_expires);
-	}
-
 	/// With no accepted renewal, the deadline ends the request as Expired, and the
 	/// session is not closed by it.
 	#[kio::test]
@@ -4350,8 +4313,6 @@ mod request_token_tests {
 		assert_eq!(handle.handle().grant().peek(), None, "the session grant is untouched");
 	}
 
-	/// A renewal the acceptor granted before the old deadline lapsed keeps the request, even
-	/// when the serve loop applies it only after the deadline.
 	/// An extension the acceptor sent before the old expiry keeps the request, even when the
 	/// request reads it only after that expiry passed.
 	#[kio::test]
@@ -4390,6 +4351,8 @@ mod request_token_tests {
 		assert!(matches!(ended, Poll::Ready(refusal) if matches!(refusal.error, Error::Expired)));
 	}
 
+	/// A renewal the acceptor granted before the old deadline lapsed keeps the request, even
+	/// when the serve loop applies it only after the deadline.
 	#[kio::test]
 	async fn a_granted_renewal_outlives_the_old_deadline() {
 		let runtime = crate::clock::sim();

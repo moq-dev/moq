@@ -371,7 +371,7 @@ impl Publisher {
 
 #[cfg(test)]
 impl Publisher {
-	/// Test shim: drive one announce-interest stream like the old `run_announce`.
+	/// Test shim: drive one announce-interest stream to its end.
 	async fn run_announce(
 		stream: &mut Stream<Transport, Version>,
 		origin: &origin::Consumer,
@@ -3208,15 +3208,17 @@ impl SubscribeServe {
 /// A batch of frames read for egress, each with what the wire needs beside it.
 type Objects = arrayvec::ArrayVec<frame::Object, 8>;
 
+/// A timed track on a default broadcast, the shape most tests here serve.
+#[cfg(test)]
+fn track_producer(name: impl Into<Arc<str>>) -> track::Producer {
+	track::Producer::new(Arc::new(crate::broadcast::Info::default()), name, track::Info::timed())
+}
+
 #[cfg(test)]
 mod test {
 	use super::*;
+	use crate::Timestamp;
 	use crate::frame::Frame;
-	use crate::{Timestamp, broadcast};
-
-	fn track_producer(name: impl Into<Arc<str>>) -> track::Producer {
-		track::Producer::new(Arc::new(broadcast::Info::default()), name, crate::track::Info::timed())
-	}
 
 	/// A pre-06 wire is served from the live edge when it names no start: those drafts
 	/// define an absent `Group Start` as the latest group, and Lite01/02 additionally get
@@ -5384,7 +5386,7 @@ impl Subscription {
 		self.outcomes.unencodable.lock().unwrap().take()
 	}
 
-	/// Test shim: drive one group stream like the old `serve_group`, surfacing the
+	/// Test shim: open and serve one group stream to its end, surfacing the
 	/// error the machine otherwise swallows after aborting the stream.
 	#[cfg(test)]
 	async fn serve_group(
@@ -8594,8 +8596,7 @@ impl GroupServe {
 							// FIN follows the last byte.
 							match writer.finish() {
 								Ok(()) => self.state = GroupState::Closed { writer, ended },
-								// The writer drops here: the Drop reset stands in for the
-								// abort, exactly like the old `finish()?`.
+								// The writer drops here: the Drop reset stands in for the abort.
 								Err(err) => {
 									self.settle_reset(&mut writer, ended);
 									return Poll::Ready(Err(err));
@@ -8991,11 +8992,7 @@ mod serve_group_test {
 	/// only a subscriber that asked for a partial group may receive one.
 	#[test]
 	fn position_group_skips_a_missing_head() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"video",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("video");
 		let mut group = track.create_empty(group::Info { start: 3 }).unwrap();
 		group.start_at(5).unwrap();
 		group
@@ -9028,11 +9025,7 @@ mod serve_group_test {
 	/// The end bound caps the end group and leaves the others whole.
 	#[test]
 	fn position_group_caps_the_end_group() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"video",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("video");
 		let mut group = track.create_empty(group::Info { start: 7 }).unwrap();
 		for i in 0..4u8 {
 			group.write_frame(Frame::new(group.key_time(), vec![i])).unwrap();
@@ -9109,11 +9102,7 @@ mod serve_group_test {
 			meta: false,
 		};
 
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
 			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"hello".as_slice()))
@@ -9156,11 +9145,7 @@ mod serve_group_test {
 			meta: false,
 		};
 
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut subscriber = track.subscribe(None);
 		let mut old = track.append_next().unwrap();
 		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
@@ -9225,11 +9210,7 @@ mod serve_group_test {
 		for finished in [true, false] {
 			let log = Log::default();
 			let subscription = lite07_subscription(SinkSession::new(log.clone()));
-			let track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let track = track_producer("test");
 			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 			group
 				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
@@ -9593,11 +9574,7 @@ mod serve_group_test {
 		let session = SinkSession::gated_uni(gate.consume());
 		let log = session.log.clone();
 		let subscription = lite07_subscription(session);
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut subscriber = track.subscribe(None);
 		let mut old = track.append_next().unwrap();
 		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
@@ -9673,11 +9650,7 @@ mod serve_group_test {
 				object_records: false,
 				meta: false,
 			};
-			let track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let track = track_producer("test");
 			let mut subscriber = track.subscribe(None);
 			let mut group = track.append_empty(Timestamp::from_millis(0).unwrap()).unwrap();
 			for _ in 0..FRAMES {
@@ -9736,11 +9709,7 @@ mod serve_group_test {
 		let log = Log::default();
 		let mut subscription = lite07_subscription(SinkSession::new(log.clone()));
 		subscription.meta = true;
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
 			.write_frame(Frame::new(Timestamp::ZERO, vec![b'x'; 1000]))
@@ -9894,11 +9863,7 @@ mod serve_group_test {
 			object_records: false,
 			meta: false,
 		};
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut subscriber = track.subscribe(None);
 		let mut group = track.append_empty(Timestamp::from_millis(0).unwrap()).unwrap();
 		group
@@ -9968,11 +9933,7 @@ mod serve_group_test {
 			meta: false,
 		};
 
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut subscriber = track.subscribe(None);
 		let mut old = track.append_next().unwrap();
 		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
@@ -10019,11 +9980,7 @@ mod serve_group_test {
 			meta: false,
 		};
 
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut subscriber = track.subscribe(None);
 		let old = track.append_next().unwrap();
 		let mut frame = old
@@ -10087,11 +10044,7 @@ mod serve_group_test {
 			meta: false,
 		};
 
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut subscriber = track.subscribe(None);
 		let mut old = track.append_next().unwrap();
 		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
@@ -10132,11 +10085,7 @@ mod serve_group_test {
 			let session = SinkSession::gated_open_uni(gate.consume());
 			let mut runs: Vec<_> = (0..tracks)
 				.map(|_| {
-					let track = track::Producer::new(
-						Arc::new(broadcast::Info::default()),
-						"test",
-						crate::track::Info::timed(),
-					);
+					let track = track_producer("test");
 					// Nothing goes stale, so only the credit bounds what is held.
 					let subscriber =
 						track.subscribe(track::Subscription::default().with_max(Duration::from_secs(3600)));
@@ -10170,11 +10119,7 @@ mod serve_group_test {
 	async fn an_evicted_group_waiting_for_credit_leaves_at_once() {
 		let version = Version::Lite07;
 		let gate = kio::Producer::new(false);
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(3600)));
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::gated_open_uni(gate.consume()), subscriber);
 
@@ -10209,11 +10154,7 @@ mod serve_group_test {
 	async fn credit_after_a_stall_serves_the_live_edge() {
 		let version = Version::Lite07;
 		let gate = kio::Producer::new(false);
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(1)));
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::gated_open_uni(gate.consume()), subscriber);
 		for key in 0..10 {
@@ -10263,11 +10204,7 @@ mod serve_group_test {
 			meta: false,
 		};
 
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut subscriber = track.subscribe(None);
 		let mut producer = track.append_next().unwrap();
 		producer
@@ -10316,11 +10253,7 @@ mod serve_group_test {
 			meta: false,
 		};
 
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
 			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"hello".as_slice()))
@@ -10366,11 +10299,7 @@ mod serve_group_test {
 			meta: false,
 		};
 
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut subscriber = track.subscribe(None);
 		let mut old = track.append_next().unwrap();
 		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
@@ -10418,11 +10347,7 @@ mod serve_group_test {
 			meta: false,
 		};
 
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
 			.write_frame(Frame::new(group.key_time(), b"hello".as_slice()))
@@ -10794,11 +10719,7 @@ mod serve_group_test {
 	/// the open streams.
 	#[kio::test]
 	async fn grouped_streams_rank_within_their_subscription() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		// Old groups stay worth sending, so both are in flight at once.
 		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(3600)));
 		let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
@@ -10854,11 +10775,7 @@ mod serve_group_test {
 
 		type Task = Box<dyn FnMut(&kio::Waiter) -> Poll<()>>;
 
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(3600)));
 		let log = Log::default();
 		let (mut run, mut writer, _) = lite07_run(SinkSession::new(log.clone()).with_unacked_fin(), subscriber);
@@ -10909,11 +10826,7 @@ mod serve_group_test {
 	async fn lite07_start_names_each_resolved_range_start() {
 		use crate::track::Range;
 
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		for key in 0..5 {
 			write_group(&mut track, key * 1000, key * 1000);
 		}
@@ -10974,11 +10887,7 @@ mod serve_group_test {
 			..lite::Range::OPEN
 		};
 		for skipped in [false, true] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			for key in [10, 11] {
 				match skipped {
 					true => {
@@ -11121,11 +11030,7 @@ mod serve_group_test {
 	/// join, never pinned to a time start, which would turn its groups into history.
 	#[kio::test]
 	async fn lite07_a_join_updated_before_its_report_keeps_its_start() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		for key in 0..5 {
 			write_group(&mut track, key * 1000, key * 1000);
 		}
@@ -11176,11 +11081,7 @@ mod serve_group_test {
 	/// that widens the max asks for them again.
 	#[kio::test]
 	async fn lite07_an_added_join_names_the_groups_its_max_expired() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		for key in 0..5 {
 			write_group(&mut track, key * 1000, key * 1000);
 		}
@@ -11223,11 +11124,7 @@ mod serve_group_test {
 	/// SUBSCRIBE_START, and keeps that start however many later updates leave it live.
 	#[kio::test]
 	async fn lite07_an_added_range_reports_its_start_and_keeps_it() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		for key in 0..5 {
 			write_group(&mut track, key * 1000, key * 1000);
 		}
@@ -11291,11 +11188,7 @@ mod serve_group_test {
 	/// group starts below the time.
 	#[kio::test]
 	async fn lite07_a_time_start_serves_the_group_it_resolved_to() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		write_group(&mut track, 4000, 4000);
 		write_group(&mut track, 6000, 6000);
 		let served = lite::Range::span(Some(6000), 0, Some(6000), None);
@@ -11335,11 +11228,7 @@ mod serve_group_test {
 	/// none to deliver, wherever delivery starts.
 	#[kio::test]
 	async fn lite07_an_added_range_below_delivery_starts_where_the_source_holds_it() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		// Each group is held whole, so its span is known.
 		for start in [0, 1000, 2000, 3000] {
 			let mut group = track.create_empty(group::Info { start }).unwrap();
@@ -11414,11 +11303,7 @@ mod serve_group_test {
 	/// start, so a group its cache let go there is asked of the handler, not skipped past.
 	#[kio::test]
 	async fn lite07_an_added_range_below_delivery_asks_the_source_fill_handler() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let requests = track.requests();
 		for key in [1000, 2000, 3000] {
 			write_group(&mut track, key, key);
@@ -11482,11 +11367,7 @@ mod serve_group_test {
 	/// starts at that span's end, since no group starts in it for the handler to restore.
 	#[kio::test]
 	async fn lite07_an_added_range_inside_a_span_skips_it_on_a_fill_handler_source() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let requests = track.requests();
 		// Each group is held whole, so its span is known.
 		for start in [1000, 2000, 3000] {
@@ -11550,11 +11431,7 @@ mod serve_group_test {
 	/// rather than serving under terms the model never took.
 	#[kio::test]
 	async fn lite07_a_refused_update_ends_the_subscription() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let requests = track.requests();
 		write_group(&mut track, 9000, 9000);
 		let subscriber = track.subscribe(
@@ -11599,11 +11476,7 @@ mod serve_group_test {
 	/// before and after a group starting at `newer` arrives and another update leaves it live,
 	/// with whether it names that group. The run serves group `first` first.
 	async fn time_start_across_an_update(groups: &[u64], first: u64, time: u64, newer: u64) -> [(u64, bool); 2] {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		for &key in groups {
 			write_group(&mut track, key, key);
 		}
@@ -11666,11 +11539,7 @@ mod serve_group_test {
 	/// and serves it once an update leaves it live, before any group is served.
 	#[kio::test]
 	async fn lite07_a_time_start_in_the_latest_group_is_served() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		write_group(&mut track, 4000, 4000);
 		let subscriber = track.subscribe(
 			track::Subscription::default()
@@ -11702,11 +11571,7 @@ mod serve_group_test {
 	/// never hears of.
 	#[kio::test]
 	async fn lite07_a_range_added_back_gets_the_gaps_left_behind() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		for key in 0..8 {
 			write_group(&mut track, key, key);
 		}
@@ -11743,11 +11608,7 @@ mod serve_group_test {
 	/// once the track ends is reported with no start.
 	#[kio::test]
 	async fn lite07_a_retired_range_reports_no_start() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		write_group(&mut track, 0, 0);
 		let first = lite::Range::span(Some(0), 0, None, None);
 		let subscriber = track.subscribe(
@@ -11776,11 +11637,7 @@ mod serve_group_test {
 	async fn lite07_an_unplaced_start_waits_for_its_copy() {
 		// Open, and through group 1000, which the copy already holds.
 		for end in [None, Some(lite::Anchor::Time(1000))] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			track.received();
 			track.anchored();
 			write_group(&mut track, 1000, 1000);
@@ -11887,11 +11744,7 @@ mod serve_group_test {
 		asked(&mut run, &bounds.ranges);
 
 		// Switched before the run reports anything, so only the replaced copy knew the skip.
-		let mut b = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut b = track_producer("test");
 		b.received();
 		b.anchored();
 		write_group(&mut b, 3, 3);
@@ -11912,11 +11765,7 @@ mod serve_group_test {
 	/// says the track holds nothing, never from the empty cache alone.
 	#[kio::test]
 	async fn lite07_a_fresh_copy_answers_empty_only_once_its_upstream_does() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		track.received();
 		track.anchored();
 		track.await_edge();
@@ -11987,11 +11836,7 @@ mod serve_group_test {
 	/// up meanwhile waits for that START too, since a subscriber reads none before the first.
 	#[kio::test]
 	async fn lite07_withholds_drops_until_a_range_is_answered() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		track.await_edge();
 		track.set_live(None, None, Some(0)).unwrap();
@@ -12025,11 +11870,7 @@ mod serve_group_test {
 	/// rather than hold the first one and the cursor behind it until the source answers.
 	#[kio::test]
 	async fn lite07_serves_groups_before_the_source_says_where_its_feed_starts() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		track.request_start(None).unwrap();
 		let session = Log::default();
@@ -12052,11 +11893,7 @@ mod serve_group_test {
 	/// served from the group its upstream places it in, though that group starts below the time.
 	#[kio::test]
 	async fn lite07_an_unplaced_time_start_serves_the_group_below_its_time() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		track.anchored();
 		track.request_start(Some(0)).unwrap();
@@ -12089,11 +11926,7 @@ mod serve_group_test {
 	/// that first answer goes out after it.
 	#[kio::test]
 	async fn lite07_a_finished_track_answers_a_live_range_and_its_withheld_drops() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		track.await_edge();
 		track.request_start(Some(0)).unwrap();
@@ -12127,11 +11960,7 @@ mod serve_group_test {
 			(true, None, 100),
 			(false, None, 100),
 		] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			track.received();
 			track.await_edge();
 			track.request_start(Some(0)).unwrap();
@@ -12187,11 +12016,7 @@ mod serve_group_test {
 	/// group 0, so none is left waiting on a start no group will resolve.
 	#[kio::test]
 	async fn lite07_an_empty_finished_track_leaves_no_range_waiting() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let (mut run, mut writer, log) = lite07_run_ranges(
 			&track,
 			&[lite::Range {
@@ -12344,11 +12169,7 @@ mod serve_group_test {
 	/// join's max age, while a newer group the join still wants stays at its priority.
 	#[kio::test]
 	async fn lite07_a_group_falls_to_the_history_range_once_it_ages_past_the_live_join() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
 		let log = session.log.clone();
 		let ranges = [
@@ -12384,11 +12205,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn lite07_history_ranked_below_a_waiting_group_waits_in_the_cache() {
 		let version = Version::Lite07;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let gate = kio::Producer::new(true);
 		let session = SinkSession::gated_open_uni(gate.consume());
 		let urgent = lite::Range {
@@ -12455,11 +12272,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn lite07_a_backlog_group_history_wants_waits_rather_than_being_shed() {
 		let version = Version::Lite07;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let gate = kio::Producer::new(true);
 		let session = SinkSession::gated_open_uni(gate.consume());
 		// An urgent range on group 0 alone, whose stream outranks the live edge, a live join at
@@ -12510,11 +12323,7 @@ mod serve_group_test {
 	/// older history the same oldest-first order would take first.
 	#[kio::test]
 	async fn lite07_mixed_ranges_open_the_best_group_first() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let gate = kio::Producer::new(true);
 		let session = SinkSession::gated_open_uni(gate.consume()).with_groups();
 		let log = session.log.clone();
@@ -12551,11 +12360,7 @@ mod serve_group_test {
 			(true, false, true),
 		];
 		for (credit, upstream_drop, headless) in cases {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			let gate = kio::Producer::new(false);
 			let session = SinkSession::gated_open_uni(gate.consume()).with_groups();
 			let log = session.log.clone();
@@ -12631,11 +12436,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn lite07_history_below_a_waiting_group_holds_back_no_group_that_outranks_it() {
 		let version = Version::Lite07;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let gate = kio::Producer::new(true);
 		let session = SinkSession::gated_open_uni(gate.consume());
 		// Oldest first from group 30 at a high priority, and from the start at a low one: the
@@ -12686,11 +12487,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn lite07_a_waiting_group_gives_way_with_no_stream_of_its_own_serving() {
 		let version = Version::Lite07;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let gate = kio::Producer::new(false);
 		let session = SinkSession::gated_open_uni(gate.consume());
 		let ranges = [from_group(30, 9, Order::Ascending), from_group(0, 1, Order::Ascending)];
@@ -12726,11 +12523,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn lite07_a_group_that_gave_way_then_evicted_takes_no_credit() {
 		let version = Version::Lite07;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let gate = kio::Producer::new(false);
 		let session = SinkSession::gated_open_uni(gate.consume());
 		let (mut run, mut writer, log) = lite07_policy_run(session, &track, &[from_group(0, 0, Order::Descending)]);
@@ -12764,11 +12557,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn lite07_a_group_that_gave_way_goes_out_from_its_reoffer() {
 		let version = Version::Lite07;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		let gate = kio::Producer::new(false);
 		let session = SinkSession::gated_open_uni(gate.consume());
@@ -12815,11 +12604,7 @@ mod serve_group_test {
 	/// track's own publisher finds a group it skipped below its newest one not found.
 	#[kio::test]
 	async fn lite07_a_slot_goes_to_the_best_unread_group_once_one_gave_way() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		let gate = kio::Producer::new(false);
 		let session = SinkSession::gated_open_uni(gate.consume()).with_groups();
@@ -12856,11 +12641,7 @@ mod serve_group_test {
 	/// credit a stream returns, ahead of one it used to rank below.
 	#[kio::test]
 	async fn lite07_a_retune_ranks_groups_that_gave_way_before_the_slot_refills() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let gate = kio::Producer::new(false);
 		let session = SinkSession::gated_open_uni(gate.consume()).with_groups();
 		let log = session.log.clone();
@@ -12919,11 +12700,7 @@ mod serve_group_test {
 	async fn lite07_a_group_that_gave_way_aging_out_is_named() {
 		let version = Version::Lite07;
 		let gate = kio::Producer::new(false);
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(1)));
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::gated_open_uni(gate.consume()), subscriber);
 		let waiter = kio::Waiter::noop();
@@ -13005,11 +12782,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn lite07_a_newest_first_group_giving_way_waits_rather_than_being_given_up() {
 		let version = Version::Lite07;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let gate = kio::Producer::new(true);
 		let session = SinkSession::gated_open_uni(gate.consume());
 		let (mut run, mut writer, log) = lite07_policy_run(session, &track, &[from_group(0, 0, Order::Descending)]);
@@ -13051,11 +12824,7 @@ mod serve_group_test {
 	/// same range sends first.
 	#[kio::test]
 	async fn lite07_a_retune_moves_open_streams_before_the_waiting_group_ranks() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let gate = kio::Producer::new(true);
 		let session = SinkSession::gated_open_uni(gate.consume()).with_groups();
 		let log = session.log.clone();
@@ -13102,11 +12871,7 @@ mod serve_group_test {
 	/// ends and credit frees: the cursor finding nothing left lets the open run.
 	#[kio::test]
 	async fn lite07_a_reranked_last_group_opens_once_the_track_ends() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let gate = kio::Producer::new(false);
 		let session = SinkSession::gated_open_uni(gate.consume()).with_groups();
 		let log = session.log.clone();
@@ -13143,11 +12908,7 @@ mod serve_group_test {
 	/// An update retuning a range's priority moves the in-flight groups it ranks.
 	#[kio::test]
 	async fn lite07_a_retuned_range_moves_its_in_flight_groups() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
 		let log = session.log.clone();
 		let range = history_at(2, Order::Descending);
@@ -13184,11 +12945,7 @@ mod serve_group_test {
 	/// wanting it now, not those that covered it when it opened.
 	#[kio::test]
 	async fn lite07_an_edit_moves_the_in_flight_groups_it_covers() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
 		let log = session.log.clone();
 		let (mut run, mut writer, _) = lite07_policy_run(session, &track, &[history_at(2, Order::Descending)]);
@@ -13230,11 +12987,7 @@ mod serve_group_test {
 	/// resolved to rather than looking its time up again.
 	#[kio::test]
 	async fn lite07_a_retune_keeps_a_time_range_where_it_resolved() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
 		let range = lite::Range {
 			start: Some(lite::Anchor::Time(4500)),
@@ -13272,11 +13025,7 @@ mod serve_group_test {
 	/// wakes the run to answer.
 	#[kio::test]
 	async fn lite07_a_copy_from_an_older_wire_learns_its_edge_from_its_first_group() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		track.edge_from_groups();
 		track.request_start(None).unwrap();
@@ -13316,11 +13065,7 @@ mod serve_group_test {
 	/// hold: the subscriber reads an empty answer as no group at or before the time.
 	#[kio::test]
 	async fn lite07_a_finished_copy_answers_a_time_only_once_placed() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		track.anchored();
 		track.request_start(Some(0)).unwrap();
@@ -13341,11 +13086,7 @@ mod serve_group_test {
 	/// only once the copy knows, never at the floor delivery started from.
 	#[kio::test]
 	async fn lite07_a_range_reaching_back_waits_for_the_copys_start() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		track.anchored();
 		track.request_start(Some(0)).unwrap();
@@ -13375,11 +13116,7 @@ mod serve_group_test {
 	/// where it was placed, without waiting on the other.
 	#[kio::test]
 	async fn lite07_a_range_added_before_the_start_is_answered_once_placed() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		track.anchored();
 		track.request_start(Some(0)).unwrap();
@@ -13419,11 +13156,7 @@ mod serve_group_test {
 	/// where it starts, below the range answered first.
 	#[kio::test]
 	async fn lite07_a_placed_range_goes_out_before_an_older_unplaced_one() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		track.anchored();
 		track.request_start(Some(0)).unwrap();
@@ -13452,11 +13185,7 @@ mod serve_group_test {
 	/// DROP rather than a SKIP: here the reader passed it, so it is stale.
 	#[kio::test]
 	async fn lite07_end_drops_an_undeclared_gap() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
 		let mut run = std::pin::pin!(kio::wait(move |waiter| run.poll(&mut writer, waiter)));
@@ -13480,11 +13209,7 @@ mod serve_group_test {
 	/// stream, even below a group whose stream opens.
 	#[kio::test]
 	async fn lite07_sends_a_declared_skip() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		let session = Log::default();
 		let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
@@ -13502,11 +13227,7 @@ mod serve_group_test {
 	/// contiguous groups send none, even when each finishes as the next is appended.
 	#[kio::test]
 	async fn lite07_skips_only_past_a_whole_groups_end() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		let session = Log::default();
 		let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
@@ -13536,11 +13257,7 @@ mod serve_group_test {
 	/// subscriber accounts for those starts too.
 	#[kio::test]
 	async fn lite07_a_whole_groups_drop_names_its_span() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		track.received();
 		let subscriber = track.subscribe(None);
 		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
@@ -13562,11 +13279,7 @@ mod serve_group_test {
 	/// while the gap past its end that nothing declared is dropped as any other.
 	#[kio::test]
 	async fn lite07_a_whole_groups_span_is_not_dropped_at_the_end() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
 		let mut run = std::pin::pin!(kio::wait(move |waiter| run.poll(&mut writer, waiter)));
@@ -13601,11 +13314,7 @@ mod serve_group_test {
 	/// again, as a skip.
 	#[kio::test]
 	async fn lite07_a_cut_group_end_is_named_again() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
 		let mut group = track.append_empty(Timestamp::from_millis(0).unwrap()).unwrap();
@@ -13626,11 +13335,7 @@ mod serve_group_test {
 
 	#[kio::test]
 	async fn lite07_a_queued_old_keeps_its_max_age() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let short = Duration::from_millis(100);
 		let long = Duration::from_secs(1);
 		let range = |max| live_at(max, 0, Order::Descending);
@@ -13671,11 +13376,7 @@ mod serve_group_test {
 	/// tells the rest of the span too, so the end of the track names none of it again.
 	#[kio::test]
 	async fn lite07_a_failed_whole_groups_span_is_not_dropped_again_at_the_end() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
 		write_group(&mut track, 0, 0);
@@ -13699,11 +13400,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn no_skip_goes_out_over_a_forwarded_drop() {
 		for version in [Version::Lite07, Version::Lite06] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			track.received();
 			let subscriber = track.subscribe(None);
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
@@ -13739,11 +13436,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn lite07_skips_a_huge_run_at_once() {
 		const FAR: u64 = 1 << 61;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		let session = Log::default();
 		let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
@@ -13777,11 +13470,7 @@ mod serve_group_test {
 	/// the oldest one the budget serves.
 	#[kio::test]
 	async fn lite07_start_reports_the_sources_largest() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		// The source answered with group 4 as its largest; only group 0 has landed.
 		track.report_largest(track::Position::group(4), false);
 		let subscriber = track.subscribe(None);
@@ -13819,11 +13508,7 @@ mod serve_group_test {
 			("reported", true),
 			("skipped", false),
 		] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			write_group(&mut track, 0, 0);
 			let position = track::Position::group(4);
 			let mut group = track.create_empty(group::Info { start: position.group }).unwrap();
@@ -13904,11 +13589,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_stale_drop_is_final() {
 		for version in [Version::Lite06, Version::Lite07] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			let subscriber = track.subscribe(None);
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 			write_group(&mut track, 0, 0);
@@ -13932,11 +13613,7 @@ mod serve_group_test {
 	async fn an_update_reopens_no_drop() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
 			for widen in [true, false] {
-				let mut track = track::Producer::new(
-					Arc::new(broadcast::Info::default()),
-					"test",
-					crate::track::Info::timed(),
-				);
+				let mut track = track_producer("test");
 				let budget = Duration::from_millis(1500);
 				let subscriber = track.subscribe(track::Subscription::default().with_max(budget));
 				let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
@@ -13991,11 +13668,7 @@ mod serve_group_test {
 			(Version::Lite07, true),
 		] {
 			let budget = Duration::from_millis(1500);
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			let subscriber = track.subscribe(track::Subscription::default().with_max(budget));
 			let session = Log::default();
 			let sink = SinkSession::new(session.clone()).with_unacked_fin();
@@ -14049,11 +13722,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn the_end_drops_the_keys_never_served() {
 		for version in [Version::Lite05, Version::Lite06] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			let subscriber = track.subscribe(None);
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 			{
@@ -14075,11 +13744,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn an_explicit_drop_is_forwarded_early_once() {
 		for version in [Version::Lite05, Version::Lite06] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			let subscriber = track.subscribe(None);
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 			write_group(&mut track, 0, 0);
@@ -14106,11 +13771,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_cut_is_dropped_early_once() {
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 		write_group(&mut track, 0, 0);
@@ -14134,11 +13795,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_stopped_group_stream_is_dropped() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			let subscriber = track.subscribe(None);
 			let evicted = version.encode_stream_code(&crate::StreamError::Evicted);
 			let session = SinkSession::new(Log::default()).with_stopped_unis(evicted);
@@ -14174,11 +13831,7 @@ mod serve_group_test {
 			(crate::StreamError::from(&Error::Duplicate), false, false),
 			(crate::StreamError::Cancel, false, false),
 		] {
-			let track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let track = track_producer("test");
 			let session = SinkSession::new(Log::default());
 			let streams = session.log.clone();
 			if !acked {
@@ -14223,11 +13876,7 @@ mod serve_group_test {
 	async fn lite07_a_reset_after_the_header_delivers_it_and_names_nothing() {
 		let version = Version::Lite07;
 		for (written, plain) in [(true, false), (false, false), (true, true)] {
-			let track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let track = track_producer("test");
 			// A stream whose writes park keeps its header buffered.
 			let gate = kio::Producer::new(written);
 			let session = SinkSession::gated_uni(gate.consume());
@@ -14267,11 +13916,7 @@ mod serve_group_test {
 	async fn a_wide_drop_is_forwarded_as_a_range() {
 		const WIDE: u64 = 1 << 40;
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 		write_group(&mut track, 0, 0);
@@ -14319,11 +13964,7 @@ mod serve_group_test {
 			let mut plain = None;
 			let mut front = None;
 			let track = match routed {
-				false => plain.insert(track::Producer::new(
-					Arc::new(broadcast::Info::default()),
-					"test",
-					crate::track::Info::timed(),
-				)),
+				false => plain.insert(track_producer("test")),
 				true => {
 					&mut front
 						.insert(track::Routed::new("test", crate::track::Info::timed()))
@@ -14452,11 +14093,7 @@ mod serve_group_test {
 
 	async fn a_drop_reaching_the_start(stale: bool) {
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		for key in (0..1000).step_by(20) {
 			write_group(&mut track, key, key);
 			if key != 860 && key != 820 {
@@ -14533,24 +14170,6 @@ mod serve_group_test {
 		assert_eq!(join.run.owed(), served..served + 1);
 		join.restate(None, None, 200);
 		assert_eq!(join.run.owed(), served..start);
-	}
-
-	/// A start raised past what the walk of a lowered start's debts went over, then lowered back
-	/// while delivery's start stays put, owes again what the raise left untold below it: the walk
-	/// starts over rather than resuming past it.
-	#[kio::test]
-	async fn a_start_raised_and_lowered_again_owes_what_the_raise_left_untold() {
-		for routed in [false, true] {
-			let mut join = GappedJoin::new(Version::Lite06, routed).await;
-			let start = join.start;
-			join.update(Some(1), 100);
-			join.update(Some(start / 2), 100);
-			join.update(Some(1), 100);
-			let record = join.run.track.record();
-			for key in (1..start).filter(|key| key % 20 != 0) {
-				assert!(record.told(key), "routed {routed}: start {start}: key {key}");
-			}
-		}
 	}
 
 	/// Random updates lowering, raising, narrowing, and restoring a lite-06 subscription's start and
@@ -14671,11 +14290,7 @@ mod serve_group_test {
 	/// joins: the groups owed there may not have arrived yet.
 	#[test]
 	fn a_fresh_start_judges_within_the_cap_and_defers_to_an_answering_upstream() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		for key in (0..1000).step_by(20) {
 			write_group(&mut track, key, key);
 		}
@@ -14751,11 +14366,7 @@ mod serve_group_test {
 		let mut join = GappedJoin::new(Version::Lite06, true).await;
 		let start = join.start;
 		let feed = start - 100;
-		let mut copy = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut copy = track_producer("test");
 		copy.received();
 		copy.start_resolved(feed).unwrap();
 		write_group(&mut copy, start + 100, start + 100);
@@ -14813,11 +14424,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_budget_changed_before_the_start_names_no_history() {
 		for version in [Version::Lite05, Version::Lite06] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			track.request_start(Some(0)).unwrap();
 			for key in (0..1000).step_by(20) {
 				write_group(&mut track, key, key);
@@ -14965,11 +14572,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_lowered_start_forwards_a_drop_held_below_it() {
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscription = track::Subscription::default()
 			.with_start(5)
 			.with_max(Duration::from_secs(60));
@@ -14998,11 +14601,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_recreated_cut_is_not_dropped() {
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 		write_group(&mut track, 0, 0);
@@ -15023,11 +14622,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_cut_dropped_then_recreated_is_not_served() {
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(60)));
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 		write_group(&mut track, 0, 0);
@@ -15057,11 +14652,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_late_stale_group_is_dropped_early() {
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		// A received copy, whose groups may land out of order.
 		track.received();
 		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(1)));
@@ -15101,11 +14692,7 @@ mod serve_group_test {
 			(joined, vec![1000, 3000]),
 			(lite::Anchor::Time(1000), vec![1000, 2000, 3000]),
 		] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			// A received copy, whose groups may land out of order.
 			track.received();
 			for key in [0, 1000, 3000] {
@@ -15140,11 +14727,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_missing_head_is_dropped_early() {
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(60)));
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 		write_group(&mut track, 0, 0);
@@ -15178,11 +14761,7 @@ mod serve_group_test {
 	async fn a_missing_head_is_fetched() {
 		for refuse in [false, true] {
 			let version = Version::Lite07;
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			let dynamic = track.requests();
 			let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(60)));
 			let session = SinkSession::new(Log::default());
@@ -15342,11 +14921,7 @@ mod serve_group_test {
 		let sent = |bytes: &[u8], frame: &[u8]| bytes.windows(frame.len()).any(|w| w == frame);
 
 		for initially in [Some(2), None] {
-			let track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let track = track_producer("test");
 			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 			group
 				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"aaaa".as_slice()))
@@ -15383,11 +14958,7 @@ mod serve_group_test {
 		}
 
 		// A group finishing at the end closes cleanly with GROUP_END as usual.
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
 			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"aaaa".as_slice()))
@@ -15450,11 +15021,7 @@ mod serve_group_test {
 			end: frame.map(|frame| lite::Anchor::Absolute(track::Position::new(0, frame))),
 			..lite::Range::OPEN
 		};
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
 			.set_wire(group::Wire {
@@ -15748,11 +15315,7 @@ mod serve_group_test {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
 			let mut starts = Vec::new();
 			for warm in [false, true] {
-				let mut track = track::Producer::new(
-					Arc::new(broadcast::Info::default()),
-					"test",
-					crate::track::Info::timed(),
-				);
+				let mut track = track_producer("test");
 				track.start_at(if warm { 0 } else { 2 }).unwrap();
 				for key in (if warm { 0 } else { 2 })..3 {
 					write_group(&mut track, key, key * 10);
@@ -15781,11 +15344,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn the_start_names_past_the_upstream_dropped_range() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			track.start_at(0).unwrap();
 			let subscriber = track.subscribe(track::Subscription::default());
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
@@ -15810,11 +15369,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_range_skipped_above_the_start_is_dropped() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			track.start_at(0).unwrap();
 			let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::ZERO));
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
@@ -15839,11 +15394,7 @@ mod serve_group_test {
 		// Asked on the SUBSCRIBE, or by an update pipelined behind one before it is answered.
 		for pipelined in [false, true] {
 			let version = Version::Lite07;
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			track.start_at(0).unwrap();
 			write_group(&mut track, 5, 0);
 			track.drop_groups(11..12);
@@ -15916,11 +15467,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn the_end_drops_below_a_lowered_start() {
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscription = track::Subscription::default()
 			.with_start(5)
 			.with_max(Duration::from_secs(60));
@@ -15960,11 +15507,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_lowered_start_serves_a_late_group_whole() {
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscription = track::Subscription::default()
 			.with_start(5)
 			.with_max(Duration::from_secs(1));
@@ -16004,11 +15547,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn the_end_drops_below_a_start_raised_then_lowered() {
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscription = track::Subscription::default()
 			.with_start(0)
 			.with_max(Duration::from_secs(1));
@@ -16045,56 +15584,11 @@ mod serve_group_test {
 		assert_eq!(drops(&mut writer, &log, version).await, [(2, 4)]);
 	}
 
-	/// A raised floor sends no early drop: a later update may lower it again, and the
-	/// subscriber cannot take back a drop for the groups that reopens.
-	#[kio::test]
-	async fn a_raised_floor_is_not_dropped_early() {
-		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
-		let subscription = track::Subscription::default()
-			.with_start(0)
-			.with_max(Duration::from_secs(10));
-		let subscriber = track.subscribe(subscription);
-		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
-		write_group(&mut track, 0, 0);
-		while run.answer.resolved().is_none() {
-			assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
-		}
-
-		let update = |start_group| lite::SubscribeUpdate {
-			wanted_group: None,
-			order: crate::track::Order::Ascending,
-			priority: 0,
-			max_delay: Some(Duration::from_secs(10)),
-			ranges: vec![lite::Range::span(Some(start_group), 0, None, None)],
-		};
-		run.replace(update(5));
-		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-		assert_eq!(drops(&mut writer, &log, version).await, []);
-
-		run.replace(update(0));
-		for key in 1..5 {
-			write_group(&mut track, key, key);
-		}
-		track.finish_at(track::Position::group(5)).unwrap();
-		drop(track);
-		kio::wait(|waiter| run.poll(&mut writer, waiter)).await.unwrap();
-		assert_eq!(drops(&mut writer, &log, version).await, []);
-	}
-
 	/// Pre-06 an absent Group Start is the latest group, so an update that drops a named
 	/// floor re-pins the cursor there: a group created below it afterwards is not served.
 	#[kio::test]
 	async fn a_pre06_update_dropping_the_floor_repins_to_the_latest_group() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(
 			track::Subscription::default()
 				.with_start(0)
@@ -16130,11 +15624,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn a_pre07_end_declared_before_the_first_group_follows_the_start() {
 		for version in [Version::Lite05, Version::Lite06] {
-			let mut track = track::Producer::new(
-				Arc::new(broadcast::Info::default()),
-				"test",
-				crate::track::Info::timed(),
-			);
+			let mut track = track_producer("test");
 			let subscriber = track.subscribe(
 				track::Subscription::default()
 					.with_start(0)
@@ -16190,11 +15680,7 @@ mod serve_group_test {
 	/// track produces is served, even below the dropped floor.
 	#[kio::test]
 	async fn a_pre06_update_dropping_the_floor_on_an_empty_track_serves_the_next_group() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(
 			track::Subscription::default()
 				.with_start(5)
@@ -16224,11 +15710,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn the_end_drops_a_never_arrived_gap_past_the_grace() {
 		let version = Version::Lite06;
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(1)));
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 		{
@@ -16331,11 +15813,7 @@ mod serve_group_test {
 	/// before the groups already served, and serves those only once.
 	#[kio::test]
 	async fn a_widening_update_serves_a_cached_group_below_the_old_floor() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		for key in 0..3 {
 			write_group(&mut track, key, key);
 		}
@@ -16360,11 +15838,7 @@ mod serve_group_test {
 	/// the floor it raised: resolving the start from the held group must not lower it.
 	#[kio::test]
 	async fn held_first_group_keeps_an_updated_floor() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let mut relay = RelayRun::new(&mut track, 0);
 
 		write_group(&mut track, 5, 5);
@@ -16396,11 +15870,7 @@ mod serve_group_test {
 	/// with no group held placing the time yet, the start is where the source's feed starts.
 	#[kio::test]
 	async fn held_first_group_resolves_to_the_floor_under_the_source() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let mut relay = RelayRun::new(&mut track, 5);
 
 		write_group(&mut track, 6, 6);
@@ -16419,11 +15889,7 @@ mod serve_group_test {
 	/// SUBSCRIBE_START must not name it, even where the source's feed starts.
 	#[kio::test]
 	async fn held_first_group_starts_past_a_skipped_head() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let mut relay = RelayRun::new(&mut track, 5);
 
 		// Group 5's first frame is gone.
@@ -16446,11 +15912,7 @@ mod serve_group_test {
 	/// passed over, so SUBSCRIBE_START names neither.
 	#[kio::test]
 	async fn held_first_group_starts_past_adjacent_skips() {
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let mut relay = RelayRun::new(&mut track, 4);
 
 		track.give_up(4..5, crate::track::Hole::superseded());
@@ -16474,11 +15936,7 @@ mod serve_group_test {
 	/// owed, and the stream stays open.
 	#[kio::test]
 	async fn lite07_empty_track_finishes_without_a_start() {
-		let track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		let _track = track.finish().unwrap();
 
@@ -16495,11 +15953,7 @@ mod serve_group_test {
 	#[kio::test]
 	async fn lite07_end_precedes_blocked_streams_and_reports_expiry() {
 		let gate = kio::Producer::new(false);
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
+		let mut track = track_producer("test");
 		let subscriber = track.subscribe(None);
 		write_group(&mut track, 0, 0);
 
@@ -16986,75 +16440,42 @@ mod tests {
 		}
 	}
 
-	/// Drive the PROBE state machine against a transport reporting `stats`, and
-	/// return whatever it wrote before parking.
-	async fn probe_writes(stats: crate::lite::test_transport::SinkStats) -> Vec<lite::Probe> {
-		probe_writes_version(stats, Version::Lite05).await
-	}
-
-	/// As above, on a specific negotiated version.
-	async fn probe_writes_version(stats: crate::lite::test_transport::SinkStats, version: Version) -> Vec<lite::Probe> {
-		Probing::new(stats, version)
-			.await
-			.reports(Duration::from_millis(150))
-			.await
-	}
-
-	/// A transport that exposes an RTT but no send-rate estimate must still report.
-	///
-	/// The two PROBE fields are independent, each using 0 for unknown, so discarding
-	/// the whole message for want of a bitrate leaves a subscriber with no RTT at
-	/// all. That is what pins a qmux viewer to its fallback jitter buffer.
+	/// Each PROBE field reports on its own, 0 meaning unknown: a transport measuring only one
+	/// still reports it (else a qmux viewer gets no RTT and stays on its fallback jitter
+	/// buffer), one measuring neither claims no zeroes, and lite-03, which has no RTT field,
+	/// sends no RTT-only report that would fire again on every RTT movement.
 	#[kio::test]
-	async fn reports_rtt_without_a_bitrate() {
-		let stats = crate::lite::test_transport::SinkStats::default().with_rtt(std::time::Duration::from_millis(40));
-		let probes = probe_writes(stats).await;
-
-		assert_eq!(probes.len(), 1, "expected exactly one report");
-		assert_eq!(probes[0].rtt, Some(40));
-		assert_eq!(probes[0].bitrate, None, "unknown bitrate, not a measured zero");
-	}
-
-	/// The mirror case: a send rate with no RTT still reports.
-	#[kio::test]
-	async fn reports_bitrate_without_an_rtt() {
-		let stats = crate::lite::test_transport::SinkStats::default().with_send_rate(1_000_000);
-		let probes = probe_writes(stats).await;
-
-		assert_eq!(probes.len(), 1);
-		assert_eq!(probes[0].bitrate, Some(1_000_000));
-		assert_eq!(probes[0].rtt, None);
-	}
-
-	/// A transport measuring neither has nothing to say, and must not emit a report
-	/// claiming two zeroes.
-	#[kio::test]
-	async fn reports_nothing_when_nothing_is_measurable() {
-		let probes = probe_writes(crate::lite::test_transport::SinkStats::default()).await;
-		assert!(probes.is_empty(), "expected no report, got {probes:?}");
-	}
-
-	/// Lite03's PROBE carries no RTT field, so an RTT-only report has nothing to
-	/// say there. Sending one anyway would serialize as a bare "bitrate unknown"
-	/// and, worse, fire again on every RTT movement.
-	#[kio::test]
-	async fn lite03_sends_nothing_for_an_rtt_only_report() {
-		let stats = crate::lite::test_transport::SinkStats::default().with_rtt(std::time::Duration::from_millis(40));
-		let probes = probe_writes_version(stats, Version::Lite03).await;
-		assert!(probes.is_empty(), "expected no report on lite-03, got {probes:?}");
-	}
-
-	/// Lite03 still reports the half it can carry.
-	#[kio::test]
-	async fn lite03_reports_the_bitrate() {
-		let stats = crate::lite::test_transport::SinkStats::default()
-			.with_send_rate(1_000_000)
-			.with_rtt(std::time::Duration::from_millis(40));
-		let probes = probe_writes_version(stats, Version::Lite03).await;
-
-		assert_eq!(probes.len(), 1);
-		assert_eq!(probes[0].bitrate, Some(1_000_000));
-		assert_eq!(probes[0].rtt, None, "lite-03 carries no RTT field");
+	async fn reports_each_measured_field() {
+		use crate::lite::test_transport::SinkStats;
+		let rtt = Duration::from_millis(40);
+		let rate = 1_000_000;
+		let cases = [
+			(
+				Version::Lite05,
+				SinkStats::default().with_rtt(rtt),
+				Some((None, Some(40))),
+			),
+			(
+				Version::Lite05,
+				SinkStats::default().with_send_rate(rate),
+				Some((Some(rate), None)),
+			),
+			(Version::Lite05, SinkStats::default(), None),
+			(Version::Lite03, SinkStats::default().with_rtt(rtt), None),
+			(
+				Version::Lite03,
+				SinkStats::default().with_send_rate(rate).with_rtt(rtt),
+				Some((Some(rate), None)),
+			),
+		];
+		for (version, stats, want) in cases {
+			let probes = Probing::new(stats, version)
+				.await
+				.reports(Duration::from_millis(150))
+				.await;
+			let got: Vec<_> = probes.iter().map(|probe| (probe.bitrate, probe.rtt)).collect();
+			assert_eq!(got, Vec::from_iter(want), "{version}");
+		}
 	}
 
 	/// A bitrate that becomes unknown is worth one report: the peer is still

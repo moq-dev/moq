@@ -200,7 +200,7 @@ describe("Tail", () => {
 		});
 		let settled = false;
 		const draining = t
-			.drain(() => false, new Once<unknown>())
+			.drain(() => false, new Once<NonNullable<unknown> | null>())
 			.then(() => {
 				settled = true;
 			});
@@ -220,7 +220,7 @@ describe("Tail", () => {
 	test("a drain with no age limit still gives up on a silent stream", async () => {
 		const { clock, tail: t } = tail(Duration.millis(NO_MAX_DELAY));
 		const read = t.open(0n, meter().read);
-		const draining = t.drain(() => true, new Once<unknown>());
+		const draining = t.drain(() => true, new Once<NonNullable<unknown> | null>());
 
 		await clock.advance(SILENCE);
 		await read.stalled;
@@ -236,7 +236,7 @@ describe("Tail", () => {
 		void read.stalled.then(() => {
 			stalled = true;
 		});
-		const draining = t.drain(() => false, new Once<unknown>());
+		const draining = t.drain(() => false, new Once<NonNullable<unknown> | null>());
 
 		for (let i = 0; i < 10; i++) {
 			await clock.advance(SILENCE.mul(3).div(4));
@@ -258,7 +258,7 @@ describe("Tail", () => {
 		void read.stalled.then(() => {
 			stalled = true;
 		});
-		const draining = t.drain(() => false, new Once<unknown>());
+		const draining = t.drain(() => false, new Once<NonNullable<unknown> | null>());
 
 		await clock.advance(SILENCE.mul(9).div(10));
 		expect(stalled).toBe(false);
@@ -270,7 +270,7 @@ describe("Tail", () => {
 
 	test("a drain's limit still caps the wait for groups that never arrive", async () => {
 		const { clock, tail: t } = tail(Duration.millis(NO_MAX_DELAY));
-		const draining = t.drain(() => false, new Once<unknown>(), Duration.millis(10));
+		const draining = t.drain(() => false, new Once<NonNullable<unknown> | null>(), Duration.millis(10));
 
 		await clock.advance(Duration.millis(10));
 		await draining;
@@ -283,7 +283,7 @@ describe("Tail", () => {
 		void read.stalled.then(() => {
 			stalled = true;
 		});
-		const settling = t.settle(() => false, new Once<unknown>());
+		const settling = t.settle(() => false, new Once<NonNullable<unknown> | null>());
 
 		await clock.advance(SILENCE.mul(10));
 		expect(stalled).toBe(false);
@@ -300,7 +300,7 @@ describe("Tail", () => {
 		});
 		// Something else keeps the drain waiting while it is parked.
 		const release = t.hold();
-		const draining = t.drain(() => false, new Once<unknown>());
+		const draining = t.drain(() => false, new Once<NonNullable<unknown> | null>());
 
 		read.park();
 		await clock.advance(SILENCE.mul(5));
@@ -325,7 +325,7 @@ describe("Tail", () => {
 		});
 		let settled = false;
 		const draining = t
-			.drain(() => false, new Once<unknown>())
+			.drain(() => false, new Once<NonNullable<unknown> | null>())
 			.then(() => {
 				settled = true;
 			});
@@ -343,7 +343,7 @@ describe("Tail", () => {
 		t.account(2n, 3n);
 		let settled = false;
 		const settling = t
-			.settle(() => t.covers(0n, 3n), new Once<unknown>())
+			.settle(() => t.covers(0n, 3n), new Once<NonNullable<unknown> | null>())
 			.then(() => {
 				settled = true;
 			});
@@ -368,7 +368,7 @@ describe("Tail", () => {
 		});
 		let settled = false;
 		const settling = t
-			.settle(() => true, new Once<unknown>(), Duration.millis(10))
+			.settle(() => true, new Once<NonNullable<unknown> | null>(), Duration.millis(10))
 			.then(() => {
 				settled = true;
 			});
@@ -387,7 +387,7 @@ describe("Tail", () => {
 		void read.stalled.then(() => {
 			stalled = true;
 		});
-		const draining = t.drain(() => true, new Once<unknown>());
+		const draining = t.drain(() => true, new Once<NonNullable<unknown> | null>());
 
 		await clock.advance(SILENCE.mul(100));
 		expect(stalled).toBe(false);
@@ -421,7 +421,7 @@ test("a proven tail that lost proof still drains what lies above what it forgot"
 
 	let drained = false;
 	const draining = t
-		.drain(() => t.answered(2n, 6n), new Once<unknown>())
+		.drain(() => t.answered(2n, 6n), new Once<NonNullable<unknown> | null>())
 		.then(() => {
 			drained = true;
 		});

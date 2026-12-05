@@ -1647,7 +1647,7 @@ test("a WebSocket fallback returns to WebTransport once it is reachable", async 
 	const statuses: string[] = [];
 	const reload = new Reload({ url, versions: [Lite.ALPN_06], backoff: { initial: Duration.ZERO } });
 	const watch = new Effect();
-	watch.subscribe(reload.status, (status) => statuses.push(status));
+	watch.watch(reload.status, (status) => statuses.push(status));
 	try {
 		// The fallback joins the race after WebTransport's head start.
 		for (let i = 0; i < 10 && reload.established.peek()?.transport !== "websocket"; i++) {

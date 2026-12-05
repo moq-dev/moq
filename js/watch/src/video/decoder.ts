@@ -979,7 +979,7 @@ class Rendition {
 		try {
 			// Wait on the first picture, which is due the moment startup releases, so decoding
 			// resumes with the whole floor still ahead instead of once it has played out.
-			await effect.race(refill, this.clock.wait(first, waiting.abort));
+			await effect.race([refill, this.clock.wait(first, waiting.abort)]);
 		} finally {
 			waiting.close();
 		}

@@ -335,10 +335,7 @@ fn import_eac3_catalog() {
 /// PCR PID, ATSC PSIP tables, and a dirty mid-stream start. Audio surfaces as
 /// two typed renditions; MPEG-2 video is clock-only, so no video rendition.
 ///
-/// `kyrion_mpeg2av_ac3_tsduck.txt` holds two TSDuck dumps of the capture, with
-/// the regen command above each: the three splice_inserts (CRC32 OK; cues only
-/// document the capture, the audio path is what's under test) and the PMT,
-/// which evidences that the Kyrion itself pairs stream_type 0x81 with the
+/// The capture's PMT shows the Kyrion itself pairs stream_type 0x81 with the
 /// 'AC-3' registration descriptor, the same announcement our export writes.
 /// [`BBB_CBR`](super::fixture::BBB_CBR) is constant-rate, so its mux rate lands in the catalog exactly.
 #[test]
@@ -547,8 +544,7 @@ async fn survives_midstream_join() {
 /// the first packet is a video continuation (PUSI=0) and hundreds of media packets
 /// arrive before the first PAT/PMT. The importer must survive the join (gate +
 /// keyframe wait) AND extract the six SCTE-35 cues the encoder emitted. TSDuck
-/// decodes all six as splice_inserts, CRC32 OK; that decode is checked in alongside
-/// as `kyrion_dirtystart_tsduck.txt` (regen: `tsp -I file kyrion_dirtystart.ts
+/// decodes all six as splice_inserts, CRC32 OK (`tsp -I file kyrion_dirtystart.ts
 /// -P tables --pid 0x14d -O drop`).
 #[tokio::test(start_paused = true)]
 async fn kyrion_dirtystart_extracts_real_cues() {

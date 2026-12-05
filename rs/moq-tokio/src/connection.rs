@@ -17,7 +17,7 @@ use crate::{Addrs, Client, Error};
 
 pub use moq_net::reconnect::Restart;
 
-/// Tokens a [`Connection`] asks for at each dial; pass one to [`Client::with_dials`].
+/// Tokens a [`Connection`] asks for at each dial; pass one to [`Credentials::Dials`](crate::client::Credentials::Dials).
 pub type Dials = moq_net::reconnect::Dials<Error>;
 
 /// One dial of a [`Connection`], waiting for the tokens it presents.
@@ -730,13 +730,16 @@ pub struct Monitor {
 
 /// Where a reconnecting connection is, with the data that phase carries.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Phase {
 	/// No session has connected yet.
+	#[non_exhaustive]
 	Connecting {
 		/// The latest failed dial, or none before the first one fails.
 		failure: Option<Error>,
 	},
 	/// A session is serving.
+	#[non_exhaustive]
 	Connected {
 		/// The live session's transport.
 		transport: crate::Transport,
@@ -744,11 +747,13 @@ pub enum Phase {
 		version: Version,
 	},
 	/// No session is serving while the connection redials.
+	#[non_exhaustive]
 	Disconnected {
 		/// Why nothing serves: the last session's close reason or the latest failed dial.
 		failure: Option<Error>,
 	},
 	/// The old session serves while its replacement dials.
+	#[non_exhaustive]
 	Migrating {
 		/// The serving session's transport.
 		transport: crate::Transport,
@@ -758,6 +763,7 @@ pub enum Phase {
 		failure: Option<Error>,
 	},
 	/// The reconnect loop has stopped for good.
+	#[non_exhaustive]
 	Closed {
 		/// The error it gave up with, or none when stopped locally.
 		failure: Option<Error>,
@@ -766,6 +772,7 @@ pub enum Phase {
 
 /// One coherent observation of a connection's lifecycle.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Observation {
 	/// An opaque revision to pass back to the next state wait.
 	pub revision: u64,
@@ -775,6 +782,29 @@ pub struct Observation {
 	pub last_connected: Option<kio::clock::Instant>,
 	/// The current lifecycle phase and its data, distinct from cumulative statistics presence.
 	pub phase: Phase,
+}
+
+#[cfg(feature = "test-support")]
+impl Observation {
+	/// A first session serving over `transport` at `version`, for tests standing in for a dial.
+	pub fn connected(transport: crate::Transport, version: Version) -> Self {
+		Self {
+			revision: 1,
+			connects: 1,
+			last_connected: Some(kio::clock::now()),
+			phase: Phase::Connected { transport, version },
+		}
+	}
+
+	/// Nothing serving once a first session dropped, for tests standing in for a dial.
+	pub fn disconnected() -> Self {
+		Self {
+			revision: 1,
+			connects: 1,
+			last_connected: Some(kio::clock::now()),
+			phase: Phase::Disconnected { failure: None },
+		}
+	}
 }
 
 impl State {
@@ -950,7 +980,7 @@ impl std::fmt::Debug for Connection {
 /// on to the next one. It resolves to an error once the walk fails or the peer closes a session
 /// before establishing it (the peer accepts its credential or drains it with a GOAWAY, or, on
 /// moq-lite 03/04, which never answer it, it stays up 1s), and is never retried, even with
-/// [`Client::with_dials`]: call [`Client::connect`] again. Only an established session
+/// [`Credentials::Dials`](crate::client::Credentials::Dials): call [`Client::connect`] again. Only an established session
 /// reconnects.
 ///
 /// Clones share the dial: dropping the last, or [`abort`](Self::abort), cancels it. The handles it exposes are the
@@ -1124,10 +1154,18 @@ impl Connecting {
 }
 
 impl Connection {
-	fn new(client: Client, addrs: Addrs) -> Self {
+	fn new(mut client: Client, addrs: Addrs) -> Self {
 		let producer = kio::Producer::<State>::default();
 		let state = producer.consume();
-		let tokens = moq_net::auth::Tokens::new(client.tokens.clone());
+		let fixed = match &client.credentials {
+			crate::client::Credentials::Tokens(tokens) => tokens.clone(),
+			crate::client::Credentials::Setup(token) => {
+				client.moq = client.moq.clone().with_token(token.clone());
+				Vec::new()
+			}
+			crate::client::Credentials::Dials(_) => Vec::new(),
+		};
+		let tokens = moq_net::auth::Tokens::new(fixed);
 		let auth = tokens.handle();
 		// Built before the task, so dials it takes close with it even if the task never runs.
 		let policy = Self::policy(&client, &addrs, &tokens);
@@ -1353,9 +1391,9 @@ impl Connection {
 		let policy = moq_net::Reconnect::new(client.policy, addrs.as_slice().to_vec(), kio::clock::now())
 			.map_err(|_| Error::BackoffHealthy)?
 			.with_tokens(tokens.clone());
-		Ok(match &client.dials {
-			Some(dials) => policy.with_dials(dials.clone()),
-			None => policy,
+		Ok(match &client.credentials {
+			crate::client::Credentials::Dials(dials) => policy.with_dials(dials.clone()),
+			_ => policy,
 		})
 	}
 
@@ -1644,9 +1682,9 @@ impl Connection {
 	}
 
 	/// The tokens every dial of this connection presents, seeded from
-	/// [`connect.tokens`](crate::connect::Config::tokens). Set new ones before the old
+	/// [`Credentials::Tokens`](crate::client::Credentials::Tokens) and empty otherwise. Set new ones before the old
 	/// ones expire, and read the peer's answer from them. With
-	/// [`Client::with_dials`], each dial's answer replaces them, so set none yourself.
+	/// [`Credentials::Dials`](crate::client::Credentials::Dials), each dial's answer replaces them, so set none yourself.
 	pub fn tokens(&self) -> moq_net::auth::Tokens {
 		self.tokens.clone()
 	}
@@ -3757,11 +3795,13 @@ mod tests {
 		let server_origin = crate::origin::spawn();
 
 		let config = crate::connect::Config {
-			tokens: vec!["connection".parse().unwrap(), "publish".parse().unwrap()],
 			version: vec![version],
 			..Default::default()
 		};
-		let mut client = config.init(Default::default()).expect("build client");
+		let mut client = config
+			.init(Default::default())
+			.expect("build client")
+			.with_credentials(vec!["connection".parse().unwrap(), "publish".parse().unwrap()]);
 		let server_dial = server_origin.clone();
 		client.dialer = Some(std::sync::Arc::new(
 			move |_addr: crate::connect::Addr, moq: moq_net::Client| {
@@ -3931,7 +3971,7 @@ mod tests {
 		let failures = answer(&dials);
 		let err = client
 			.clone()
-			.with_dials(dials)
+			.with_credentials(dials)
 			.connect(url.clone())
 			.await
 			.expect_err("retried a peer unreachable at first");
@@ -3945,7 +3985,7 @@ mod tests {
 
 		let dials = Dials::new();
 		let failures = answer(&dials);
-		let client = client.with_dials(dials);
+		let client = client.with_credentials(dials);
 		let connection = client.connect(url.clone()).await.expect("the retry connected");
 		// The dials serve one connection: a clone's later one ends instead of sharing them.
 		let err = client
