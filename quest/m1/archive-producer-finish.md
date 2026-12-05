@@ -128,7 +128,7 @@ Stored format: none. Wire: none.
 - Maintainer: What triggers a track's `.info` rewrite under `Config::info_refresh`? A lifecycle rule expires each object by its own upload time, so `.info` must be rewritten at least as recently as the track's newest objects, minus whatever gap the host accepts.
   - On object writes, when due (Recommended) - before storing an object, rewrite `.info` if its last write is older than the interval, and once more before a clean `end`; no timer and nothing written while a track is idle, but a track idle since just before its next rewrite (or a crashed run) can have `.info` expire up to one interval before its newest object, which the reader decision below must tolerate
   - A wall-clock timer per track - rewrites every interval even while idle; same bound, but adds a timer loop and PUTs for tracks with nothing newer to outlive
-  - On every object write - `.info` never expires before any object, but doubles the PUT count
+  - After every object write - rewriting `.info` just after each object keeps it never older than the track's newest object, so no gap, but doubles the PUT count
   - No producer option - the host re-PUTs `.info` itself on its own schedule; needs a listing of tracks and a timer loop in every host, and races the producer's own create
 - Maintainer: How is the refresh written when the producer is create-only (not `Config::exclusive`)? The first write stays create-only either way, which is what detects a conflicting writer.
   - Plain overwrite of the stored bytes (Recommended) - the rewrite is byte-identical to what is stored, so the create-only guard has nothing left to protect; works on every store, both modes
@@ -137,7 +137,7 @@ Stored format: none. Wire: none.
 
 - Maintainer: How does `moq_archive::Consumer` treat a track directory whose `.info` is gone? Under lifecycle expiry an early-ended track's `.info` and objects expire while its `end` stays, and under the recommended refresh trigger an idle track's `.info` can expire up to one interval before its newest object. Today either fails the whole archive.
   - Skip any track without `.info` (Recommended) - treat it as expired and serve the rest; the producer always writes `.info` first, so only expiry or manual deletion gets here, and the refresh bounds what a track loses to one interval of its tail
-  - Skip only a directory holding just `end` - keeps refusing media without `.info` as corruption, but then one idle track inside the refresh gap fails every track, so it needs the every-object refresh trigger to be safe
+  - Skip only a directory holding just `end` - keeps refusing media without `.info` as corruption, but then one idle track inside the refresh gap fails every track, so it is safe only with the after-every-object trigger or a host lifecycle rule that keeps `.info` until its track's media expires
   - Keep refusing - simplest, but a lifecycle-expiring archive becomes unreadable once its first early-ended track expires, which defeats the refresh
 
 ## Closes
