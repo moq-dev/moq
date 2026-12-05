@@ -33,8 +33,10 @@ Decided 2026-12-04 (maintainer, `/quest-plan` of
   kongest's shared accounting, which the transport drives once per send, ack,
   and loss, keeps the connection's counters (delivered, delivered time, first
   send time, lost, in flight, app-limited) and stamps each packet with their
-  values at send. `Acked` and `Lost` carry that stamp and `Ack` the current
-  counters, all public. Per-packet storage stays in the transport's slots.
+  values at send. `Acked` and `Lost` carry that stamp, and every ack and loss
+  callback carries the current counters (a loss timer can declare packets
+  lost with no ACK following), all public. Per-packet storage stays in the
+  transport's slots.
 
 Guidance for the PR:
 
@@ -42,14 +44,24 @@ Guidance for the PR:
   is algorithm-neutral: move the counter and stamping half of
   `rate::Sampler` into it, and leave BBR3 the part that turns a stamp and the
   counters into its rate sample.
+- The accounting's lifetime is the controller's: kuic builds a controller
+  per path (`rs/kuic/src/connection/paths.rs`), so a new path starts fresh
+  counters, and NAT rebinding and fallback to a previous path clone or restore
+  them along with its controller.
+- Marking the app-limited interval stays the controller's call too: BBR3
+  marks it from ProbeRTT and Startup on its own
+  (`rs/kongest/src/bbr3/mod.rs` `handle_probe_rtt`, `on_probe_filled`), not
+  only on the transport's starvation report, so the controller can mark the
+  shared accounting before the next packet is stamped.
 - `Controller::on_sent` stops returning per-packet state; the transport asks
   the accounting for the stamp instead. kuic's sent-packet slot keeps one
   stamp, no larger than today's `Packet` (see
   [idle-conn-memory's quic-state](/quest/m3/idle-conn-memory/quic-state.md)
   for why its size matters).
 - Lab-only per-packet fields, such as GCC's probe cluster, follow the same
-  rule under the `lab` feature: public fields of the stamp, or the
-  controller's own state, never `pub(crate)` inputs.
+  rule under the `lab` feature: `on_sent` gets the stamp mutably and writes
+  them as public fields of it, since `Acked`/`Lost` carry no key a controller
+  could match its own state by. Never `pub(crate)` inputs.
 - Verify a second way: BBR3's and CUBIC's results on kuic's sim comparison
   (`just rs quic-sim`) and their existing tests are unchanged, and a test
   controller outside kongest (a dev crate or integration test using only

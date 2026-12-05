@@ -35,10 +35,11 @@ Decided 2026-12-04 (maintainer, `/quest-plan`):
   `quic::Config::controller` from
   [moq-dev/moq#7467](https://github.com/moq-dev/moq/pull/7467) because it
   published `kongest::Controller` as a plugin interface while that trait was
-  still moving and nothing used it. Since then the trait has not changed and
-  kongest publishes it at 0.1, and kuic's `transport::Config::congestion`
-  already takes any factory; a downstream user now vendors moq-tokio to run
-  their own.
+  still moving and nothing used it. kongest now publishes it at 0.1, its
+  per-packet inputs settle in
+  [kongest-delivery-metrics](/quest/m2/kongest-delivery-metrics.md) before
+  `Custom` ships, and kuic's `transport::Config::congestion` already takes any
+  factory; a downstream user now vendors moq-tokio to run their own.
 - ✅ No kuic in moq-tokio's API for this (rejected: accepting a whole
   `kuic::transport::Config`, which couples moq-tokio to every kuic knob).
   `kongest` becomes a public dependency of moq-tokio.
