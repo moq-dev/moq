@@ -16254,9 +16254,9 @@ rec {
       };
       "kodecs-rtmp" = rec {
         crateName = "kodecs-rtmp";
-        version = "0.1.0";
+        version = "0.2.0";
         edition = "2024";
-        sha256 = "1gfzgv5r5lgzgkhnxh0yv0pk79v7w4ss6g208x186amx88pdpi60";
+        sha256 = "18y3vx0r29wywc2nhcc4miq7zib67dfdfv36hdhvf5m6m1z0gd5f";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -16271,10 +16271,6 @@ rec {
             packageId = "bytes";
           }
           {
-            name = "kio";
-            packageId = "kio";
-          }
-          {
             name = "rand";
             packageId = "rand 0.10.4";
           }
@@ -16286,13 +16282,6 @@ rec {
           {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "kio";
-            packageId = "kio";
-            features = [ "sim" ];
           }
         ];
         features = {
