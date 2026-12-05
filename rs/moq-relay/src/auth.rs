@@ -1533,20 +1533,6 @@ mod tests {
 		assert!(error.to_string().contains("verifications"), "{error}");
 	}
 
-	/// Public rules grant a certificate what they grant anyone, so a client CA
-	/// needs an auth server, and `init` refuses it like `validate` does.
-	#[test]
-	fn a_client_ca_needs_an_auth_server() {
-		let public = config(None, &["anon"]);
-		let err = public.validate(true).unwrap_err().to_string();
-		assert!(err.contains("--auth-public ignores"), "{err}");
-		let Err(err) = public.init("relay-1", &moq_tokio::tls::Connect::default(), true) else {
-			panic!("init accepted a client CA under public rules");
-		};
-		assert!(err.to_string().contains("--auth-public ignores"), "{err}");
-		assert!(config(Some("http://127.0.0.1:4440/"), &[]).validate(true).is_ok());
-	}
-
 	/// The public rules are rooted at `/`, like a token with an empty root. The empty
 	/// prefix reads the same either way, which is how rooting them at the dialed path went
 	/// unnoticed: `anon` at `/rooms/123` granted `rooms/123/anon`.

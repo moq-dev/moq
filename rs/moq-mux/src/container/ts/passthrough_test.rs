@@ -920,7 +920,7 @@ async fn a_192_or_204_byte_source_is_refused() {
 
 #[tokio::test(start_paused = true)]
 async fn a_cbr_source_records_its_mux_rate() {
-	let data = include_bytes!("test_data/bbb_cbr.ts");
+	let data = super::fixture::BBB_CBR;
 	let imported = import(data, data.len(), None).await.unwrap();
 	let rate = imported
 		.catalog

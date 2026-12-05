@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use super::catalog::Ext;
-use super::fixture::{Flags, MS, Mux, WRAP};
+use super::fixture::{Flags, MS, Mux, WRAP, clock_field, pes_bare, pes_with};
 
 const PMT_PID: u16 = 0x20;
 const VIDEO_PID: u16 = 0x100;
@@ -105,38 +105,6 @@ impl Feed {
 	fn bytes(&self) -> Vec<u8> {
 		self.mux.bytes()
 	}
-}
-
-/// A PES with an optional header: `marker` is its first flags byte, `flags` its second, `fields`
-/// the optional fields those flags name, then `stuffing` bytes of 0xFF.
-fn pes_with(stream_id: u8, marker: u8, flags: u8, fields: &[u8], stuffing: usize, payload: &[u8]) -> Vec<u8> {
-	let header = fields.len() + stuffing;
-	let mut pes = vec![0, 0, 1, stream_id];
-	pes.extend_from_slice(&((3 + header + payload.len()) as u16).to_be_bytes());
-	pes.extend_from_slice(&[marker, flags, header as u8]);
-	pes.extend_from_slice(fields);
-	pes.resize(pes.len() + stuffing, 0xff);
-	pes.extend_from_slice(payload);
-	pes
-}
-
-/// A PES of a `stream_id` with no optional header.
-fn pes_bare(stream_id: u8, payload: &[u8]) -> Vec<u8> {
-	let mut pes = vec![0, 0, 1, stream_id];
-	pes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-	pes.extend_from_slice(payload);
-	pes
-}
-
-/// A 33-bit PTS or DTS field behind its 4-bit `prefix`.
-fn clock_field(prefix: u8, ticks: u64) -> [u8; 5] {
-	[
-		prefix << 4 | ((ticks >> 29) & 0x0e) as u8 | 1,
-		(ticks >> 22) as u8,
-		((ticks >> 14) & 0xfe) as u8 | 1,
-		(ticks >> 7) as u8,
-		((ticks << 1) & 0xfe) as u8 | 1,
-	]
 }
 
 /// The value of a PTS or DTS field.

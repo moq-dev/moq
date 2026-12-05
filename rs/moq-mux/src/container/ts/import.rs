@@ -5063,8 +5063,8 @@ pub(super) mod test {
 
 	#[test]
 	fn carries_all_sections_verbatim() {
-		// A non-SCTE table_id 0x00 section ahead of the cue: both are carried verbatim
-		// (we no longer filter by table_id), and back-to-back sections parse cleanly.
+		// A non-SCTE table_id 0x00 section ahead of the cue: both are carried verbatim, and
+		// back-to-back sections parse cleanly.
 		let other = fake_section(0x00, 5);
 		let mut body = other.clone();
 		body.extend_from_slice(&CUE);
@@ -5440,14 +5440,7 @@ pub(super) mod test {
 		let track = consumer
 			.track(&name)
 			.unwrap()
-			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(RECORDING_MAX_AGE),
-						max: Some(RECORDING_MAX_AGE),
-					},
-				)]),
-			)
+			.subscribe(crate::container::test_util::live(RECORDING_MAX_AGE))
 			.await
 			.unwrap();
 		let mut reader = Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
@@ -6129,14 +6122,7 @@ pub(super) mod test {
 		let track = consumer
 			.track(&name)
 			.unwrap()
-			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(RECORDING_MAX_AGE),
-						max: Some(RECORDING_MAX_AGE),
-					},
-				)]),
-			)
+			.subscribe(crate::container::test_util::live(RECORDING_MAX_AGE))
 			.await
 			.unwrap();
 		let mut reader =
@@ -6148,7 +6134,7 @@ pub(super) mod test {
 		frames
 	}
 
-	// A looping publisher plays part of a file and wraps to the top (#2729). The wrap rewinds
+	// A looping publisher plays part of a file and wraps to the top. The wrap rewinds
 	// the PCR and the audio PTS together, which is an encoder restart, so the identity ends at
 	// the wrap and the caller publishes the rest as a new broadcast. Every frame published
 	// before it is still a whole AC-3 frame.
@@ -6279,7 +6265,6 @@ pub(super) mod test {
 		f
 	}
 
-	// The AAC mirror of `legacy_drops_a_pes_completed_across_a_continuity_break`.
 	#[tokio::test(start_paused = true)]
 	async fn aac_drops_a_pes_completed_across_a_continuity_break() {
 		const AAC_PID: u16 = 0x0060;
@@ -6884,7 +6869,6 @@ pub(super) mod test {
 
 	// A damaged frame header must not take the session down with it: the demuxer scans to
 	// the next sync word and keeps publishing, the way the TS and video layers already do.
-	// One bit flipped in a sync word used to abort the whole broadcast (#2729).
 	#[tokio::test(start_paused = true)]
 	async fn legacy_resyncs_past_damaged_header() {
 		const MP2_PID: u16 = 0x0061;
@@ -7000,9 +6984,8 @@ pub(super) mod test {
 	// The same splice one frame later, which is the shape a real wrap takes: the stream has
 	// already published a frame, so the tail sits at a boundary the previous frame vouched
 	// for. What it vouched for is where the tail begins, not the unrelated bytes the next PES
-	// joins onto it, so the join still has to be confirmed. Without that this published one
-	// frame of pre-wrap and post-wrap bytes spliced together, and swallowed the real frame
-	// underneath it (#2802).
+	// joins onto it, so the join still has to be confirmed, or one frame of pre-wrap and
+	// post-wrap bytes would publish spliced together, swallowing the real frame underneath it.
 	#[tokio::test(start_paused = true)]
 	async fn legacy_confirms_a_frame_joined_out_of_a_carried_tail() {
 		const MP2_PID: u16 = 0x0061;
@@ -7047,7 +7030,7 @@ pub(super) mod test {
 		);
 	}
 
-	// #3533: a content join landed a PES PTS a millisecond below the last frame published. Audio
+	// A content join can land a PES PTS a millisecond below the last frame published. Audio
 	// never reorders, so that is a restart, which ends the import rather than shifting it forward.
 	#[tokio::test(start_paused = true)]
 	async fn legacy_pes_below_the_live_edge_is_refused() {
@@ -7306,14 +7289,7 @@ pub(super) mod test {
 		let track = consumer
 			.track(hang::catalog::Catalog::DEFAULT_NAME)
 			.unwrap()
-			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(RECORDING_MAX_AGE),
-						max: Some(RECORDING_MAX_AGE),
-					},
-				)]),
-			)
+			.subscribe(crate::container::test_util::live(RECORDING_MAX_AGE))
 			.await
 			.unwrap();
 		let mut reader =
@@ -7654,14 +7630,7 @@ pub(super) mod test {
 		let track = consumer
 			.track(&name)
 			.unwrap()
-			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(RECORDING_MAX_AGE),
-						max: Some(RECORDING_MAX_AGE),
-					},
-				)]),
-			)
+			.subscribe(crate::container::test_util::live(RECORDING_MAX_AGE))
 			.await
 			.unwrap();
 		let mut reader = Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
@@ -7957,12 +7926,7 @@ pub(super) mod test {
 		// A generous max delay: the default of zero would shed every non-latest group, the
 		// declared breaks among them, and the subscribe start is resolved from it too, so
 		// it has to reach back past a 30 s leap to the first frame.
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(std::time::Duration::from_secs(3600)),
-				max: Some(std::time::Duration::from_secs(3600)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(std::time::Duration::from_secs(3600));
 		let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
 		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(kind));
 		let mut frames = Vec::new();
@@ -8607,8 +8571,7 @@ pub(super) mod test {
 		}
 	}
 
-	/// The defect from #2833: a source that signals a timebase reset produced nothing on the
-	/// exported wire, because the flag never left the demuxer. A `discontinuity_indicator` on
+	/// A source's timebase reset leaves the demuxer: a `discontinuity_indicator` on
 	/// the PCR PID is a *system* time-base break, so every track in the program takes one,
 	/// including the peers carrying no flag of their own.
 	#[tokio::test(start_paused = true)]
@@ -9278,12 +9241,7 @@ pub(super) mod test {
 		name: &str,
 		kind: crate::container::Kind,
 	) -> Vec<crate::container::Frame> {
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(3600)),
-				max: Some(Duration::from_secs(3600)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(Duration::from_secs(3600));
 		let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
 		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(kind));
 		let mut frames = Vec::new();
@@ -10150,7 +10108,7 @@ pub(super) mod test {
 		assert_eq!(pictures, 5, "every picture either side of the break is exported");
 	}
 
-	/// #3798's join: a new IDR presents below the last P-frame on a continuous clock, since
+	/// A join where a new IDR presents below the last P-frame on a continuous clock, since
 	/// the B-frames before it presented earlier than the P-frame decoded ahead of them. It
 	/// continues the old content's group, so the next group still presents after all of it.
 	#[tokio::test(start_paused = true)]
@@ -10888,12 +10846,10 @@ pub(super) mod test {
 		before_flags + after_flags
 	}
 
-	/// The end-to-end shape the #2833 stimulus campaign graded: source, MoQ frames, exported
-	/// TS. A +30 s leap the source declared must come out declared, where before the flag
-	/// died in the demuxer and a downstream saw the leap as an unsignalled timebase change,
-	/// i.e. a stream error. The same leap with nothing set at the source stays unflagged:
-	/// the exporter reports what the source declared, and does not infer a break from a
-	/// timestamp step.
+	/// Source, MoQ frames, exported TS: a +30 s leap the source declared comes out declared, or
+	/// a downstream sees it as an unsignalled timebase change, a stream error. The same leap
+	/// with nothing set at the source stays unflagged: the exporter reports what the source
+	/// declared, and does not infer a break from a timestamp step.
 	#[tokio::test(start_paused = true)]
 	async fn a_signalled_reset_reaches_the_exported_clock() {
 		const PID: u16 = 0x0061;
@@ -11338,14 +11294,7 @@ pub(super) mod test {
 			let track = consumer
 				.track(&name)
 				.unwrap()
-				.subscribe(
-					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-						moq_net::track::Start::Live {
-							min: Some(RECORDING_MAX_AGE),
-							max: Some(RECORDING_MAX_AGE),
-						},
-					)]),
-				)
+				.subscribe(crate::container::test_util::live(RECORDING_MAX_AGE))
 				.await
 				.unwrap();
 			let mut reader = crate::container::Consumer::new(

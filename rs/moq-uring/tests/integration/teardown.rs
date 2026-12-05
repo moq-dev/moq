@@ -12,34 +12,23 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, worker};
 
 use std::net::UdpSocket;
 use std::time::Duration;
 
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{Config, Worker, quic, udp};
 
 const ALPN: &str = "moq-uring-teardown";
 const CLOSE_CODE: u32 = 42;
 const CLOSE_REASON: &str = "done";
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring teardown test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
 
 /// A datagram staged by the last turn before `block_on` returns still reaches
 /// the wire: the worker's drop submits what is left staged and waits for the
 /// completions.
 #[test]
 fn a_send_staged_on_the_way_out_still_goes() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("teardown") else { return };
 	let handle = worker.handle();
 
 	let peer = UdpSocket::bind("127.0.0.1:0").expect("bind peer");
@@ -82,7 +71,9 @@ fn dial_config() -> quic::client::Config {
 /// like.
 #[test]
 fn a_published_close_has_already_left_the_client() {
-	let Some(mut client_worker) = worker() else { return };
+	let Some(mut client_worker) = worker("teardown") else {
+		return;
+	};
 	let certs = support::certs().expect("certificates");
 
 	let server_sock = UdpSocket::bind("127.0.0.1:0").expect("bind server");
@@ -162,7 +153,7 @@ fn once<F: std::future::Future>(future: F) -> std::task::Poll<F::Output> {
 fn handles_outliving_the_worker_fail() {
 	use std::task::{Context, Poll, Waker};
 
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("teardown") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 	let socket = || {
@@ -231,7 +222,7 @@ fn handles_outliving_the_worker_fail() {
 fn a_driver_that_never_ran_fails_its_handshake() {
 	use std::task::{Context, Poll, Waker};
 
-	let Some(worker) = worker() else { return };
+	let Some(worker) = worker("teardown") else { return };
 	let handle = worker.handle();
 	let client = quic::Endpoint::new(
 		quic::endpoint::Config::default(),
