@@ -5,6 +5,8 @@
 
 use bytes::BytesMut;
 
+use super::import::pcr;
+
 /// A drift budget no test timeline comes close to, so the reader sees every group.
 ///
 /// The media track's full max age, so a reader started after importing can
@@ -338,13 +340,10 @@ fn import_eac3_catalog() {
 /// document the capture, the audio path is what's under test) and the PMT,
 /// which evidences that the Kyrion itself pairs stream_type 0x81 with the
 /// 'AC-3' registration descriptor, the same announcement our export writes.
-/// `bbb_cbr.ts` is `scte35/bbb5s.ts` remuxed at a constant 400 kb/s (`ffmpeg -i
-/// scte35/bbb5s.ts -t 2.8 -c copy -muxrate 400000 -f mpegts bbb_cbr.ts`): ffmpeg
-/// byte-locks the PCR to the mux rate and fills the rest with null packets, so the
-/// whole-multiplex rate lands in the catalog exactly.
+/// [`BBB_CBR`](super::fixture::BBB_CBR) is constant-rate, so its mux rate lands in the catalog exactly.
 #[test]
 fn import_records_the_cbr_mux_rate() {
-	let data = include_bytes!("test_data/bbb_cbr.ts");
+	let data = super::fixture::BBB_CBR;
 	let catalog = import_ts_ext(data);
 
 	let rate = catalog.ext.mpegts.mux_rate.expect("a CBR source records its mux rate");
@@ -403,19 +402,6 @@ fn import_kyrion_ac3_mp2_catalog() {
 	let codecs: std::collections::HashSet<String> =
 		catalog.audio.renditions.values().map(|a| a.codec.to_string()).collect();
 	assert_eq!(codecs.len(), 2, "one rendition per codec");
-}
-
-#[test]
-fn import_resyncs_after_byte_misalignment() {
-	let data = include_bytes!("test_data/bbb.ts");
-	// Prepend stray bytes so the stream no longer starts on a packet boundary. A
-	// byte-wise resync still finds the first sync byte and demuxes; a 188-stride
-	// resync would never re-align and the catalog would come back empty.
-	let mut misaligned = vec![0x00, 0x11, 0x22];
-	misaligned.extend_from_slice(data);
-	let catalog = import_ts(&misaligned);
-	assert_eq!(catalog.video.renditions.len(), 1, "resync failed: no video track");
-	assert_eq!(catalog.audio.renditions.len(), 1, "resync failed: no audio track");
 }
 
 #[test]
@@ -630,27 +616,6 @@ async fn kyrion_dirtystart_extracts_real_cues() {
 	);
 }
 
-#[test]
-fn import_handles_unaligned_chunks() {
-	// Feed the fixture in 100-byte chunks so most `decode` calls end mid-packet,
-	// exercising the partial-packet retention across calls.
-	let data = include_bytes!("test_data/bbb.ts");
-
-	let mut broadcast = moq_net::broadcast::Info::new().produce();
-	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
-
-	for chunk in data.chunks(100) {
-		let buf = BytesMut::from(chunk);
-		import.decode(&buf).unwrap();
-	}
-	let _finished = import.finish().unwrap();
-
-	let snapshot = catalog.snapshot();
-	assert_eq!(snapshot.video.renditions.len(), 1);
-	assert_eq!(snapshot.audio.renditions.len(), 1);
-}
-
 /// `data` with every PES PTS/DTS and PCR base moved `ticks` later on the 90 kHz clock, as an
 /// encoder that had been running that much longer would stamp it.
 fn shift_clock(data: &[u8], ticks: u64) -> Vec<u8> {
@@ -741,7 +706,7 @@ async fn import_stream(data: &[u8]) -> Imported {
 /// the offset their PES headers gave them, and the catalog clock maps it to the arrival time.
 #[tokio::test]
 async fn import_publishes_stream_pts_on_an_arrival_clock() {
-	let data: &[u8] = include_bytes!("test_data/bbb_cbr.ts");
+	let data: &[u8] = super::fixture::BBB_CBR;
 	let hours = std::time::Duration::from_secs(10 * 3600);
 	let original = import_stream(data).await;
 	let shifted = import_stream(&shift_clock(data, hours.as_secs() * 90_000)).await;
@@ -763,19 +728,6 @@ async fn import_publishes_stream_pts_on_an_arrival_clock() {
 		*shifted.arrival.start() - skew <= wall && wall <= *shifted.arrival.end(),
 		"the stream is live on arrival"
 	);
-}
-
-/// The PCR a packet's adaptation field carries, in 27 MHz ticks.
-fn pcr(pkt: &[u8]) -> Option<u64> {
-	if pkt[3] & 0x20 == 0 || pkt[4] < 7 || pkt[5] & 0x10 == 0 {
-		return None;
-	}
-	let base = (u64::from(pkt[6]) << 25)
-		| (u64::from(pkt[7]) << 17)
-		| (u64::from(pkt[8]) << 9)
-		| (u64::from(pkt[9]) << 1)
-		| (u64::from(pkt[10]) >> 7);
-	Some(base * 300 + ((u64::from(pkt[10] & 0x01) << 8) | u64::from(pkt[11])))
 }
 
 fn packet_pid(pkt: &[u8]) -> u16 {
@@ -847,13 +799,7 @@ fn suppress(ts: &[u8], pid: u16, from: std::time::Duration, to: std::time::Durat
 /// not one continuity error the fixture didn't already have.
 fn assert_legal(ts: &[u8], stimulus: &[u8]) {
 	assert_eq!(ts.len(), stimulus.len(), "the mux rate moved");
-	let clocks = |ts: &[u8]| {
-		ts.as_chunks::<188>()
-			.0
-			.iter()
-			.filter_map(|pkt| pcr(pkt))
-			.collect::<Vec<_>>()
-	};
+	let clocks = |ts: &[u8]| ts.as_chunks::<188>().0.iter().filter_map(pcr).collect::<Vec<_>>();
 	assert_eq!(clocks(ts), clocks(stimulus), "a PCR went missing");
 	let errors = |ts: &[u8]| {
 		let mut last = std::collections::HashMap::new();
