@@ -83,7 +83,9 @@ impl Prefetch {
 		if batch.pos == batch.len {
 			return None;
 		}
-		let frame = batch.frames[batch.pos].take().expect("written by push and not yet taken");
+		let frame = batch.frames[batch.pos]
+			.take()
+			.expect("written by push and not yet taken");
 		batch.pos += 1;
 		Some(frame)
 	}
@@ -107,7 +109,10 @@ impl Prefetch {
 		let Some(batch) = &mut self.batch else {
 			return;
 		};
-		debug_assert_eq!(batch.pos, batch.len, "a refill of a non-empty batch would drop unread frames");
+		debug_assert_eq!(
+			batch.pos, batch.len,
+			"a refill of a non-empty batch would drop unread frames"
+		);
 		batch.pos = 0;
 		batch.len = 0;
 		if !inflated {
@@ -254,7 +259,10 @@ impl Prefetch {
 		for i in batch.pos..batch.len {
 			match job.get(local + i) {
 				Ok(payload) => {
-					batch.frames[i].as_mut().expect("written by push and not yet taken").payload = payload;
+					batch.frames[i]
+						.as_mut()
+						.expect("written by push and not yet taken")
+						.payload = payload;
 					if let Some(chains) = &mut batch.chains {
 						chains[i] = None;
 					}
