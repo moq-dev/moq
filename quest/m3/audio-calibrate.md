@@ -50,10 +50,25 @@ against 0 before.
 Native rows stay report-only; enforcing them belongs to
 [Audio outlives video under bufferbloat](/quest/m3/audio-bufferbloat-av.md).
 
+Decided 2026-12-02 (maintainer, /quest-run): ✅ keep the seven-night rule:
+reuse the clean 11-27 to 11-30 rows (46038678705, 46162157084, 46281080323,
+46499174170) kept in
+[moq-dev/moq#10189](https://github.com/moq-dev/moq/pull/10189)'s body and add
+the next three clean scheduled Nightly runs (rejected: seven fresh nights after
+[moq-dev/moq#10037](https://github.com/moq-dev/moq/pull/10037), a week longer;
+calibrating from the four now, which breaks the rule in the budget file's
+note). 11-23 and 11-24 uploaded no artifact; 11-25 and 11-26 carried
+regressions fixed by 11-27, so none of them count.
+
 ## Waiting
 
-- moq-dev/moq: seven scheduled Nightly runs on `main` after
-  [moq-dev/moq#9475](https://github.com/moq-dev/moq/pull/9475) merges. Find them with `gh run list --workflow nightly.yml --event
-  schedule` and download each with `gh run download <id> -n
-  audio-quality-run` as it lands, since artifacts expire after 7 days. Never
-  dispatch the nightly by hand.
+- moq-dev/moq: three more clean scheduled Nightly runs on `main` with an
+  `audio-quality-run` artifact, from the 12-01 run on (46804888103 was queued
+  at 12-02 03:45 UTC). Clean means no regression that a later fix on `main`
+  removes, as 11-25 and 11-26 carried. Check with
+  `gh run list -R moq-dev/moq --workflow nightly.yml --event schedule --branch main --created '>=2026-12-01'`
+  and, for each completed run,
+  `gh run download <id> -R moq-dev/moq -n audio-quality-run -D .tmp/audio-<id>`,
+  then read its `grade.md` and `*.summary.json`. Save each run's rows into
+  [moq-dev/moq#10189](https://github.com/moq-dev/moq/pull/10189)'s body before
+  its artifact expires (7 days). Never dispatch a Nightly by hand.
