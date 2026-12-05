@@ -661,7 +661,7 @@ impl MoqBroadcastRequest {
 		self.inner.answer(|request| {
 			// Settled as it is answered, so a concurrent read moving the pin can't leave the
 			// answer on a broadcast the handle's reads left.
-			request.serve(&broadcast.settle());
+			request.serve(broadcast.settle());
 			self.driver.check()
 		})
 	}
