@@ -782,11 +782,18 @@ impl<S: Stream> Play<S> {
 		// codecs, before telling the viewer playback started.
 		// Through the source the export reads, so a cold claim is followed onto its job once and
 		// both catalog reads answer from it.
+		// Opening it waits on the job a cold claim hands off to, so it shares the timeout and the
+		// disconnect check with the first snapshot.
 		let source = moq_mux::Source::new(origin.clone(), broadcast);
-		let mut check = source
-			.catalog::<()>(CatalogFormat::default())
-			.await
-			.map_err(|e| anyhow::anyhow!("init catalog check: {e}"))?;
+		let check = async {
+			let mut check = source
+				.catalog::<()>(CatalogFormat::default())
+				.await
+				.map_err(|e| anyhow::anyhow!("init catalog check: {e}"))?;
+			CatalogStream::next(&mut check)
+				.await
+				.map_err(|e| anyhow::anyhow!("play catalog: {e}"))
+		};
 		let catalog = tokio::select! {
 			biased;
 			res = feed_input(&mut self.stream, &mut self.session, &mut self.work) => {
@@ -794,14 +801,14 @@ impl<S: Stream> Play<S> {
 				tracing::debug!(peer = %self.peer, %path, "viewer disconnected before play started");
 				return Ok(());
 			}
-			catalog = kio::clock::timeout(PLAY_RESOLVE_TIMEOUT, CatalogStream::next(&mut check)) => {
+			catalog = kio::clock::timeout(PLAY_RESOLVE_TIMEOUT, check) => {
 				match catalog {
 					Ok(Ok(Some(catalog))) => catalog.value,
 					Ok(Ok(None)) => {
 						tracing::debug!(peer = %self.peer, %path, "play catalog ended before a snapshot");
 						return self.refuse("stream not available", moq_net::Error::Stream(moq_net::StreamError::NotFound).into()).await;
 					}
-					Ok(Err(e)) => return Err(anyhow::anyhow!("play catalog: {e}").into()),
+					Ok(Err(e)) => return Err(e.into()),
 					Err(_) => {
 						tracing::debug!(peer = %self.peer, %path, "play catalog resolve timed out");
 						return self.refuse("stream not available", moq_net::Error::Timeout.into()).await;
@@ -809,7 +816,6 @@ impl<S: Stream> Play<S> {
 				}
 			}
 		};
-		drop(check);
 		let select = match play_selection(&catalog, &self.capabilities) {
 			Ok(select) => select,
 			Err(reason) => {

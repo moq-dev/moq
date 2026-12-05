@@ -504,7 +504,7 @@ impl<T: DeserializeOwned> EntrySubscribe<T> {
 			&self.name,
 			&mut self.lookup,
 			waiter,
-			|track| Opening::new(track, config),
+			|_, track| Opening::new(track, config),
 			|opening, waiter| match opening {
 				Ok(opening) => opening.poll(waiter),
 				Err(err) => Poll::Ready(Err(err.clone())),

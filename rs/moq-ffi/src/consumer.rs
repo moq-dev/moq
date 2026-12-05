@@ -304,19 +304,29 @@ impl MoqBroadcastConsumer {
 			.await
 	}
 
-	/// The binding a catalog rendition's `broadcast` reference names.
-	pub(crate) fn binding(&self, reference: Option<&str>) -> Result<moq_mux::Binding, MoqError> {
-		// A caller-supplied string, refused unless it is spelled as a catalog's reference must be.
-		let reference = reference
+	/// Whether a catalog rendition's `broadcast` reference names this broadcast's own path.
+	fn names_own(&self, reference: Option<&str>) -> Result<bool, MoqError> {
+		let reference = Self::reference(reference)?;
+		Ok(match &self.source {
+			Some(source) => source.resolve_reference(reference.as_ref()) == source.resolve_reference(None),
+			None => reference.is_none_or(|reference| reference.is_empty()),
+		})
+	}
+
+	/// A caller-supplied reference, refused unless it is spelled as a catalog's must be.
+	fn reference(reference: Option<&str>) -> Result<Option<moq_net::path::Relative>, MoqError> {
+		Ok(reference
 			.map(moq_net::path::Relative::new)
 			.transpose()
-			.map_err(moq_net::Error::from)?;
+			.map_err(moq_net::Error::from)?)
+	}
+
+	/// The binding a catalog rendition's `broadcast` reference names.
+	pub(crate) fn binding(&self, reference: Option<&str>) -> Result<moq_mux::Binding, MoqError> {
+		let held = self.held && self.names_own(reference)?;
+		let reference = Self::reference(reference)?;
 		Ok(match &self.source {
-			Some(source)
-				if self.held && source.resolve_reference(reference.as_ref()) == source.resolve_reference(None) =>
-			{
-				moq_mux::Binding::new(self.inner.clone())
-			}
+			Some(_) if held => moq_mux::Binding::new(self.inner.clone()),
 			Some(source) => source.bind(reference.as_ref())?,
 			// A standalone broadcast has no sibling to name: only its own broadcast resolves.
 			None => match reference.filter(|reference| !reference.is_empty()) {
@@ -367,6 +377,10 @@ impl MoqBroadcastConsumer {
 	/// the claim started announces; the rendition-based consumers follow the claim onto the job.
 	pub async fn resolve(&self, rendition: MoqRendition) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let (reference, _, _) = rendition.into_parts();
+		// Its own path is this handle, sharing the identity it holds or settled on.
+		if self.names_own(reference.as_deref())? {
+			return Ok(Arc::new(self.clone()));
+		}
 		let broadcast = self.resolve_broadcast(reference.as_deref()).await?;
 		Ok(Arc::new(match self.origin.clone() {
 			Some(origin) => Self::routed(broadcast, origin, self.driver.clone(), false),
@@ -381,8 +395,14 @@ impl MoqBroadcastConsumer {
 	pub async fn closed(&self) -> Result<(), MoqError> {
 		self.driver
 			.watch(async {
-				self.inner.closed().await;
-				Ok(())
+				// The identity its reads use, followed when a cold claim hands it to its job.
+				loop {
+					let current = self.current();
+					current.closed().await;
+					if self.current().is_clone(&current) {
+						return Ok(());
+					}
+				}
 			})
 			.await
 	}

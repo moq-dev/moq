@@ -726,7 +726,7 @@ impl ExportSource {
 				&self.target.track,
 				subscribing,
 				waiter,
-				|track| Box::new(track.subscribe(subscription.clone())),
+				|_, track| Box::new(track.subscribe(subscription.clone())),
 				|pending, waiter| pending.poll_ok(waiter).map_err(Into::into),
 			);
 			// A re-request still out may yet move the pin off a closed broadcast.

@@ -562,6 +562,8 @@ struct WatchCatalog {
 	/// The source's catalog broadcast, taken on the first poll, so the catalog, the media
 	/// subscriptions, and the closed check all refer to the one broadcast it was built from.
 	broadcast: Option<moq_net::broadcast::Consumer>,
+	/// The identity the watcher's URLs name, taken as it is built, when its token is.
+	identity: Option<moq_net::Identity>,
 	/// The next retry's backoff, before jitter.
 	delay: Duration,
 	state: Watch,
@@ -590,6 +592,7 @@ enum Watch {
 impl WatchCatalog {
 	fn new(source: moq_mux::Source, renditions: renditions::Producer, role: Role) -> Self {
 		Self {
+			identity: source.broadcast().info().identity.clone(),
 			source,
 			renditions,
 			role,
@@ -685,7 +688,7 @@ impl kio::Task for WatchCatalog {
 						// Every URL names the identity the watcher started on, so another identity
 						// that took the path over, as a cold claim's job does, is another stream:
 						// a follower serves it under its own token.
-						Ok((broadcast, _)) if broadcast.info().identity != self.broadcast().info().identity => {
+						Ok((broadcast, _)) if broadcast.info().identity != self.identity => {
 							tracing::debug!("broadcast catalog answered by another identity, ending");
 							self.renditions.close();
 							return Poll::Ready(());

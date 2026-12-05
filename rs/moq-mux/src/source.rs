@@ -240,7 +240,7 @@ impl Source {
 				format.track(),
 				&mut lookup,
 				waiter,
-				|track| crate::catalog::Subscribing::track(track, format),
+				|_, track| crate::catalog::Subscribing::track(track, format),
 				|subscribing, waiter| subscribing.poll_ok(waiter),
 			)
 		})
@@ -446,7 +446,7 @@ impl Source {
 pub struct Binding {
 	bound: Bound,
 	/// The track lookups waiting to answer, by name, kept across cancelled and concurrent reads.
-	tracks: Mutex<HashMap<String, Lookup<(moq_net::track::Consumer, moq_net::track::Resolving)>>>,
+	tracks: Mutex<HashMap<String, Lookup<Answering>>>,
 	/// The reference names another broadcast than the catalog's.
 	sibling: bool,
 }
@@ -468,6 +468,14 @@ struct Pinned {
 	/// failure it ended with.
 	following: Mutex<Option<Following>>,
 }
+
+/// A [`Binding::poll_track`] lookup: the broadcast asked, the track handle made before the query,
+/// and the query.
+type Answering = (
+	moq_net::broadcast::Consumer,
+	moq_net::track::Consumer,
+	moq_net::track::Resolving,
+);
 
 /// Something a binding opens on one of its broadcast's tracks, `P` until it answers.
 pub(crate) enum Lookup<P> {
@@ -537,15 +545,20 @@ impl Binding {
 			name,
 			&mut lookup,
 			waiter,
-			|track| {
+			|broadcast, track| {
 				let resolving = track.info().into_inner();
-				(track, resolving)
+				(broadcast.clone(), track, resolving)
 			},
-			// The handle made before the query keeps reading the track it answered with, even
-			// once its broadcast ends and refuses new lookups.
-			|(track, resolving), waiter| {
+			// A lookup made while the query still holds the instance that answered falls back to
+			// it once the broadcast ends, which the one made before the query cannot when the
+			// track did not exist yet. A broadcast already ended refuses it, and the handle made
+			// before the query keeps reading what it reached.
+			|(broadcast, track, resolving), waiter| {
 				let info = ready!(resolving.poll_ok(waiter));
-				Poll::Ready(info.map(|_| track.clone()).map_err(Into::into))
+				Poll::Ready(
+					info.map(|_| broadcast.track(name).unwrap_or_else(|_| track.clone()))
+						.map_err(Into::into),
+				)
 			},
 		);
 		if let Some(lookup) = lookup {
@@ -562,7 +575,7 @@ impl Binding {
 		name: &str,
 		lookup: &mut Option<Lookup<P>>,
 		waiter: &kio::Waiter,
-		mut open: impl FnMut(moq_net::track::Consumer) -> P,
+		mut open: impl FnMut(&moq_net::broadcast::Consumer, moq_net::track::Consumer) -> P,
 		mut poll: impl FnMut(&mut P, &kio::Waiter) -> Poll<crate::Result<T>>,
 	) -> Poll<crate::Result<(moq_net::broadcast::Consumer, T)>> {
 		loop {
@@ -572,7 +585,7 @@ impl Binding {
 					let broadcast = ready!(self.poll_broadcast(waiter))?;
 					match broadcast.track(name) {
 						Ok(track) => Lookup::Opening {
-							pending: open(track),
+							pending: open(&broadcast, track),
 							broadcast,
 						},
 						Err(error) => match self.failed(broadcast, error.into())? {
@@ -720,7 +733,7 @@ impl Subscribe {
 			&self.name,
 			&mut self.lookup,
 			waiter,
-			|track| {
+			|_, track| {
 				let subscribing = track.subscribe(None).into_inner();
 				(track, subscribing)
 			},

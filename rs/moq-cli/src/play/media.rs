@@ -109,9 +109,11 @@ impl<O: Output> Media<O> {
 						Err(moq_net::Error::Closed) => return Ok(()),
 						Err(err) => return Err(err).context("failed to follow the broadcast"),
 					};
+					// The job a cold claim's source already followed onto, still live.
 					if playing.is_some()
-						&& source.as_ref().is_some_and(|source| source.broadcast().info().identity == broadcast.info().identity)
-					{
+						&& source.as_ref().map(moq_mux::Source::broadcast).is_some_and(|held| {
+							held.info().identity == broadcast.info().identity && !held.is_closed()
+						}) {
 						continue;
 					}
 					tracing::info!(
