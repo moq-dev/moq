@@ -236,7 +236,7 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	scrambled: HashSet<u16>,
 	/// Whether input is still accepted: [`finish`](Self::finish) or [`abort`](Self::abort) ends it.
 	input: crate::container::Input,
-	/// When the transport says the first input was sent; see [`set_lag`](Self::set_lag).
+	/// When the transport says the latest input was sent; see [`set_lag`](Self::set_lag).
 	sent: Option<kio::clock::Wall>,
 }
 
@@ -332,13 +332,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	/// Tell the importer the bytes it decodes next were sent `lag` ago, as a transport that
-	/// holds them (SRT's receive latency) knows. The first call fixes when the stream was sent,
-	/// and the first timestamp places the timebase there instead of at its arrival here,
-	/// keeping that hold out of the wall clock.
+	/// holds them (SRT's receive latency) knows. The first timestamp places the timebase at the
+	/// send time of the input that carried it instead of at its arrival here, keeping that hold
+	/// out of the wall clock; later calls change nothing once it is placed.
 	pub fn set_lag(&mut self, lag: std::time::Duration) {
-		if self.sent.is_none() {
-			self.sent = kio::clock::wall().checked_sub(lag);
-		}
+		self.set_sent(kio::clock::wall().checked_sub(lag));
+	}
+
+	/// Record when the bytes decoded next were sent, as [`set_lag`](Self::set_lag) does.
+	pub(super) fn set_sent(&mut self, sent: Option<kio::clock::Wall>) {
+		self.sent = sent;
 	}
 
 	/// Anchor the timebase on `pts`, placing the first at the send time if one is known.
