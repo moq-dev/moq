@@ -46,9 +46,10 @@ pub(super) struct PublisherConfig {
 	pub peer_setup: super::PeerSetup,
 	/// Receive-side GOAWAY signal: recorded when the peer's Goaway stream arrives.
 	pub goaway: crate::goaway::Protocol,
-	/// The origin (hop) id assigned to the peer, used whenever the peer doesn't
-	/// declare one itself. See `Client::with_peer_node`.
-	pub peer_node: Option<Hop>,
+	/// The node id this end assigned the peer, which `Session::peer_node` reports: every
+	/// route the session lands is attributed to it, and it stands in for split horizon
+	/// wherever the peer declares no id of its own. See `Client::with_peer_node`.
+	pub peer_node: crate::NodeId,
 	/// Our tokens' grants, which bound what we announce and serve, and the app's
 	/// claim on answering the peer's tokens.
 	pub auth: crate::auth::Link,
@@ -77,7 +78,7 @@ struct Shared {
 	// pinned with `with_peer_node`), standing in wherever the
 	// peer declines to declare one. Backs both the announce filter and the serving
 	// origin, so a peer that names itself nowhere on the wire is still split-horizoned.
-	peer_node: Option<Hop>,
+	peer_node: crate::NodeId,
 	// The excluded origin handle, resolved once: the peer sends exactly one
 	// SETUP, so its declared id never changes for the session.
 	serving: std::sync::OnceLock<origin::Consumer>,
@@ -190,7 +191,7 @@ impl Shared {
 		origin: origin::Consumer,
 		broadcast: &crate::Path,
 		identity: Option<&crate::Identity>,
-		node: Option<crate::route::NodeId>,
+		node: Option<crate::route::NodeName>,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<origin::Consumer>> {
 		let claim = origin.resolve(broadcast).zip(identity.cloned());
@@ -241,10 +242,7 @@ impl Shared {
 			true => ready!(self.peer_setup.poll_hop(waiter)),
 			false => None,
 		};
-		let origin = match declared.or(self.peer_node) {
-			Some(peer) => self.origin.clone().excluding(peer),
-			None => self.origin.clone(),
-		};
+		let origin = self.origin.clone().excluding(declared.unwrap_or(self.peer_node.into()));
 		// A concurrent first resolution may have won the race; either value is
 		// identical, so keep whichever landed.
 		Poll::Ready(self.serving.get_or_init(|| origin).clone())
@@ -998,7 +996,7 @@ impl AnnounceServe {
 		// announce stream; lite-06+ reads the session-wide SETUP Hop
 		// parameter, the same identity the subscribe path excludes. A peer that
 		// declares nothing falls back to the identity the session assigned it.
-		let assigned: Hop = self.shared.peer_node.unwrap_or(Hop::UNKNOWN);
+		let assigned: Hop = self.shared.peer_node.into();
 		let exclude_hop: Option<Hop> = match self.shared.version.has_exclude_hop() {
 			true => Some(match interest.exclude_hop {
 				Hop::UNKNOWN => assigned,
@@ -1622,7 +1620,7 @@ trait Request: Sized {
 	/// The origin node the request names (lite-07), or 0 to let this side select, and
 	/// how many leading segments of its broadcast make up the prefix of the route it
 	/// follows.
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId>;
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName>;
 
 	/// Start answering, once the broadcast resolves. `track` is the name [`Request::take_track`]
 	/// moved out of `msg`, which no longer holds it.
@@ -2185,7 +2183,7 @@ impl Request for TrackInfoServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -2301,7 +2299,7 @@ impl Request for TracksServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -2414,7 +2412,7 @@ impl Request for SubscribeServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -3115,7 +3113,7 @@ impl Request for DatagramServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -16562,7 +16560,7 @@ mod tests {
 			version: Version::Lite06,
 			peer_setup,
 			goaway,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -16769,7 +16767,7 @@ mod tests {
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -16806,7 +16804,7 @@ mod tests {
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -17147,7 +17145,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -17284,7 +17282,7 @@ mod tests {
 				version,
 				peer_setup,
 				goaway,
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				subscriptions: Default::default(),
 				auth: crate::auth::Link::new(false),
 				peer_grant: Default::default(),
@@ -17351,7 +17349,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -17403,7 +17401,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -17646,7 +17644,7 @@ mod tests {
 						version,
 						peer_setup,
 						goaway,
-						peer_node: None,
+						peer_node: crate::NodeId::TEST_PEER,
 						subscriptions: Default::default(),
 						auth: crate::auth::Link::new(false),
 						peer_grant: Default::default(),
@@ -17796,7 +17794,7 @@ mod tests {
 						version,
 						peer_setup,
 						goaway,
-						peer_node: None,
+						peer_node: crate::NodeId::TEST_PEER,
 						auth: crate::auth::Link::new(false),
 						peer_grant: Default::default(),
 						client: false,
@@ -17929,7 +17927,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -18094,7 +18092,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -18354,7 +18352,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -18851,7 +18849,7 @@ mod tests {
 			version: Version::Lite07,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,

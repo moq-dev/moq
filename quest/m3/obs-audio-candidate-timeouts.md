@@ -33,4 +33,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [A Latest audio join reaches back](/quest/m3/audio-latest-reach-back.md) - its PR touches the same source and tests
+- [A Latest audio join reaches back](https://github.com/moq-dev/moq/pull/10588) - its PR touches the same source and tests
