@@ -140,13 +140,15 @@ impl Delivery {
 
     /// equivalent to C.delivered_time: the start of the interval the next stamp measures from,
     /// which is when [`Delivery::delivered`] last grew, or the send time of the first packet
-    /// after an idle period, or `None` before the first send.
+    /// after an idle period. `None` until an ACK counts a packet or a send leaves an empty
+    /// flight, so a first send joining packets already in flight leaves it unset.
     pub fn delivered_time(&self) -> Option<Instant> {
         self.delivered_time
     }
 
     /// equivalent to C.first_send_time: the send time of the packet most recently acknowledged,
-    /// or of the most recent send after an idle period, or `None` before the first send.
+    /// or of the most recent send after an idle period. `None` until an ACK counts a packet or a
+    /// send leaves an empty flight, as for [`Delivery::delivered_time`].
     pub fn first_send_time(&self) -> Option<Instant> {
         self.first_send_time
     }
