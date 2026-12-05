@@ -2411,7 +2411,7 @@ mod tests {
 				// BT.601 with one enum, which a driver may write as matrix 5 or 6
 				// (the same matrix), so only the space a decoder reads is portable.
 				let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-					inline: true,
+					in_band: true,
 					profile: 0x42,
 					constraints: 0xc0,
 					level: 0x1f,
