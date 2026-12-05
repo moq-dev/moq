@@ -377,6 +377,11 @@ if [[ -n "$PASSTHROUGH" && -n "$ANALYZE_ONLY$PAIR$LIVE" ]]; then
     echo "error: --passthrough cannot be combined with --analyze-only, --pair, or --live" >&2
     exit 1
 fi
+# Unrecognized flags go to compliance.py, which a passthrough run never calls.
+if [[ -n "$PASSTHROUGH" && ${#PASSTHRU[@]} -gt 0 ]]; then
+    echo "error: --passthrough does not take: ${PASSTHRU[*]}" >&2
+    exit 1
+fi
 if [[ -n "$MPTS" && (-z "$PASSTHROUGH$PROGRAM" || -n "$SOURCE$HRD$HEADROOM$LEAK$FULL$OPEN_GOP$FRAGMENT_PES") ]]; then
     echo "error: --mpts generates its own clip and needs --passthrough, which carries the multiplex whole, or --program" >&2
     exit 1
