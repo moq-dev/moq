@@ -907,8 +907,7 @@ impl Served {
 			)) => (ietf::PublishDoneStatus::Unauthorized, "not granted"),
 			// Draft-23 registers EXPIRED_AUTH_TOKEN for this. Before it PUBLISH_DONE registers
 			// no token expiry, and its EXPIRED means the subscription's own lifetime ran out,
-			// so an expired token is reported as no longer granted. Its group streams said
-			// EXPIRED_AUTH_TOKEN on every draft (see [`Lapse`]).
+			// so an expired token is reported as no longer granted.
 			Self::Track(Err(err)) if super::error::token_expired(err) => {
 				(ietf::PublishDoneStatus::token_expired(version), "token expired")
 			}
@@ -1170,8 +1169,6 @@ struct SubscribeRequest {
 	acked: Option<Arc<AtomicU64>>,
 	/// Set once the track ran to its end, which is all that leaves a join worth keeping.
 	track_ended: bool,
-	/// Set once the request token lapses, just before the subscription's streams drop.
-	lapse: Lapse,
 }
 
 /// A cleanly finished subscription's join, with the subscription slot it keeps holding
@@ -1451,9 +1448,6 @@ impl SubscribeRequest {
 			// PUBLISH_DONE carries a fixed reason per status, so only the code reaches
 			// the peer once SUBSCRIBE_OK went out.
 			tracing::info!(broadcast = %self.broadcast(), track = %self.msg.track_name, err = %refusal.error, reason = %refusal.reason, "request token grant ended");
-			if super::error::token_expired(&refusal.error) {
-				self.lapse.set();
-			}
 			return Poll::Ready(refusal);
 		}
 		if self.gate.poll_denied(waiter).is_ready() {
@@ -1678,9 +1672,7 @@ impl Serving {
 						Poll::Pending
 					} else {
 						match track {
-							Ok(track) => {
-								subscribe.poll(waiter, &request.publisher, stream, track, &request.msg, &request.lapse)
-							}
+							Ok(track) => subscribe.poll(waiter, &request.publisher, stream, track, &request.msg),
 							Err(err) => Poll::Ready(Some(Err((err.clone(), None)))),
 						}
 					};
@@ -2028,7 +2020,6 @@ impl SubscribeTrack {
 		stream: &mut Stream<Transport, Version>,
 		track: &track::Consumer,
 		msg: &ietf::Subscribe<'_>,
-		lapse: &Lapse,
 	) -> Poll<Option<Result<(TrackServe, LiveEdge), Failed>>> {
 		let setup = wait!(Setup => publisher.poll_until_withdrawn(
 			stream,
@@ -2122,7 +2113,6 @@ impl SubscribeTrack {
 		.compression(flate)
 		.ranked(publisher.priority.clone());
 		serve.filter = msg.filter;
-		serve.ranking.lapse = lapse.clone();
 		// A fixed start is no join, so its NEW_GROUP_REQUEST asks as an update's would.
 		if fixed.start.is_some()
 			&& let Some(value) = msg.new_group
@@ -2303,18 +2293,11 @@ impl RunSubscription {
 						}
 						// An update behind a pending verdict waits its turn, so its answer follows
 						// the verdict's.
-						Turn::Update(update) if renewal.pending() => match renewal.queue(update, publisher.version) {
-							Ok(()) => {}
-							Err(request_update::Overflow::Session) => {
-								let err = request_update::too_many(&mut publisher.session.clone());
-								return Poll::Ready(Some(Served::Track(Err(err))));
-							}
-							// Below draft 22 no limit is negotiated, so this is a local memory guard:
-							// end this request, never the session.
-							Err(request_update::Overflow::Request) => {
+						Turn::Update(update) if renewal.pending() => {
+							if renewal.queue(update).is_err() {
 								return Poll::Ready(Some(Served::Track(Err(Error::ProtocolViolation))));
 							}
-						},
+						}
 						Turn::Update(update)
 							if update.fill.is_some()
 								&& (self.fill.is_some()
@@ -2503,12 +2486,8 @@ impl WaitResume {
 				UpdateRead::Failed(err) => return failed(err),
 			};
 			if renewal.pending() {
-				if let Err(overflow) = renewal.queue(update, publisher.version) {
-					let err = match overflow {
-						request_update::Overflow::Session => request_update::too_many(&mut publisher.session.clone()),
-						request_update::Overflow::Request => Error::ProtocolViolation,
-					};
-					return failed(err);
+				if renewal.queue(update).is_err() {
+					return failed(Error::ProtocolViolation);
 				}
 				continue;
 			}
@@ -2739,7 +2718,7 @@ impl RunFill {
 			}
 		};
 		opened.fetch_add(1, Ordering::Relaxed);
-		let mut writer: FillStream = Writer::new(Ranked::new(stream, rank).lapsing(&ranking.lapse), publisher.version);
+		let mut writer: FillStream = Writer::new(Ranked::new(stream, rank), publisher.version);
 
 		if let Err(err) = writer.buffer_varint(FetchHeader::TYPE) {
 			return self.fail(writer, err);
@@ -3224,7 +3203,6 @@ impl Publisher {
 				updates: Default::default(),
 				acked: None,
 				track_ended: false,
-				lapse: Lapse::default(),
 			},
 			state: SubscribeState::Start,
 		}
@@ -4401,19 +4379,15 @@ struct Terminal {
 	sent: AtomicBool,
 }
 
-/// Whether the request token that admitted a request lapsed, shared by the streams the
-/// request answers on.
-///
-/// A grant's end drops the request's serving from outside, so its streams learn why only
-/// here: each one torn down after a lapse resets with EXPIRED_AUTH_TOKEN instead of its usual
-/// code, telling the requester to renew its token rather than give up. A revoked or narrowed
-/// grant leaves it unset, as does every other end, and so does an error that only says a
-/// token expired elsewhere, such as an upstream's.
-#[derive(Clone, Default)]
-struct Lapse(Arc<AtomicBool>);
+/// Whether the request token that admitted a FETCH lapsed, so its request stream resets with
+/// EXPIRED_AUTH_TOKEN, telling the requester to renew its token rather than give up. A revoked
+/// or narrowed grant leaves it unset, as does every other end, and so does an error that only
+/// says a token expired elsewhere, such as an upstream's.
+#[derive(Default)]
+struct Lapse(AtomicBool);
 
 impl Lapse {
-	/// Record the lapse, before the subscription's streams are dropped.
+	/// Record the lapse.
 	fn set(&self) {
 		self.0.store(true, Ordering::Relaxed);
 	}
@@ -4739,7 +4713,7 @@ struct Admitted {
 	gate: crate::auth::Gate,
 	/// A standalone FETCH's own token, which its gate holds, or a joining one's subscription's.
 	token: Option<crate::auth::RequestGrant>,
-	/// Set once that token lapses, so the streams this FETCH answers on say so.
+	/// Set once that token lapses, so the FETCH's request stream says so.
 	lapse: Lapse,
 	/// The subscription a joining FETCH is refused without, until FETCH_OK.
 	subscription: Option<RequestId>,
@@ -5309,7 +5283,6 @@ impl FetchOpen {
 						priority: kio::Producer::new(self.priority).consume(),
 						publisher: 0,
 						order: Order::Descending,
-						lapse: Lapse::default(),
 					};
 					let range = FetchRange {
 						start: request.start,
@@ -5530,7 +5503,6 @@ struct FetchRespond {
 	session: Transport,
 	version: Version,
 	request_id: RequestId,
-	lapse: Lapse,
 	/// Taken by the stream once it opens.
 	rank: Option<Rank<GroupOf<Transport>>>,
 	open: crate::transport::open::Open,
@@ -5551,7 +5523,6 @@ impl FetchRespond {
 			session: publisher.session.clone(),
 			version: publisher.version,
 			request_id,
-			lapse: admitted.lapse.clone(),
 			rank: Some(admitted.ranking.rank(start)),
 			open: Default::default(),
 			write,
@@ -5567,7 +5538,7 @@ impl FetchRespond {
 		))
 		.map_err(|err| self.version.transport_error(err))?;
 		let mut writer: Writer<Ranked<crate::transport::boxed::SendStream>, Version> =
-			Writer::new(Ranked::new(uni, self.rank.take()).lapsing(&self.lapse), self.version);
+			Writer::new(Ranked::new(uni, self.rank.take()), self.version);
 		writer.buffer_varint(FetchHeader::TYPE)?;
 		writer.buffer(&FetchHeader {
 			request_id: self.request_id,
@@ -6830,7 +6801,6 @@ impl TrackServe {
 			priority: priority.consume(),
 			publisher,
 			order: track.subscription().policy().order,
-			lapse: Lapse::default(),
 		};
 
 		Self {
@@ -7135,7 +7105,6 @@ impl TrackServe {
 			.gapped(gap)
 			.counted(self.opened.clone())
 			.terminal(self.terminal.clone())
-			.lapsing(self.ranking.lapse.clone())
 			.bounded(self.bounds.consume(), retired)
 	}
 
@@ -7364,9 +7333,6 @@ struct Ranking<G> {
 	publisher: i8,
 	/// The request's GROUP_ORDER, fixed for its life: no update carries it.
 	order: Order,
-	/// A subscription's, which its streams opt into. A joining FETCH copies its subscription's
-	/// ranking but never attaches this: its own stream is not the subscription's.
-	lapse: Lapse,
 }
 
 impl<G: Clone> Ranking<G> {
@@ -7409,26 +7375,14 @@ struct RankedInner<T: crate::transport::poll::SendStream> {
 	stream: T,
 	/// Absent for a stream that only carries a refusal.
 	rank: Option<Rank<T::Group>>,
-	/// The subscription's, for a stream it opened, so a reset once its token lapsed says so.
-	lapse: Option<Lapse>,
 }
 
 impl<T: crate::transport::poll::SendStream> Ranked<T> {
 	/// Wrap a stream opened with its rank's [options](Rank::options).
 	fn new(stream: T, rank: Option<Rank<T::Group>>) -> Self {
 		Self {
-			inner: std::sync::Mutex::new(RankedInner {
-				stream,
-				rank,
-				lapse: None,
-			}),
+			inner: std::sync::Mutex::new(RankedInner { stream, rank }),
 		}
-	}
-
-	/// Reset with EXPIRED_AUTH_TOKEN once `lapse` is set, whatever the reset says.
-	fn lapsing(mut self, lapse: &Lapse) -> Self {
-		self.get_mut().lapse = Some(lapse.clone());
-		self
 	}
 
 	fn get_mut(&mut self) -> &mut RankedInner<T> {
@@ -7484,22 +7438,11 @@ impl<T: crate::transport::poll::SendStream> crate::transport::poll::SendStream f
 	}
 
 	fn reset(&mut self, code: u32) {
-		let inner = self.get_mut();
-		// Set only once the subscription is being dropped, so this is its writer's fallback.
-		let code = match inner.lapse.as_ref().is_some_and(Lapse::lapsed) {
-			true => super::error::EXPIRED_AUTH_TOKEN,
-			false => code,
-		};
-		inner.stream.reset(code);
+		self.get_mut().stream.reset(code);
 	}
 
 	fn reset_at(&mut self, offset: &Self::Offset, code: u32) {
-		let inner = self.get_mut();
-		let code = match inner.lapse.as_ref().is_some_and(Lapse::lapsed) {
-			true => super::error::EXPIRED_AUTH_TOKEN,
-			false => code,
-		};
-		inner.stream.reset_at(offset, code);
+		self.get_mut().stream.reset_at(offset, code);
 	}
 
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Self::Error>> {
@@ -7910,7 +7853,7 @@ impl EndOfTrack {
 		let stream = wait!(Open => serve.session.poll_open_uni(&mut self.open, waiter, rank.options()))
 			.map_err(|err| serve.version.transport_error(err))?;
 		serve.opened.fetch_add(1, Ordering::Relaxed);
-		let stream = Ranked::new(stream, Some(rank)).lapsing(&serve.ranking.lapse);
+		let stream = Ranked::new(stream, Some(rank));
 		let mut writer: Writer<Ranked<crate::transport::boxed::SendStream>, Version> =
 			Writer::new(stream, serve.version);
 		writer.buffer(&ietf::GroupHeader {
@@ -8071,8 +8014,6 @@ struct GroupServe {
 	ended: bool,
 	terminal: Option<Arc<Terminal>>,
 	marked: bool,
-	/// The subscription's, so a stream dropped once its token lapsed says so.
-	lapse: Option<Lapse>,
 	state: GroupState,
 	/// A long cached group drains a slice per poll, so its siblings still run.
 	budget: kio::coop::Budget,
@@ -8122,18 +8063,6 @@ impl kio::Task for GroupServe {
 	}
 }
 
-impl Drop for GroupServe {
-	fn drop(&mut self) {
-		// The writer's own fallback would say CANCELLED, which a lapse is not.
-		if self.lapse.as_ref().is_some_and(Lapse::lapsed)
-			&& let GroupState::Describe { writer } | GroupState::Serve { writer, .. } | GroupState::Closed { writer } =
-				std::mem::replace(&mut self.state, GroupState::Done)
-		{
-			writer.reset(super::error::EXPIRED_AUTH_TOKEN);
-		}
-	}
-}
-
 impl GroupServe {
 	fn new(
 		session: Transport,
@@ -8164,7 +8093,6 @@ impl GroupServe {
 			ended: false,
 			terminal: None,
 			marked: false,
-			lapse: None,
 			state: GroupState::Open,
 			budget: kio::coop::Budget::new(32),
 		}
@@ -8209,11 +8137,6 @@ impl GroupServe {
 
 	fn terminal(mut self, terminal: Arc<Terminal>) -> Self {
 		self.terminal = Some(terminal);
-		self
-	}
-
-	fn lapsing(mut self, lapse: Lapse) -> Self {
-		self.lapse = Some(lapse);
 		self
 	}
 
@@ -13659,7 +13582,6 @@ mod serve_tests {
 			priority: priority.consume(),
 			publisher: 0,
 			order: Order::Descending,
-			lapse: Lapse::default(),
 		};
 		let [higher, _older, _later, _lower] = rival_streams(&queue, ranking.request_id);
 		// Newest first: the subscription's group 5 goes ahead of the fill, and group 3 after.
@@ -13722,7 +13644,6 @@ mod serve_tests {
 			priority: kio::Producer::new(PRIORITY).consume(),
 			publisher: 0,
 			order: Order::Descending,
-			lapse: Lapse::default(),
 		};
 		// The live stream, from object 1 on, queued first so the slab id alone would favor it.
 		let Rank::Queue(mut live) = ranking.rank(Location { group: 4, object: 1 }) else {
@@ -14742,97 +14663,6 @@ mod serve_tests {
 		Revoked,
 	}
 
-	/// A token subscription's group stream still open when its grant ends resets with
-	/// EXPIRED_AUTH_TOKEN once the token expired, so the subscriber knows to renew it, and
-	/// with CANCELLED when it was revoked. PUBLISH_DONE says UNAUTHORIZED either way through
-	/// draft-22; draft-23 says EXPIRED_AUTH_TOKEN for the expired token (section 12.4).
-	#[kio::test]
-	async fn a_lapsed_token_resets_its_groups_as_expired() {
-		for version in ALL_VERSIONS {
-			for end in [TokenEnd::Lapsed, TokenEnd::RevokedExpired, TokenEnd::Revoked] {
-				let (auth, mut requests, _cred) = auth_covering_other();
-				let h = serve_with_auth(version, auth, Vec::new());
-
-				let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-					.await
-					.unwrap();
-				let mut serving = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, token_subscribe()));
-				let accepted = async { requests.next().await.expect("a request") };
-				let request = match futures::future::select(std::pin::pin!(accepted), serving.as_mut()).await {
-					futures::future::Either::Left((request, _)) => request,
-					futures::future::Either::Right((res, _)) => panic!("{version} {end:?}: ended unverified: {res:?}"),
-				};
-				let enforced = request.accept(grant_all_expiring(Some(60)));
-				serve_until(serving.as_mut(), "SUBSCRIBE_OK was sent", || !h.log.trail().is_empty()).await;
-
-				// A group left open, so its stream is still serving when the grant ends.
-				let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
-				group
-					.write_frame(Frame::new(group.key_time(), b"frame".as_slice()))
-					.unwrap();
-				serve_until(serving.as_mut(), "the group stream opened", || {
-					!data_streams(&h.log).is_empty()
-				})
-				.await;
-
-				match end {
-					TokenEnd::Lapsed => kio::clock::sleep(Duration::from_secs(61)).await,
-					TokenEnd::RevokedExpired => enforced.revoke(crate::SessionError::Expired, "expired"),
-					TokenEnd::Revoked => enforced.revoke(crate::SessionError::Unauthorized, "revoked"),
-				}
-				let _ = kio::clock::timeout(Duration::from_secs(1), serving.as_mut())
-					.await
-					.unwrap_or_else(|_| panic!("{version} {end:?}: the subscription outlived its grant"));
-
-				let resets: Vec<u32> = data_streams(&h.log)
-					.into_values()
-					.filter_map(|sent| {
-						sent.into_iter().find_map(|sent| match sent {
-							Sent::Reset(code) => Some(code),
-							_ => None,
-						})
-					})
-					.collect();
-				let expected = match end {
-					TokenEnd::Lapsed | TokenEnd::RevokedExpired => 0x7,
-					TokenEnd::Revoked => crate::StreamError::Cancel.to_code(),
-				};
-				assert_eq!(resets, vec![expected], "{version} {end:?}");
-				let wire = Wire::read(&h.log, version);
-				let (status, _) = wire.publish_done.expect("PUBLISH_DONE was sent");
-				let done = match (end, version) {
-					(TokenEnd::Revoked, _) | (_, Version::Draft18 | Version::Draft20 | Version::Draft22) => 0x1,
-					(TokenEnd::Lapsed | TokenEnd::RevokedExpired, _) => 0x7,
-				};
-				assert_eq!(status, done, "{version} {end:?}");
-				wire.assert_streams_closed_before_publish_done();
-				drop(group);
-			}
-		}
-	}
-
-	/// A subscription's fill and END_OF_TRACK streams reset as its group streams do: dropped
-	/// once its token lapsed, with EXPIRED_AUTH_TOKEN, and otherwise as the writer does.
-	#[test]
-	fn a_lapsed_subscriptions_ranked_streams_reset_as_expired() {
-		for lapsed in [false, true] {
-			let log = Log::default();
-			let lapse = Lapse::default();
-			let stream =
-				crate::transport::boxed::SendStream::new(crate::lite::test_transport::SinkSend::new(log.clone()));
-			let writer = Writer::new(Ranked::new(stream, None).lapsing(&lapse), Version::Draft22);
-			if lapsed {
-				lapse.set();
-			}
-			drop(writer);
-			let expected = match lapsed {
-				true => 0x7,
-				false => crate::StreamError::Cancel.to_code(),
-			};
-			assert_eq!(log.resets(), vec![expected], "lapsed: {lapsed}");
-		}
-	}
-
 	#[kio::test]
 	async fn a_joining_fetch_rejects_unsupported_filters() {
 		let version = Version::Draft18;
@@ -15241,9 +15071,8 @@ mod serve_tests {
 
 	/// A standalone FETCH's request token ending ends it wherever it waits. Once the token
 	/// expired, it is refused with REQUEST_ERROR EXPIRED_AUTH_TOKEN before FETCH_OK, and after
-	/// it, its data and request streams reset with EXPIRED_AUTH_TOKEN. A revoked token is
-	/// refused as UNAUTHORIZED, and after FETCH_OK cancels the data stream and resets the
-	/// request stream with INTERNAL_ERROR.
+	/// it, its request stream resets with EXPIRED_AUTH_TOKEN. A revoked token is refused as
+	/// UNAUTHORIZED, and after FETCH_OK resets the request stream with INTERNAL_ERROR.
 	#[kio::test]
 	async fn a_lapsed_token_ends_a_fetch_as_expired() {
 		for version in FETCH_DRAFTS {
@@ -15332,16 +15161,14 @@ mod serve_tests {
 		let expired = !matches!(end, TokenEnd::Revoked);
 		let trail = h.log.trail();
 		let request = request_stream(&trail);
-		let resets = |on_request: bool| -> Vec<u32> {
-			trail
-				.iter()
-				.filter(|(stream, _)| (*stream == request) == on_request)
-				.filter_map(|(_, sent)| match sent {
-					Sent::Reset(code) => Some(*code),
-					_ => None,
-				})
-				.collect()
-		};
+		let resets: Vec<u32> = trail
+			.iter()
+			.filter(|(stream, _)| *stream == request)
+			.filter_map(|(_, sent)| match sent {
+				Sent::Reset(code) => Some(*code),
+				_ => None,
+			})
+			.collect();
 		match parked {
 			FetchParked::Resolving => {
 				let err = match expired {
@@ -15354,19 +15181,14 @@ mod serve_tests {
 					Some(request::to_code(&err, request::Kind::Fetch, version)),
 					"{version} {parked:?} {end:?}"
 				);
-				assert!(resets(true).is_empty(), "{version} {parked:?} {end:?}");
+				assert!(resets.is_empty(), "{version} {parked:?} {end:?}");
 			}
 			FetchParked::Responding => {
-				let (data, request) = match expired {
-					true => (0x7, 0x7),
-					false => (crate::StreamError::Cancel.to_code(), 0x0),
+				let code = match expired {
+					true => 0x7,
+					false => 0x0,
 				};
-				assert_eq!(resets(false), vec![data], "{version} {parked:?} {end:?}: data stream");
-				assert_eq!(
-					resets(true),
-					vec![request],
-					"{version} {parked:?} {end:?}: request stream"
-				);
+				assert_eq!(resets, vec![code], "{version} {parked:?} {end:?}: request stream");
 			}
 		}
 	}
@@ -15558,7 +15380,6 @@ mod serve_tests {
 			priority: kio::Producer::new(PRIORITY).consume(),
 			publisher: 0,
 			order: Order::Descending,
-			lapse: Lapse::default(),
 		};
 		let opened = AtomicU64::new(0);
 		let fill = FillServe::Group {
@@ -15623,7 +15444,6 @@ mod serve_tests {
 			priority: kio::Producer::new(PRIORITY).consume(),
 			publisher: 0,
 			order: Order::Descending,
-			lapse: Lapse::default(),
 		};
 		let opened = AtomicU64::new(0);
 		// The wire still names the terminal object as Largest, as a relay preserves it, so the
@@ -15666,7 +15486,6 @@ mod serve_tests {
 			priority: kio::Producer::new(PRIORITY).consume(),
 			publisher: 0,
 			order: Order::Descending,
-			lapse: Lapse::default(),
 		};
 		let opened = AtomicU64::new(0);
 		let fill = FillServe::Group {
@@ -18761,63 +18580,6 @@ mod serve_tests {
 		);
 	}
 
-	/// Draft-22 advertises MAX_REQUEST_UPDATES, so a peer that leaves more outstanding than that
-	/// broke the negotiated limit: draft-22 section 9.1.7 closes the session with
-	/// TOO_MANY_REQUEST_UPDATES.
-	#[kio::test]
-	async fn renewals_past_the_advertised_limit_close_the_session() {
-		const VERSION: Version = Version::Draft22;
-
-		let (auth, mut requests, _cred) = auth_covering_other();
-		// Exactly one past the limit: the held renewal plus MAX_REQUEST_UPDATES queued behind it
-		// is the (limit + 1)th outstanding, the one that must close the session.
-		let last = 0x40 + 2 * request_update::MAX_REQUEST_UPDATES;
-		let mut script = Vec::new();
-		for rid in (0x40..=last).step_by(2) {
-			script.extend(subscribe_update_token_rid(VERSION, rid).await);
-		}
-		let h = serve_with_auth(VERSION, auth, script);
-
-		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"frame".as_slice()))
-			.unwrap();
-		group.finish().unwrap();
-		settle().await;
-
-		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), VERSION)
-			.await
-			.unwrap();
-
-		// Accept the initial token, then never answer a renewal, so the buffer only grows.
-		let acceptor = async move {
-			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(None));
-			std::future::pending::<()>().await
-		};
-		let mut acceptor = std::pin::pin!(acceptor);
-		let mut serving = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, token_subscribe()));
-
-		let mut ended = false;
-		for _ in 0..2000 {
-			let _ = futures::poll!(acceptor.as_mut());
-			if futures::poll!(serving.as_mut()).is_ready() {
-				ended = true;
-				break;
-			}
-			settle().await;
-		}
-		assert!(ended, "flooding past the advertised limit must end the request");
-		assert!(
-			h.log
-				.closes()
-				.iter()
-				.any(|close| close.0 == crate::ietf::error::session::TOO_MANY_REQUEST_UPDATES.to_code()),
-			"the flood must close the session with TOO_MANY_REQUEST_UPDATES: {:?}",
-			h.log.closes()
-		);
-	}
-
 	/// Every REQUEST_UPDATE owes one answer, token or not (moq-transport section 10.9), and that
 	/// answer restores one MAX_REQUEST_UPDATES credit. A peer that only sends token-less priority
 	/// updates must keep its credit so it can still renew, so each gets a REQUEST_OK and the
@@ -18964,14 +18726,14 @@ mod serve_tests {
 		}
 	}
 
-	/// On drafts without the option the guard is a memory backstop, not a protocol limit: a flood
-	/// past it ends the one request through PUBLISH_DONE, never the session.
+	/// A flood past MAX_REQUEST_UPDATES ends the one request through PUBLISH_DONE, never the
+	/// session.
 	#[kio::test]
 	async fn an_older_draft_flood_past_the_guard_ends_the_request() {
 		const VERSION: Version = Version::Draft18;
 
 		let (auth, mut requests, _cred) = auth_covering_other();
-		let last = 0x40 + 2 * (request_update::UNNEGOTIATED_GUARD as u64 + 1);
+		let last = 0x40 + 2 * (request_update::MAX_REQUEST_UPDATES);
 		let mut script = Vec::new();
 		for rid in (0x40..=last).step_by(2) {
 			script.extend(subscribe_update_token_rid(VERSION, rid).await);

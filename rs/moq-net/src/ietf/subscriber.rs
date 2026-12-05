@@ -1030,7 +1030,6 @@ struct BroadcastState {
 struct IncomingNamespace {
 	msg: ietf::PublishNamespace,
 	peer: cluster::Peer,
-	declared: Option<bool>,
 	gate: crate::auth::Gate,
 }
 
@@ -1167,9 +1166,6 @@ pub(super) struct Subscriber {
 	self_origin: crate::Hop,
 	// What the peer declared in its SETUP.
 	peer_setup: peer::PeerSetup,
-	// Whether our SETUP declared MoQ Solicit, which is what makes an unsolicited
-	// PUBLISH_NAMESPACE the peer's fault.
-	solicit: bool,
 	// Local policy for what pulling from this peer costs, overriding whatever it
 	// declared. See `cluster::link_cost`.
 	cost: Option<u64>,
@@ -1287,7 +1283,6 @@ impl Subscriber {
 			peer_node,
 			self_origin,
 			peer_setup,
-			solicit: true,
 			cost,
 			state: Default::default(),
 			tasks,
@@ -1308,13 +1303,6 @@ impl Subscriber {
 		let mut epoch = 0;
 		self.tasks
 			.push(move |waiter: &kio::Waiter| this.poll_limit(&mut epoch, waiter));
-		self
-	}
-
-	/// Whether our SETUP declared MoQ Solicit. Without it an unsolicited PUBLISH_NAMESPACE
-	/// is what we invited, even from a peer that implements the extension.
-	pub fn with_solicit(mut self, solicit: bool) -> Self {
-		self.solicit = solicit;
 		self
 	}
 
@@ -1971,17 +1959,15 @@ impl Unsubscribe {
 impl Subscriber {
 	/// Handle an incoming bidi stream dispatched by the session.
 	///
-	/// `peer` and `declared` are what the peer declared in its SETUP, which the dispatcher
-	/// awaited once before accepting streams: PUBLISH_NAMESPACE cannot be parsed without
-	/// knowing whether the MoQ Cluster extension is on, and `declared` says whether an
-	/// unsolicited one is a bug (MoQ Solicit).
+	/// `peer` is what the peer declared in its SETUP, which the dispatcher awaited once
+	/// before accepting streams: PUBLISH_NAMESPACE cannot be parsed without knowing whether
+	/// the MoQ Cluster extension is on.
 	pub fn handle_stream(
 		&mut self,
 		id: u64,
 		body: ietf::Body,
 		stream: Stream<Transport, Version>,
 		peer: cluster::Peer,
-		declared: Option<bool>,
 	) -> Result<crate::util::BoxTask, Error> {
 		let this = self.clone();
 		let mut data = body.decoder(this.version);
@@ -2036,12 +2022,7 @@ impl Subscriber {
 					msg.track_namespace.clone(),
 					crate::auth::Direction::Subscribe,
 				);
-				let incoming = IncomingNamespace {
-					msg,
-					peer,
-					declared,
-					gate,
-				};
+				let incoming = IncomingNamespace { msg, peer, gate };
 				let session = this.session.clone();
 				let mut serve = ServePublishNamespace::new(this, stream, incoming);
 				Box::new(move |waiter: &kio::Waiter| {
@@ -2086,31 +2067,6 @@ impl Subscriber {
 		})
 	}
 
-	/// What the peer declared about being solicited (MoQ Solicit).
-	///
-	/// Read once by the dispatch loop and handed to each stream rather than awaited per
-	/// stream: the slot is settled by the time streams are accepted, and a stream task
-	/// that waited on it would park forever if it never were.
-	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub(super) fn poll_solicit(&self, waiter: &kio::Waiter) -> Poll<Option<bool>> {
-		self.peer_setup.poll_get(waiter).map(|peer| peer.solicit)
-	}
-
-	/// Whether an incoming PUBLISH_NAMESPACE means the peer ignored our SETUP.
-	///
-	/// Unless [`with_solicit`](Self::with_solicit) turned it off, we declare that
-	/// advertisements to us must be solicited (MoQ Solicit), and a peer that wrote the
-	/// option at all proves it implements the extension, whichever value it chose. It also
-	/// cannot have advertised before reading our SETUP, since our SETUP is what says whether
-	/// advertising unasked is allowed. So this is a bug in the peer, and a silent one on
-	/// both sides if we tolerate it.
-	fn unsolicited_is_a_violation(&self, declared: Option<bool>) -> bool {
-		if !self.solicit {
-			return false;
-		}
-		declared.is_some()
-	}
-
 	/// Handle an incoming PUBLISH_NAMESPACE on its bidi stream.
 	#[cfg(test)]
 	async fn run_publish_namespace_stream(
@@ -2118,23 +2074,13 @@ impl Subscriber {
 		stream: Stream<Transport, Version>,
 		msg: ietf::PublishNamespace,
 		peer: cluster::Peer,
-		declared: Option<bool>,
 	) -> Result<(), Error> {
 		let gate = crate::auth::Gate::new(
 			self.auth.clone(),
 			msg.track_namespace.clone(),
 			crate::auth::Direction::Subscribe,
 		);
-		let mut serve = ServePublishNamespace::new(
-			self.clone(),
-			stream,
-			IncomingNamespace {
-				msg,
-				peer,
-				declared,
-				gate,
-			},
-		);
+		let mut serve = ServePublishNamespace::new(self.clone(), stream, IncomingNamespace { msg, peer, gate });
 		kio::wait(|waiter| serve.poll(waiter)).await
 	}
 
@@ -2463,12 +2409,7 @@ impl ServePublishNamespace {
 
 	/// Decide what the request is owed before anything waits.
 	fn start(&mut self, incoming: IncomingNamespace) -> Result<ServeNamespaceState, Error> {
-		let IncomingNamespace {
-			msg,
-			peer,
-			declared,
-			gate,
-		} = incoming;
+		let IncomingNamespace { msg, peer, gate } = incoming;
 		let this = &mut self.this;
 		let stream = self.stream.as_mut().expect(SERVE_STREAM);
 		if let Some(error) = super::namespace::refusal(&msg.track_namespace, this.version) {
@@ -2479,11 +2420,6 @@ impl ServePublishNamespace {
 			});
 		}
 		let path = msg.track_namespace.to_owned();
-
-		if this.unsolicited_is_a_violation(declared) {
-			tracing::warn!(%path, "unsolicited publish_namespace from a peer that implements MoQ Solicit");
-			return Err(Error::ProtocolViolation);
-		}
 
 		// A path that already contains our own Hop ID looped back. Reject it rather
 		// than attaching a source we would then have to route around.
@@ -2741,16 +2677,10 @@ impl PublishNamespaceUpdates {
 							return Poll::Ready(Err(Error::WrongSize));
 						}
 					}
-					match renewal.queue((id, body), this.version) {
+					// End this announce, never the session.
+					match renewal.queue((id, body)) {
 						Ok(()) => continue,
-						// The dispatcher closes only on is_protocol_violation, which excludes
-						// Error::Session, so the session is closed here.
-						Err(request_update::Overflow::Session) => {
-							return Poll::Ready(Err(request_update::too_many(&mut this.session)));
-						}
-						// Drafts below 19 negotiate no limit, so this is a local memory guard, not a
-						// protocol fault: end this announce, never the session.
-						Err(request_update::Overflow::Request) => return Poll::Ready(Ok(Withdraw::Close)),
+						Err(request_update::Overflow) => return Poll::Ready(Ok(Withdraw::Close)),
 					}
 				}
 				Turn::Message(id, body) => (id, body),
@@ -9021,78 +8951,6 @@ mod tests {
 		writes.windows(needle.len()).filter(|window| *window == needle).count()
 	}
 
-	/// What an unsolicited advertisement means to a subscriber on `version` whose peer
-	/// declared `solicit`, when we declared MoQ Solicit ourselves.
-	fn unsolicited_is_a_violation(solicit: Option<bool>, version: Version) -> bool {
-		unsolicited_is_a_violation_to(true, solicit, version)
-	}
-
-	/// The same, for a subscriber whose own SETUP declared MoQ Solicit only if `ours`.
-	fn unsolicited_is_a_violation_to(ours: bool, solicit: Option<bool>, version: Version) -> bool {
-		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let session = crate::lite::test_transport::SinkSession::new(Default::default());
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer {
-			solicit,
-			..Default::default()
-		});
-		let (tasks, _task_set) = crate::util::TaskSet::new();
-
-		Subscriber::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin,
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
-			crate::Hop::new(1).unwrap(),
-			None,
-			version,
-			tasks,
-			Default::default(),
-		)
-		.with_solicit(ours)
-		.unsolicited_is_a_violation(solicit)
-	}
-
-	/// A side that declined MoQ Solicit invited unsolicited advertisements, so one is
-	/// expected even from a peer that implements the extension.
-	#[kio::test]
-	async fn an_announce_to_a_side_that_declined_solicit_is_fine() {
-		for solicit in [Some(true), Some(false), None] {
-			assert!(
-				!unsolicited_is_a_violation_to(false, solicit, Version::Draft18),
-				"{solicit:?}"
-			);
-		}
-	}
-
-	/// By default we declare that advertisements to us must be solicited, so a peer that
-	/// implements the extension and announces anyway has a bug. Tolerating it is what
-	/// keeps that bug invisible on both sides, so the session goes.
-	///
-	/// Writing the option is the proof of support, whichever value it carries: an explicit
-	/// 0 says "no requirement of my own" and still says "I read yours".
-	#[kio::test]
-	async fn an_announce_from_a_peer_that_implements_solicit_is_fatal() {
-		assert!(
-			unsolicited_is_a_violation(Some(true), Version::Draft18),
-			"a peer that requires solicitation itself"
-		);
-		assert!(
-			unsolicited_is_a_violation(Some(false), Version::Draft18),
-			"an explicit 0 declares support, so ours binds it too"
-		);
-	}
-
-	/// A peer that declared nothing has never heard of the extension, so it cannot have
-	/// honored ours. Announcing at us is what it is supposed to do, and #2730 is what
-	/// happens when nobody does.
-	#[kio::test]
-	async fn an_announce_from_a_peer_that_declared_nothing_is_fine() {
-		assert!(!unsolicited_is_a_violation(None, Version::Draft18));
-	}
-
 	/// A rooted subscriber asks the peer for its permitted SCOPE. The root names where
 	/// replies mount on our side, which is meaningless to a peer outside our namespace,
 	/// so sending it asks for a prefix that matches nothing there.
@@ -12142,12 +12000,8 @@ mod tests {
 					params: Default::default(),
 					authorization_token: None,
 				};
-				let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(
-					stream,
-					msg,
-					cluster::Peer::default(),
-					None
-				));
+				let mut run =
+					std::pin::pin!(subscriber.run_publish_namespace_stream(stream, msg, cluster::Peer::default(),));
 				assert_eq!(
 					futures::poll!(run.as_mut()).is_ready(),
 					reset || super::super::request_stream::fin_cancels(version),
@@ -12211,7 +12065,7 @@ mod tests {
 			authorization_token: None,
 		};
 		subscriber
-			.run_publish_namespace_stream(stream, msg, cluster::Peer::default(), None)
+			.run_publish_namespace_stream(stream, msg, cluster::Peer::default())
 			.await
 			.expect_err("an unexpected message ends the stream");
 		settle().await;
@@ -13402,7 +13256,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		let mut announced = false;
@@ -13435,7 +13288,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 
 			let accepted = async { requests.next().await.expect("a request") };
@@ -13519,7 +13371,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		let mut ended = false;
@@ -13567,7 +13418,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 		let mut ended = false;
 		for _ in 0..500 {
@@ -13620,7 +13470,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 		let mut routed = false;
 		for _ in 0..500 {
@@ -13672,7 +13521,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 		let mut routed = false;
 		for _ in 0..500 {
@@ -13737,7 +13585,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		let mut next = std::pin::pin!(requests.next());
@@ -13832,7 +13679,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 
 			for _ in 0..500 {
@@ -13898,7 +13744,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		let mut routed = false;
@@ -13953,7 +13798,6 @@ mod tests {
 					stream,
 					token_publish_namespace(),
 					cluster::Peer::default(),
-					None,
 				));
 				let accepted = async { requests.next().await.expect("a request") };
 				let request = match futures::future::select(std::pin::pin!(accepted), run.as_mut()).await {
@@ -14037,7 +13881,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		for _ in 0..200 {
@@ -14086,7 +13929,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 
 			// No time is advanced: the refusal must end the announce on its own, not by letting the
@@ -14153,7 +13995,6 @@ mod tests {
 				stream,
 				tokenless_announce("other/alice"),
 				cluster::Peer::default(),
-				None
 			));
 			run_to_end(run).await.unwrap();
 			assert_eq!(
@@ -14189,7 +14030,6 @@ mod tests {
 				stream,
 				tokenless_announce("room/alice"),
 				cluster::Peer::default(),
-				None
 			));
 			run_to_end(run).await.unwrap();
 			assert_eq!(replies(&session.log, ietf::RequestOk::ID), 0, "{version}: acknowledged");
@@ -14220,7 +14060,6 @@ mod tests {
 				stream,
 				tokenless_announce("other/alice"),
 				cluster::Peer::default(),
-				None
 			));
 			for _ in 0..20 {
 				assert!(futures::poll!(run.as_mut()).is_pending());
@@ -14288,7 +14127,7 @@ mod tests {
 			}
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
-		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(stream, initial, peer, None));
+		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(stream, initial, peer));
 
 		let mut rerouted = false;
 		for _ in 0..500 {
@@ -14385,7 +14224,7 @@ mod tests {
 			}
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
-		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(stream, initial, peer, None));
+		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(stream, initial, peer));
 
 		for _ in 0..200 {
 			let _ = futures::poll!(acceptor.as_mut());
@@ -14412,70 +14251,9 @@ mod tests {
 		);
 	}
 
-	/// Draft-22 advertises MAX_REQUEST_UPDATES, so a peer that leaves more outstanding than that on
-	/// an announce stream broke the negotiated limit: draft-22 section 9.1.7 closes the session
-	/// with TOO_MANY_REQUEST_UPDATES. run_publish_namespace_updates must close explicitly (the
-	/// dispatcher does not close on an Error::Session), and surface that error too.
-	#[kio::test]
-	async fn announce_renewals_past_the_advertised_limit_close_the_session() {
-		const VERSION: Version = Version::Draft22;
-
-		// Exactly one past the limit: the held renewal plus MAX_REQUEST_UPDATES queued behind it.
-		let last = 0x41 + 2 * request_update::MAX_REQUEST_UPDATES;
-		let mut script = Vec::new();
-		for rid in (0x41..=last).step_by(2) {
-			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
-		}
-		let (mut subscriber, mut requests, _cred, _consumer, session) = auth_announce_harness(VERSION, script);
-		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
-			.await
-			.unwrap();
-
-		// Accept the initial token, then never answer a renewal, so the buffer only grows.
-		let acceptor = async move {
-			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(None));
-			std::future::pending::<()>().await
-		};
-		let mut acceptor = std::pin::pin!(acceptor);
-		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(
-			stream,
-			token_publish_namespace(),
-			cluster::Peer::default(),
-			None,
-		));
-
-		let mut result = None;
-		for _ in 0..2000 {
-			let _ = futures::poll!(acceptor.as_mut());
-			if let std::task::Poll::Ready(r) = futures::poll!(run.as_mut()) {
-				result = Some(r);
-				break;
-			}
-			settle().await;
-		}
-		let Some(Err(err)) = result else {
-			panic!("flooding past the advertised limit must end the announce with an error: {result:?}");
-		};
-		assert_eq!(
-			SessionError::from(&err),
-			crate::ietf::error::session::TOO_MANY_REQUEST_UPDATES,
-			"the flood must surface TOO_MANY_REQUEST_UPDATES"
-		);
-		assert!(
-			session
-				.log
-				.closes()
-				.iter()
-				.any(|close| close.0 == crate::ietf::error::session::TOO_MANY_REQUEST_UPDATES.to_code()),
-			"the flood must close the session with TOO_MANY_REQUEST_UPDATES: {:?}",
-			session.log.closes()
-		);
-	}
-
 	/// Exactly MAX_REQUEST_UPDATES outstanding (the one being verified plus the queue) is within
-	/// the advertised limit, so a draft-22 peer holding that many is not faulted: the announce
-	/// keeps running and the session stays up.
+	/// the limit, so a peer holding that many is not faulted: the announce keeps running and the
+	/// session stays up.
 	#[kio::test]
 	async fn announce_renewals_at_the_advertised_limit_keep_the_announce() {
 		const VERSION: Version = Version::Draft18;
@@ -14500,14 +14278,13 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		for _ in 0..2000 {
 			let _ = futures::poll!(acceptor.as_mut());
 			assert!(
 				futures::poll!(run.as_mut()).is_pending(),
-				"the announce must stay up at exactly the advertised limit"
+				"the announce must stay up at exactly the limit"
 			);
 			settle().await;
 		}
@@ -14518,13 +14295,13 @@ mod tests {
 		);
 	}
 
-	/// On drafts without the option the guard is a memory backstop, not a protocol limit: a flood
-	/// past it ends the one announce by finishing the stream, never the session.
+	/// A flood past MAX_REQUEST_UPDATES ends the one announce by finishing the stream, never the
+	/// session.
 	#[kio::test]
 	async fn an_older_draft_announce_flood_past_the_guard_ends_the_announce() {
 		const VERSION: Version = Version::Draft18;
 
-		let last = 0x41 + 2 * (request_update::UNNEGOTIATED_GUARD as u64 + 1);
+		let last = 0x41 + 2 * (request_update::MAX_REQUEST_UPDATES);
 		let mut script = Vec::new();
 		for rid in (0x41..=last).step_by(2) {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
@@ -14544,7 +14321,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		let mut result = None;
@@ -14572,7 +14348,7 @@ mod tests {
 	async fn a_flood_past_the_guard_retracts_before_the_peer_reads() {
 		const VERSION: Version = Version::Draft18;
 
-		let last = 0x41 + 2 * (request_update::UNNEGOTIATED_GUARD as u64 + 1);
+		let last = 0x41 + 2 * (request_update::MAX_REQUEST_UPDATES);
 		let mut script = Vec::new();
 		for rid in (0x41..=last).step_by(2) {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
@@ -14594,7 +14370,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		// The announce attaches, then the flood overflows the guard, possibly within one poll.
@@ -14718,7 +14493,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 			let mut routed = false;
 			for _ in 0..500 {
@@ -14760,7 +14534,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 			let mut ended = false;
 			for _ in 0..500 {
@@ -14810,7 +14583,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 		let mut ended = false;
 		for _ in 0..500 {
@@ -14878,7 +14650,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 		let mut ended = false;
 		for _ in 0..500 {
@@ -14952,7 +14723,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 		let mut ended = None;
 		for _ in 0..500 {
@@ -15008,7 +14778,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 			let mut ended = false;
 			for _ in 0..300 {
@@ -15044,8 +14813,7 @@ mod tests {
 		let mut msg = token_publish_namespace();
 		msg.authorization_token = None;
 
-		let mut run =
-			std::pin::pin!(subscriber.run_publish_namespace_stream(stream, msg, cluster::Peer::default(), None,));
+		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(stream, msg, cluster::Peer::default()));
 		let mut routed = false;
 		for _ in 0..500 {
 			assert!(futures::poll!(run.as_mut()).is_pending(), "the announce ended early");
