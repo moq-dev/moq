@@ -308,9 +308,10 @@ impl TlsAcceptor {
 				.alpn_protocol()
 				.and_then(|alpn| std::str::from_utf8(alpn).ok())
 				.map(str::to_owned);
+			let established = qmux::tls::Established::new(stream.get_ref().1);
 			let handshake = async {
 				self.qmux
-					.accept_established(stream, stats)
+					.accept_established(stream, established, stats)
 					.await
 					.map(crate::spawn_qmux)
 					.map_err(|err| Error::Accept(crate::error::message(err)))

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Closing a QMux TCP session on macOS delivers FIN (EOF) to a peer that has already half-closed even when a caller retains a `TcpStats` handle past driver teardown, while preserving two-way `SHUT_RDWR` shutdown on Linux. Non-goals: changing QMux session lifecycle or Linux linger behavior.
+Closing a QMux TCP session on macOS delivers FIN (EOF) to a peer that has already half-closed even when a caller retains the `SharedSocketStats` from `qmux::tcp::stats` past driver teardown, while preserving two-way `SHUT_RDWR` shutdown on Linux. Non-goals: changing QMux session lifecycle or Linux linger behavior.
 
 ## Plan
 
@@ -12,7 +12,7 @@ Imported 2026-12-02 from [moq-dev/moq#10419](https://github.com/moq-dev/moq/issu
 
 Guidance:
 
-- Reproduce with a macOS TCP loopback test where the peer half-closes and a caller holds a `TcpStats` handle across session teardown.
+- Reproduce with a macOS TCP loopback test where the peer half-closes and a caller holds the `SharedSocketStats` from `qmux::tcp::stats` across session teardown.
 - Keep `SHUT_RDWR` on Linux (a separate loopback probe showed write-only shutdown admitted bytes into `TCP_INFO` during linger). On macOS (or when `SHUT_RDWR` fails on macOS), fall back to `SHUT_WR` so FIN is delivered cleanly.
 
 Public API: none. Wire: none.

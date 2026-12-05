@@ -458,6 +458,7 @@ export const KeySchema: ZodMiniDiscriminatedUnion<[ZodMiniObject<{
 
 export const KeySet: {
 	find: (set: KeySet, kid: string) => Key | undefined;
+	new: (keys: Key[]) => KeySet;
 	parse: (jwks: string) => KeySet;
 	public: (set: KeySet) => PublicKeySet;
 	sign: (set: KeySet, claims: ClaimsInput) => Promise<string>;
@@ -764,7 +765,7 @@ export const RefusalSchema: ZodMiniObject<{
 		malformed: "malformed";
 		refused: "refused";
 	}>>>;
-	root: ZodMiniOptional<ZodMiniString<string>>;
+	root: ZodMiniOptional<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string | undefined, string>>>;
 	tier: ZodMiniOptional<ZodMiniString<string>>;
 }, $strip>;
 
