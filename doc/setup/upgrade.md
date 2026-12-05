@@ -140,8 +140,7 @@ mostly be upgraded in any order, apart from these:
 
 - **moq-lite 05 and 06 drop FETCH** (#10590). Upgraded Rust and JavaScript
   endpoints refuse a moq-lite 05 or 06 `FETCH` with `NOT_SUPPORTED` and never
-  send one: over those versions an upgraded client asks a SUBSCRIBE instead,
-  which released relays serve too. A released client that fetches over them,
+  send one: over those versions an upgraded client asks a SUBSCRIBE instead, which released relays serve too. Unlike FETCH, that SUBSCRIBE is bounded by the track's max age, so a superseded group older than that is no longer served over moq-lite 05 or 06. A released client that fetches over them,
   such as `moq fetch`, moq-ffi's `fetch_group`, or `@moq/net`'s `fetchGroup`,
   is refused by an upgraded relay or publisher, so upgrade such clients before
   relays.

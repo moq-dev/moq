@@ -4,7 +4,7 @@ Internal audit and justification of every breaking change between `origin/releas
 
 Generated from a live `just api-diff` across all 72 tracked surfaces (31 Rust crates, 39 JS entrypoints, `moq.h`, `moq-ffi` UniFFI), manual inspection of non-diffed surfaces (CLI flags, NixOS options, GStreamer properties, hand-written wrappers, wire/catalog/archive formats), and a source audit of downstream consumers (`moq.pro`, `hang.live`, `kixel.ai`, `studio`, `moq.dev`).
 
-> Per `RELEASE.md` and `sh/migrate.sh`, per-package `MIGRATE.md` transition sections are written in the release-cut PR once all `m2` PRs settle; `sh/migrate.sh` blocks `MIGRATE.md` edits outside the cut. This document records the settled decisions and drives that generation pass.
+> Per `RELEASE.md` and `sh/migrate.sh`, per-package `MIGRATE.md` transition sections are written on `main` before the cut ([moq-dev/moq#10757](https://github.com/moq-dev/moq/pull/10757)), and `sh/migrate.sh` accepts corrections to them until `release` ships them. This document records the settled decisions behind them.
 
 ---
 

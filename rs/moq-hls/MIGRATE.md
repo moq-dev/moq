@@ -57,10 +57,10 @@ Segment URL tags hash each rendition's media track, the interval, and its config
 Every rendition's playlist lists a capped window: `export::Config::window` of media, and never more than 256 segments, for durable timelines too.
 `master.m3u8` lists a video rendition only once a segment starts at a sync point, and answers 404 until one can start.
 
-### A rendition waits for its own timeline (#6009)
+### A rendition waits for the join interval ([#6009](https://github.com/moq-dev/moq/pull/6009))
 
-`export::Broadcaster::rendition` and the `renditions()` cursor's `Event::Added` see a rendition only once the catalog advertises its own timeline, not as soon as its init is known.
-An unhinted publisher declares that timeline after the rendition's first record, so feed media until then instead of waiting for `Added` or `Rendition::init` first.
+`export::Broadcaster::rendition` and the `renditions()` cursor's `Event::Added` see a rendition only once the catalog declares `sync.interval`, not as soon as its init is known.
+An unhinted publisher measures that interval over its first second or group, so feed media until then instead of waiting for `Added` or `Rendition::init` first.
 
 ### HTTP HLS lists includes without starting their media
 
