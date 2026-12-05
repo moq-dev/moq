@@ -38,7 +38,9 @@ FILES = {
           gate:
             runs-on: ubuntu-latest
             steps:
+              # A comment names nothing: just rs local
               - run: just gate
+              - run: just rs local --no-run
           tests:
             runs-on: ubuntu-latest
             strategy:
@@ -57,7 +59,10 @@ FILES = {
     "sh/gh/nightly.sh": """
         case "$1" in
             rust)
-                just rs test --run-ignored only -E 'test(benchmark_decode) | test(=codec::benchmark_wire)'
+                just rs test -p media --run-ignored only \\
+                    -E 'test(benchmark_decode) | test(=codec::benchmark_wire)'
+                # A comment names nothing: criterion -p media --bench encode
+                criterion -p wild --bench decode
                 criterion -p media --bench decode
                 criterion -p wild --bench '*'
                 ;;
@@ -124,6 +129,7 @@ FILES = {
         name = "wild"
     """,
     "rs/wild/benches/any.rs": "",
+    "rs/wild/benches/encode.rs": "",
     "rs/media/fuzz/fuzz_targets/frame.rs": "",
     "rs/media/fuzz/fuzz_targets/header.rs": "",
     "js/net/bench/fills.ts": "",
@@ -133,6 +139,10 @@ FILES = {
     "quest/m2/gpu.md": "# [S] GPU\n",
     "sh/a.test.py": "",
     "sh/b.test.py": "",
+    "sh/gh/a.test.py": "",
+    "js/pkg/package.json": '{"scripts": {"test": "bun test"}}',
+    "js/pkg/src/found.test.ts": "",
+    "test/qmux/interop.test.ts": "",
     "sh/gh/test-inventory.allow": "ignore rs/media/src/lib.rs::renders /quest/m2/gpu.md\n",
 }
 
@@ -166,6 +176,8 @@ class InventoryTest(unittest.TestCase):
                 "ignore rs/media/src/lib.rs::plays",
                 "bench media::encode",
                 "bench other::table",
+                "script sh/gh/a.test.py",
+                "script test/qmux/interop.test.ts",
                 "fuzz header",
                 "script js/net/bench/stray.ts",
                 "script sh/b.test.py",
