@@ -14,6 +14,7 @@ import { Tail } from "../tail.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import * as track from "../track.ts";
 import * as demandUtil from "../util/demand.ts";
+import { RetiredTrackAlias } from "./aliases.ts";
 import type * as Cluster from "./cluster.ts";
 import { Connection } from "./connection.ts";
 import { Fetch } from "./fetch.ts";
@@ -879,6 +880,28 @@ test.each(VERSIONS)("%p: a track with a Mandatory Track Property is refused", as
 		// Final, as Rust's: asking again gets the same track.
 		expect(retry(refused)).toBe(Retry.Never);
 		await expect(track.info()).rejects.toBeInstanceOf(UnsupportedExtension);
+		track.close();
+		pair.client.close();
+	}
+
+	// A group that overtook the refused SUBSCRIBE_OK is dropped as a straggler, not left waiting.
+	{
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const subscriber = new Subscriber({ session: new NativeSession(pair.server, version, true) });
+		const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+		const peer = await nextStream(pair.client);
+		peer.reader.version = version;
+		peer.writer.version = version;
+		expect(await peer.reader.u53()).toBe(Subscribe.id);
+		await Subscribe.decode(peer.reader, version);
+		const reader = new Reader(undefined, encodeObjects([0]), version);
+		const stop = spyOn(reader, "stop");
+		const early = subscriber.handleGroup(stampedGroup(0n), reader);
+		await peer.writer.u53(SubscribeOk.id);
+		await new SubscribeOk({ trackAlias: ALIAS, properties: { unknown: [sealed] } }).encode(peer.writer, version);
+		await early;
+		expect(stop.mock.calls[0]?.[0]).toBeInstanceOf(RetiredTrackAlias);
+		stop.mockRestore();
 		track.close();
 		pair.client.close();
 	}

@@ -3152,13 +3152,11 @@ test("a received track's unknown Track Properties cross every pair of drafts", a
 	for (const from of IETF_VERSIONS) {
 		for (const version of IETF_VERSIONS) {
 			const fx = fixture(version);
-			defined(
-				fx.broadcast.createTrack("video", {
-					timescale: Timescale.MILLI,
-					ietf: from,
-					properties: [six, loc],
-				}),
-			);
+			hooks.acceptReceived(defined(fx.broadcast.createTrack("video")), {
+				timescale: Timescale.MILLI,
+				ietf: from,
+				properties: [six, loc],
+			});
 			const { ok } = await runSubscribe(
 				fx,
 				new Subscribe({
@@ -3189,7 +3187,11 @@ test("a sealed 0x06 that cannot cross drafts refuses SUBSCRIBE and TRACK_STATUS 
 	] as const) {
 		const label = `${from} -> ${version}`;
 		const fx = fixture(version);
-		defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, ietf: from, properties: [sealed] }));
+		hooks.acceptReceived(defined(fx.broadcast.createTrack("video")), {
+			timescale: Timescale.MILLI,
+			ietf: from,
+			properties: [sealed],
+		});
 		const client = await Stream.open(fx.pair.client, { version });
 		const server = await Stream.accept(fx.pair.server, version);
 		if (!server) throw new Error("publisher never accepted the subscribe stream");

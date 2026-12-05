@@ -193,11 +193,16 @@ export interface Info {
 	priority: number;
 	/** When a reader asks for a new group: on a live join, on a {@link Subscriber.refresh}, or both. See {@link Refresh}. */
 	refresh: Refresh;
-	/** The original moq-transport publisher's draft. @internal */
+	/**
+	 * The original moq-transport publisher's draft. Set only on a track received over
+	 * moq-transport: an author's info never carries it. @internal
+	 */
 	ietf?: IetfVersion;
 	/**
 	 * The moq-transport Track Properties this package does not act on, as {@link ietf}'s draft
-	 * serialized them, which a moq-transport hop forwards. @internal
+	 * serialized them, which a moq-transport hop forwards. Set only on a track received over
+	 * moq-transport, so an author changing a received info's timescale or priority never serves
+	 * a sealed copy that contradicts it. @internal
 	 */
 	properties?: readonly TrackProperty[];
 }
@@ -238,7 +243,8 @@ export interface Refresh {
 /**
  * What an author supplies to create a track: any {@link Info} field. `compression` defaults to
  * `"none"`, `timescale` to `null`, `refresh` to never, `priority` to `0`, and `maxAge` to
- * zero. A received {@link Info} serves onward unchanged.
+ * zero. A received {@link Info} serves onward unchanged, less the moq-transport properties only
+ * the track it was received on forwards.
  */
 export interface InfoInit extends Partial<Omit<Info, "refresh">> {
 	/**
@@ -257,9 +263,10 @@ export interface InfoInit extends Partial<Omit<Info, "refresh">> {
 
 /**
  * Resolve an author's {@link InfoInit} into the {@link Info} a producer commits, validating each field.
+ * Only a track `received` over moq-transport keeps `ietf` and `properties`.
  * @internal
  */
-export function authoredInfo(init: InfoInit = {}): Info {
+export function authoredInfo(init: InfoInit = {}, received = false): Info {
 	if (init.compression !== undefined && init.compression !== "none" && init.compression !== "deflate")
 		throw new TypeError(`unknown compression: ${init.compression}`);
 	const maxAge = init.maxAge === undefined ? Duration.ZERO : init.maxAge;
@@ -269,8 +276,8 @@ export function authoredInfo(init: InfoInit = {}): Info {
 		maxAge: maxAge === null ? null : wireMillis("maxAge", maxAge),
 		priority: priorityValue(init.priority ?? DEFAULT_PRIORITY),
 		refresh: authoredRefresh(init.refresh),
-		...(init.ietf === undefined ? {} : { ietf: init.ietf }),
-		...(init.properties === undefined ? {} : { properties: init.properties }),
+		...(received && init.ietf !== undefined && { ietf: init.ietf }),
+		...(received && init.properties !== undefined && { properties: init.properties }),
 	};
 }
 
@@ -555,7 +562,7 @@ export class Request {
 			producer,
 			commit: () => {
 				try {
-					return producer.accept(info);
+					return hooks.acceptReceived(producer, info);
 				} catch (err) {
 					// Refused, so its subscribers see the error instead of waiting on an open request.
 					producer.abort(err instanceof Error ? err : new Error(String(err)));
@@ -2075,6 +2082,7 @@ export class Producer {
 			return !whole || !hooks.groupHeadless(entry.group);
 		};
 		receivedCopy = (producer) => producer.#wire !== undefined;
+		hooks.acceptReceived = (producer, info) => producer.#accept(authoredInfo(info, true));
 		cachedIn = (producer, start, end) => {
 			if (end - start <= BigInt(producer.#cached.size)) {
 				const found: bigint[] = [];
@@ -2385,8 +2393,11 @@ export class Producer {
 	 * zero, the live edge only; see {@link InfoInit.maxAge}. Returns `this`.
 	 */
 	accept(info: InfoInit = {}): this {
+		return this.#accept(authoredInfo(info));
+	}
+
+	#accept(resolved: Info): this {
 		if (this.#state.closed.peek() !== undefined) return this;
-		const resolved = authoredInfo(info);
 		// Anything written before accept() must match too. A mismatch closes the track, so
 		// nothing waiting on info() hangs on a half-bound cache.
 		try {

@@ -1672,11 +1672,18 @@ export class Subscriber {
 
 		const ok = await SubscribeOk.decode(response.reader, version);
 		if (cancelled.aborted) throw new Error("subscribe cancelled before acceptance");
-		const info = accepted(ok.properties, version);
-		// A track that needs what we cannot process, or carries more than we could forward, is
-		// neither processed nor forwarded: the subscription is cancelled and its readers refused.
-		const refused = Properties.refused(ok.properties, info);
-		if (refused) throw refused;
+		let info: ReturnType<typeof accepted>;
+		try {
+			info = accepted(ok.properties, version);
+			// A track that needs what we cannot process, or carries more than we could forward, is
+			// neither processed nor forwarded: the subscription is cancelled and its readers refused.
+			const refused = Properties.refused(ok.properties, info);
+			if (refused) throw refused;
+		} catch (err) {
+			// Its groups may have overtaken this answer; they are dropped rather than left waiting.
+			this.#aliases.refuse(ok.trackAlias, { broadcast, name: request.name });
+			throw err;
+		}
 		// Staged until the answer is written in below, so no reader sees the track before its
 		// Largest and start.
 		const staged = known ? undefined : hooks.stageRequest(request, info);

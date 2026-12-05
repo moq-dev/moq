@@ -1210,6 +1210,11 @@ export const hooks: {
 	 * {@link StagedTrack.commit} is there when the first reader looks; assigned by `track.ts`.
 	 */
 	stageRequest: (request: Request, info: InfoInit) => StagedTrack;
+	/**
+	 * Commit `info` on a track received over moq-transport, keeping the `ietf` and `properties`
+	 * an author's info never carries; assigned by `track.ts`.
+	 */
+	acceptReceived: (producer: Producer, info: InfoInit) => Producer;
 	/** The newest frame a producer's cache holds, read without subscribing; assigned by `track.ts`. */
 	cachedLargest: (producer: Producer, timescale?: Timescale) => Position | undefined;
 	/**
@@ -2016,6 +2021,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	stageRequest: () => {
+		throw new Error("track.ts not loaded");
+	},
+	acceptReceived: () => {
 		throw new Error("track.ts not loaded");
 	},
 	cachedLargest: () => {
