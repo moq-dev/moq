@@ -48,8 +48,8 @@ This README's own work, once every child has merged:
    gets no child.
 2. Re-create the questline at `/quest/m4/vendor-sync/`. Every child keeps its Goal and carries
    forward its last checked commit and what this run learned (what to check
-   first, what was ruled out). Each child requires the cycle's wire cut
-   (`/quest/m4/wire-cut.md`, which [the release cut](/quest/m3/release/cut.md)
+   first, what was ruled out). Each child requires the cycle cut
+   (`/quest/m4/cycle-cut.md`, which [the release cut](/quest/m3/release/cut.md)
    re-creates), which removes itself from every `Required` and moves the
    questline under the re-created cut gate (`/quest/m3/cut-gate/`) in m3, so
    the next run becomes ready there, once per release cycle (rule replaced

@@ -25,7 +25,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [The Windows GPU tests run on a real GPU](/quest/m4/windows-gpu-tests.md) - broader Windows GPU test suite enablement
+- [The Windows GPU tests run on a real GPU](/quest/m3/windows-gpu-tests.md) - broader Windows GPU test suite enablement
 - [Media Foundation adapter selection](/quest/m3/mf-encode-adapter.md) - multi-GPU MFT selection
 
 ## Closes

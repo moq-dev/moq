@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over after the unmute, and the audio after the unmute is stamped at its
   capture instant. `Publication::level` keeps measuring the
   input while muted.
+- `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
 - [**breaking**] `Frame::new` takes `(timestamp, data)`, in field order.
 - [**breaking**] `decode::Read::Gap::duration` is a `std::time::Duration`.

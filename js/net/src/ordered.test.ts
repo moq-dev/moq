@@ -1183,3 +1183,36 @@ test("a local ordered reader ends its wait however a handler answers", async () 
 		producer.close();
 	}
 });
+
+// A bounded range judges its last group against the track's max age past its end, as a fetch of it
+// does: one with no end of its own whose successor puts it past the max age is old, though nothing
+// in the range follows it. One within the max age is served, and the reader's own budget still
+// judges only within its range. Mirrors the Rust `a_bounded_range_refuses_its_last_group_past_max_age`.
+test("a bounded range refuses its last group past max age", () => {
+	for (const [edge, want] of [
+		[2500, "gap 0..1 (old)"],
+		[1500, "group 0"],
+	] as const) {
+		const producer = new TrackProducer("test").accept({
+			timescale: Timescale.MILLI,
+			maxAge: Duration.millis(1000),
+		});
+		for (const millis of [0, 1000, edge]) {
+			const group = hooks.appendNext(producer);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(millis)));
+			group.finish();
+		}
+		const wide = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 0n }] })).ordered();
+		expect(items(wide)).toEqual([want]);
+		// A range open past a gap leaves the bounded one before it short: group 1 sits in the gap,
+		// so only the whole track puts group 0 past the max age.
+		const tail = producer
+			.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 0n }, { start: 2n }] }))
+			.ordered();
+		expect(items(tail)).toEqual([want, "group 2"]);
+		// The reader's own budget still judges only within its range: a live join reaching group 0
+		// under a zero budget, as the Rust `within(Duration::ZERO, 0)`.
+		const zero = producer.subscribe(withMax({ delay: { max: Duration.ZERO }, ranges: [{ end: 0n }] })).ordered();
+		expect(items(zero)).toEqual([want]);
+	}
+});

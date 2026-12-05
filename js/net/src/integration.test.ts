@@ -423,7 +423,8 @@ test("integration: lite refuses an empty requested range on open and on update",
 	]);
 
 	const broadcast = publish(origin, Path.from("test"));
-	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+	// No max age: a zero one, the default, refuses every superseded group a bounded range asks for.
+	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	for (let key = 0; key < GROUP_COUNT; key++) hooks.appendNext(producer).finish();
 
 	const remote = wireOf(client).consume(Path.from("test"));
