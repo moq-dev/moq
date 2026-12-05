@@ -2,7 +2,8 @@
 
 ## Goal
 
-A peer that subscribes with a long `Subscriber Max Age` (or none) costs the relay
+A peer that subscribes with a long `Subscriber Max Age` (`max_delay` in
+`rs/moq-net/src/lite/subscribe.rs`, or none) costs the relay
 work proportional to what changes, not to the groups the track has retained, so
 `Fuzz (session_lite)` passes its 10 second per-input timeout again. The 12-05
 input becomes a regression under `rs/moq-net/fuzz/regressions/session_lite/`
@@ -14,7 +15,7 @@ timeout or shortening `ADVANCE` in the harness is not a fix: the root
 
 Found in Nightly [47539293240](https://github.com/moq-dev/moq/actions/runs/47539293240)
 (`8cdf41b658`): `Fuzz (session_lite)` stopped on `libFuzzer: timeout after 14
-seconds`. The input is in the run's fuzz artifact as
+seconds` (the input had run 14 s when the 10 s `-timeout` caught it). The input is in the run's fuzz artifact as
 `timeout-d6a05d9fb5e25f805df315996a3f111a78a168bd` (196 bytes; its base64 is in
 the job log). Both earlier nights passed this target, but the cost is latent:
 `01c79c6a8a` (12-04) replays the same scripts just as slowly.
@@ -24,14 +25,14 @@ What the input does, decoded with `Script::next` in
 writes a SUBSCRIBE for `bystander`/`t` with `max_delay` `0x1fedffffffffff` ms,
 and then plays `Advance` actions up to the 600 s `ADVANCE` cap while the
 bystander publishes one group a second. Measured with a release replay of
-`moq_net::fuzz::session_lite`:
+`moq_net::fuzz::session_lite` on the stock harness, varying only the script:
 
 | Variant | Time |
 |---|---|
-| Same script, `max_delay` 0 or 1 s | 21 to 23 ms |
+| Same script (255 s of `Advance`), `max_delay` 0 or 1 s | 21 to 23 ms |
 | `max_delay` 60 s, 1 h, 1 year, or `MAX_SAFE_DELAY_MS` (no limit) | 2.26 s |
-| No SUBSCRIBE, 600 s of `Advance` | 34 ms |
-| SUBSCRIBE, then 80 / 160 / 320 / 620 s of `Advance` | 9.6 ms / 0.22 s / 5.5 s / 47.7 s |
+| No SUBSCRIBE, 600 s of `Advance` (the cap) | 34 ms |
+| SUBSCRIBE, then 80 / 160 / 320 / 600 s of `Advance` (the last asked for 620, capped by `ADVANCE`) | 9.6 ms / 0.22 s / 5.5 s / 47.7 s |
 
 So it is any retention past a few seconds, not the near-sentinel value, and the
 cost grows faster than quadratically with simulated time (the groups held).

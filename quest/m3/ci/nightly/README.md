@@ -678,9 +678,10 @@ New children:
 - `Nightly (Rust supplemental benchmarks)`: [moq-auth's key lookup](/quest/m3/ci/nightly/auth-verify-lookup.md), +14.5%.
 - `Nightly (Rust shared bench targets)`: [moq-uring's worker turn](/quest/m3/ci/nightly/uring-worker-turns.md), +17.7%, and
   [moq-mux's CMAF import](/quest/m3/ci/nightly/mux-cmaf-import.md), +13.6% with one flat round, to confirm first.
-- Interop's `js-peers` step: [a JS reader reaches a JS publisher through a Rust origin on lite-07](/quest/m3/interop-green/js-stream-limits.md),
-  `stream_limits::javascript_over_websocket` failing `unroutable` every run since
-  [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595).
+Fixed in [moq-dev/moq#10742](https://github.com/moq-dev/moq/pull/10742): Interop's `js-peers`
+`stream_limits::javascript_over_websocket`, failing `unroutable` since
+[moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595) made lite-07 the default: the fixture's relay origin
+left `proxy` off, so it never sent the JS reader the route it learned from the JS publisher.
 
 Owned elsewhere: Interop's lite-07 stream-credit cells, both nights:
 [stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md).

@@ -19,6 +19,8 @@ reproduces locally. Each line below is a run of `bash sh/rs/nextest.sh cargo nex
 'test(=receive_credit::benchmark_receive_windows)'` (about 20 s when it fails,
 75 s when it passes), on a commit:
 
+Failure rates per commit (a flake's rate, not a bisect; see below):
+
 | Commit | Failed |
 |---|---|
 | `8cdf41b658` (12-05 Nightly) | 3 of 4 |
@@ -30,10 +32,12 @@ reproduces locally. Each line below is a run of `bash sh/rs/nextest.sh cargo nex
 
 That is a flake whose rate moves with unrelated commits, not a clean
 regression, so bisecting it with three runs a commit misleads. Several tracks
-fail together, each on group 2. Debug it at the head instead: log, per
+fail together, each on group 2. The cell runs `moq-lite-06` with the reader
+connected straight to the publisher (`setup_through`), no relay, with the
+optional shaper only shaping traffic. Debug it at the head instead: log, per
 track, what the reader saw for the stuck group (a header, frames, a reset, a
-`SUBSCRIBE_DROP`/`SKIP`/`OLD`, or nothing) and what the relay and publisher did
-with it, then fix the side that loses the verdict. A reader must learn of every
+`SUBSCRIBE_DROP`, or nothing), what the publisher did with it, and what the QUIC
+transport did with its stream, then fix the side that loses the verdict. A reader must learn of every
 group either as data or as given up, whatever the window shape; a group
 neither delivered nor reported is a lost verdict in moq-net, not a slow host.
 If the window is too small for the cell's streams to make progress at all, that
