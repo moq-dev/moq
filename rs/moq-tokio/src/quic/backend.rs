@@ -21,7 +21,7 @@ fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	if let Some(gso) = quic.gso {
 		transport.segmentation_offload = gso;
 	}
-	transport.congestion = quic.congestion_control.into();
+	transport.congestion = quic.congestion_control.clone().into();
 	transport.validate()?;
 	apply_qlog(&mut transport, quic, role)?;
 	Ok(transport)
@@ -1388,6 +1388,37 @@ mod tests {
 			assert!(!controller.probe, "{end} is not running CUBIC");
 			assert!(controller.cwnd < u64::MAX, "{end} is not running CUBIC");
 		}
+	}
+
+	/// Loopback test: an application's own factory builds both ends' live controllers. It counts
+	/// its builds and hands out CUBIC, which can't probe where the default BBRv3 can, so each end
+	/// is seen running it.
+	#[tokio::test]
+	async fn custom_reaches_the_live_connection() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		#[derive(Default)]
+		struct Counting(AtomicUsize);
+
+		impl kongest::Factory for Counting {
+			fn build(self: Arc<Self>, init: kongest::Init) -> Box<dyn kongest::Controller> {
+				self.0.fetch_add(1, Ordering::Relaxed);
+				Arc::new(kongest::cubic::Config::default()).build(init)
+			}
+		}
+
+		let factory = Arc::new(Counting::default());
+		let quic = crate::quic::Config {
+			congestion_control: Some(crate::quic::CongestionControl::Custom(factory.clone())),
+			..Default::default()
+		};
+		let live = live(quic).await;
+		for (end, controller) in [("client", live.client), ("server", live.server)] {
+			assert!(!controller.probe, "{end} is not running the custom controller");
+			assert!(controller.cwnd < u64::MAX, "{end} is not running the custom controller");
+		}
+		let builds = factory.0.load(Ordering::Relaxed);
+		assert!(builds >= 2, "one build per end, got {builds}");
 	}
 
 	/// The peers file skips this server's own entry, so every server can share it, and refuses

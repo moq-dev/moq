@@ -5,7 +5,9 @@
 //! packet's [`Packet`] state is stored by the transport and handed back on ACK or loss, so a
 //! controller keeps no per-packet table of its own.
 
-use kio::clock::Instant;
+/// The clock [`Controller`]'s methods and events read, re-exported so an implementation needs no
+/// matching `kio` dependency of its own.
+pub use kio::clock::Instant;
 use std::time::Duration;
 
 use std::sync::Arc;
