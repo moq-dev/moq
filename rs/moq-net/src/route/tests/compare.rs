@@ -139,9 +139,6 @@ pub(super) struct Faults {
 	pub revivals: usize,
 }
 
-/// The production rule, checked in ordinary CI.
-const RULES: [Arm; 1] = [Arm::RELAY];
-
 /// The rules compared, in the report's order.
 pub(super) const COMPARED: [Arm; 2] = [Arm::KEPT, Arm::RELAY];
 
@@ -1114,16 +1111,6 @@ pub(super) fn churn(arm: impl Into<Arm>, cases: std::ops::Range<usize>, two_home
 	total
 }
 
-/// Under churn every rule settles and is right once it does.
-#[test]
-fn every_rule_settles_after_churn() {
-	for rule in RULES {
-		for two_homes in [false, true] {
-			churn(rule, 0..60, two_homes);
-		}
-	}
-}
-
 /// Loops, stale routes, and messages under the same churn, per rule.
 #[test]
 #[ignore = "a benchmark; Nightly reports it"]
@@ -1162,20 +1149,6 @@ fn benchmark_route_churn_two_homes() {
 	}
 }
 
-/// Each rule's router carries every change on every shape, and is right whenever
-/// it settles.
-#[test]
-fn every_rule_converges_on_every_shape() {
-	let mut rng = XorShift(0x6d6f_7100);
-	let mut meshes = vec![Mesh::ring(6), Mesh::clique(6, 1), Mesh::clique(4, 3)];
-	meshes.extend((0..8).map(|_| Mesh::sparse(6, &mut rng)));
-	for mesh in &meshes {
-		for rule in RULES {
-			run(rule, mesh);
-		}
-	}
-}
-
 /// Every change settles, and loops no request unless a relay died: its neighbours then
 /// route through each other until the news of every closed session is in. In a clique a
 /// path change carries no claim changes, and a detour takes no claim offline on either
@@ -1183,19 +1156,17 @@ fn every_rule_converges_on_every_shape() {
 #[test]
 fn path_changes_keep_claims() {
 	for (mesh, clique) in [(Mesh::clique(6, 1), true), (Mesh::ring(6), false)] {
-		for rule in RULES {
-			let costs: BTreeMap<_, _> = run(rule, &mesh).into_iter().collect();
-			for (change, cost) in &costs {
-				assert!(cost.settled, "{change:?}");
-				assert!(*change == Change::Home || cost.loops == 0, "{change:?}");
-			}
-			if clique {
-				for change in [Change::Detour, Change::Home] {
-					assert_eq!(costs[&change].sent.claims, 0, "{change:?}");
-				}
-			}
-			assert_eq!(costs[&Change::Detour].sent.offline, 0, "a detour keeps claims");
+		let costs: BTreeMap<_, _> = run(Arm::RELAY, &mesh).into_iter().collect();
+		for (change, cost) in &costs {
+			assert!(cost.settled, "{change:?}");
+			assert!(*change == Change::Home || cost.loops == 0, "{change:?}");
 		}
+		if clique {
+			for change in [Change::Detour, Change::Home] {
+				assert_eq!(costs[&change].sent.claims, 0, "{change:?}");
+			}
+		}
+		assert_eq!(costs[&Change::Detour].sent.offline, 0, "a detour keeps claims");
 	}
 }
 

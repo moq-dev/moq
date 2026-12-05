@@ -5010,136 +5010,62 @@ mod tests {
 	}
 
 	/// A reader below an ended claim that shows another claim there, lost in the same
-	/// message, shows it unavailable for the debounce rather than ending it, while the
-	/// ended claim's copy there stays held back.
+	/// message, shows it unavailable for the debounce rather than ending it, nearer than the
+	/// ended claim's copy or at its distance, while that copy stays held back. A copy of the
+	/// ended claim the same message loses ends with it, whether or not another node holds it:
+	/// the publisher's end covers every copy.
 	#[test]
-	fn a_claim_lost_beside_an_ended_one_waits_out_the_debounce() {
-		let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
-		open(&mut router, 2, Role::Routing(node(2)));
-		open(&mut router, 4, Role::Routing(node(4)));
-		router.recv(2, route(2, 2, 1)).unwrap();
-		router.recv(4, route(4, 4, 2)).unwrap();
-		let live = |path: &str, chain: Vec<Id>, above: u64| {
-			let Change::Live(claim) = chained(chain) else {
-				unreachable!("a live claim");
+	fn a_claim_lost_beside_an_ended_one() {
+		// The lost claim's chain and distance, whether node 4 holds a copy of the ended claim
+		// there, and whether the lost claim waits out the debounce rather than ending.
+		for (chain, above, other, waits) in [
+			(vec![8, 2], 0, true, true),
+			(vec![8, 2], 1, true, true),
+			(vec![9, 2], 1, true, false),
+			(vec![9, 2], 1, false, false),
+		] {
+			let case = format!("{chain:?} above {above}, other holder {other}");
+			let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
+			open(&mut router, 2, Role::Routing(node(2)));
+			if other {
+				open(&mut router, 4, Role::Routing(node(4)));
+			}
+			router.recv(2, route(2, 2, 1)).unwrap();
+			if other {
+				router.recv(4, route(4, 4, 2)).unwrap();
+			}
+			let live = |path: &str, chain: Vec<Id>, above: u64| {
+				let Change::Live(claim) = chained(chain) else {
+					unreachable!("a live claim");
+				};
+				let item = Run { epoch: 0, above };
+				((p(path), 7), Change::Live(Claim { item, ..claim }))
 			};
-			let item = Run { epoch: 0, above };
-			((p(path), 7), Change::Live(Claim { item, ..claim }))
-		};
-		let claims = |origin: Id, changes, floor: Rev| Msg::Claims {
-			origin: node(origin),
-			changes,
-			floor,
-		};
-		let changes = vec![live("live", vec![9, 2], 0), live("live/hd", vec![8, 2], 0)];
-		router.recv(2, claims(2, changes, 1)).unwrap();
-		router
-			.recv(4, claims(4, vec![live("live/hd", vec![9, 4], 1)], 1))
-			.unwrap();
-		let shown = |router: &Router<usize, u64, Run>| router.shown().get(&(7, p("live/hd"))).cloned();
-		assert_eq!(shown(&router).map(|shown| shown.item.above), Some(0));
-
-		let changes = vec![((p("live"), 7), Change::Ended), ((p("live/hd"), 7), Change::Lost)];
-		router.recv(2, claims(2, changes, 2)).unwrap();
-		let shown = shown(&router).expect("the lost claim shows for the debounce");
-		assert_eq!((shown.item.above, shown.available), (0, false));
-	}
-
-	/// As [`Self::a_claim_lost_beside_an_ended_one_waits_out_the_debounce`], with the lost
-	/// claim another announcer's at the copy's own distance: still lost, not ended.
-	#[test]
-	fn a_claim_lost_beside_an_ended_one_at_the_same_distance_waits_out_the_debounce() {
-		let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
-		open(&mut router, 2, Role::Routing(node(2)));
-		open(&mut router, 4, Role::Routing(node(4)));
-		router.recv(2, route(2, 2, 1)).unwrap();
-		router.recv(4, route(4, 4, 2)).unwrap();
-		let live = |path: &str, chain: Vec<Id>, above: u64| {
-			let Change::Live(claim) = chained(chain) else {
-				unreachable!("a live claim");
+			let claims = |origin: Id, changes, floor: Rev| Msg::Claims {
+				origin: node(origin),
+				changes,
+				floor,
 			};
-			let item = Run { epoch: 0, above };
-			((p(path), 7), Change::Live(Claim { item, ..claim }))
-		};
-		let claims = |origin: Id, changes, floor: Rev| Msg::Claims {
-			origin: node(origin),
-			changes,
-			floor,
-		};
-		let changes = vec![live("live", vec![9, 2], 0), live("live/hd", vec![8, 2], 1)];
-		router.recv(2, claims(2, changes, 1)).unwrap();
-		router
-			.recv(4, claims(4, vec![live("live/hd", vec![9, 4], 1)], 1))
-			.unwrap();
-		assert!(router.shown().contains_key(&(7, p("live/hd"))));
+			let changes = vec![live("live", vec![9, 2], 0), live("live/hd", chain.clone(), above)];
+			router.recv(2, claims(2, changes, 1)).unwrap();
+			if other {
+				router
+					.recv(4, claims(4, vec![live("live/hd", vec![9, 4], 1)], 1))
+					.unwrap();
+			}
+			assert!(router.shown().contains_key(&(7, p("live/hd"))), "{case}");
 
-		let changes = vec![((p("live"), 7), Change::Ended), ((p("live/hd"), 7), Change::Lost)];
-		router.recv(2, claims(2, changes, 2)).unwrap();
-		let shown = router.shown().get(&(7, p("live/hd"))).cloned();
-		let shown = shown.expect("the lost claim shows for the debounce");
-		assert!(!shown.available);
-	}
-
-	/// A copy of an ended claim that the same message loses ends with it: the publisher's
-	/// end covers every copy.
-	#[test]
-	fn a_copy_lost_beside_its_ended_claim_ends() {
-		let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
-		open(&mut router, 2, Role::Routing(node(2)));
-		open(&mut router, 4, Role::Routing(node(4)));
-		router.recv(2, route(2, 2, 1)).unwrap();
-		router.recv(4, route(4, 4, 2)).unwrap();
-		let live = |path: &str, chain: Vec<Id>, above: u64| {
-			let Change::Live(claim) = chained(chain) else {
-				unreachable!("a live claim");
-			};
-			let item = Run { epoch: 0, above };
-			((p(path), 7), Change::Live(Claim { item, ..claim }))
-		};
-		let claims = |origin: Id, changes, floor: Rev| Msg::Claims {
-			origin: node(origin),
-			changes,
-			floor,
-		};
-		let changes = vec![live("live", vec![9, 2], 0), live("live/hd", vec![9, 2], 1)];
-		router.recv(2, claims(2, changes, 1)).unwrap();
-		router
-			.recv(4, claims(4, vec![live("live/hd", vec![9, 4], 1)], 1))
-			.unwrap();
-		assert!(router.shown().contains_key(&(7, p("live/hd"))));
-
-		let changes = vec![((p("live"), 7), Change::Ended), ((p("live/hd"), 7), Change::Lost)];
-		router.recv(2, claims(2, changes, 2)).unwrap();
-		assert!(!router.shown().contains_key(&(7, p("live/hd"))), "ended, not lost");
-	}
-
-	/// As [`Self::a_copy_lost_beside_its_ended_claim_ends`], with no other holder of the
-	/// copy: nothing is left to hold back, and the reader still ends.
-	#[test]
-	fn a_copy_lost_beside_its_ended_claim_ends_with_no_other_holder() {
-		let mut router = Router::<usize, u64, Run>::new(node(1), debounce(HOP));
-		open(&mut router, 2, Role::Routing(node(2)));
-		router.recv(2, route(2, 2, 1)).unwrap();
-		let live = |path: &str, above: u64| {
-			let Change::Live(claim) = chained(vec![9, 2]) else {
-				unreachable!("a live claim");
-			};
-			let item = Run { epoch: 0, above };
-			((p(path), 7), Change::Live(Claim { item, ..claim }))
-		};
-		let claims = |changes, floor: Rev| Msg::Claims {
-			origin: node(2),
-			changes,
-			floor,
-		};
-		router
-			.recv(2, claims(vec![live("live", 0), live("live/hd", 1)], 1))
-			.unwrap();
-		assert!(router.shown().contains_key(&(7, p("live/hd"))));
-
-		let changes = vec![((p("live"), 7), Change::Ended), ((p("live/hd"), 7), Change::Lost)];
-		router.recv(2, claims(changes, 2)).unwrap();
-		assert!(!router.shown().contains_key(&(7, p("live/hd"))), "ended, not lost");
+			let changes = vec![((p("live"), 7), Change::Ended), ((p("live/hd"), 7), Change::Lost)];
+			router.recv(2, claims(2, changes, 2)).unwrap();
+			let shown = router.shown().get(&(7, p("live/hd"))).cloned();
+			match waits {
+				true => {
+					let shown = shown.expect("the lost claim shows for the debounce");
+					assert_eq!((shown.item.above, shown.available), (above, false), "{case}");
+				}
+				false => assert!(shown.is_none(), "{case}: ended, not lost"),
+			}
+		}
 	}
 
 	/// A copy the ending message loses ends only its own path: another announcer's claim lost

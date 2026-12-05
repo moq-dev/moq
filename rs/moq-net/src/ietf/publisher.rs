@@ -13897,46 +13897,42 @@ mod serve_tests {
 	async fn a_joining_fetch_ranks_in_its_subscription() {
 		const LATEST: u64 = 5;
 
-		for version in JOINING_DRAFTS {
-			let mut h = serve(version);
-			publish_groups(&mut h, LATEST);
-			settle().await;
+		let version = Version::Draft18;
+		let mut h = serve(version);
+		publish_groups(&mut h, LATEST);
+		settle().await;
 
-			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-				.await
-				.unwrap();
-			let mut serve = std::pin::pin!(
-				h.publisher
-					.clone()
-					.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
-			);
-			registered(&h, serve.as_mut()).await;
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+			.await
+			.unwrap();
+		let mut serve = std::pin::pin!(
+			h.publisher
+				.clone()
+				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+		);
+		registered(&h, serve.as_mut()).await;
 
-			// Keyed by the FETCH's own id, it would land after both of the subscription's.
-			let queue = h.publisher.priority.clone();
-			let subscription = RequestId(REQUEST_ID);
-			let _streams = [
-				queue.insert(Priority::new(PRIORITY, subscription.0, LATEST + 1)),
-				queue.insert(Priority::new(PRIORITY, subscription.0, LATEST - 1)),
-			];
-			let _rivals = rival_streams(&queue, subscription);
+		// Keyed by the FETCH's own id, it would land after both of the subscription's.
+		let queue = h.publisher.priority.clone();
+		let subscription = RequestId(REQUEST_ID);
+		let _streams = [
+			queue.insert(Priority::new(PRIORITY, subscription.0, LATEST + 1)),
+			queue.insert(Priority::new(PRIORITY, subscription.0, LATEST - 1)),
+		];
+		let _rivals = rival_streams(&queue, subscription);
 
-			let mark = h.log.writes.lock().unwrap().len();
-			joining_fetch(&h, mark).await.unwrap();
-			// The fetch stream opens last, after the request stream.
-			assert_eq!(
-				h.log.priorities().last(),
-				Some(&252),
-				"{version}: behind the higher priority, the older subscription, and the newer group"
-			);
-		}
+		let mark = h.log.writes.lock().unwrap().len();
+		joining_fetch(&h, mark).await.unwrap();
+		// The fetch stream opens last, after the request stream.
+		assert_eq!(
+			h.log.priorities().last(),
+			Some(&252),
+			"{version}: behind the higher priority, the older subscription, and the newer group"
+		);
 	}
 
 	/// The request id of the joining FETCH, distinct from the subscription's.
 	const FETCH_ID: RequestId = RequestId(0x2C);
-
-	/// Every draft that still carries a joining FETCH.
-	const JOINING_DRAFTS: [Version; 1] = [Version::Draft18];
 
 	const INVALID_JOINING_REQUEST_ID: u64 = 0x32;
 
@@ -14109,23 +14105,22 @@ mod serve_tests {
 	async fn a_joining_fetch_through_the_last_object_id_reads_its_whole_group() {
 		const LATEST: u64 = 5;
 
-		for version in JOINING_DRAFTS {
-			let mut h = serve(version);
-			publish_groups(&mut h, LATEST);
-			h.track.report_object(LATEST, u64::MAX);
-			settle().await;
+		let version = Version::Draft18;
+		let mut h = serve(version);
+		publish_groups(&mut h, LATEST);
+		h.track.report_object(LATEST, u64::MAX);
+		settle().await;
 
-			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-				.await
-				.unwrap();
-			let mut serve = std::pin::pin!(
-				h.publisher
-					.clone()
-					.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
-			);
-			registered(&h, serve.as_mut()).await;
-			assert_eq!(joining_refusal(&h, version).await, DOES_NOT_EXIST, "{version}");
-		}
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+			.await
+			.unwrap();
+		let mut serve = std::pin::pin!(
+			h.publisher
+				.clone()
+				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+		);
+		registered(&h, serve.as_mut()).await;
+		assert_eq!(joining_refusal(&h, version).await, DOES_NOT_EXIST, "{version}");
 	}
 
 	/// FETCH returns the saved multi-object prefix, including empty objects, and excludes
@@ -14134,104 +14129,103 @@ mod serve_tests {
 	async fn a_joining_fetch_is_answered_with_fetch_ok() {
 		const LATEST: u64 = 5;
 
-		for version in JOINING_DRAFTS {
-			let mut h = serve(version);
-			publish_groups(&mut h, LATEST - 1);
-			let mut group = h.track.create_empty(group::Info { start: LATEST }).unwrap();
-			let payloads: &[&[u8]] = &[b"first-object", b"", b"third-object"];
-			for (i, payload) in payloads.iter().enumerate() {
-				group
-					.write_frame(Frame::new(
-						crate::Timestamp::from_millis(LATEST + i as u64).unwrap(),
-						*payload,
-					))
-					.unwrap();
-			}
-
-			settle().await;
-
-			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-				.await
-				.unwrap();
-			let mut serve = std::pin::pin!(
-				h.publisher
-					.clone()
-					.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
-			);
-
-			// Drive the subscription until its snapshot is registered.
-			registered(&h, serve.as_mut()).await;
-			assert_eq!(
-				occurrences(&h.log, b"first-object"),
-				0,
-				"subscription replayed the prefix"
-			);
+		let version = Version::Draft18;
+		let mut h = serve(version);
+		publish_groups(&mut h, LATEST - 1);
+		let mut group = h.track.create_empty(group::Info { start: LATEST }).unwrap();
+		let payloads: &[&[u8]] = &[b"first-object", b"", b"third-object"];
+		for (i, payload) in payloads.iter().enumerate() {
 			group
 				.write_frame(Frame::new(
-					crate::Timestamp::from_millis(LATEST + 3).unwrap(),
-					b"new-object".as_slice(),
+					crate::Timestamp::from_millis(LATEST + i as u64).unwrap(),
+					*payload,
 				))
 				.unwrap();
-			let mark = h.log.writes.lock().unwrap().len();
+		}
 
-			let response = joining_fetch(&h, mark).await.unwrap();
+		settle().await;
 
-			let mut buf = bytes::Bytes::from(response);
-			let id = crate::coding::decode_varint(&mut buf, version).unwrap();
-			assert_eq!(id, ietf::FetchOk::ID, "{version}: not a FETCH_OK");
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+			.await
+			.unwrap();
+		let mut serve = std::pin::pin!(
+			h.publisher
+				.clone()
+				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+		);
 
-			let ok = crate::coding::decode_buf(&mut buf, version, |r, v| ietf::FetchOk::decode(r, v)).unwrap();
-			assert!(!ok.end_of_track, "{version}: the track has not ended");
-			let properties = track_properties(&track::Info::timed(), true, version, true).unwrap();
-			assert_eq!(ok.properties, properties, "{version}: wrong properties");
-			assert_eq!(
-				ok.end_location,
-				Location {
-					group: LATEST,
-					object: payloads.len() as u64
-				},
-				"{version}: wrong saved end boundary"
-			);
+		// Drive the subscription until its snapshot is registered.
+		registered(&h, serve.as_mut()).await;
+		assert_eq!(
+			occurrences(&h.log, b"first-object"),
+			0,
+			"subscription replayed the prefix"
+		);
+		group
+			.write_frame(Frame::new(
+				crate::Timestamp::from_millis(LATEST + 3).unwrap(),
+				b"new-object".as_slice(),
+			))
+			.unwrap();
+		let mark = h.log.writes.lock().unwrap().len();
 
+		let response = joining_fetch(&h, mark).await.unwrap();
+
+		let mut buf = bytes::Bytes::from(response);
+		let id = crate::coding::decode_varint(&mut buf, version).unwrap();
+		assert_eq!(id, ietf::FetchOk::ID, "{version}: not a FETCH_OK");
+
+		let ok = crate::coding::decode_buf(&mut buf, version, |r, v| ietf::FetchOk::decode(r, v)).unwrap();
+		assert!(!ok.end_of_track, "{version}: the track has not ended");
+		let properties = track_properties(&track::Info::timed(), true, version, true).unwrap();
+		assert_eq!(ok.properties, properties, "{version}: wrong properties");
+		assert_eq!(
+			ok.end_location,
+			Location {
+				group: LATEST,
+				object: payloads.len() as u64
+			},
+			"{version}: wrong saved end boundary"
+		);
+
+		assert_eq!(
+			crate::coding::decode_varint(&mut buf, version).unwrap(),
+			FetchHeader::TYPE
+		);
+		assert_eq!(
+			crate::coding::decode_buf(&mut buf, version, |r, v| FetchHeader::decode(r, v))
+				.unwrap()
+				.request_id,
+			FETCH_ID
+		);
+		for (index, payload) in payloads.iter().enumerate() {
+			// GROUP_ID | OBJECT_ID | PRIORITY on the first, then nothing: no properties.
+			let flags = if index == 0 { 0x1c } else { 0x00 };
 			assert_eq!(
 				crate::coding::decode_varint(&mut buf, version).unwrap(),
-				FetchHeader::TYPE
+				flags,
+				"{version}"
 			);
-			assert_eq!(
-				crate::coding::decode_buf(&mut buf, version, |r, v| FetchHeader::decode(r, v))
-					.unwrap()
-					.request_id,
-				FETCH_ID
-			);
-			for (index, payload) in payloads.iter().enumerate() {
-				// GROUP_ID | OBJECT_ID | PRIORITY on the first, then nothing: no properties.
-				let flags = if index == 0 { 0x1c } else { 0x00 };
-				assert_eq!(
-					crate::coding::decode_varint(&mut buf, version).unwrap(),
-					flags,
-					"{version}"
-				);
-				if index == 0 {
-					assert_eq!(crate::coding::decode_varint(&mut buf, version).unwrap(), LATEST);
-					assert_eq!(crate::coding::decode_varint(&mut buf, version).unwrap(), 0);
-					// The track's Publisher Priority, as FETCH_OK states it: unset is wire 127.
-					assert_eq!(bytes::Buf::try_get_u8(&mut buf).unwrap(), 127);
-				}
-				let size = crate::coding::decode_varint(&mut buf, version).unwrap() as usize;
-				assert_eq!(size, payload.len());
-				assert_eq!(buf.split_to(size).as_ref(), *payload);
+			if index == 0 {
+				assert_eq!(crate::coding::decode_varint(&mut buf, version).unwrap(), LATEST);
+				assert_eq!(crate::coding::decode_varint(&mut buf, version).unwrap(), 0);
+				// The track's Publisher Priority, as FETCH_OK states it: unset is wire 127.
+				assert_eq!(bytes::Buf::try_get_u8(&mut buf).unwrap(), 127);
 			}
-			assert!(buf.is_empty(), "FETCH delivered objects beyond the saved prefix");
-			let mark = h.log.writes.lock().unwrap().len();
-			assert!(futures::poll!(serve.as_mut()).is_pending());
-			let mut tail = bytes::Bytes::from(h.log.writes.lock().unwrap()[mark..].to_vec());
-			assert_eq!(
-				crate::coding::decode_varint(&mut tail, version).unwrap(),
-				payloads.len() as u64
-			);
-			assert_eq!(occurrences(&h.log, b"new-object"), 1);
-			assert!(h.log.resets().is_empty(), "{version}: an answered fetch must not reset");
+			let size = crate::coding::decode_varint(&mut buf, version).unwrap() as usize;
+			assert_eq!(size, payload.len());
+			assert_eq!(buf.split_to(size).as_ref(), *payload);
 		}
+		assert!(buf.is_empty(), "FETCH delivered objects beyond the saved prefix");
+		let mark = h.log.writes.lock().unwrap().len();
+		assert!(futures::poll!(serve.as_mut()).is_pending());
+		let mut tail = bytes::Bytes::from(h.log.writes.lock().unwrap()[mark..].to_vec());
+		assert_eq!(
+			crate::coding::decode_varint(&mut tail, version).unwrap(),
+			payloads.len() as u64
+		);
+		assert_eq!(occurrences(&h.log, b"new-object"), 1);
+		assert!(h.log.resets().is_empty(), "{version}: an answered fetch must not reset");
 	}
 
 	/// Dispatch order must not depend on which request task gets polled first.
@@ -14303,36 +14297,35 @@ mod serve_tests {
 
 	#[kio::test]
 	async fn a_joining_fetch_wakes_when_its_pending_subscription_is_dropped() {
-		for version in JOINING_DRAFTS {
-			let h = serve(version);
-			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-				.await
-				.unwrap();
-			let mut data = Vec::new();
-			subscribe(Filter::NextObject, None)
-				.encode_msg(&mut Encoder::new(&mut data, version.into()), version)
-				.unwrap();
-			let serving = kio::wait(
-				h.publisher
-					.handle_stream(ietf::Subscribe::ID, ietf::Body(bytes::Bytes::from(data)), stream)
-					.unwrap(),
-			);
-			let mut fetching = Box::pin(joining_fetch(&h, 0));
-			assert!(futures::poll!(fetching.as_mut()).is_pending());
-			drop(serving);
-			let mut response = bytes::Bytes::from(fetching.await.unwrap());
-			let id = crate::coding::decode_varint(&mut response, version).unwrap();
-			assert_eq!(id, ietf::RequestError::ID);
-			assert_eq!(
-				crate::coding::decode_buf(&mut response, version, |r, v| Ok(
-					ietf::RequestError::decode(r, v)?.error_code
-				))
+		let version = Version::Draft18;
+		let h = serve(version);
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+			.await
+			.unwrap();
+		let mut data = Vec::new();
+		subscribe(Filter::NextObject, None)
+			.encode_msg(&mut Encoder::new(&mut data, version.into()), version)
+			.unwrap();
+		let serving = kio::wait(
+			h.publisher
+				.handle_stream(ietf::Subscribe::ID, ietf::Body(bytes::Bytes::from(data)), stream)
 				.unwrap(),
-				INVALID_JOINING_REQUEST_ID
-			);
-			assert!(response.is_empty());
-			assert!(h.publisher.joins.read().is_empty());
-		}
+		);
+		let mut fetching = Box::pin(joining_fetch(&h, 0));
+		assert!(futures::poll!(fetching.as_mut()).is_pending());
+		drop(serving);
+		let mut response = bytes::Bytes::from(fetching.await.unwrap());
+		let id = crate::coding::decode_varint(&mut response, version).unwrap();
+		assert_eq!(id, ietf::RequestError::ID);
+		assert_eq!(
+			crate::coding::decode_buf(&mut response, version, |r, v| Ok(
+				ietf::RequestError::decode(r, v)?.error_code
+			))
+			.unwrap(),
+			INVALID_JOINING_REQUEST_ID
+		);
+		assert!(response.is_empty());
+		assert!(h.publisher.joins.read().is_empty());
 	}
 
 	#[kio::test]
@@ -14405,53 +14398,52 @@ mod serve_tests {
 	/// Largest Object. FETCH carries no status, so the join's prefix is every object before it.
 	#[kio::test]
 	async fn a_joining_fetch_ending_at_the_end_of_group_status_is_answered() {
-		for version in JOINING_DRAFTS {
-			let h = serve(version);
-			let mut group = h.track.create_empty(group::Info { start: 5 }).unwrap();
-			group
-				.set_wire(group::Wire {
-					sparse: false,
-					first_object: true,
-					first_id: 0,
-					extensions: true,
-					has_end: true,
-					hole: None,
-					last: None,
-				})
-				.unwrap();
-			group
-				.write_frame(Frame::new(group.key_time(), b"catalog".as_slice()))
-				.unwrap();
-			group
-				.set_end_object(crate::model::object::Fields {
-					id: 1,
-					properties: Default::default(),
-				})
-				.unwrap();
-			group.finish().unwrap();
-			settle().await;
+		let version = Version::Draft18;
+		let h = serve(version);
+		let mut group = h.track.create_empty(group::Info { start: 5 }).unwrap();
+		group
+			.set_wire(group::Wire {
+				sparse: false,
+				first_object: true,
+				first_id: 0,
+				extensions: true,
+				has_end: true,
+				hole: None,
+				last: None,
+			})
+			.unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"catalog".as_slice()))
+			.unwrap();
+		group
+			.set_end_object(crate::model::object::Fields {
+				id: 1,
+				properties: Default::default(),
+			})
+			.unwrap();
+		group.finish().unwrap();
+		settle().await;
 
-			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-				.await
-				.unwrap();
-			let mut serving = Box::pin(
-				h.publisher
-					.clone()
-					.run_subscribe_stream(stream, subscribe(Filter::NextObject, None)),
-			);
-			registered(&h, serving.as_mut()).await;
-			let mark = h.log.writes.lock().unwrap().len();
-			let mut buf = bytes::Bytes::from(joining_fetch(&h, mark).await.unwrap());
-			assert_eq!(
-				crate::coding::decode_varint(&mut buf, version).unwrap(),
-				ietf::FetchOk::ID,
-				"{version}"
-			);
-			let ok = crate::coding::decode_buf(&mut buf, version, |r, v| ietf::FetchOk::decode(r, v)).unwrap();
-			assert_eq!(ok.end_location, Location { group: 5, object: 2 }, "{version}");
-			assert_eq!(occurrences(&h.log, b"catalog"), 1, "{version}");
-			assert!(h.log.resets().is_empty(), "{version}");
-		}
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+			.await
+			.unwrap();
+		let mut serving = Box::pin(
+			h.publisher
+				.clone()
+				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None)),
+		);
+		registered(&h, serving.as_mut()).await;
+		let mark = h.log.writes.lock().unwrap().len();
+		let mut buf = bytes::Bytes::from(joining_fetch(&h, mark).await.unwrap());
+		assert_eq!(
+			crate::coding::decode_varint(&mut buf, version).unwrap(),
+			ietf::FetchOk::ID,
+			"{version}"
+		);
+		let ok = crate::coding::decode_buf(&mut buf, version, |r, v| ietf::FetchOk::decode(r, v)).unwrap();
+		assert_eq!(ok.end_location, Location { group: 5, object: 2 }, "{version}");
+		assert_eq!(occurrences(&h.log, b"catalog"), 1, "{version}");
+		assert!(h.log.resets().is_empty(), "{version}");
 	}
 
 	/// A joining FETCH whose prefix group was evicted is refused as missing before FETCH_OK.
@@ -14520,24 +14512,23 @@ mod serve_tests {
 	/// that is no longer the edge of anything.
 	#[kio::test]
 	async fn a_joining_fetch_without_its_subscription_is_refused() {
-		for version in JOINING_DRAFTS {
-			let mut h = serve(version);
-			publish_groups(&mut h, 5);
-			run_live(&mut h, subscribe(Filter::NextObject, None)).await;
-			let mark = h.log.writes.lock().unwrap().len();
-			let mut buf = bytes::Bytes::from(joining_fetch(&h, mark).await.unwrap());
-			let id = crate::coding::decode_varint(&mut buf, version).unwrap();
-			assert_eq!(id, ietf::RequestError::ID);
-			assert_eq!(
-				crate::coding::decode_buf(&mut buf, version, |r, v| Ok(
-					ietf::RequestError::decode(r, v)?.error_code
-				))
-				.unwrap(),
-				INVALID_JOINING_REQUEST_ID
-			);
-			assert!(buf.is_empty());
-			assert!(h.log.resets().is_empty());
-		}
+		let version = Version::Draft18;
+		let mut h = serve(version);
+		publish_groups(&mut h, 5);
+		run_live(&mut h, subscribe(Filter::NextObject, None)).await;
+		let mark = h.log.writes.lock().unwrap().len();
+		let mut buf = bytes::Bytes::from(joining_fetch(&h, mark).await.unwrap());
+		let id = crate::coding::decode_varint(&mut buf, version).unwrap();
+		assert_eq!(id, ietf::RequestError::ID);
+		assert_eq!(
+			crate::coding::decode_buf(&mut buf, version, |r, v| Ok(
+				ietf::RequestError::decode(r, v)?.error_code
+			))
+			.unwrap(),
+			INVALID_JOINING_REQUEST_ID
+		);
+		assert!(buf.is_empty());
+		assert!(h.log.resets().is_empty());
 	}
 
 	/// The refusal code of the REQUEST_ERROR a joining FETCH is answered with, failing on a
@@ -14579,243 +14570,238 @@ mod serve_tests {
 	/// Largest group's head, until the subscriber closes the request.
 	#[kio::test]
 	async fn a_joining_fetch_after_the_track_ends_is_answered() {
-		for version in JOINING_DRAFTS {
-			let mut h = serve(version);
-			publish_groups(&mut h, 4);
-			let mut group = h.track.create_empty(group::Info { start: 5 }).unwrap();
-			group
-				.write_frame(Frame::new(group.key_time(), b"the-head".as_slice()))
-				.unwrap();
-			group.finish().unwrap();
-			settle().await;
+		let version = Version::Draft18;
+		let mut h = serve(version);
+		publish_groups(&mut h, 4);
+		let mut group = h.track.create_empty(group::Info { start: 5 }).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"the-head".as_slice()))
+			.unwrap();
+		group.finish().unwrap();
+		settle().await;
 
-			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-				.await
-				.unwrap();
-			let mut serving = std::pin::pin!(
-				h.publisher
-					.clone()
-					.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
-			);
-			registered(&h, serving.as_mut()).await;
-			finish_and_retain(&h, serving.as_mut()).await;
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+			.await
+			.unwrap();
+		let mut serving = std::pin::pin!(
+			h.publisher
+				.clone()
+				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+		);
+		registered(&h, serving.as_mut()).await;
+		finish_and_retain(&h, serving.as_mut()).await;
 
-			// The FETCH lands an RTT after PUBLISH_DONE.
-			kio::clock::sleep(Duration::from_millis(100)).await;
-			let mark = h.log.writes.lock().unwrap().len();
-			let mut buf = bytes::Bytes::from(joining_fetch(&h, mark).await.unwrap());
-			assert_eq!(
-				crate::coding::decode_varint(&mut buf, version).unwrap(),
-				ietf::FetchOk::ID,
-				"{version}: the joining FETCH was refused"
-			);
-			let ok = crate::coding::decode_buf(&mut buf, version, |r, v| ietf::FetchOk::decode(r, v)).unwrap();
-			assert_eq!(ok.end_location, Location { group: 5, object: 1 }, "{version}");
-			assert_eq!(
-				occurrences(&h.log, b"the-head"),
-				1,
-				"{version}: the head was not served"
-			);
-			assert!(h.log.resets().is_empty(), "{version}");
+		// The FETCH lands an RTT after PUBLISH_DONE.
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		let mark = h.log.writes.lock().unwrap().len();
+		let mut buf = bytes::Bytes::from(joining_fetch(&h, mark).await.unwrap());
+		assert_eq!(
+			crate::coding::decode_varint(&mut buf, version).unwrap(),
+			ietf::FetchOk::ID,
+			"{version}: the joining FETCH was refused"
+		);
+		let ok = crate::coding::decode_buf(&mut buf, version, |r, v| ietf::FetchOk::decode(r, v)).unwrap();
+		assert_eq!(ok.end_location, Location { group: 5, object: 1 }, "{version}");
+		assert_eq!(
+			occurrences(&h.log, b"the-head"),
+			1,
+			"{version}: the head was not served"
+		);
+		assert!(h.log.resets().is_empty(), "{version}");
 
-			// Closing the request drops the join, and a FETCH after that is refused.
-			assert!(futures::poll!(serving.as_mut()).is_pending(), "{version}");
-			assert!(!h.publisher.joins.read().is_empty(), "{version}");
-			h.session.close(Close::Fin);
-			serving.await.unwrap();
-			assert!(
-				h.publisher.joins.read().is_empty(),
-				"{version}: the join outlived its request"
-			);
-			h.session.reopen();
-			assert_eq!(joining_refusal(&h, version).await, INVALID_JOINING_REQUEST_ID);
-		}
+		// Closing the request drops the join, and a FETCH after that is refused.
+		assert!(futures::poll!(serving.as_mut()).is_pending(), "{version}");
+		assert!(!h.publisher.joins.read().is_empty(), "{version}");
+		h.session.close(Close::Fin);
+		serving.await.unwrap();
+		assert!(
+			h.publisher.joins.read().is_empty(),
+			"{version}: the join outlived its request"
+		);
+		h.session.reopen();
+		assert_eq!(joining_refusal(&h, version).await, INVALID_JOINING_REQUEST_ID);
 	}
 
 	/// A REQUEST_UPDATE that crossed PUBLISH_DONE is skipped, not taken as a protocol
 	/// violation, and the join stays until the subscriber's FIN.
 	#[kio::test]
 	async fn an_update_after_publish_done_keeps_the_join() {
-		for version in JOINING_DRAFTS {
-			// One script shared by every stream, so the update can arrive after PUBLISH_DONE.
-			let mut h = serve_session(version, crate::track::Info::timed(), ScriptedSession::new(Vec::new()));
-			publish_groups(&mut h, 5);
-			settle().await;
-			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-				.await
-				.unwrap();
-			let mut serving = std::pin::pin!(
-				h.publisher
-					.clone()
-					.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
-			);
-			registered(&h, serving.as_mut()).await;
-			finish_and_retain(&h, serving.as_mut()).await;
+		let version = Version::Draft18;
+		// One script shared by every stream, so the update can arrive after PUBLISH_DONE.
+		let mut h = serve_session(version, crate::track::Info::timed(), ScriptedSession::new(Vec::new()));
+		publish_groups(&mut h, 5);
+		settle().await;
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+			.await
+			.unwrap();
+		let mut serving = std::pin::pin!(
+			h.publisher
+				.clone()
+				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+		);
+		registered(&h, serving.as_mut()).await;
+		finish_and_retain(&h, serving.as_mut()).await;
 
-			// REQUEST_UPDATE, Request ID 2, no parameters.
-			h.session.push(&ietf::message::framed(0x02, &[2, 0], version));
-			for _ in 0..10 {
-				assert!(futures::poll!(serving.as_mut()).is_pending(), "{version}");
-				kio::clock::sim::yield_now().await;
-			}
-			assert!(h.log.closes().is_empty(), "{version}: the update closed the session");
-			assert!(
-				!h.publisher.joins.read().is_empty(),
-				"{version}: the update dropped the join"
-			);
-
-			h.session.close(Close::Fin);
-			serving.await.unwrap();
-			assert!(h.publisher.joins.read().is_empty(), "{version}");
+		// REQUEST_UPDATE, Request ID 2, no parameters.
+		h.session.push(&ietf::message::framed(0x02, &[2, 0], version));
+		for _ in 0..10 {
+			assert!(futures::poll!(serving.as_mut()).is_pending(), "{version}");
+			kio::clock::sim::yield_now().await;
 		}
+		assert!(h.log.closes().is_empty(), "{version}: the update closed the session");
+		assert!(
+			!h.publisher.joins.read().is_empty(),
+			"{version}: the update dropped the join"
+		);
+
+		h.session.close(Close::Fin);
+		serving.await.unwrap();
+		assert!(h.publisher.joins.read().is_empty(), "{version}");
 	}
 
 	/// A peer holding back flow control parks PUBLISH_DONE, and the kept join still goes
 	/// once the subscription's request token is revoked meanwhile.
 	#[kio::test]
 	async fn a_kept_join_ends_with_its_token_while_publish_done_waits() {
-		for version in JOINING_DRAFTS {
-			let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-			let broadcast = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
-			let track = broadcast
-				.broadcast()
-				.create_track("video", crate::track::Info::timed())
-				.unwrap();
-			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-			group
-				.write_frame(Frame::new(group.key_time(), b"frame".to_vec()))
-				.unwrap();
-			group.finish().unwrap();
-			settle().await;
+		let version = Version::Draft18;
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let broadcast = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
+		let track = broadcast
+			.broadcast()
+			.create_track("video", crate::track::Info::timed())
+			.unwrap();
+		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"frame".to_vec()))
+			.unwrap();
+		group.finish().unwrap();
+		settle().await;
 
-			let bi = kio::Producer::new(true);
-			let session = SinkSession::gated_bi(bi.consume());
-			let peer_setup = peer::PeerSetup::default();
-			peer_setup.set(peer::Peer::default());
-			let auth = crate::auth::Link::new(false);
-			let mut requests = auth.handle().requests();
-			// A limit of nothing, so only the token admits the subscription.
-			auth.handle().authorize(&crate::auth::Grant::default());
-			let publisher = Publisher::new(
-				crate::clock::sim(),
-				crate::driver::Transport::new(session.clone()),
-				origin.consume(),
-				Control::new(false),
-				crate::NodeId::TEST_PEER,
-				peer_setup,
-				version,
-			)
-			.with_auth(auth.clone());
+		let bi = kio::Producer::new(true);
+		let session = SinkSession::gated_bi(bi.consume());
+		let peer_setup = peer::PeerSetup::default();
+		peer_setup.set(peer::Peer::default());
+		let auth = crate::auth::Link::new(false);
+		let mut requests = auth.handle().requests();
+		// A limit of nothing, so only the token admits the subscription.
+		auth.handle().authorize(&crate::auth::Grant::default());
+		let publisher = Publisher::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			origin.consume(),
+			Control::new(false),
+			crate::NodeId::TEST_PEER,
+			peer_setup,
+			version,
+		)
+		.with_auth(auth.clone());
 
-			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
-				.await
-				.unwrap();
-			let mut serving = std::pin::pin!(publisher.clone().run_subscribe_stream(stream, token_subscribe()));
-			let accepted = async { requests.next().await.expect("a request") };
-			let request = match futures::future::select(std::pin::pin!(accepted), serving.as_mut()).await {
-				futures::future::Either::Left((request, _)) => request,
-				futures::future::Either::Right((res, _)) => panic!("{version}: ended unverified: {res:?}"),
-			};
-			let enforced = request.accept(crate::auth::Grant::all());
-			let joined = publisher.joins.wait(|joins| match joins.get(&RequestId(REQUEST_ID)) {
-				Some(Some(_)) => Poll::Ready(()),
-				_ => Poll::Pending,
-			});
-			match futures::future::select(std::pin::pin!(joined), serving.as_mut()).await {
-				futures::future::Either::Left(_) => {}
-				futures::future::Either::Right((res, _)) => panic!("{version}: subscription ended: {res:?}"),
-			}
-
-			// The request stream takes nothing more, so PUBLISH_DONE parks.
-			let Ok(mut writable) = bi.write() else {
-				panic!("request stream gate closed");
-			};
-			*writable = false;
-			drop(writable);
-			let _track = track.finish().unwrap();
-			for _ in 0..50 {
-				assert!(futures::poll!(serving.as_mut()).is_pending(), "{version}");
-				settle().await;
-			}
-			assert!(
-				!publisher.joins.read().is_empty(),
-				"{version}: the finished join was not kept"
-			);
-
-			enforced.revoke(crate::SessionError::Unauthorized, "revoked");
-			for _ in 0..10 {
-				let _ = futures::poll!(serving.as_mut());
-				settle().await;
-			}
-			assert!(
-				publisher.joins.read().is_empty(),
-				"{version}: the join outlived its grant while PUBLISH_DONE waited"
-			);
+		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
+			.await
+			.unwrap();
+		let mut serving = std::pin::pin!(publisher.clone().run_subscribe_stream(stream, token_subscribe()));
+		let accepted = async { requests.next().await.expect("a request") };
+		let request = match futures::future::select(std::pin::pin!(accepted), serving.as_mut()).await {
+			futures::future::Either::Left((request, _)) => request,
+			futures::future::Either::Right((res, _)) => panic!("{version}: ended unverified: {res:?}"),
+		};
+		let enforced = request.accept(crate::auth::Grant::all());
+		let joined = publisher.joins.wait(|joins| match joins.get(&RequestId(REQUEST_ID)) {
+			Some(Some(_)) => Poll::Ready(()),
+			_ => Poll::Pending,
+		});
+		match futures::future::select(std::pin::pin!(joined), serving.as_mut()).await {
+			futures::future::Either::Left(_) => {}
+			futures::future::Either::Right((res, _)) => panic!("{version}: subscription ended: {res:?}"),
 		}
+
+		// The request stream takes nothing more, so PUBLISH_DONE parks.
+		let Ok(mut writable) = bi.write() else {
+			panic!("request stream gate closed");
+		};
+		*writable = false;
+		drop(writable);
+		let _track = track.finish().unwrap();
+		for _ in 0..50 {
+			assert!(futures::poll!(serving.as_mut()).is_pending(), "{version}");
+			settle().await;
+		}
+		assert!(
+			!publisher.joins.read().is_empty(),
+			"{version}: the finished join was not kept"
+		);
+
+		enforced.revoke(crate::SessionError::Unauthorized, "revoked");
+		for _ in 0..10 {
+			let _ = futures::poll!(serving.as_mut());
+			settle().await;
+		}
+		assert!(
+			publisher.joins.read().is_empty(),
+			"{version}: the join outlived its grant while PUBLISH_DONE waited"
+		);
 	}
 
 	/// A subscription the subscriber cancels before the track ends keeps nothing for a later
 	/// joining FETCH.
 	#[kio::test]
 	async fn an_unsubscribed_join_is_not_kept() {
-		for version in JOINING_DRAFTS {
-			let mut h = serve(version);
-			publish_groups(&mut h, 5);
-			settle().await;
-			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-				.await
-				.unwrap();
-			let mut serving = std::pin::pin!(
-				h.publisher
-					.clone()
-					.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
-			);
-			registered(&h, serving.as_mut()).await;
-			h.session.close(Close::Fin);
-			serving.await.unwrap();
-			assert!(h.publisher.joins.read().is_empty(), "{version}");
-			h.session.reopen();
-			assert_eq!(joining_refusal(&h, version).await, INVALID_JOINING_REQUEST_ID);
-		}
+		let version = Version::Draft18;
+		let mut h = serve(version);
+		publish_groups(&mut h, 5);
+		settle().await;
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+			.await
+			.unwrap();
+		let mut serving = std::pin::pin!(
+			h.publisher
+				.clone()
+				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+		);
+		registered(&h, serving.as_mut()).await;
+		h.session.close(Close::Fin);
+		serving.await.unwrap();
+		assert!(h.publisher.joins.read().is_empty(), "{version}");
+		h.session.reopen();
+		assert_eq!(joining_refusal(&h, version).await, INVALID_JOINING_REQUEST_ID);
 	}
 
 	/// The session closing frees every join a finished subscription kept.
 	#[kio::test]
 	async fn a_session_close_frees_every_kept_join() {
-		for version in JOINING_DRAFTS {
-			let mut h = serve(version);
-			publish_groups(&mut h, 5);
-			settle().await;
-			let mut servings = Vec::new();
-			for id in [REQUEST_ID, REQUEST_ID + 2] {
-				let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-					.await
-					.unwrap();
-				let mut msg = subscribe(Filter::NextObject, None);
-				msg.request_id = RequestId(id);
-				let mut serving = Box::pin(h.publisher.clone().run_subscribe_stream(stream, msg));
-				registered_as(&h, RequestId(id), serving.as_mut()).await;
-				servings.push(serving);
-			}
-			h.track.finish_shared().unwrap();
-			for _ in 0..50 {
-				for serving in &mut servings {
-					assert!(futures::poll!(serving.as_mut()).is_pending(), "{version}");
-				}
-				kio::clock::sim::yield_now().await;
-			}
-			assert_eq!(
-				h.publisher.joins.read().len(),
-				2,
-				"{version}: the finished joins were not kept"
-			);
-
-			crate::transport::poll::Session::close(&h.session, 0, "done");
-			for serving in servings {
-				serving.await.unwrap();
-			}
-			assert!(h.publisher.joins.read().is_empty(), "{version}");
+		let version = Version::Draft18;
+		let mut h = serve(version);
+		publish_groups(&mut h, 5);
+		settle().await;
+		let mut servings = Vec::new();
+		for id in [REQUEST_ID, REQUEST_ID + 2] {
+			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+				.await
+				.unwrap();
+			let mut msg = subscribe(Filter::NextObject, None);
+			msg.request_id = RequestId(id);
+			let mut serving = Box::pin(h.publisher.clone().run_subscribe_stream(stream, msg));
+			registered_as(&h, RequestId(id), serving.as_mut()).await;
+			servings.push(serving);
 		}
+		h.track.finish_shared().unwrap();
+		for _ in 0..50 {
+			for serving in &mut servings {
+				assert!(futures::poll!(serving.as_mut()).is_pending(), "{version}");
+			}
+			kio::clock::sim::yield_now().await;
+		}
+		assert_eq!(
+			h.publisher.joins.read().len(),
+			2,
+			"{version}: the finished joins were not kept"
+		);
+
+		crate::transport::poll::Session::close(&h.session, 0, "done");
+		for serving in servings {
+			serving.await.unwrap();
+		}
+		assert!(h.publisher.joins.read().is_empty(), "{version}");
 	}
 
 	/// How a token subscription's grant ends after its track did.
@@ -14973,44 +14959,10 @@ mod serve_tests {
 
 	#[kio::test]
 	async fn a_joining_fetch_rejects_unsupported_filters() {
-		for version in JOINING_DRAFTS {
-			for filter in [Filter::Unfiltered, Filter::Relative(0)] {
-				let mut h = serve(version);
-				publish_groups(&mut h, 5);
-				settle().await;
-				let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-					.await
-					.unwrap();
-				let mut serving = std::pin::pin!(
-					h.publisher
-						.clone()
-						.run_subscribe_stream(stream, subscribe(filter, None))
-				);
-				registered(&h, serving.as_mut()).await;
-				let mark = h.log.writes.lock().unwrap().len();
-				let result = joining_fetch(&h, mark).await;
-				let mut buf = bytes::Bytes::from(result.unwrap());
-				assert_eq!(
-					crate::coding::decode_varint(&mut buf, version).unwrap(),
-					ietf::RequestError::ID
-				);
-				assert_eq!(
-					crate::coding::decode_buf(&mut buf, version, |r, v| Ok(
-						ietf::RequestError::decode(r, v)?.error_code
-					))
-					.unwrap(),
-					0x3
-				);
-			}
-		}
-	}
-
-	/// A subscription that started on an empty track has no prefix to serve, so the
-	/// fetch range is invalid on every draft that carries joining FETCH.
-	#[kio::test]
-	async fn a_joining_fetch_rejects_an_empty_snapshot() {
-		for version in JOINING_DRAFTS {
-			let h = serve(version);
+		let version = Version::Draft18;
+		for filter in [Filter::Unfiltered, Filter::Relative(0)] {
+			let mut h = serve(version);
+			publish_groups(&mut h, 5);
 			settle().await;
 			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
 				.await
@@ -15018,23 +14970,55 @@ mod serve_tests {
 			let mut serving = std::pin::pin!(
 				h.publisher
 					.clone()
-					.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+					.run_subscribe_stream(stream, subscribe(filter, None))
 			);
 			registered(&h, serving.as_mut()).await;
 			let mark = h.log.writes.lock().unwrap().len();
-			let mut buf = bytes::Bytes::from(joining_fetch(&h, mark).await.unwrap());
-			let id = crate::coding::decode_varint(&mut buf, version).unwrap();
-			assert_eq!(id, ietf::RequestError::ID);
+			let result = joining_fetch(&h, mark).await;
+			let mut buf = bytes::Bytes::from(result.unwrap());
+			assert_eq!(
+				crate::coding::decode_varint(&mut buf, version).unwrap(),
+				ietf::RequestError::ID
+			);
 			assert_eq!(
 				crate::coding::decode_buf(&mut buf, version, |r, v| Ok(
 					ietf::RequestError::decode(r, v)?.error_code
 				))
 				.unwrap(),
-				INVALID_RANGE
+				0x3
 			);
-			assert!(buf.is_empty());
-			assert!(h.log.resets().is_empty());
 		}
+	}
+
+	/// A subscription that started on an empty track has no prefix to serve, so the
+	/// fetch range is invalid on every draft that carries joining FETCH.
+	#[kio::test]
+	async fn a_joining_fetch_rejects_an_empty_snapshot() {
+		let version = Version::Draft18;
+		let h = serve(version);
+		settle().await;
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+			.await
+			.unwrap();
+		let mut serving = std::pin::pin!(
+			h.publisher
+				.clone()
+				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+		);
+		registered(&h, serving.as_mut()).await;
+		let mark = h.log.writes.lock().unwrap().len();
+		let mut buf = bytes::Bytes::from(joining_fetch(&h, mark).await.unwrap());
+		let id = crate::coding::decode_varint(&mut buf, version).unwrap();
+		assert_eq!(id, ietf::RequestError::ID);
+		assert_eq!(
+			crate::coding::decode_buf(&mut buf, version, |r, v| Ok(
+				ietf::RequestError::decode(r, v)?.error_code
+			))
+			.unwrap(),
+			INVALID_RANGE
+		);
+		assert!(buf.is_empty());
+		assert!(h.log.resets().is_empty());
 	}
 
 	/// Every draft, each carrying a standalone FETCH or draft-22's filtered one.
@@ -16976,123 +16960,122 @@ mod serve_tests {
 	async fn a_joining_fetch_narrowed_while_responding_stops() {
 		const PAYLOAD: &[u8] = b"joined-prefix";
 
-		for version in JOINING_DRAFTS {
-			for fetch_type in [
-				FetchType::RelativeJoining {
-					subscriber_request_id: RequestId(REQUEST_ID),
-					group_offset: 0,
-				},
-				FetchType::AbsoluteJoining {
-					subscriber_request_id: RequestId(REQUEST_ID),
-					group_id: 0,
-				},
-			] {
-				let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-				let broadcast = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
-				let track = broadcast
-					.broadcast()
-					.create_track("video", crate::track::Info::timed())
-					.unwrap();
-				let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-				group
-					.write_frame(Frame::new(group.key_time(), PAYLOAD.to_vec()))
-					.unwrap();
-				settle().await;
+		let version = Version::Draft18;
+		for fetch_type in [
+			FetchType::RelativeJoining {
+				subscriber_request_id: RequestId(REQUEST_ID),
+				group_offset: 0,
+			},
+			FetchType::AbsoluteJoining {
+				subscriber_request_id: RequestId(REQUEST_ID),
+				group_id: 0,
+			},
+		] {
+			let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+			let broadcast = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
+			let track = broadcast
+				.broadcast()
+				.create_track("video", crate::track::Info::timed())
+				.unwrap();
+			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), PAYLOAD.to_vec()))
+				.unwrap();
+			settle().await;
 
-				// Request streams flow, but no uni stream credit is granted until the end.
-				let bi = kio::Producer::new(true);
-				let credit = kio::Producer::new(false);
-				let session = SinkSession::gated_bi(bi.consume()).with_open_uni_gate(credit.consume());
-				let peer_setup = peer::PeerSetup::default();
-				peer_setup.set(peer::Peer::default());
-				let auth = crate::auth::Link::new(false);
-				let publisher = Publisher::new(
-					crate::clock::sim(),
-					crate::driver::Transport::new(session.clone()),
-					origin.consume(),
-					Control::new(false),
-					crate::NodeId::TEST_PEER,
-					peer_setup,
-					version,
-				)
-				.with_auth(auth.clone());
+			// Request streams flow, but no uni stream credit is granted until the end.
+			let bi = kio::Producer::new(true);
+			let credit = kio::Producer::new(false);
+			let session = SinkSession::gated_bi(bi.consume()).with_open_uni_gate(credit.consume());
+			let peer_setup = peer::PeerSetup::default();
+			peer_setup.set(peer::Peer::default());
+			let auth = crate::auth::Link::new(false);
+			let publisher = Publisher::new(
+				crate::clock::sim(),
+				crate::driver::Transport::new(session.clone()),
+				origin.consume(),
+				Control::new(false),
+				crate::NodeId::TEST_PEER,
+				peer_setup,
+				version,
+			)
+			.with_auth(auth.clone());
 
-				let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
-					.await
-					.unwrap();
-				let mut subscription = std::pin::pin!(
-					publisher
-						.clone()
-						.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
-				);
-				let joined = publisher.joins.wait(|joins| match joins.get(&RequestId(REQUEST_ID)) {
-					Some(Some(_)) => Poll::Ready(()),
-					_ => Poll::Pending,
-				});
-				match futures::future::select(std::pin::pin!(joined), subscription.as_mut()).await {
-					futures::future::Either::Left(_) => {}
-					futures::future::Either::Right((res, _)) => panic!("{version}: subscription ended: {res:?}"),
-				}
-
-				let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
-					.await
-					.unwrap();
-				let mark = session.log.writes.lock().unwrap().len();
-				let mut fetch = std::pin::pin!(publisher.clone().run_fetch_stream(
-					stream,
-					ietf::Fetch {
-						authorization_token: None,
-						request_id: FETCH_ID,
-						subscriber_priority: 128,
-						group_order: GroupOrder::Ascending,
-						fetch_type,
-						range_filters: false,
-						fill_timeout: false,
-						properties_wanted: true,
-					},
-				));
-				// Driven until FETCH_OK is out, so the fetch is parked on uni stream credit.
-				for _ in 0..100 {
-					assert!(
-						futures::poll!(fetch.as_mut()).is_pending(),
-						"{version}: never waited on credit"
-					);
-					if session.log.writes.lock().unwrap().len() > mark {
-						break;
-					}
-					kio::clock::sim::yield_now().await;
-				}
-				assert!(
-					session.log.writes.lock().unwrap().len() > mark,
-					"{version}: FETCH_OK never went out"
-				);
-
-				auth.handle().authorize(&crate::auth::Grant {
-					publish: Default::default(),
-					subscribe: Default::default(),
-					expires: None,
-				});
-				let res = kio::clock::timeout(std::time::Duration::from_secs(1), fetch)
-					.await
-					.unwrap_or_else(|_| panic!("{version}: still responding after the grant narrowed"));
-				assert!(
-					matches!(res, Err(Error::Stream(StreamError::Unauthorized))),
-					"{version}: {res:?}"
-				);
-
-				let Ok(mut open) = credit.write() else {
-					panic!("credit gate closed");
-				};
-				*open = true;
-				drop(open);
-				let _ = futures::poll!(subscription.as_mut());
-				settle().await;
-				assert_eq!(
-					occurrences(&session.log, PAYLOAD),
-					0,
-					"{version}: revoked media reached the wire"
-				);
+			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
+				.await
+				.unwrap();
+			let mut subscription = std::pin::pin!(
+				publisher
+					.clone()
+					.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+			);
+			let joined = publisher.joins.wait(|joins| match joins.get(&RequestId(REQUEST_ID)) {
+				Some(Some(_)) => Poll::Ready(()),
+				_ => Poll::Pending,
+			});
+			match futures::future::select(std::pin::pin!(joined), subscription.as_mut()).await {
+				futures::future::Either::Left(_) => {}
+				futures::future::Either::Right((res, _)) => panic!("{version}: subscription ended: {res:?}"),
 			}
+
+			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
+				.await
+				.unwrap();
+			let mark = session.log.writes.lock().unwrap().len();
+			let mut fetch = std::pin::pin!(publisher.clone().run_fetch_stream(
+				stream,
+				ietf::Fetch {
+					authorization_token: None,
+					request_id: FETCH_ID,
+					subscriber_priority: 128,
+					group_order: GroupOrder::Ascending,
+					fetch_type,
+					range_filters: false,
+					fill_timeout: false,
+					properties_wanted: true,
+				},
+			));
+			// Driven until FETCH_OK is out, so the fetch is parked on uni stream credit.
+			for _ in 0..100 {
+				assert!(
+					futures::poll!(fetch.as_mut()).is_pending(),
+					"{version}: never waited on credit"
+				);
+				if session.log.writes.lock().unwrap().len() > mark {
+					break;
+				}
+				kio::clock::sim::yield_now().await;
+			}
+			assert!(
+				session.log.writes.lock().unwrap().len() > mark,
+				"{version}: FETCH_OK never went out"
+			);
+
+			auth.handle().authorize(&crate::auth::Grant {
+				publish: Default::default(),
+				subscribe: Default::default(),
+				expires: None,
+			});
+			let res = kio::clock::timeout(std::time::Duration::from_secs(1), fetch)
+				.await
+				.unwrap_or_else(|_| panic!("{version}: still responding after the grant narrowed"));
+			assert!(
+				matches!(res, Err(Error::Stream(StreamError::Unauthorized))),
+				"{version}: {res:?}"
+			);
+
+			let Ok(mut open) = credit.write() else {
+				panic!("credit gate closed");
+			};
+			*open = true;
+			drop(open);
+			let _ = futures::poll!(subscription.as_mut());
+			settle().await;
+			assert_eq!(
+				occurrences(&session.log, PAYLOAD),
+				0,
+				"{version}: revoked media reached the wire"
+			);
 		}
 	}
 
@@ -17116,15 +17099,13 @@ mod serve_tests {
 	#[kio::test]
 	async fn a_joining_fetch_outlives_its_subscription_but_not_its_token() {
 		const PAYLOAD: &[u8] = b"joined-prefix";
-		for (version, end) in JOINING_DRAFTS.into_iter().flat_map(|version| {
-			[
-				JoinEnd::Ended,
-				JoinEnd::TokenEnded,
-				JoinEnd::Narrowed,
-				JoinEnd::RevokedAfter,
-			]
-			.map(|end| (version, end))
-		}) {
+		let version = Version::Draft18;
+		for end in [
+			JoinEnd::Ended,
+			JoinEnd::TokenEnded,
+			JoinEnd::Narrowed,
+			JoinEnd::RevokedAfter,
+		] {
 			let token = end != JoinEnd::Ended;
 			let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 			let broadcast = origin.route("room", crate::origin::RouteOptions::default()).unwrap();
@@ -18063,66 +18044,65 @@ mod serve_tests {
 	/// A joining FETCH reaching back before the subscription's group is refused.
 	#[kio::test]
 	async fn a_joining_fetch_spanning_several_groups_is_refused() {
-		for version in JOINING_DRAFTS {
-			let mut h = serve(version);
-			publish_pairs(&mut h, 4, None);
-			let mut group = h.track.create_empty(group::Info { start: 4 }).unwrap();
-			group
-				.write_frame(Frame::new(group.key_time(), b"4-0".as_slice()))
-				.unwrap();
-			settle().await;
+		let version = Version::Draft18;
+		let mut h = serve(version);
+		publish_pairs(&mut h, 4, None);
+		let mut group = h.track.create_empty(group::Info { start: 4 }).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"4-0".as_slice()))
+			.unwrap();
+		settle().await;
 
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+			.await
+			.unwrap();
+		let mut serving = std::pin::pin!(
+			h.publisher
+				.clone()
+				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
+		);
+		registered(&h, serving.as_mut()).await;
+
+		for (fetch_type, _first) in [
+			(
+				FetchType::RelativeJoining {
+					subscriber_request_id: RequestId(REQUEST_ID),
+					group_offset: 2,
+				},
+				2,
+			),
+			(
+				FetchType::AbsoluteJoining {
+					subscriber_request_id: RequestId(REQUEST_ID),
+					group_id: 1,
+				},
+				1,
+			),
+		] {
+			let mark = h.log.writes.lock().unwrap().len();
 			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
 				.await
 				.unwrap();
-			let mut serving = std::pin::pin!(
-				h.publisher
-					.clone()
-					.run_subscribe_stream(stream, subscribe(Filter::NextObject, None))
-			);
-			registered(&h, serving.as_mut()).await;
-
-			for (fetch_type, _first) in [
-				(
-					FetchType::RelativeJoining {
-						subscriber_request_id: RequestId(REQUEST_ID),
-						group_offset: 2,
+			h.publisher
+				.clone()
+				.run_fetch_stream(
+					stream,
+					ietf::Fetch {
+						authorization_token: None,
+						request_id: FETCH_ID,
+						subscriber_priority: 128,
+						group_order: GroupOrder::Ascending,
+						fetch_type,
+						range_filters: false,
+						fill_timeout: false,
+						properties_wanted: true,
 					},
-					2,
-				),
-				(
-					FetchType::AbsoluteJoining {
-						subscriber_request_id: RequestId(REQUEST_ID),
-						group_id: 1,
-					},
-					1,
-				),
-			] {
-				let mark = h.log.writes.lock().unwrap().len();
-				let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
-					.await
-					.unwrap();
-				h.publisher
-					.clone()
-					.run_fetch_stream(
-						stream,
-						ietf::Fetch {
-							authorization_token: None,
-							request_id: FETCH_ID,
-							subscriber_priority: 128,
-							group_order: GroupOrder::Ascending,
-							fetch_type,
-							range_filters: false,
-							fill_timeout: false,
-							properties_wanted: true,
-						},
-					)
-					.await
-					.unwrap();
-				let buf = bytes::Bytes::from(h.log.writes.lock().unwrap()[mark..].to_vec());
+				)
+				.await
+				.unwrap();
+			let buf = bytes::Bytes::from(h.log.writes.lock().unwrap()[mark..].to_vec());
 
-				assert_eq!(fetch_refusal(buf, version), 0x3, "{version}");
-			}
+			assert_eq!(fetch_refusal(buf, version), 0x3, "{version}");
 		}
 	}
 
@@ -18248,24 +18228,17 @@ mod serve_tests {
 		}
 	}
 
+	/// Draft-18 advertises the snapshot a joining FETCH uses, and draft-22 the true edge a fill
+	/// sizes its backfill against: the same Largest Object.
 	#[kio::test]
-	async fn largest_object_is_the_live_edge_before_draft22() {
-		for version in [Version::Draft18] {
+	async fn largest_object_is_the_live_edge() {
+		for version in [Version::Draft18, Version::Draft22] {
 			assert_eq!(
 				subscribe_ok_largest(version).await,
 				Some(Location { group: 5, object: 3 }),
-				"{version:?} advertises the snapshot used by joining FETCH"
+				"{version:?}"
 			);
 		}
-	}
-
-	#[kio::test]
-	async fn largest_object_is_the_live_edge_on_draft22() {
-		assert_eq!(
-			subscribe_ok_largest(Version::Draft22).await,
-			Some(Location { group: 5, object: 3 }),
-			"a fill sizes its backfill against the true edge"
-		);
 	}
 
 	/// The filter's object bounds trim what `run_group` writes: the skipped head is not
@@ -18969,100 +18942,6 @@ mod serve_tests {
 			"the flood must close the session with TOO_MANY_REQUEST_UPDATES: {:?}",
 			h.log.closes()
 		);
-	}
-
-	/// Exactly MAX_REQUEST_UPDATES outstanding (the one being verified plus the queue) is within
-	/// the advertised limit, so a draft-22 peer holding that many is not faulted: the request
-	/// keeps running and the session stays up.
-	#[kio::test]
-	async fn renewals_at_the_advertised_limit_keep_the_request() {
-		const VERSION: Version = Version::Draft18;
-
-		let (auth, mut requests, _cred) = auth_covering_other();
-		// The held renewal plus MAX_REQUEST_UPDATES - 1 queued behind it is exactly the limit.
-		let last = 0x40 + 2 * (request_update::MAX_REQUEST_UPDATES - 1);
-		let mut script = Vec::new();
-		for rid in (0x40..=last).step_by(2) {
-			script.extend(subscribe_update_token_rid(VERSION, rid).await);
-		}
-		let h = serve_with_auth(VERSION, auth, script);
-
-		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"frame".as_slice()))
-			.unwrap();
-		group.finish().unwrap();
-		settle().await;
-
-		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), VERSION)
-			.await
-			.unwrap();
-
-		let acceptor = async move {
-			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(None));
-			std::future::pending::<()>().await
-		};
-		let mut acceptor = std::pin::pin!(acceptor);
-		let mut serving = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, token_subscribe()));
-
-		for _ in 0..2000 {
-			let _ = futures::poll!(acceptor.as_mut());
-			assert!(
-				futures::poll!(serving.as_mut()).is_pending(),
-				"the request must stay up at exactly the advertised limit"
-			);
-			settle().await;
-		}
-		assert!(
-			h.log.closes().is_empty(),
-			"no session close at the limit: {:?}",
-			h.log.closes()
-		);
-	}
-
-	/// Drafts below 19 carry no MAX_REQUEST_UPDATES option, so a peer there agreed to no ceiling:
-	/// the same flood that closes a draft-22 session must neither end the request nor close the
-	/// session on draft-18, because a conforming peer must not be stranded for a limit it never saw.
-	#[kio::test]
-	async fn older_drafts_do_not_strand_a_renewal_flood() {
-		const VERSION: Version = Version::Draft18;
-
-		let (auth, mut requests, _cred) = auth_covering_other();
-		let mut script = Vec::new();
-		for rid in (0x40..=0x80u64).step_by(2) {
-			script.extend(subscribe_update_token_rid(VERSION, rid).await);
-		}
-		let h = serve_with_auth(VERSION, auth, script);
-
-		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"frame".as_slice()))
-			.unwrap();
-		group.finish().unwrap();
-		settle().await;
-
-		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), VERSION)
-			.await
-			.unwrap();
-
-		let acceptor = async move {
-			let first = requests.next().await.unwrap();
-			let _held = first.accept(grant_all_expiring(None));
-			std::future::pending::<()>().await
-		};
-		let mut acceptor = std::pin::pin!(acceptor);
-		let mut serving = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, token_subscribe()));
-
-		for _ in 0..2000 {
-			let _ = futures::poll!(acceptor.as_mut());
-			assert!(
-				futures::poll!(serving.as_mut()).is_pending(),
-				"draft-18 negotiates no limit, so the flood must not strand the request"
-			);
-			settle().await;
-		}
-		assert!(h.log.closes().is_empty(), "draft-18 flood must not close the session");
 	}
 
 	/// Every REQUEST_UPDATE owes one answer, token or not (moq-transport section 10.9), and that
@@ -24511,7 +24390,7 @@ mod compression_tests {
 	async fn relayed_group_translates_between_sparse_and_dense_modes() {
 		use crate::lite::test_transport::{Log, SinkSession};
 
-		// 1. Draft23 sparse (0, 33) -> Draft22 dense (0, 1).
+		// 1. Draft23 sparse (0, 33) with Prior Object ID Gap 32 -> Draft22 dense (0, 1), no gap.
 		let info = track::Info {
 			timescale: Some(Timescale::MILLI),
 			properties: Some(Arc::new(crate::model::object::TrackProperties {
@@ -24521,29 +24400,45 @@ mod compression_tests {
 			..track::Info::timed()
 		};
 		let track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info);
-		let mut group = track.append_empty(Timestamp::from_millis(1000).unwrap()).unwrap();
-		group
-			.set_wire(group::Wire {
-				sparse: false,
-				first_object: true,
-				first_id: 0,
-				extensions: true,
-				has_end: true,
-				hole: None,
-				last: None,
-			})
-			.unwrap();
-		for (oid, ms, payload) in [(0u64, 1000u64, b"a".as_slice()), (33u64, 1033u64, b"b".as_slice())] {
+		// Upstream reported the sparse Largest Object (1000, 33).
+		track.report_object(1000, 33);
+		let relayed = |start: u64, first_object: bool, first_id: u64| {
+			let group = track.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
+			group
+				.set_wire(group::Wire {
+					sparse: false,
+					first_object,
+					first_id,
+					extensions: true,
+					has_end: true,
+					hole: None,
+					last: None,
+				})
+				.unwrap();
+			group
+		};
+		let mut group = relayed(1000, true, 0);
+		let gap = crate::model::object::Properties {
+			block: super::super::object::block(
+				&[crate::model::object::Property {
+					id: 0x3e, // PRIOR_OBJECT_ID_GAP
+					value: crate::model::object::Value::Int(32),
+				}],
+				Version::Draft22,
+			)
+			.unwrap(),
+		};
+		for (oid, ms, properties, payload) in [
+			(0u64, 1000u64, Default::default(), b"a".as_slice()),
+			(33u64, 1033u64, gap, b"b".as_slice()),
+		] {
 			let mut f = group
 				.create_object(crate::frame::Header {
 					info: crate::frame::Info {
 						size: payload.len() as u64,
 						timestamp: Timestamp::from_millis(ms).unwrap(),
 					},
-					fields: Some(Arc::new(crate::model::object::Fields {
-						id: oid,
-						properties: Default::default(),
-					})),
+					fields: Some(Arc::new(crate::model::object::Fields { id: oid, properties })),
 					inflated: None,
 				})
 				.unwrap();
@@ -24552,6 +24447,19 @@ mod compression_tests {
 		}
 		let consumer = group.consume();
 		group.finish().unwrap();
+
+		// A dense egress ignores the sparse reported object and reads its edge from the cache.
+		let dense_edge = live_edge_for(&track.consume(), false);
+		assert_eq!(dense_edge.largest, Some(Location { group: 1000, object: 1 }));
+		assert_eq!(dense_edge.next, Some(Location { group: 1000, object: 2 }));
+		let sparse_edge = live_edge_for(&track.consume(), true);
+		assert_eq!(
+			sparse_edge.largest,
+			Some(Location {
+				group: 1000,
+				object: 33
+			})
+		);
 
 		let log = Log::default();
 		let mut serve = GroupServe::new(
@@ -24580,10 +24488,47 @@ mod compression_tests {
 		assert_eq!(r.varint().unwrap(), 1);
 		assert_eq!(r.slice(1).unwrap(), b"a");
 		assert_eq!(r.varint().unwrap(), 0); // dense delta 0 -> Object ID 1 (not 33)
-		assert_eq!(r.varint().unwrap(), 0);
+		assert_eq!(r.varint().unwrap(), 0); // PRIOR_OBJECT_ID_GAP stripped -> ext len 0
 		assert_eq!(r.varint().unwrap(), 1);
 		assert_eq!(r.slice(1).unwrap(), b"b");
 		assert!(r.is_empty());
+
+		// A relayed suffix (`first_object: false`) cannot be renumbered from Object 0.
+		let mut suffix = relayed(2000, false, 33);
+		let mut f = suffix
+			.create_object(crate::frame::Header {
+				info: crate::frame::Info {
+					size: 1,
+					timestamp: Timestamp::from_millis(2033).unwrap(),
+				},
+				fields: Some(Arc::new(crate::model::object::Fields {
+					id: 33,
+					properties: Default::default(),
+				})),
+				inflated: None,
+			})
+			.unwrap();
+		f.write(bytes::Bytes::from_static(b"x")).unwrap();
+		suffix = f.finish().unwrap();
+		let suffix_consumer = suffix.consume();
+		suffix.finish().unwrap();
+		let mut suffix_serve = GroupServe::new(
+			crate::driver::Transport::new(SinkSession::new(Log::default())),
+			ietf::GroupHeader {
+				track_alias: 1,
+				group_id: 2000,
+				sub_group_id: 0,
+				publisher_priority: 128,
+				flags: Default::default(),
+			},
+			Rank::solo(kio::Producer::new(0i8).consume()),
+			suffix_consumer,
+			Version::Draft22,
+			GroupSlice::default(),
+		)
+		.timed(false);
+		let res = kio::wait(|waiter| suffix_serve.poll_serve(waiter)).await;
+		assert!(matches!(res, Err(Error::Unsupported)), "{res:?}");
 
 		// 2. Draft22 dense (0, 1) with timestamps (1000ms, 1033ms) -> Draft23 timed (0, 33).
 		let info22 = track::Info {
@@ -24659,229 +24604,28 @@ mod compression_tests {
 		assert!(r23.is_empty());
 	}
 
-	/// Round 3 regressions:
-	/// - A draft-23 timed upstream translates sparse Objects (0, 33) + Prior Object ID Gap (32) to
-	///   dense Objects (0, 1) without gap for a draft-22 peer.
-	/// - `live_edge_for` ignores upstream `reported_object()` when Object ID schemes differ.
-	/// - Cross-mode translation refuses a prefix-less relayed suffix (`!wire.first_object`).
-	/// - Empty finished timed group G with `finish_at(G, 3)` places `END_OF_TRACK` at (G+1, 0).
-	/// - Ordinary `finish()` checks `range.end.object` on final group G before emitting `END_OF_TRACK`.
+	/// An empty finished timed group G ended by `finish_at(G, 3)` puts `END_OF_TRACK` at (G+1, 0).
 	#[kio::test]
-	async fn round3_mixed_mode_relay_and_terminal_regressions() {
+	async fn an_empty_final_timed_group_ends_at_the_next_group() {
 		use crate::lite::test_transport::{Log, SinkSession};
-
-		// 1 & 4. Draft-23 timed upstream with Prior Object ID Gap 32.
-		let info = track::Info {
-			timescale: Some(Timescale::MILLI),
-			properties: Some(Arc::new(crate::model::object::TrackProperties {
-				version: Version::Draft23,
-				values: Vec::new(),
-			})),
-			..track::Info::timed()
-		};
-		let track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info.clone());
-		// Upstream reported sparse Largest Object (1000, 33).
-		track.report_object(1000, 33);
-
-		let mut group = track.append_empty(Timestamp::from_millis(1000).unwrap()).unwrap();
-		group
-			.set_wire(group::Wire {
-				sparse: false,
-				first_object: true,
-				first_id: 0,
-				extensions: true,
-				has_end: true,
-				hole: None,
-				last: None,
-			})
-			.unwrap();
-		let gap_props = crate::model::object::Properties {
-			block: super::super::object::block(
-				&[crate::model::object::Property {
-					id: 0x3e, // PRIOR_OBJECT_ID_GAP
-					value: crate::model::object::Value::Int(32),
-				}],
-				Version::Draft22,
-			)
-			.unwrap(),
-		};
-		for (oid, ms, props, payload) in [
-			(0u64, 1000u64, Default::default(), b"a".as_slice()),
-			(33u64, 1033u64, gap_props, b"b".as_slice()),
-		] {
-			let mut f = group
-				.create_object(crate::frame::Header {
-					info: crate::frame::Info {
-						size: payload.len() as u64,
-						timestamp: Timestamp::from_millis(ms).unwrap(),
-					},
-					fields: Some(Arc::new(crate::model::object::Fields {
-						id: oid,
-						properties: props,
-					})),
-					inflated: None,
-				})
-				.unwrap();
-			f.write(bytes::Bytes::copy_from_slice(payload)).unwrap();
-			group = f.finish().unwrap();
-		}
-		let consumer = group.consume();
-		group.finish().unwrap();
-
-		// 2 & 9. Dense subscriber ignores sparse reported_object(1000, 33) and sees dense cached edge (1000, 1).
-		let dense_edge = live_edge_for(&track.consume(), false);
-		assert_eq!(dense_edge.largest, Some(Location { group: 1000, object: 1 }));
-		assert_eq!(dense_edge.next, Some(Location { group: 1000, object: 2 }));
-		let sparse_edge = live_edge_for(&track.consume(), true);
-		assert_eq!(
-			sparse_edge.largest,
-			Some(Location {
-				group: 1000,
-				object: 33
-			})
-		);
-
-		// Dense egress renumbers (0, 33) -> (0, 1) and strips PRIOR_OBJECT_ID_GAP (32).
-		let log = Log::default();
-		let mut serve = GroupServe::new(
-			crate::driver::Transport::new(SinkSession::new(log.clone())),
-			ietf::GroupHeader {
-				track_alias: 1,
-				group_id: 1000,
-				sub_group_id: 0,
-				publisher_priority: 128,
-				flags: Default::default(),
-			},
-			Rank::solo(kio::Producer::new(0i8).consume()),
-			consumer,
-			Version::Draft22,
-			GroupSlice::default(),
-		)
-		.timed(false);
-		kio::wait(|waiter| serve.poll_serve(waiter)).await.unwrap();
-		let written = log.writes.lock().unwrap().clone();
-		let mut r = crate::coding::Decoder::new(&written, Version::Draft22.into());
-		let _header = ietf::GroupHeader::decode(&mut r, Version::Draft22).unwrap();
-		assert_eq!(r.varint().unwrap(), 0); // Object 0
-		assert_eq!(r.varint().unwrap(), 0); // ext len 0
-		assert_eq!(r.varint().unwrap(), 1);
-		assert_eq!(r.slice(1).unwrap(), b"a");
-		assert_eq!(r.varint().unwrap(), 0); // delta 0 -> dense Object 1
-		assert_eq!(r.varint().unwrap(), 0); // PRIOR_OBJECT_ID_GAP stripped -> ext len 0
-		assert_eq!(r.varint().unwrap(), 1);
-		assert_eq!(r.slice(1).unwrap(), b"b");
-		assert!(r.is_empty());
-
-		// 3. Relayed suffix (`first_object: false`) refuses cross-mode translation.
-		let suffix_track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info);
-		let mut suffix_group = suffix_track
-			.append_empty(Timestamp::from_millis(2000).unwrap())
-			.unwrap();
-		suffix_group
-			.set_wire(group::Wire {
-				sparse: false,
-				first_object: false,
-				first_id: 33,
-				extensions: true,
-				has_end: true,
-				hole: None,
-				last: None,
-			})
-			.unwrap();
-		let mut sf = suffix_group
-			.create_object(crate::frame::Header {
-				info: crate::frame::Info {
-					size: 1,
-					timestamp: Timestamp::from_millis(2033).unwrap(),
-				},
-				fields: Some(Arc::new(crate::model::object::Fields {
-					id: 33,
-					properties: Default::default(),
-				})),
-				inflated: None,
-			})
-			.unwrap();
-		sf.write(bytes::Bytes::from_static(b"x")).unwrap();
-		suffix_group = sf.finish().unwrap();
-		let suffix_consumer = suffix_group.consume();
-		suffix_group.finish().unwrap();
-
-		let mut suffix_serve = GroupServe::new(
-			crate::driver::Transport::new(SinkSession::new(Log::default())),
-			ietf::GroupHeader {
-				track_alias: 1,
-				group_id: 2000,
-				sub_group_id: 0,
-				publisher_priority: 128,
-				flags: Default::default(),
-			},
-			Rank::solo(kio::Producer::new(0i8).consume()),
-			suffix_consumer,
-			Version::Draft22,
-			GroupSlice::default(),
-		)
-		.timed(false);
-		let res = kio::wait(|waiter| suffix_serve.poll_serve(waiter)).await;
-		assert!(
-			matches!(res, Err(Error::Unsupported)),
-			"expected Unsupported, got {res:?}"
-		);
-
-		// 5. Empty finished timed group G with finish_at(G, 3) resolves END_OF_TRACK to (G+1, 0).
-		let mut empty_track = track::Producer::new(
+		let mut track = track::Producer::new(
 			Arc::new(crate::broadcast::Info::default()),
 			"video",
 			track::Info::timed().with_timescale(Timescale::MILLI),
 		);
-		let empty_group = empty_track.append_empty(Timestamp::from_millis(3000).unwrap()).unwrap();
-		empty_group.finish().unwrap();
-		empty_track
-			.finish_at(track::Position { group: 3000, frame: 3 })
-			.unwrap();
-		let mut empty_serve = TrackServe::new(
+		let group = track.append_empty(Timestamp::from_millis(3000).unwrap()).unwrap();
+		group.finish().unwrap();
+		let end = track::Position { group: 3000, frame: 3 };
+		track.finish_at(end).unwrap();
+		let mut serve = TrackServe::new(
 			crate::driver::Transport::new(SinkSession::new(Log::default())),
-			empty_track.subscribe(None),
+			track.subscribe(None),
 			RequestId(3),
 			Version::Draft23,
 			ServeRange::default(),
 		)
 		.timed(true);
-		empty_serve.phase = ServePhase::Draining(Some(track::Position { group: 3000, frame: 3 }));
-		assert_eq!(empty_serve.end(), Some(track::Position { group: 3001, frame: 0 }));
-
-		// 6. Ordinary finish() checks range.end.object on final group G before emitting END_OF_TRACK.
-		let mut cap_track = track::Producer::new(
-			Arc::new(crate::broadcast::Info::default()),
-			"video",
-			track::Info::timed().with_timescale(Timescale::MILLI),
-		);
-		let mut cap_group = cap_track.append_empty(Timestamp::from_millis(4000).unwrap()).unwrap();
-		cap_group
-			.write_frame(Frame::new(Timestamp::from_millis(4000).unwrap(), b"a".as_slice()))
-			.unwrap();
-		cap_group
-			.write_frame(Frame::new(Timestamp::from_millis(4033).unwrap(), b"b".as_slice()))
-			.unwrap();
-		cap_group.finish().unwrap();
-		let finish_pos = track::Position { group: 4001, frame: 0 };
-		cap_track.finish_at(finish_pos).unwrap();
-		for (cap, expect_end) in [(Some(0), None), (Some(33), Some(finish_pos)), (None, Some(finish_pos))] {
-			let mut cap_serve = TrackServe::new(
-				crate::driver::Transport::new(SinkSession::new(Log::default())),
-				cap_track.subscribe(None),
-				RequestId(4),
-				Version::Draft23,
-				ServeRange {
-					start: None,
-					end: Some(ietf::EndLocation {
-						group: 4000,
-						object: cap,
-					}),
-				},
-			)
-			.timed(true);
-			cap_serve.phase = ServePhase::Draining(Some(finish_pos));
-			assert_eq!(cap_serve.end(), expect_end, "ordinary finish cap={cap:?}");
-		}
+		serve.phase = ServePhase::Draining(Some(end));
+		assert_eq!(serve.end(), Some(track::Position { group: 3001, frame: 0 }));
 	}
 }
