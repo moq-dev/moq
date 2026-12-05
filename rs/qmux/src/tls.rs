@@ -8,10 +8,27 @@ use tokio_rustls::TlsConnector;
 use crate::transport::Stream;
 use crate::{Config, Driver, Error, Session, Version, alpn};
 
-/// A TLS stream carrying a session over `T`, the transport a TLS session's [`Driver`] runs.
-pub struct Transport<T = TcpStream>(Stream<tokio_rustls::TlsStream<T>>);
+/// TLS over TCP carrying a session, the transport a [`Client`]'s or [`Server`]'s [`Driver`] runs.
+pub struct Transport(Stream<tokio_rustls::TlsStream<TcpStream>>);
 
-crate::transport::forward!(Transport<T>, tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin);
+crate::transport::forward!(Transport);
+
+/// What a TLS handshake the caller ran negotiated, for [`Server::accept_established`].
+pub struct Established {
+	alpn: Option<Vec<u8>>,
+	handshake: Arc<Handshake>,
+}
+
+impl Established {
+	/// Read what `connection`'s finished handshake negotiated: its ALPN, the client's
+	/// certificate chain, and its SNI.
+	pub fn new(connection: &rustls::ServerConnection) -> Self {
+		Self {
+			alpn: connection.alpn_protocol().map(<[u8]>::to_vec),
+			handshake: Handshake::new(connection.peer_certificates(), connection.server_name()),
+		}
+	}
+}
 
 /// A QMux client over TLS that advertises `(alpn, versions)` entries.
 ///
@@ -217,11 +234,16 @@ impl Server {
 		config.alpn_protocols = alpns.into_iter().map(String::into_bytes).collect();
 		let acceptor = TlsAcceptor::from(Arc::new(config));
 		let tls_stream = crate::config::within(deadline, acceptor.accept(stream)).await??;
-		self.establish(tls_stream, socket_stats, deadline).await
+		let established = Established::new(tls_stream.get_ref().1);
+		let stream = Stream::new(tokio_rustls::TlsStream::from(tls_stream));
+		self.establish(stream, established, socket_stats, deadline, Transport)
+			.await
 	}
 
 	/// Accept a session over a TLS stream whose handshake the caller already ran,
 	/// such as a listener that reads the ClientHello to pick a config for its port.
+	/// `established` is what that handshake negotiated, read from its rustls connection
+	/// before the stream is handed over.
 	///
 	/// The ALPN that handshake negotiated names the wire-format version, and the
 	/// session reports the client's certificate chain and SNI as an
@@ -232,29 +254,35 @@ impl Server {
 	/// [`accept`](Self::accept) does.
 	pub async fn accept_established<T>(
 		&self,
-		stream: tokio_rustls::server::TlsStream<T>,
+		stream: T,
+		established: Established,
 		socket_stats: Option<crate::SharedSocketStats>,
-	) -> Result<(Session, Driver<Transport<T>>), Error>
+	) -> Result<(Session, Driver<Stream<T>>), Error>
 	where
 		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 	{
-		self.establish(stream, socket_stats, self.session.handshake_deadline()?)
-			.await
+		let deadline = self.session.handshake_deadline()?;
+		self.establish(Stream::new(stream), established, socket_stats, deadline, |stream| {
+			stream
+		})
+		.await
 	}
 
-	/// Start a session over a finished TLS handshake, waiting for the peer's parameters until
-	/// `deadline`.
-	async fn establish<T>(
+	/// Start a session over a finished TLS handshake, driving `stream` as `wrap` returns it and
+	/// waiting for the peer's parameters until `deadline`.
+	async fn establish<T, W>(
 		&self,
-		stream: tokio_rustls::server::TlsStream<T>,
+		mut stream: Stream<T>,
+		established: Established,
 		socket_stats: Option<crate::SharedSocketStats>,
 		deadline: Option<kio::clock::Instant>,
-	) -> Result<(Session, Driver<Transport<T>>), Error>
+		wrap: impl FnOnce(Stream<T>) -> W,
+	) -> Result<(Session, Driver<W>), Error>
 	where
 		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+		W: crate::transport::Transport,
 	{
-		let conn = stream.get_ref().1;
-		let negotiated = conn.alpn_protocol().and_then(|a| std::str::from_utf8(a).ok());
+		let negotiated = established.alpn.as_deref().and_then(|a| std::str::from_utf8(a).ok());
 		tracing::debug!(?negotiated, "TLS accepted, negotiated ALPN");
 		let (version, protocol) = alpn::parse(negotiated)?;
 		tracing::debug!(?version, ?protocol, "parsed ALPN");
@@ -267,14 +295,12 @@ impl Server {
 			.clone()
 			.with_negotiated(version, protocol)
 			.until(deadline)?;
-		let handshake = Handshake::new(conn.peer_certificates(), conn.server_name());
-		let mut transport = Stream::new(tokio_rustls::TlsStream::from(stream));
 		if let Some(stats) = socket_stats {
-			transport = transport.with_socket_stats(stats);
+			stream = stream.with_socket_stats(stats);
 		}
 		// `accept` awaits the peer's transport parameters so `protocol()` is resolved.
-		let (session, driver) = Session::accept(Transport(transport), session_config).await?;
-		Ok((session.with_tls(handshake), driver))
+		let (session, driver) = Session::accept(wrap(stream), session_config).await?;
+		Ok((session.with_tls(established.handshake), driver))
 	}
 }
 

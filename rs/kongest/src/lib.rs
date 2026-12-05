@@ -6,7 +6,6 @@
 //! controller keeps no per-packet table of its own.
 
 use kio::clock::Instant;
-use std::num::NonZeroU64;
 use std::time::Duration;
 
 use std::sync::Arc;
@@ -154,7 +153,7 @@ pub trait Controller: Send + Sync {
         unused_variables,
         reason = "a no-op default that keeps the parameter names for implementors"
     )]
-    fn on_probe_target(&mut self, bytes_per_second: Option<NonZeroU64>) {}
+    fn on_probe_target(&mut self, bytes_per_second: Option<std::num::NonZeroU64>) {}
 
     /// Duplicate the controller's state
     fn clone_box(&self) -> Box<dyn Controller>;

@@ -607,7 +607,7 @@ on the rustls config to those builders.
 
 #### `TcpStats` is replaced by `tcp::stats` ([#6855](https://github.com/moq-dev/moq/pull/6855), [#10684](https://github.com/moq-dev/moq/pull/10684))
 
-`qmux::TcpStats` is no longer public. `qmux::tcp::stats(&stream)` returns the same statistics
+`qmux::TcpStats` is no longer public. `qmux::tcp::stats(&stream)`, given a tokio `TcpStream`, returns the same statistics
 as a `SharedSocketStats` on every platform: `Some` on Linux and macOS, `None` elsewhere.
 
 ### Disposition

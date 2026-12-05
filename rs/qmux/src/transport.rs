@@ -87,8 +87,14 @@ pub(crate) use websocket::WsTransport;
 /// Implement [`Transport`] for a newtype by forwarding every method to its only field, so a
 /// transport module can name its driver without exposing the third-party types inside it.
 macro_rules! forward {
+	($wrapper:ident) => {
+		$crate::transport::forward!(@impl [] $wrapper);
+	};
 	($wrapper:ident<$t:ident>, $($bound:tt)*) => {
-		impl<$t: $($bound)*> $crate::transport::Transport for $wrapper<$t> {
+		$crate::transport::forward!(@impl [$t: $($bound)*] $wrapper<$t>);
+	};
+	(@impl [$($generics:tt)*] $wrapper:ty) => {
+		impl<$($generics)*> $crate::transport::Transport for $wrapper {
 			fn bind(&mut self, config: &$crate::Config) {
 				self.0.bind(config)
 			}

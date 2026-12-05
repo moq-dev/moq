@@ -353,10 +353,15 @@ impl Denial {
 			_ => Reason::Refused,
 		};
 		let root = match self {
-			Self::Expired { root } | Self::RootMismatch { root, .. } => Some(root.clone()),
-			Self::NoAccess { root, .. } | Self::TokenLimit { root } | Self::RemoteLimit { root } => root.clone(),
+			Self::Expired { root } | Self::RootMismatch { root, .. } => Some(root.as_str()),
+			Self::NoAccess { root, .. } | Self::TokenLimit { root } | Self::RemoteLimit { root } => root.as_deref(),
 			_ => None,
 		};
+		// A token signed before roots were checked may spell its root with stray `/`s, which a
+		// refusal refuses to parse: send it as it matched, and drop one no path can spell.
+		let root = root
+			.map(crate::path::normalize)
+			.filter(|root| crate::path::validate(root).is_ok());
 		crate::Refusal { reason, root, tier }
 	}
 }
@@ -1657,6 +1662,17 @@ mod tests {
 
 		server.update(Policy::default()).unwrap();
 		assert_eq!(server.answer(&session).await.unwrap_err(), Denial::NoMtlsGrant);
+	}
+
+	#[test]
+	fn a_refusal_names_a_legacy_root_as_it_matched() {
+		let body = Denial::Expired {
+			root: "/rooms/123/".into(),
+		}
+		.body(None);
+		let parsed: crate::Refusal = serde_json::from_str(&serde_json::to_string(&body).unwrap()).unwrap();
+		assert_eq!(parsed.reason, crate::refusal::Reason::Expired);
+		assert_eq!(parsed.root.as_deref(), Some("rooms/123"));
 	}
 
 	#[test]
