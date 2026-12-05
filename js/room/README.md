@@ -49,7 +49,8 @@ const connection = new Connection({
 
 const identity = Path.from("alice");
 const local = new Local({
-	connection,
+	origin: connection.origin,
+	bandwidth: connection.allocator,
 	identity,
 	user: { name: "Alice" },
 });
@@ -57,12 +58,12 @@ local.enabled.set(true);
 local.camera.enabled.set(true);
 local.microphone.enabled.set(true);
 
-const room = new Room({ connection, identity });
+const room = new Room({ origin: connection.origin, viewers: connection.viewers, identity });
 
-// room.remotes is a ReadonlyMap<identity, Remote>. Each Remote has camera/screen
-// Members; call member.canvas.set(canvas) to display video and
-// member.muted.set(false) to play audio. member.video and member.audio
-// report the playing timestamp and receive stats.
+// room.out.remotes is a ReadonlyMap<identity, Remote>. Each Remote has out.camera and
+// out.screen Members; call member.canvas.set(canvas) to display video and
+// member.muted.set(false) to play audio. member.player is the Watch.Player, reporting
+// the playing timestamps and receive stats.
 ```
 
 `Local` publishes through `Publish.Broadcast`, which encodes while enabled: while `camera.enabled` is on, the camera's hd and sd renditions encode even when nobody in the room watches, so a member who arrives late can fetch the last few seconds. While `microphone.enabled` is on, the microphone keeps raw audio and encodes it once someone listens. Turn either off to stop that capture.
@@ -89,12 +90,12 @@ Room chat is the JSON window track `Chat.TRACK` (`"chat"`). `Paths` parses and b
 ```ts
 import { Chat } from "@moq/room";
 
-const publisher = Chat.Publisher.create(broadcast);
-publisher.send("hello");
+const producer = Chat.Producer.create(broadcast);
+producer.send("hello");
 
-const subscriber = Chat.Subscriber.subscribe(broadcast.consume());
-const event = await subscriber.next(); // { value: push, pop, or skip, at: when it was sent }
-// Call publisher.close() and subscriber.close() when done.
+const consumer = Chat.Consumer.subscribe(broadcast.consume());
+const event = await consumer.next(); // { value: push, pop, or skip, at: when it was sent }
+// Call producer.close() and consumer.close() when done.
 ```
 
 A conferencing demo (no memes, no 3D, no chat UI) lives at [`demo/web/src/meet.html`](../../demo/web/src/meet.html).

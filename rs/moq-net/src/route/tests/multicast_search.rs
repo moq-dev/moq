@@ -570,7 +570,7 @@ fn every_order_past_a_shared_hop_keeps_the_multicast_rules() {
 /// The triangle from its sessions' first flush: every order of the interest exchange,
 /// the first claim, and the route starts it brings.
 #[test]
-#[ignore = "Nightly"]
+#[ignore = "every ordering; run nightly by just test route-sweep"]
 fn every_order_from_the_first_flush_keeps_the_multicast_rules() {
 	let mut mesh = unanswered();
 	mesh.sim.claim(mesh.publisher, "x", true);
@@ -579,7 +579,7 @@ fn every_order_from_the_first_flush_keeps_the_multicast_rules() {
 
 /// The diamond with any of its links, the publisher's included, closing or opening.
 #[test]
-#[ignore = "Nightly"]
+#[ignore = "every ordering; run nightly by just test route-sweep"]
 fn every_order_past_any_diamond_link_keeps_the_multicast_rules() {
 	let mut mesh = diamond();
 	mesh.links = vec![(0, 1), (1, 2), (1, 3), (2, 4), (3, 4), (5, 0)];
@@ -589,7 +589,7 @@ fn every_order_past_any_diamond_link_keeps_the_multicast_rules() {
 /// The triangle with a link that may close and open again, so a later session of one
 /// pair of relays races what is left of the earlier one.
 #[test]
-#[ignore = "Nightly"]
+#[ignore = "every ordering; run nightly by just test route-sweep"]
 fn every_order_through_a_reopened_link_keeps_the_multicast_rules() {
 	run(triangle(), &Bounds { flaps: 2, ..ONE });
 }
