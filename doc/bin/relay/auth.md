@@ -543,8 +543,10 @@ certificate, such as a public key its handshake proved, the application puts
 it in `identity` in whatever text form the transport names keys. The relay's
 own listeners never set it, so it is never client-chosen: it is as verified as
 the transport that reported it. Like a certificate, it admits nothing by
-itself; the server keys policy on it. `Auth::admit` passes it to the server, or
-to an in-process `Admission`, unchanged.
+itself: a custom auth server or an in-process `Admission` keys policy on it.
+The reference server, `moq auth serve`, verifies tokens only and ignores
+`identity`. `Auth::admit` passes it to the server, or to the `Admission`,
+unchanged.
 
 A server that predates the field ignores it, and one that predates the
 `embedded` value reads it as described under [Auth server](#auth-server), so
