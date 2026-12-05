@@ -77,7 +77,6 @@ MEDIA_ENGINES="chromium"
 MEDIA_PUBLISHER="chromium"
 TAIL_ONLY=0
 FINISH_ONLY=0
-FINISH_NODE_STACK=0
 # The versions the matrix runs on, one pass each. `auto` leaves every client its defaults,
 # except the clients the harness reads a grant from, which offer $AUTH_VERSION alone. Any other
 # entry pins every client in its pass to that version, and `ietf` expands to IETF_VERSIONS.
@@ -127,10 +126,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --finish)
             FINISH_ONLY=1
-            shift
-            ;;
-        --finish-node-stack)
-            FINISH_NODE_STACK=1
             shift
             ;;
         --tail)
@@ -238,17 +233,6 @@ fi
 
 IFS=',' read -r -a PUB_LIST <<<"$PUBLISHERS"
 IFS=',' read -r -a SUB_LIST <<<"$SUBSCRIBERS"
-
-if [[ "$FINISH_NODE_STACK" -eq 1 ]]; then
-    if [[ "$IN_TREE" -eq 0 || "$NEGATIVE" -eq 1 || "$MEDIA" -eq 1 || "$TAIL_ONLY" -eq 1 || ",$SUBSCRIBERS," != *,js-native-node,* ]]; then
-        echo 'error: --finish-node-stack requires an in-tree finish lane with a js-native-node subscriber' >&2
-        exit 2
-    fi
-    if [[ "$(uname -s)" != Linux ]] || ! command -v eu-stack >/dev/null || ! command -v python3 >/dev/null; then
-        echo 'error: --finish-node-stack requires Linux with eu-stack (elfutils) and python3 on PATH' >&2
-        exit 2
-    fi
-fi
 
 if [[ "$VERSIONS" != auto ]] && [[ "$MEDIA" -eq 1 || "$NEGATIVE" -eq 1 || -n "${INTEROP_VERSION:-}" ]]; then
     echo "error: --versions applies to the matrix and the tails, not --media, --negative, or wire-compat" >&2
@@ -1723,15 +1707,7 @@ run_finish_client() {
         cpp) timeout -k 3 "$limit" "$CPP_INTEROP" "${args[@]}" ;;
         c) timeout -k 3 "$limit" "$C_INTEROP" "${args[@]}" ;;
         js) (cd "$CLIENTS/js" && timeout -k 3 "$limit" bun driver.ts "${args[@]}") ;;
-        js-native-node)
-            (
-                cd "$CLIENTS/js-native" || exit
-                if [[ "$FINISH_NODE_STACK" -eq 1 && "$role" == subscribe ]]; then
-                    exec python3 "$INTEROP_DIR/finish-node-stack.py" "$limit" node --import tsx subscribe.ts "${args[@]}"
-                fi
-                exec timeout -k 3 "$limit" node --import tsx subscribe.ts "${args[@]}"
-            )
-            ;;
+        js-native-node) (cd "$CLIENTS/js-native" && timeout -k 3 "$limit" node --import tsx subscribe.ts "${args[@]}") ;;
         js-native-bun) (cd "$CLIENTS/js-native" && timeout -k 3 "$limit" bun subscribe.ts "${args[@]}") ;;
         *)
             echo "finish assertions unavailable for $lang" >&2
