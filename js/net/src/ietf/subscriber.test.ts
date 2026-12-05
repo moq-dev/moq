@@ -2028,7 +2028,7 @@ const yieldTask = () => yieldNow();
 test("counted NAMESPACEs sync", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
-	const subscriber = new Subscriber({ session, activeCount: true });
+	const subscriber = new Subscriber({ session });
 
 	const announced = subscriber.routes();
 	const subscription = await answerCounted(pair.client, 2);
@@ -2064,63 +2064,23 @@ test("an uncounted answer syncs on the OK", async () => {
 	announced.close();
 });
 
-/** A count the negotiation did not promise, or a missing one it did, breaks the extension. */
-test("an ACTIVE_COUNT that does not match the negotiation closes the session", async () => {
-	for (const [negotiated, count] of [
-		[true, undefined],
-		[false, 0],
-	] as const) {
-		const pair = createMockTransportPair(ALPN.DRAFT_18);
-		const session = new NativeSession(pair.server, VERSION, true);
-		const subscriber = new Subscriber({ session, quic: pair.server, activeCount: negotiated });
-		const warn = spyOn(console, "warn").mockImplementation(() => void 0);
-		onTestFinished(() => warn.mockRestore());
-
-		subscriber.routes();
-		await answerCounted(pair.client, count);
-		await violationClosed(pair);
-	}
-});
-
 /** A violation on a namespace subscription closes the session through its request, once. */
 test("a namespace subscription closes the session once over a violation", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
-	const subscriber = new Subscriber({ session, quic: pair.server, activeCount: true });
+	const subscriber = new Subscriber({ session, quic: pair.server });
 	const warn = spyOn(console, "warn").mockImplementation(() => void 0);
 	onTestFinished(() => warn.mockRestore());
 	const close = spyOn(pair.server, "close");
 
 	subscriber.routes();
-	await answerCounted(pair.client, undefined);
+	const subscription = await answerCounted(pair.client, undefined);
+	// A NAMESPACE whose one field is empty, behind a two-byte length.
+	await subscription.writer.u53(SubscribeNamespaceEntry.id);
+	await subscription.writer.write(Uint8Array.of(0, 2, 1, 0));
 	await violationClosed(pair);
 	await yieldTask();
 	expect(close.mock.calls.filter(([info]) => info?.closeCode !== undefined)).toHaveLength(1);
-});
-
-/** A counted set cut short, by a NAMESPACE_DONE or the stream ending, is the peer's fault. */
-test.each(["done", "fin"] as const)("a counted set cut short by %s closes the session", async (cut) => {
-	{
-		const pair = createMockTransportPair(ALPN.DRAFT_18);
-		const session = new NativeSession(pair.server, VERSION, true);
-		const subscriber = new Subscriber({ session, quic: pair.server, activeCount: true });
-		const warn = spyOn(console, "warn").mockImplementation(() => void 0);
-		onTestFinished(() => warn.mockRestore());
-
-		subscriber.routes();
-		const subscription = await answerCounted(pair.client, 2);
-		await inlineNamespace(subscription, Path.from("a"));
-		if (cut === "done") {
-			// The type alone is the violation, so the session may close before the rest is written.
-			await subscription.writer.u53(SubscribeNamespaceEntryDone.id);
-			await new SubscribeNamespaceEntryDone({ suffix: Path.from("a") })
-				.encode(subscription.writer, VERSION)
-				.catch(() => undefined);
-		} else {
-			subscription.writer.close();
-		}
-		await violationClosed(pair);
-	}
 });
 
 test("a subscriber budget is not sent on moq-transport", async () => {

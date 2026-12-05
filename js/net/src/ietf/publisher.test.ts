@@ -349,39 +349,6 @@ test("TRACK_STATUS outside the grant is refused on every draft", async () => {
 	}
 });
 
-// Nothing answers a SUBSCRIBE while its broadcast resolves, yet the request stream is still
-// read: a second GOAWAY then closes the session at once, not once an answer goes out.
-test("a second GOAWAY on an unanswered SUBSCRIBE closes the session", async () => {
-	for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23]) {
-		const pair = createMockTransportPair(ALPNS[version]);
-		const session = new NativeSession(pair.server, version, true);
-		const { pub, origin } = publisher(pair.server, { session });
-		const requests = origin.claim(Path.from("room")).requested();
-
-		const held = requestStream(version);
-		const task = pub.runSubscribe(
-			new Subscribe({
-				requestId: 0n,
-				trackNamespace: Path.from("room"),
-				trackName: "video",
-				subscriberPriority: 0,
-			}),
-			held.stream,
-		);
-		expect((await requests.next()).value?.path).toBe(Path.from("room"));
-		// GOAWAY with no new session and no timeout, twice.
-		held.send(Uint8Array.of(0x10, 0, 2, 0, 0, 0x10, 0, 2, 0, 0));
-
-		const closed = await pair.server.closed;
-		expect(closed.closeCode).toBe(SessionCode.ProtocolViolation);
-		await task;
-		expect(held.written).toEqual([]);
-
-		await requests.return?.();
-		origin.close();
-	}
-});
-
 test("TRACK_STATUS for a missing broadcast or track is refused DOES_NOT_EXIST", async () => {
 	for (const version of IETF_VERSIONS) {
 		const missing = toRequestCode("does_not_exist", "track_status", version);

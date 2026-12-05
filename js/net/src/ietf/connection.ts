@@ -16,7 +16,7 @@ import { type Reader, Readers, type Stream } from "../stream.ts";
 import { withTimeout } from "../util/timeout.ts";
 import { registerWire } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
-import { IetfSessionCode, type RequestKind } from "./error.ts";
+import type { RequestKind } from "./error.ts";
 import { Fetch, FetchHeader } from "./fetch.ts";
 import { GoAway } from "./goaway.ts";
 import * as Message from "./message.ts";
@@ -31,7 +31,7 @@ import { SUBSCRIBE_TRACKS_ID, SubscribeNamespace } from "./subscribe_namespace.t
 import { Subscriber } from "./subscriber.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusRequest } from "./track.ts";
-import { type IetfVersion, Version, versionName } from "./version.ts";
+import { type IetfVersion, versionName } from "./version.ts";
 
 // The PADDING stream type (draft-18+): bytes a peer sends to probe for bandwidth.
 const PADDING = 0x132b3e28n;
@@ -234,7 +234,6 @@ export class Connection implements Session {
 			quic,
 			cluster,
 			hidden,
-			activeCount,
 			goaway: this.#goaway,
 			grant: this.#auth.scope,
 			auth: this.#auth,
@@ -391,14 +390,12 @@ export class Connection implements Session {
 			case BigInt(SUBSCRIBE_TRACKS_ID): {
 				// We list no tracks by PUBLISH, so each listing is refused on its own. Only its
 				// Request ID is read; the rest of the body goes unread.
-				const requestId = await Message.decode(stream.reader, async (body) => {
-					const id = await body.u62();
+				await Message.decode(stream.reader, async (body) => {
+					await body.u62();
 					await body.discard();
-					return id;
 				}).catch((err: unknown) => {
 					throw malformed(err, "subscribe_tracks");
 				});
-				this.#spend(requestId);
 				await handed(
 					this.#refuseUnsupported(stream, "subscribe_namespace", "SUBSCRIBE_TRACKS is not supported"),
 				);
@@ -470,17 +467,10 @@ export class Connection implements Session {
 			msg = await decoded;
 		} catch (err) {
 			if (!(err instanceof MalformedAuthToken) || err.requestId === undefined) throw malformed(err, kind);
-			this.#spend(err.requestId);
 			await this.#refuseToken(stream, kind);
 			return undefined;
 		}
-		this.#spend(msg.requestId);
 		return msg;
-	}
-
-	/** Spend a request's ID, closing the session if it was already used. */
-	#spend(requestId: bigint) {
-		this.#session.checkRequestId(requestId);
 	}
 
 	/** Refuse a request we never serve NOT_SUPPORTED, ending its stream. */
@@ -570,7 +560,7 @@ export class Connection implements Session {
 	 * Reads GOAWAY from the SETUP stream.
 	 *
 	 * The session keeps serving after a GOAWAY so its groups in flight can finish while the
-	 * caller migrates; only the stream ending, or a second GOAWAY, closes it here.
+	 * caller migrates; only the stream ending closes it here, and any GOAWAY after the first is ignored.
 	 */
 	async #runGoAway(controlStream: Stream, version: IetfVersion) {
 		try {
@@ -582,25 +572,7 @@ export class Connection implements Session {
 					const msg = await this.#readGoAway(controlStream, version).catch((err: unknown) => {
 						throw malformed(err, "setup stream message");
 					});
-					if (this.#goaway.peek() !== undefined) throw new ProtocolViolation("duplicate GOAWAY");
-					// A client may leave, but only the server may name where to go.
-					if (!this.#client && msg.newSessionUri !== "") {
-						throw new ProtocolViolation("client GOAWAY must not name a redirect");
-					}
-					// Draft-18's Request ID names our IDs: even when we are the client, odd for a server.
-					// It is required here, on the control stream.
-					if (version === Version.DRAFT_18 && msg.requestId === undefined) {
-						throw new ProtocolViolation("draft-18 GOAWAY on the control stream lacks a Request ID");
-					}
-					if (msg.requestId !== undefined && msg.requestId % 2n !== (this.#client ? 0n : 1n)) {
-						throw new ProtocolViolation("GOAWAY Request ID has the wrong parity", {
-							code: IetfSessionCode.InvalidRequestId,
-						});
-					}
-					// Reject bytes already behind GOAWAY before a caller can close on the drain.
-					if (controlStream.reader.tryDecode((c) => c.u8()) !== undefined)
-						throw new ProtocolViolation("message after control stream GOAWAY");
-					this.#goaway.set(msg.drain());
+					if (this.#goaway.peek() === undefined) this.#goaway.set(msg.drain());
 				}
 			};
 			const stopped = controlStream.writer.closed.then(() => {

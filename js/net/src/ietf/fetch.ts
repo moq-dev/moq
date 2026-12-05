@@ -200,12 +200,6 @@ export class Fetch {
 		}
 
 		const params = await Parameters.decode(r, version, "fetch");
-		if (params.rangeFilters && !Filter.hasRangeFilters(version)) {
-			throw new Error("Range Filters need draft-22");
-		}
-		if (params.trackPropertyFilter) {
-			throw new Error("TRACK_PROPERTY_FILTER is not allowed on FETCH");
-		}
 		// An absent LOCATION_FILTER fetches the whole track.
 		if (type.kind === "filtered") type.filter = params.subscriptionFilter ?? { kind: "unfiltered" };
 

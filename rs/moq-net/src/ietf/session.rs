@@ -381,14 +381,8 @@ impl Launch {
 
 		// When the peer's SETUP was pre-read (a gated server accept), monitor GOAWAY on
 		// that stream here; otherwise `Unis` does it when the SETUP arrives on the wire.
-		let goaway_recv = peer_setup_stream.map(|reader| {
-			ReadGoaways::new(
-				reader.with_stats(&stats).with_version(version),
-				version,
-				client,
-				goaway.clone(),
-			)
-		});
+		let goaway_recv = peer_setup_stream
+			.map(|reader| ReadGoaways::new(reader.with_stats(&stats).with_version(version), version, goaway.clone()));
 
 		let unis = Unis::new(
 			session.clone(),
@@ -1248,7 +1242,6 @@ impl UniServe {
 					self.step = UniStep::GoAway(ReadGoaways::new(
 						reader.with_version(version),
 						version,
-						self.uni.client,
 						self.uni.goaway.clone(),
 					));
 				}
@@ -1662,18 +1655,16 @@ pub(super) fn control_stream_error(err: Error) -> Error {
 struct ReadGoaways<R: crate::transport::poll::RecvStream> {
 	reader: Reader<R, Version>,
 	version: Version,
-	client: bool,
 	goaway: crate::goaway::Protocol,
 	/// The type of the message whose body is arriving.
 	id: Option<u64>,
 }
 
 impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
-	fn new(reader: Reader<R, Version>, version: Version, client: bool, goaway: crate::goaway::Protocol) -> Self {
+	fn new(reader: Reader<R, Version>, version: Version, goaway: crate::goaway::Protocol) -> Self {
 		Self {
 			reader,
 			version,
-			client,
 			goaway,
 			id: None,
 		}
@@ -1709,26 +1700,6 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 				.stats()
 				.control(crate::stats::Message::Goaway, body.0.len() + 2, true);
 			tracing::info!(message = ?msg, "received GOAWAY");
-
-			// Draft-18 names the first of our own Request IDs it did not process: even for a
-			// client, odd for a server. The field is required here, on the control stream.
-			match msg.request_id {
-				None if version == Version::Draft18 => return Poll::Ready(Err(Error::ProtocolViolation)),
-				Some(request_id) if request_id.0 % 2 != u64::from(!self.client) => {
-					return Poll::Ready(Err(DecodeError::Session(
-						crate::ietf::error::session::INVALID_REQUEST_ID,
-					)
-					.into()));
-				}
-				_ => {}
-			}
-
-			// Nothing may follow a GOAWAY on this stream, so bytes already here are a violation.
-			// Caught before the GOAWAY surfaces: the application acting on it can close the
-			// session first, without our code.
-			if let Poll::Ready(Ok(true)) = self.reader.poll_has_more(&kio::Waiter::noop()) {
-				return Poll::Ready(Err(Error::ProtocolViolation));
-			}
 
 			let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
 			// A second GOAWAY is a protocol violation the draft requires we close over.
@@ -3425,41 +3396,10 @@ mod tests {
 			let mut goaways = ReadGoaways::new(
 				Reader::new(crate::transport::boxed::RecvStream::new(recv), version),
 				version,
-				true,
 				protocol,
 			);
 			let err = control_stream_error(kio::wait(|waiter| goaways.poll(waiter)).await);
 			assert_eq!(SessionError::from(&err), SessionError::ProtocolViolation, "{version:?}");
-		}
-	}
-
-	/// A second GOAWAY arriving with the first closes the session before the first surfaces,
-	/// so an application leaving over it cannot close first, without our code.
-	#[kio::test]
-	async fn a_goaway_with_more_behind_it_never_surfaces() {
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-			let request_id = (version == Version::Draft18).then_some(0);
-			let two = [goaway(version, request_id), goaway(version, request_id)].concat();
-			let session = crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_unis(vec![two]);
-			let stream = kio::wait(|waiter| session.poll_accept_uni(waiter)).await.unwrap();
-			let (handle, protocol) = crate::goaway::Handle::new(false);
-
-			let mut goaways = ReadGoaways::new(
-				Reader::new(crate::transport::boxed::RecvStream::new(stream), version),
-				version,
-				true,
-				protocol,
-			);
-			// A second GOAWAY is fatal.
-			let err = kio::wait(|waiter| goaways.poll(waiter)).await;
-			assert_eq!(SessionError::from(&err), SessionError::ProtocolViolation, "{version:?}");
-			assert!(
-				!matches!(
-					handle.consumer().poll(&kio::Waiter::noop()),
-					std::task::Poll::Ready(Ok(_))
-				),
-				"{version:?}: the first GOAWAY surfaced"
-			);
 		}
 	}
 
@@ -3513,27 +3453,6 @@ mod tests {
 			"reset before the close: {before:?}"
 		);
 		assert!(before.stops.is_empty(), "STOP_SENDING before the close: {before:?}");
-	}
-
-	/// A draft-18 GOAWAY names one of the receiver's own Request IDs, so one with the sender's
-	/// parity closes the session with INVALID_REQUEST_ID rather than redirecting it, and one
-	/// without a Request ID closes it as a PROTOCOL_VIOLATION.
-	#[kio::test]
-	async fn a_draft18_goaway_request_id_has_the_receivers_parity() {
-		const VERSION: Version = Version::Draft18;
-		// The loop runs as a client, whose Request IDs are even.
-		for (request_id, expected) in [
-			(Some(0), None),
-			(Some(4), None),
-			(Some(1), Some(crate::ietf::error::session::INVALID_REQUEST_ID)),
-			(Some(5), Some(crate::ietf::error::session::INVALID_REQUEST_ID)),
-			// Required on the control stream.
-			(None, Some(SessionError::ProtocolViolation)),
-		] {
-			let stream = setup_stream(VERSION, ietf::Parameters::default(), &goaway(VERSION, request_id));
-			let closed = client_reads_setup_stream(VERSION, stream, false).await;
-			assert_eq!(closed, expected, "Request ID {request_id:?}");
-		}
 	}
 
 	/// Draft-18 GOAWAY names the first peer ID past every one used, preserving the peer's
@@ -3710,14 +3629,12 @@ mod tests {
 		[frame(version, ietf::SubscribeNamespace::ID, &body), after.to_vec()].concat()
 	}
 
-	/// A request stream may carry one GOAWAY, migrating that request alone: it leaves the
-	/// session up, even on two streams at once. A second on one stream, or an unknown
-	/// message, closes the session as a PROTOCOL_VIOLATION.
+	/// A request stream GOAWAY migrating that request alone leaves the session up, even on two
+	/// streams at once. An unknown message closes the session as a PROTOCOL_VIOLATION.
 	#[kio::test]
-	async fn a_request_stream_carries_at_most_one_goaway() {
+	async fn a_request_stream_goaway_leaves_the_session_up() {
 		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 			let one = goaway(version, None);
-			let two = [one.clone(), one.clone()].concat();
 
 			let distinct = vec![
 				subscribe_namespace_then(version, 1, &one),
@@ -3728,43 +3645,9 @@ mod tests {
 				"{version:?}: a GOAWAY on each of two streams"
 			);
 
-			let mut malformed = vec![(two, "two GOAWAYs"), (frame(version, 0x7e, &[]), "an unknown message")];
-			// Draft-18's Request ID belongs on the control stream only.
-			if version == Version::Draft18 {
-				malformed.push((goaway(version, Some(0)), "a GOAWAY with a Request ID"));
-			}
-			for (after, why) in malformed {
-				let closed = serve_bidis(version, true, vec![subscribe_namespace_then(version, 1, &after)]).await;
-				assert_eq!(closed, Some(SessionError::ProtocolViolation), "{version:?}: {why}");
-			}
-		}
-	}
-
-	/// Only a server may name a new session in a request stream GOAWAY: a client that does
-	/// closes the session as a PROTOCOL_VIOLATION.
-	#[kio::test]
-	async fn a_request_stream_goaway_redirects_only_from_a_server() {
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-			let mut body = Vec::new();
-			ietf::GoAway {
-				new_session_uri: "https://example.com/moq".into(),
-				timeout: 0,
-				request_id: None,
-			}
-			.encode_msg(&mut crate::coding::Encoder::new(&mut body, version.into()), version)
-			.unwrap();
-			let redirect = frame(version, ietf::GoAway::ID, &body);
-
-			// A server's Request IDs are odd and a client's even.
-			for (client, request_id, expected) in [(true, 1, None), (false, 0, Some(SessionError::ProtocolViolation))] {
-				let closed = serve_bidis(
-					version,
-					client,
-					vec![subscribe_namespace_then(version, request_id, &redirect)],
-				)
-				.await;
-				assert_eq!(closed, expected, "{version:?}: served as client={client}");
-			}
+			let unknown = frame(version, 0x7e, &[]);
+			let closed = serve_bidis(version, true, vec![subscribe_namespace_then(version, 1, &unknown)]).await;
+			assert_eq!(closed, Some(SessionError::ProtocolViolation), "{version:?}");
 		}
 	}
 }

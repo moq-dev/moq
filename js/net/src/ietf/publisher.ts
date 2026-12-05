@@ -725,7 +725,11 @@ export class Publisher {
 		let params: Parameters;
 		let requestId: bigint;
 		try {
-			({ params, requestId } = await this.#subscriptionUpdate(framed));
+			({ params, requestId } = await Message.decode(framed.reader, async (body) => {
+				const requestId = await body.u62();
+				const params = await Parameters.decode(body, version, "request-update");
+				return { params, requestId };
+			}));
 		} catch (err) {
 			// Section 8.9 rejects the update, which says more than that we do not support it.
 			if (err instanceof MalformedAuthToken) throw await refused("malformed_auth_token", err.message);
@@ -1844,7 +1848,6 @@ export class Publisher {
 					const update = next.update;
 					updating = undefined;
 					if (!update) continue;
-					this.#session.checkRequestId(update.requestId);
 					if (update.refused || (update.prefix !== undefined && Namespace.reserved(update.prefix, version))) {
 						await refuseUpdate(request.writer, version, "subscribe_namespace", {
 							condition: update.refused ?? "does_not_exist",
@@ -2220,7 +2223,7 @@ export class Publisher {
 	}
 
 	/**
-	 * Keep reading while an advertisement is idle, so GOAWAY validation never waits for an
+	 * Keep reading while an advertisement is idle, so an unexpected message never waits for an
 	 * update. A stream that ends while idle drops the request, and the announce loop re-offers it
 	 * after a backoff.
 	 */
@@ -2430,19 +2433,6 @@ export class Publisher {
 			watch.dispose();
 			hold.abort();
 		}
-	}
-
-	async #subscriptionUpdate(framed: Framed): Promise<{ params: Parameters; requestId: bigint }> {
-		const version = this.#session.version;
-		const update = await Message.decode(framed.reader, async (body) => {
-			const requestId = await body.u62();
-			this.#session.checkRequestId(requestId);
-			const params = await Parameters.decode(body, version, "request-update");
-			return { params, requestId };
-		});
-		if (update.params.trackPropertyFilter)
-			throw new ProtocolViolation("TRACK_PROPERTY_FILTER is only allowed on SUBSCRIBE_TRACKS updates");
-		return update;
 	}
 
 	/** End a subscription whose update failed. */

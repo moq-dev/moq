@@ -250,9 +250,6 @@ export class Subscriber {
 	// Whether the peer understands the HIDDEN parameter (MoQ Hidden).
 	#hidden: boolean;
 
-	// Whether a SUBSCRIBE_NAMESPACE's REQUEST_OK counts the NAMESPACEs that follow it (MoQ Active Count).
-	#activeCount: boolean;
-
 	// Settles when the peer sends GOAWAY, ranking this session's routes last.
 	#goaway?: GetPromise<Goaway>;
 	// Our grant: a subscription it stops covering is cancelled. Undefined until
@@ -272,7 +269,6 @@ export class Subscriber {
 		quic,
 		cluster,
 		hidden = false,
-		activeCount = false,
 		goaway,
 		grant,
 		auth,
@@ -287,8 +283,6 @@ export class Subscriber {
 		cluster?: Cluster.Hops;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */
 		hidden?: boolean;
-		/** Whether both SETUPs declared MoQ Active Count. */
-		activeCount?: boolean;
 		/** Settles when the peer sends GOAWAY. */
 		goaway?: GetPromise<Goaway>;
 		/** The union of our tokens' grants, which bounds what we subscribe to. */
@@ -305,7 +299,6 @@ export class Subscriber {
 		this.#announceSlots = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#cluster = cluster;
 		this.#hidden = hidden;
-		this.#activeCount = activeCount;
 		this.#goaway = goaway;
 		this.#grant = grant;
 		this.#auth = auth;
@@ -611,14 +604,8 @@ export class Subscriber {
 					if (framed === undefined) throw new Error("namespace stream ended before its response");
 					if (framed.type === RequestOk.id) {
 						const ok = await RequestOk.decode(framed.reader, version);
-						// A count the negotiation did not promise, or a missing one it did, is
-						// the peer breaking the extension. Without it, the answer is the best
-						// boundary there is.
-						const count = ok.parameters.activeCount;
-						if (this.#activeCount !== (count !== undefined)) {
-							throw new ProtocolViolation("ACTIVE_COUNT does not match the negotiation");
-						}
-						return count ?? 0;
+						// Without a count, the answer is the best boundary there is.
+						return ok.parameters.activeCount ?? 0;
 					}
 					// A well-formed refusal already ended the request, so end ours cleanly before
 					// failing it. Anything else leaves the stream for the reset.
@@ -644,17 +631,9 @@ export class Subscriber {
 						const framed = await request.next();
 						// Ending: `end` drains the rest.
 						if (released) break;
-						if (framed === undefined) {
-							if (initial > 0)
-								throw new ProtocolViolation("namespace stream ended inside the initial set");
-							break;
-						}
+						if (framed === undefined) break;
 						const msgType = framed.type;
 
-						// The counted initial set is NAMESPACEs only, so anything else cuts it short.
-						if (initial > 0 && msgType !== SubscribeNamespaceEntry.id) {
-							throw new ProtocolViolation(`message 0x${msgType.toString(16)} inside the initial set`);
-						}
 						if (msgType === SubscribeNamespaceEntry.id) {
 							const entry = await SubscribeNamespaceEntry.decode(framed.reader, version, {
 								cluster: Cluster.negotiated(this.#cluster),
@@ -1839,8 +1818,6 @@ export class Subscriber {
 					update = await PublishNamespaceUpdate.decode(framed.reader, version);
 				} catch (err) {
 					if (!(err instanceof MalformedAuthToken)) throw err;
-					// A refused update's request ID is still checked.
-					if (err.requestId !== undefined) this.#session.checkRequestId(err.requestId);
 					// Section 8.9 rejects the update, which withdraws the advertisement as any
 					// refused update does.
 					await refuseUpdate(request.writer, version, "publish_namespace", {
@@ -1850,18 +1827,11 @@ export class Subscriber {
 					request.close();
 					break;
 				}
-				this.#session.checkRequestId(update.requestId);
 
-				// The parameters exist only on a session that negotiated the extension;
-				// anywhere else they are the peer's violation.
-				if (held === undefined) {
-					if (update.update.hops !== undefined || update.update.cost !== undefined) {
-						throw new ProtocolViolation("cluster parameters on a session that negotiated none");
-					}
-				} else {
-					// A different original publisher applies in place too, as it does inline.
-					held = Cluster.apply(held, update.update);
-				}
+				// A different original publisher applies in place too, as it does inline. The
+				// parameters mean nothing on a session that negotiated no extension, so they are
+				// ignored there.
+				if (held !== undefined) held = Cluster.apply(held, update.update);
 
 				// A path that now runs through us is unusable, so give it back. The update
 				// itself is accepted, and reading continues: this stream is the

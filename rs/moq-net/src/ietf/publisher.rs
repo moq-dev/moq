@@ -775,14 +775,7 @@ impl Target {
 		}
 	}
 
-	/// `goaways` checks each GOAWAY the requester sends on this stream.
-	fn poll_event(
-		&mut self,
-		finished: &mut bool,
-		goaways: &mut super::request_stream::Messages,
-		version: Version,
-		waiter: &kio::Waiter,
-	) -> Poll<NamespaceEvent> {
+	fn poll_event(&mut self, finished: &mut bool, version: Version, waiter: &kio::Waiter) -> Poll<NamespaceEvent> {
 		use super::request_stream::{NamespaceUpdate, Next};
 
 		let Some(stream) = self.stream() else {
@@ -791,11 +784,7 @@ impl Target {
 		while !*finished {
 			match stream.reader.poll_decode_maybe::<Next<NamespaceUpdate>>(waiter) {
 				Poll::Ready(Ok(Some(Next::Message(update)))) => return Poll::Ready(NamespaceEvent::Request(update)),
-				Poll::Ready(Ok(Some(Next::GoAway { redirect }))) => {
-					if let Err(err) = goaways.receive(redirect) {
-						return Poll::Ready(NamespaceEvent::Closed(Err(err)));
-					}
-				}
+				Poll::Ready(Ok(Some(Next::GoAway))) => {}
 				Poll::Ready(Ok(None)) if !super::request_stream::fin_cancels(version) => *finished = true,
 				Poll::Ready(Ok(None)) => return Poll::Ready(NamespaceEvent::Closed(Ok(()))),
 				Poll::Ready(Err(err)) => return Poll::Ready(NamespaceEvent::Closed(Err(err))),
@@ -3254,7 +3243,7 @@ impl Publisher {
 	) -> SubscribeServe {
 		// Register during dispatch, before either request task can be polled.
 		let join = (!Filter::is_draft20(self.version)).then(|| self.register_join(msg.request_id));
-		let goaways = super::request_stream::Messages::new(self.session.clone(), self.control.client());
+		let goaways = super::request_stream::Messages::new(self.session.clone());
 		SubscribeServe::Open {
 			request: SubscribeRequest {
 				publisher: self,
@@ -3407,11 +3396,7 @@ impl Publisher {
 					}
 					return Poll::Ready(UpdateRead::Update(update));
 				}
-				Ok(Some(Next::GoAway { redirect })) => {
-					if let Err(err) = goaways.receive(redirect) {
-						return Poll::Ready(UpdateRead::Failed(err));
-					}
-				}
+				Ok(Some(Next::GoAway)) => {}
 				Ok(None) if !super::request_stream::fin_cancels(self.version) => *finished = true,
 				Ok(None) => return Poll::Ready(UpdateRead::Cancelled),
 				Err(err) => return Poll::Ready(UpdateRead::Failed(goaways.failed(err))),
@@ -3912,7 +3897,7 @@ impl Publisher {
 		ns.requests.insert(
 			suffix.clone(),
 			NamespaceRequest {
-				messages: super::request_stream::Messages::new(self.session.clone(), self.control.client()),
+				messages: super::request_stream::Messages::new(self.session.clone()),
 				answer: None,
 				path: path.clone(),
 				stream: request,
@@ -4185,14 +4170,6 @@ impl Publisher {
 						let msg: ietf::RequestOk = body
 							.message(self.version)
 							.map_err(|err| request.messages.failed(err.into()))?;
-						// ACTIVE_COUNT only answers SUBSCRIBE_NAMESPACE (MoQ Active Count).
-						if msg.active.is_some() {
-							self.session.clone().close(
-								super::error::to_session_code(&crate::SessionError::ProtocolViolation),
-								"ACTIVE_COUNT on a PUBLISH_NAMESPACE answer",
-							);
-							return Err(Error::ProtocolViolation);
-						}
 						tracing::debug!(message = ?msg, "publish_namespace ok");
 						request.accepted = true;
 						// Taken: the next refusal starts its wait over.
@@ -4869,8 +4846,8 @@ struct FetchOpen {
 	request_id: RequestId,
 	priority: i8,
 	properties_wanted: bool,
-	/// What the requester sent on this stream so far, kept across every phase that watches
-	/// it for a cancel, so a second GOAWAY is caught wherever it arrives.
+	/// Whether the requester finished its side, kept across every phase that watches it for a
+	/// cancel.
 	finished: bool,
 	messages: super::request_stream::Messages,
 	state: FetchState,
@@ -4960,7 +4937,7 @@ impl FetchServe {
 		msg: ietf::Fetch<'static>,
 		admission: FetchGate,
 	) -> Self {
-		let messages = super::request_stream::Messages::new(publisher.session.clone(), publisher.control.client());
+		let messages = super::request_stream::Messages::new(publisher.session.clone());
 		Self::Open(FetchOpen {
 			request_id: msg.request_id,
 			priority: super::priority::from_wire(msg.subscriber_priority),
@@ -5839,10 +5816,7 @@ impl TrackStatusOpen {
 					self.state = TrackStatusState::Info {
 						query: track.info(),
 						finished: false,
-						messages: super::request_stream::Messages::new(
-							self.publisher.session.clone(),
-							self.publisher.control.client(),
-						),
+						messages: super::request_stream::Messages::new(self.publisher.session.clone()),
 						track,
 					};
 				}
@@ -5999,7 +5973,6 @@ struct ForwardNamespaces {
 	/// The routes counted before the loop started, applied ahead of any change.
 	initial: Vec<crate::announce::Announce>,
 	finished: bool,
-	goaways: super::request_stream::Messages,
 	/// Registered on the first poll, as the loop starts.
 	withdrawing: Option<crate::session::Withdrawing>,
 	/// When to re-offer whatever the peer should hold and doesn't, and how long to wait the
@@ -6050,7 +6023,6 @@ impl ForwardNamespaces {
 			prefix,
 			initial,
 			finished: false,
-			goaways: super::request_stream::Messages::new(publisher.session.clone(), publisher.control.client()),
 			withdrawing: None,
 			retry: crate::clock::Deadline::new(&publisher.runtime),
 			retry_at: None,
@@ -6242,9 +6214,7 @@ impl ForwardNamespaces {
 				}
 			}
 			None => {
-				if let Poll::Ready(event) =
-					target.poll_event(&mut self.finished, &mut self.goaways, publisher.version, waiter)
-				{
+				if let Poll::Ready(event) = target.poll_event(&mut self.finished, publisher.version, waiter) {
 					return Poll::Ready(event);
 				}
 			}
@@ -10110,48 +10080,6 @@ mod serve_tests {
 	use crate::model::ProduceTest;
 
 	#[kio::test]
-	async fn idle_advertisements_keep_reading_goaways() {
-		let version = Version::Draft22;
-		let session = ScriptedSession::new(vec![0x10, 0, 2, 0, 0]);
-		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
-			.await
-			.unwrap();
-		let suffix = crate::Path::from_static("room");
-		let mut requests = HashMap::new();
-		requests.insert(
-			suffix.clone(),
-			NamespaceRequest {
-				path: suffix.clone(),
-				stream,
-				messages: super::super::request_stream::Messages::new(
-					crate::driver::Transport::new(session.clone()),
-					true,
-				),
-				answer: None,
-				auth: None,
-				accepted: true,
-				queued: false,
-				pending: None,
-				waiter: None,
-			},
-		);
-		let woken = Arc::new(Woken::default());
-		woken.suffixes.lock().unwrap().push(suffix.clone());
-		let mut inflight = VecDeque::new();
-		let runtime = crate::clock::sim();
-		let waiter = &kio::Waiter::noop();
-		assert!(Publisher::poll_answer(&mut requests, &mut inflight, &woken, runtime.now(), waiter).is_pending());
-		assert!(session.log.closes().is_empty());
-		session.push(&[0x10, 0, 2, 0, 0]);
-		woken.suffixes.lock().unwrap().push(suffix);
-		assert!(matches!(
-			Publisher::poll_answer(&mut requests, &mut inflight, &woken, runtime.now(), waiter),
-			Poll::Ready((_, Err(Error::ProtocolViolation)))
-		));
-		assert_eq!(session.log.closes()[0].0, 0x03);
-	}
-
-	#[kio::test]
 	async fn an_update_after_draft18_goaway_is_refused_without_closing_the_session() {
 		let version = Version::Draft18;
 		let h = serve(version);
@@ -10162,10 +10090,7 @@ mod serve_tests {
 		let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
 			.unwrap();
-		let mut goaways = super::super::request_stream::Messages::new(
-			crate::driver::Transport::new(h.session.clone()),
-			h.publisher.control.client(),
-		);
+		let mut goaways = super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 		let mut serving = TrackServe::new(
 			crate::driver::Transport::new(h.session.clone()),
 			h.track.subscribe(None),
@@ -10188,48 +10113,6 @@ mod serve_tests {
 		.unwrap();
 		assert_eq!(id, ietf::RequestError::ID);
 		assert_eq!(body.message::<ietf::RequestError>(version).unwrap().error_code, 0x06);
-	}
-
-	#[kio::test]
-	async fn a_subscription_keeps_its_goaway_count_until_the_final_marker() {
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-			let h = serve(version);
-			let session = ScriptedSession::new(ietf::message::framed(0x10, &[0, 0], version));
-			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
-				.await
-				.unwrap();
-			let mut serving = TrackServe::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.track.subscribe(None),
-				RequestId(0),
-				version,
-				ServeRange::default(),
-			);
-			let mut finished = false;
-			let mut goaways =
-				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()), false);
-			{
-				let mut updates = subscription_updates();
-				let run =
-					h.publisher
-						.run_subscription(&mut stream, &mut serving, &mut finished, &mut goaways, &mut updates);
-				let mut run = std::pin::pin!(run);
-				assert!(futures::poll!(run.as_mut()).is_pending());
-				h.track.finish_shared().unwrap();
-				assert!(matches!(run.await, Some(Served::Track(Ok(())))), "{version}");
-			}
-			// The same reader now watches cancellation while the final marker waits for credit,
-			// where a second GOAWAY still closes the session.
-			session.push(&ietf::message::framed(0x10, &[0, 0], version));
-			let waiter = &kio::Waiter::noop();
-			assert!(
-				h.publisher
-					.poll_ended_cancel(&mut stream, &mut finished, &mut goaways, waiter)
-					.is_ready(),
-				"{version}"
-			);
-			assert_eq!(h.log.closes()[0].0, 0x03, "{version}");
-		}
 	}
 
 	fn occurrences(log: &Log, needle: &[u8]) -> usize {
@@ -10299,10 +10182,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut goaways =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -10345,10 +10226,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut goaways =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -10443,10 +10322,7 @@ mod serve_tests {
 		let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
 			.unwrap();
-		let mut goaways = super::super::request_stream::Messages::new(
-			crate::driver::Transport::new(h.session.clone()),
-			h.publisher.control.client(),
-		);
+		let mut goaways = super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 		let mut serving = TrackServe::new(
 			crate::driver::Transport::new(h.session.clone()),
 			h.track.subscribe(None),
@@ -10482,10 +10358,7 @@ mod serve_tests {
 		// subscription's stream past it.
 		let queue = PriorityQueue::default();
 		let _other = queue.insert(Priority::new(100, 1, 0));
-		let mut goaways = super::super::request_stream::Messages::new(
-			crate::driver::Transport::new(h.session.clone()),
-			h.publisher.control.client(),
-		);
+		let mut goaways = super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 		let mut serving = TrackServe::new(
 			crate::driver::Transport::new(h.session.clone()),
 			h.track.subscribe(None),
@@ -10853,10 +10726,7 @@ mod serve_tests {
 		let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 			.await
 			.unwrap();
-		let mut goaways = super::super::request_stream::Messages::new(
-			crate::driver::Transport::new(h.session.clone()),
-			h.publisher.control.client(),
-		);
+		let mut goaways = super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 		let mut serving = TrackServe::new(
 			crate::driver::Transport::new(h.session.clone()),
 			h.track.subscribe(None),
@@ -11392,10 +11262,8 @@ mod serve_tests {
 					ServeRange::default(),
 				);
 				let mut finished = false;
-				let mut goaways = super::super::request_stream::Messages::new(
-					crate::driver::Transport::new(h.session.clone()),
-					h.publisher.control.client(),
-				);
+				let mut goaways =
+					super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 				let mut updates = subscription_updates();
 				let mut run = std::pin::pin!(h.publisher.run_subscription(
 					&mut stream,
@@ -11422,10 +11290,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut goaways =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -11487,10 +11353,8 @@ mod serve_tests {
 				let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 					.await
 					.unwrap();
-				let mut goaways = super::super::request_stream::Messages::new(
-					crate::driver::Transport::new(h.session.clone()),
-					h.publisher.control.client(),
-				);
+				let mut goaways =
+					super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 				let mut serving = TrackServe::new(
 					crate::driver::Transport::new(h.session.clone()),
 					h.track.subscribe(None),
@@ -11589,10 +11453,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut goaways =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -11639,10 +11501,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut goaways =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -11677,10 +11537,8 @@ mod serve_tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut goaways = super::super::request_stream::Messages::new(
-				crate::driver::Transport::new(h.session.clone()),
-				h.publisher.control.client(),
-			);
+			let mut goaways =
+				super::super::request_stream::Messages::new(crate::driver::Transport::new(h.session.clone()));
 			let mut serving = TrackServe::new(
 				crate::driver::Transport::new(h.session.clone()),
 				h.track.subscribe(None),
@@ -20794,57 +20652,6 @@ mod tests {
 		}
 	}
 
-	/// ACTIVE_COUNT only answers SUBSCRIBE_NAMESPACE (MoQ Active Count), so one on the OK
-	/// to a PUBLISH_NAMESPACE is the peer breaking the extension, negotiated or not.
-	#[kio::test]
-	async fn a_counted_publish_namespace_ok_is_a_violation() {
-		const VERSION: Version = Version::Draft18;
-
-		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let _local = origin.announce("local-cam", crate::origin::RouteInfo::new()).unwrap();
-		settle().await;
-
-		let ok = crate::lite::test_transport::Log::default();
-		let mut writer = crate::coding::Writer::new(
-			crate::transport::boxed::SendStream::new(crate::lite::test_transport::SinkSend::new(ok.clone())),
-			VERSION,
-		);
-		writer.varint(ietf::RequestOk::ID).await.unwrap();
-		writer
-			.encode(&ietf::RequestOk {
-				largest: None,
-				active: Some(0),
-			})
-			.await
-			.unwrap();
-		let ok = ok.writes.lock().unwrap().clone();
-		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![ok]);
-		let log = session.log.clone();
-
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer {
-			active_count: true,
-			..Default::default()
-		});
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
-			VERSION,
-		);
-
-		let res = kio::clock::timeout(Duration::from_secs(5), publisher.run_publish_namespaces())
-			.await
-			.expect("the violation ends the loop");
-		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
-		// Closed at the source, since the solicited path's request task only logs errors.
-		let code = crate::SessionError::ProtocolViolation.to_code();
-		assert!(log.closes().iter().any(|(c, _)| *c == code), "{:?}", log.closes());
-	}
-
 	/// Drive both announce loops at once against a peer that declared `solicit`,
 	/// returning how many times the namespace hit the wire and how many bidi streams
 	/// were opened. One stream means the entry rode the subscription inline; two means
@@ -21424,84 +21231,6 @@ mod tests {
 		assert_eq!(occurrences(&log, &expected), 1, "REQUEST_UPDATE with an explicit 0");
 		assert_eq!(occurrences(&log, b"cam"), 1, "PUBLISH_NAMESPACE was not repeated");
 		assert_eq!(log.bi_opens(), 1, "the update rode the request's own stream");
-	}
-
-	/// ACTIVE_COUNT only answers SUBSCRIBE_NAMESPACE (MoQ Active Count), so one on the OK
-	/// to a REQUEST_UPDATE is the peer breaking the extension too.
-	#[kio::test]
-	async fn a_counted_update_ok_is_a_violation() {
-		const VERSION: Version = Version::Draft18;
-
-		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let identity = crate::Identity::random();
-		let _cold = origin
-			.announce(
-				"cam",
-				crate::origin::RouteInfo::new()
-					.with_identity(identity.clone(), 0)
-					.with_cost(4),
-			)
-			.unwrap();
-		settle().await;
-
-		// The PUBLISH_NAMESPACE is answered cleanly; its update's OK carries a count.
-		let counted = crate::lite::test_transport::Log::default();
-		let mut writer = crate::coding::Writer::new(
-			crate::transport::boxed::SendStream::new(crate::lite::test_transport::SinkSend::new(counted.clone())),
-			VERSION,
-		);
-		writer.varint(ietf::RequestOk::ID).await.unwrap();
-		writer
-			.encode(&ietf::RequestOk {
-				largest: None,
-				active: Some(0),
-			})
-			.await
-			.unwrap();
-		let counted = counted.writes.lock().unwrap().clone();
-		let ok = publish_namespace_ok(VERSION).await;
-		let session = crate::lite::test_transport::ScriptedSession::new(ok);
-		let log = session.log.clone();
-		let peer = session.clone();
-
-		let publisher = Publisher::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin.consume(),
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			clustered(Some(false)),
-			VERSION,
-		);
-
-		let mut run = std::pin::pin!(publisher.run_publish_namespaces());
-		for _ in 0..100 {
-			assert!(futures::poll!(run.as_mut()).is_pending());
-			if occurrences(&log, b"cam") >= 1 {
-				break;
-			}
-			settle().await;
-		}
-		assert_eq!(occurrences(&log, b"cam"), 1, "the advertisement never went out");
-
-		// Queued behind the OK the idle request already read, so it answers the update:
-		// nothing wakes the reader until the update goes out.
-		peer.push(&counted);
-		// Repricing sends the REQUEST_UPDATE whose OK is counted.
-		let _warm = origin
-			.announce(
-				"cam",
-				crate::origin::RouteInfo::new().with_identity(identity, 0).with_cost(0),
-			)
-			.unwrap();
-
-		let res = kio::clock::timeout(Duration::from_secs(5), run)
-			.await
-			.expect("the violation ends the loop");
-		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
-		// Closed at the source, since the solicited path's request task only logs errors.
-		let code = crate::SessionError::ProtocolViolation.to_code();
-		assert!(log.closes().iter().any(|(c, _)| *c == code), "{:?}", log.closes());
 	}
 
 	/// A route from a different original publisher under the same identity (a replica)
