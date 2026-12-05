@@ -3,8 +3,10 @@
 # its guide, and adding one (its Cargo.toml or package.json beside the guide)
 # brings its guide along, neither of which is an edit. A breaking PR puts its
 # migration note in its Impact section; the cut gathers those notes into each
-# package's guide. The cut is recognized by its edit adding a version-transition
-# heading (`## 0.3 -> 0.4`) to that guide, which a diff shows in the merge queue too.
+# package's guide. The cut is recognized by its edits adding a version-transition
+# heading (`## 0.3 -> 0.4`) to some guide, which a diff shows in the merge queue
+# too; it may then edit every guide, such as one already holding its section or
+# a first release with no earlier version.
 #
 # Usage: sh/migrate.sh [BASE]
 #
@@ -15,6 +17,10 @@ cd "$(git rev-parse --show-toplevel)"
 
 base=$(sh/changed.sh --merge-base "${1:-}")
 
+if grep -qE '^\+## .+ -> .+' < <(git diff --no-renames -U0 "$base" -- ':(glob)**/MIGRATE.md'); then
+    exit 0
+fi
+
 edited=()
 while IFS= read -r -d '' path; do
     dir=$(dirname "$path")
@@ -22,9 +28,7 @@ while IFS= read -r -d '' path; do
     -n "$(git diff --name-only --no-renames --diff-filter=A "$base" -- "$dir/Cargo.toml" "$dir/package.json")" ]]; then
         continue
     fi
-    if ! grep -qE '^\+## .+ -> .+' < <(git diff --no-renames -U0 "$base" -- "$path"); then
-        edited+=("$path")
-    fi
+    edited+=("$path")
 done < <(git diff --name-only --no-renames --diff-filter=d -z "$base" -- ':(glob)**/MIGRATE.md')
 
 if ((${#edited[@]})); then
