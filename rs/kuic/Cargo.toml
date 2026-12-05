@@ -48,7 +48,8 @@ rand = { workspace = true }
 # The Retry integrity tag, which rustls offers no other provider's AES-128 for.
 rind = { workspace = true }
 rustc-hash = { workspace = true }
-rustls = { version = "0.23.5", default-features = false, features = ["std"] }
+# 0.23.47 has `read_hs_in_space`, which checks a handshake message stays in one space.
+rustls = { version = "0.23.47", default-features = false, features = ["std"] }
 slab = { workspace = true }
 thiserror = { workspace = true }
 tinyvec = { version = "1.1", features = ["alloc"] }
