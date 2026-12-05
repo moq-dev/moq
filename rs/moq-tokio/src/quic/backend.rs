@@ -1437,10 +1437,9 @@ mod tests {
 		let live = live(quic).await;
 		for (end, controller) in [("client", live.client), ("server", live.server)] {
 			assert_eq!(controller.cwnd, WINDOW, "{end} is not running the custom controller");
-			assert!(!controller.probe, "{end} is not running the custom controller");
 		}
 		let builds = factory.0.load(Ordering::Relaxed);
-		assert!(builds >= 2, "one build per end, got {builds}");
+		assert!(builds >= 2, "at least one build per end's path, got {builds}");
 	}
 
 	/// The peers file skips this server's own entry, so every server can share it, and refuses

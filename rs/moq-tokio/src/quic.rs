@@ -107,7 +107,8 @@ pub enum CongestionControl {
 	Cubic,
 	/// No congestion control and no pacing, for tests and controlled links.
 	Unlimited,
-	/// An application's own controller, built by its [`kongest::Factory`] for every connection.
+	/// An application's own controller, built by its [`kongest::Factory`] for each connection path,
+	/// including a new path after migration.
 	///
 	/// Rust only: it has no CLI, TOML, or environment spelling, and serializing a config
 	/// holding it fails. Two values are equal, and hash alike, only when they hold the same
@@ -997,6 +998,8 @@ mod tests {
 		use usage_rs::argv::spec::ValueEnum;
 
 		assert_eq!(CongestionControl::CHOICES, ["bbr", "cubic", "unlimited"]);
+		let named: Vec<_> = CongestionControl::NAMED.iter().map(|(name, ..)| *name).collect();
+		assert_eq!(named, CongestionControl::CHOICES);
 		let details: Vec<_> = CongestionControl::DETAILS.iter().map(|detail| detail.value).collect();
 		assert_eq!(details, CongestionControl::CHOICES);
 
