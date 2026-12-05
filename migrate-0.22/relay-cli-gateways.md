@@ -577,7 +577,7 @@ Not on crates.io or `origin/release`, and it has no `MIGRATE.md`; its first rele
 
 #### `Client::new` is fallible ([#8229](https://github.com/moq-dev/moq/pull/8229))
 
-`Client::new(config)` returns `Result<Client>`; add `?`. `client::Config` has no fields left.
+`Client::new(config)` is `Client::new()`, which returns `Result<Client>`; add `?`. `client::Config` is removed ([#10687](https://github.com/moq-dev/moq/pull/10687)).
 
 #### Errors and re-exports ([#8268](https://github.com/moq-dev/moq/pull/8268), [#9930](https://github.com/moq-dev/moq/pull/9930), [#8247](https://github.com/moq-dev/moq/pull/8247))
 

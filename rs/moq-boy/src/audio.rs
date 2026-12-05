@@ -21,7 +21,7 @@ pub struct AudioEncoder {
 
 impl AudioEncoder {
 	pub fn new(
-		mut broadcast: moq_net::broadcast::Producer,
+		broadcast: moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer,
 		input_sample_rate: u32,
 	) -> Result<Self> {
@@ -32,7 +32,7 @@ impl AudioEncoder {
 		options.config = moq_audio::encode::Config::from_input(moq_audio::encode::Codec::Opus, &input);
 		options.config.bitrate = Some(OPUS_BITRATE);
 
-		let producer = moq_audio::encode::Producer::new(&mut broadcast, catalog, input, &options)?;
+		let producer = moq_audio::encode::Producer::new(&broadcast, catalog, input, &options)?;
 		Ok(Self { producer })
 	}
 
