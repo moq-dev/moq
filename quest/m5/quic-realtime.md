@@ -34,7 +34,8 @@ spike assumed no consumer; teleoperation uplinks are one):
   RTT, with fewer false alarms, whenever the ACK path added variance. Over
   `cellular-bursty` it was noisier than RTT, because per-packet delay sees the
   scheduler's grants. So the candidates group arrivals into bursts before
-  fitting a trend, as GoogCC does. Reproduce it with `just rs quic-sim`.
+  fitting a trend, as GoogCC does. `just rs quic-sim` reproduces the sim
+  cases; the `cellular-bursty` result came from the spike's real-socket run.
 - Bake-off: all three candidates in parallel, each a controller
   in `kongest` compiled only behind its `lab` test-support feature
   (for the delay bound, only its setter); a winner leaves the feature. The
@@ -123,6 +124,8 @@ Remaining work once the candidates finish:
   `near-zero` noise floor too, so a candidate's own report may stay on the
   sim replicas (✅ 2026-11-01, maintainer, on
   [moq-dev/moq#7544](https://github.com/moq-dev/moq/pull/7544)).
+  Start from the real-socket spikes `main` dropped, moq-tokio's
+  `tests/integration/{receive_ts,scream}.rs` at `cb98f74a00`.
 - Run every candidate under both sender models in one harness: a bulk
   upload, and an encoder that follows `bandwidth_estimate` (the model moq-cli
   and moq-ffi use, and the one GoogCC is built for). Decided 2026-11-01
