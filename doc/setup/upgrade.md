@@ -45,10 +45,11 @@ mostly be upgraded in any order, apart from these:
   as the same subtree, and an upgraded one reads what released ones write,
   `put`/`get` and those subtree patterns alike. Any other wildcard, such as
   `*/chat`, is refused, so re-mint those tokens first. The next breaking
-  release writes bare prefixes, which only this release onward reads. Released
-  verifiers refuse a role with a `rate` cap, and a relay refuses one on a
-  session with no QUIC pacer, such as WebSocket: upgrade verifiers first, and
-  issue capped grants only to QUIC clients.
+  release writes bare prefixes, which only this release onward reads. Released verifiers refuse a role with a `rate` cap or an `exclude_hidden`
+  list, and a relay refuses a cap on a session with no QUIC pacer, such as
+  WebSocket: upgrade verifiers first, send either field only to a relay whose
+  auth request names its version (`Request::relay`), and issue capped grants
+  only to QUIC clients.
 
   **Audit exact-only grants before upgrading verifiers.** A bare `foo` minted
   since grants became patterns is exact to a released verifier, the one
@@ -168,8 +169,11 @@ mostly be upgraded in any order, apart from these:
   closes the session with `PROTOCOL_VIOLATION`, a namespace whose escaped path
   exceeds 4096 bytes is refused on decode, and a SUBSCRIBE, TRACK\_STATUS,
   FETCH, or PUBLISH whose namespace and track name exceed 4096 bytes together
-  fails that request. A peer past the session's announcement cap (100,000 by
-  default) loses the session with `TOO_MANY_REQUESTS` (`0x7`). Fix publishers
+  fails that request. A peer past the session's announcement cap loses the session with
+  `TOO_MANY_REQUESTS` (`0x7`): 100,000 by default in moq-net and on a relay's
+  cluster links, but 1,000 on a relay's client sessions
+  (`limits.client.announces`), so raise that before upgrading a relay whose
+  clients announce more. Fix publishers
   of such paths before upgrading relays.
 
 - **Refused tokens close with their own codes** (#6612). A relay closes a

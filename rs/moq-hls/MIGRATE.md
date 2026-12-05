@@ -43,7 +43,7 @@ Media playlist segment URIs gain a tag before the number, after any generation p
 
 ### Renditions number their media on the join interval
 
-Each rendition reads its media track and numbers its groups into segments on the grid of the catalog's `media.join.interval`, from each group's first frame timestamp; a broadcast without the interval gets no playlists.
+Each rendition reads its media track and numbers its groups into segments on the grid of the catalog's `sync.interval`, from each group's first frame timestamp; a broadcast without the interval gets no playlists.
 Every rendition shares the grid's segment numbers while cutting at its own groups, and a grid slot no group starts a segment in is listed as a gap.
 `Rendition::track()` names the media track it reads.
 A failed media track reports `Error::MediaFailed { track, source }`.
