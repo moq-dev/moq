@@ -52,15 +52,15 @@ the default lite-07 players pass on `main`.
 
 Native budgets: target p95 350 (bursty), 150 (mild), 170 (step), 300 (wide); trimmed 110.
 
-The lite-07 variants fail about as badly as main, though lite-07 has no lite-05/06 drop scan, so
-look for a per-group cost that grows five times with 20 ms groups: per-group streams or
-headers, the player's per-group fill and skip verdicts, or the relay's per-group bookkeeping.
+Since lite-07 players pass, look for a per-group cost that grows five times with 20 ms groups
+on the lite-06 path only: per-group streams or headers, newest-first delivery, the player's
+per-group fill and skip verdicts, or the relay's per-group bookkeeping.
 
 1. Dispatch Nightly's `Audio quality` at 20 ms groups (lower `Join::DEFAULT`, trim Nightly to
-   that job as `kixel-bisect/*` branches do) on `3717c893a9` to confirm the baseline still
-   passes on today's runner, then bisect `3717c893a9..main` on the opus mild row, which no
-   budget widening confounds. Run each step at least twice: single runs vary by 100 ms of
-   target p95.
+   that job as `kixel-bisect/*` branches do) with the players forced to lite-06 as above, on
+   `3717c893a9` to confirm the baseline still passes on today's runner, then bisect
+   `3717c893a9..main` on the opus mild row, which no budget widening confounds. Run each step
+   at least twice: single runs vary by 100 ms of target p95.
 2. Fix the cause in the layer the bisect names, in Rust and JS where it has a counterpart.
 3. In the PR, ask the maintainer whether 20 ms groups become a Nightly variant once they pass,
    since nothing else keeps them from regressing again.
