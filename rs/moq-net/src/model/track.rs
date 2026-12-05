@@ -3461,13 +3461,7 @@ impl TrackState {
 	/// what may give it up later: a group landing above it, or the clock alone, which no fill
 	/// answering or track change marks. Judged whether or not the cache still holds the
 	/// headless copy: an evicted one goes stale all the same.
-	fn poll_head_stale(
-		&self,
-		key: u64,
-		servable: &Servable,
-		budget: Duration,
-		waiter: &kio::Waiter,
-	) -> Option<Stale> {
+	fn poll_head_stale(&self, key: u64, servable: &Servable, budget: Duration, waiter: &kio::Waiter) -> Option<Stale> {
 		// Parked first, so a group landing above while this judges wakes it.
 		let _ = self.cache.wakes().watch_landing(key, waiter);
 		if key < self.cache_floor(budget) {
@@ -14386,7 +14380,12 @@ impl Cursor {
 		let Poll::Ready(Ok(stale)) = self.poll(waiter, |state| {
 			let stale: Vec<(u64, stats::Content, Stale)> = asked
 				.iter()
-				.filter_map(|&key| Some((key, state.poll_head_stale(key, &servable, drift.budget.at(key), waiter)?)))
+				.filter_map(|&key| {
+					Some((
+						key,
+						state.poll_head_stale(key, &servable, drift.budget.at(key), waiter)?,
+					))
+				})
 				.map(|(key, stale)| {
 					// An evicted headless copy counts as a group of unknown size.
 					let content = match state.lookup.get(&key) {
@@ -26154,7 +26153,11 @@ mod test {
 
 		edge.abort();
 		subscriber.update(within(Duration::from_secs(10), 1)).unwrap();
-		assert_eq!(drain(&mut subscriber), Vec::<u64>::new(), "the max age gave it up for good");
+		assert_eq!(
+			drain(&mut subscriber),
+			Vec::<u64>::new(),
+			"the max age gave it up for good"
+		);
 	}
 
 	/// Drift is measured only against groups the ranges cover: a group in the gap between

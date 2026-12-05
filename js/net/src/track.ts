@@ -7177,7 +7177,8 @@ export class Subscriber {
 		// Stale at the bound, or past the track's max age, is final: settled as handed out,
 		// compacted the same way, as the Rust `retire_written_off` does, so nothing counts on this
 		// reader to hand it out once what convicted it leaves.
-		if (stale === "maxAge" || (drift.bound !== undefined && budget >= drift.bound)) this.#handOut(group.start, false);
+		if (stale === "maxAge" || (drift.bound !== undefined && budget >= drift.bound))
+			this.#handOut(group.start, false);
 		else this.#skip(group.start, budget);
 		return dropped;
 	}
