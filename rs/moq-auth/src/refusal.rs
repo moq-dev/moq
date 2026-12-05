@@ -39,12 +39,22 @@ impl std::fmt::Display for Reason {
 pub struct Refusal {
 	/// Why admission was refused; unknown JSON reasons read as `refused`.
 	pub reason: Reason,
-	/// A root named by a verified credential, never an unverified request path.
+	/// A root named by a verified credential, never an unverified request path. A body naming
+	/// a malformed root does not parse.
+	#[serde(default, deserialize_with = "root")]
 	pub root: Option<String>,
 	/// The tier resolved by the decider; absent uses the default tier. A body naming a
 	/// tier that [`tier::validate`](crate::tier::validate) refuses does not parse.
 	#[serde(default, deserialize_with = "tier")]
 	pub tier: Option<String>,
+}
+
+fn root<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+	let root = Option::<String>::deserialize(deserializer)?;
+	if let Some(root) = &root {
+		crate::path::validate(root).map_err(serde::de::Error::custom)?;
+	}
+	Ok(root)
 }
 
 fn tier<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -70,5 +80,16 @@ mod tests {
 		let parsed: Refusal =
 			serde_json::from_value(serde_json::json!({"reason": "expired", "tier": "region/sjc"})).unwrap();
 		assert_eq!(parsed.tier.as_deref(), Some("region/sjc"));
+	}
+
+	#[test]
+	fn parsing_refuses_a_malformed_root() {
+		for root in ["a//b", "/a", "a/", "a\\b"] {
+			let body = serde_json::json!({"reason": "expired", "root": root});
+			assert!(serde_json::from_value::<Refusal>(body).is_err(), "{root:?}");
+		}
+		let parsed: Refusal =
+			serde_json::from_value(serde_json::json!({"reason": "expired", "root": "tenant/room"})).unwrap();
+		assert_eq!(parsed.root.as_deref(), Some("tenant/room"));
 	}
 }

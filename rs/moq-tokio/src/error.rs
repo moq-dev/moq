@@ -166,9 +166,9 @@ pub enum Error {
 	)]
 	MtlsUnsupported,
 
-	/// A worker group was asked for more members than the connection ID's one-byte
+	/// A worker group was asked for no members, or more than the connection ID's one-byte
 	/// steering prefix can name.
-	#[error("QUIC workers cannot exceed {max}; {count} were requested")]
+	#[error("QUIC workers must number 1 to {max}; {count} were requested")]
 	WorkerCount {
 		/// What was asked for.
 		count: u16,

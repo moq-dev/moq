@@ -115,7 +115,7 @@ impl Controller for Recording {
 		self.inner.paces_probe()
 	}
 
-	fn on_probe_target(&mut self, bytes_per_second: u64) {
+	fn on_probe_target(&mut self, bytes_per_second: Option<std::num::NonZeroU64>) {
 		self.inner.on_probe_target(bytes_per_second)
 	}
 

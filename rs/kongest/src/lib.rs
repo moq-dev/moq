@@ -6,6 +6,7 @@
 //! controller keeps no per-packet table of its own.
 
 use kio::clock::Instant;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use std::sync::Arc;
@@ -121,13 +122,7 @@ pub trait Controller: Send + Sync {
     /// Retrieve implementation-specific metrics used to populate connection statistics and `qlog`
     /// traces when they are enabled
     fn metrics(&self) -> Metrics {
-        Metrics {
-            congestion_window: self.window(),
-            ssthresh: None,
-            pacing_rate: None,
-            bandwidth_estimate: None,
-            probe_inflight: None,
-        }
+        Metrics::new(self.window())
     }
 
     /// Whether the controller ever reports [`Metrics::probe_inflight`], so an
@@ -150,7 +145,7 @@ pub trait Controller: Send + Sync {
     }
 
     /// The session's probe target, the rate in bytes per second the application wants to send,
-    /// or zero for none
+    /// or `None` for none
     ///
     /// The transport reports it to each controller it builds and whenever it changes. A
     /// controller that sizes its own probes, as GoogCC does, may aim them at it.
@@ -159,7 +154,7 @@ pub trait Controller: Send + Sync {
         unused_variables,
         reason = "a no-op default that keeps the parameter names for implementors"
     )]
-    fn on_probe_target(&mut self, bytes_per_second: u64) {}
+    fn on_probe_target(&mut self, bytes_per_second: Option<NonZeroU64>) {}
 
     /// Duplicate the controller's state
     fn clone_box(&self) -> Box<dyn Controller>;
@@ -167,6 +162,7 @@ pub trait Controller: Send + Sync {
 
 /// A packet the transport just sent.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Sent {
     /// When it was sent.
     pub now: Instant,
@@ -176,8 +172,20 @@ pub struct Sent {
     pub in_flight: u64,
 }
 
+impl Sent {
+    /// A packet of `bytes` sent at `now`, with `in_flight` bytes in flight including it.
+    pub fn new(now: Instant, bytes: u16, in_flight: u64) -> Self {
+        Self {
+            now,
+            bytes,
+            in_flight,
+        }
+    }
+}
+
 /// An ACK that newly acknowledged packets.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Ack<'a> {
     /// When the ACK arrived.
     pub now: Instant,
@@ -192,8 +200,23 @@ pub struct Ack<'a> {
     pub rtt: Duration,
 }
 
+impl<'a> Ack<'a> {
+    /// An ACK arriving at `now` for `packets`, leaving `in_flight` bytes in flight at a smoothed
+    /// `rtt`, from a sender that was not application-limited.
+    pub fn new(now: Instant, packets: &'a [Acked], in_flight: u64, rtt: Duration) -> Self {
+        Self {
+            now,
+            packets,
+            in_flight,
+            app_limited: false,
+            rtt,
+        }
+    }
+}
+
 /// One packet an ACK newly acknowledged.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Acked {
     /// When it was sent.
     pub sent: Instant,
@@ -208,8 +231,21 @@ pub struct Acked {
     pub received: Option<Duration>,
 }
 
+impl Acked {
+    /// A packet of `bytes` sent at `sent` carrying `packet`, with no receive timestamp.
+    pub fn new(sent: Instant, bytes: u16, packet: Packet) -> Self {
+        Self {
+            sent,
+            bytes,
+            packet,
+            received: None,
+        }
+    }
+}
+
 /// Packets loss detection declared lost together.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Loss<'a> {
     /// When they were declared lost.
     pub now: Instant,
@@ -222,8 +258,22 @@ pub struct Loss<'a> {
     pub persistent: bool,
 }
 
+impl<'a> Loss<'a> {
+    /// `packets` declared lost at `now`, leaving `in_flight` bytes in flight, without persistent
+    /// congestion.
+    pub fn new(now: Instant, packets: &'a [Lost], in_flight: u64) -> Self {
+        Self {
+            now,
+            packets,
+            in_flight,
+            persistent: false,
+        }
+    }
+}
+
 /// One packet declared lost.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Lost {
     /// When it was sent.
     pub sent: Instant,
@@ -233,8 +283,16 @@ pub struct Lost {
     pub packet: Packet,
 }
 
+impl Lost {
+    /// A packet of `bytes` sent at `sent` carrying `packet`.
+    pub fn new(sent: Instant, bytes: u16, packet: Packet) -> Self {
+        Self { sent, bytes, packet }
+    }
+}
+
 /// An ACK whose ECN counts reported newly CE-marked packets.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Ce {
     /// When the ACK arrived.
     pub now: Instant,
@@ -242,8 +300,16 @@ pub struct Ce {
     pub sent: Instant,
 }
 
+impl Ce {
+    /// An ACK arriving at `now` whose newest acknowledged packet was sent at `sent`.
+    pub fn new(now: Instant, sent: Instant) -> Self {
+        Self { now, sent }
+    }
+}
+
 /// Common congestion controller metrics used for statistics and logging
 #[derive(Default)]
+#[non_exhaustive]
 pub struct Metrics {
     /// Congestion window (bytes)
     pub congestion_window: u64,
@@ -261,8 +327,19 @@ pub struct Metrics {
     pub probe_inflight: Option<u64>,
 }
 
+impl Metrics {
+    /// A congestion window of `congestion_window` bytes, with nothing else reported.
+    pub fn new(congestion_window: u64) -> Self {
+        Self {
+            congestion_window,
+            ..Default::default()
+        }
+    }
+}
+
 /// The path a controller starts on.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Init {
     /// When the controller is built.
     pub now: Instant,
@@ -273,6 +350,18 @@ pub struct Init {
     /// Seeds whatever the controller randomizes, such as BBR3's probe phases, so a seeded
     /// connection replays it.
     pub seed: u64,
+}
+
+impl Init {
+    /// A path starting at `now` with `mtu` and an `rtt` estimate, seeded with zero.
+    pub fn new(now: Instant, mtu: u16, rtt: Duration) -> Self {
+        Self {
+            now,
+            mtu,
+            rtt,
+            seed: 0,
+        }
+    }
 }
 
 /// Constructs controllers on demand

@@ -722,7 +722,7 @@ impl Shaper {
 }
 
 fn measure(path: Path, cell: Cell) -> anyhow::Result<Result> {
-	let mut group = kuic_sock::shard::bind((Ipv4Addr::LOCALHOST, 0).into(), cell.workers)?;
+	let mut group = kuic_sock::shard::bind((Ipv4Addr::LOCALHOST, 0).into(), std::num::NonZeroU16::new(cell.workers).unwrap())?;
 	let addr = group.addr();
 	let mut sockets = Vec::new();
 	while let Some(member) = group.member()? {

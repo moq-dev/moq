@@ -648,8 +648,8 @@ fn encode_demux(encoder: &mut DescriptorEncoder, counters: &moq_tokio::quic::dem
 		"moq_relay_demux_dropped",
 		"Datagrams the QUIC port dropped, by reason.",
 		moq_tokio::quic::demux::Discard::ALL
-			.into_iter()
-			.map(|reason| ([("reason", reason.as_str())], counters.get(reason))),
+			.iter()
+			.map(|&reason| ([("reason", reason.as_str())], counters.get(reason))),
 	)
 }
 

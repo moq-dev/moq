@@ -209,9 +209,7 @@ impl Format {
 		match self {
 			Self::Key => {
 				let key = json.parse::<Key>().map_err(|_| Denial::UnknownKey)?;
-				Ok(KeySet {
-					keys: vec![Arc::new(key)],
-				})
+				Ok(KeySet::new([key]).expect("one key never repeats a kid"))
 			}
 			Self::Set => json
 				.parse()
@@ -1245,9 +1243,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let key = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid1").unwrap())).unwrap();
 		let other = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid2").unwrap())).unwrap();
-		let set = KeySet {
-			keys: vec![Arc::new(key.clone()), Arc::new(other)],
-		};
+		let set = KeySet::new([key.clone(), other]).unwrap();
 		let path = dir.path().join("keys.jwks");
 		set.to_file(&path).unwrap();
 		let policy = Policy {

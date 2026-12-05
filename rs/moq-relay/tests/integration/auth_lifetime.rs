@@ -522,10 +522,7 @@ async fn forwards_the_setup_token() {
 
 	for websocket in [false, true] {
 		let value = [0x00, 0xff, 0x80, b'x'];
-		let token = moq_auth::Token {
-			kind: moq_auth::Token::OUT_OF_BAND,
-			value: value.to_vec(),
-		};
+		let token = moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, value.to_vec());
 		let script = Script::new(grant(Duration::from_secs(3600)));
 		// Anonymous admission fails, so a SERVER_SETUP proves the token's grant was used.
 		script.on_connect(Answer::Token(grant(Duration::from_secs(3600)), token.clone()));
@@ -594,10 +591,7 @@ async fn forwards_the_setup_token() {
 /// in the query as a `?jwt=`.
 #[tokio::test]
 async fn a_configured_token_is_the_connection_credential() {
-	let token = moq_auth::Token {
-		kind: moq_auth::Token::OUT_OF_BAND,
-		value: b"credential".to_vec(),
-	};
+	let token = moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, b"credential".to_vec());
 	for (versions, setup, query) in [
 		(vec!["moq-lite-07"], Some(token.clone()), None),
 		(vec!["moq-lite-06"], None, Some("jwt=credential")),
@@ -2125,10 +2119,7 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 		assert_eq!(attach.query.as_deref(), Some("jwt=token"), "{scheme}");
 		assert_eq!(
 			attach.token,
-			Some(moq_auth::Token {
-				kind: moq_auth::Token::OUT_OF_BAND,
-				value: b"replacement".to_vec(),
-			}),
+			Some(moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, b"replacement".to_vec())),
 			"{scheme}"
 		);
 		let b_read = kio::clock::timeout(TIMEOUT, read.follow("b/cam", None).unwrap().available())

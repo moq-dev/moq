@@ -301,12 +301,16 @@ mod imp {
 
 		/// The QUIC port's reuseport group on `addr`: the predecessor's, or a fresh one
 		/// of `count` members with room for a successor.
-		pub(crate) fn group(&mut self, addr: SocketAddr, count: u16) -> anyhow::Result<Option<shard::Bound>> {
+		pub(crate) fn group(
+			&mut self,
+			addr: SocketAddr,
+			count: std::num::NonZeroU16,
+		) -> anyhow::Result<Option<shard::Bound>> {
 			if !self.enabled() {
 				return Ok(None);
 			}
 			// Both generations share the one byte the steering filter reads.
-			let most = shard::MAX_SHARDS / 2;
+			let most = std::num::NonZeroU16::new(shard::MAX_SHARDS / 2).expect("a group holds at least two");
 			if count > most {
 				tracing::warn!(count, most, "serving fewer workers, to leave room for a successor");
 			}
@@ -321,7 +325,7 @@ mod imp {
 						true => fds.pop(),
 						false => None,
 					};
-					if group.count != count {
+					if group.count != count.get() {
 						tracing::warn!(
 							predecessor = group.count,
 							configured = count,
@@ -382,7 +386,8 @@ mod imp {
 				Some(bind) => bind.resolve().context("failed to resolve listen.bind")?,
 				None => moq_tokio::server::DEFAULT_BIND,
 			};
-			let group = self.group(addr, config.count)?.expect("handoff is on");
+			let count = std::num::NonZeroU16::new(config.count).context("handoff needs at least one QUIC worker")?;
+			let group = self.group(addr, count)?.expect("handoff is on");
 			Ok(moq_tokio::worker::Workers::from_group(server, group, config.pin)?)
 		}
 

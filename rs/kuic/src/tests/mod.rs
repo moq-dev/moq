@@ -505,11 +505,9 @@ fn stats_include_congestion_controller_bandwidth_estimate() {
 		}
 
 		fn metrics(&self) -> Metrics {
-			Metrics {
-				congestion_window: WINDOW,
-				bandwidth_estimate: Some(BANDWIDTH_ESTIMATE),
-				..Default::default()
-			}
+			let mut metrics = Metrics::new(WINDOW);
+			metrics.bandwidth_estimate = Some(BANDWIDTH_ESTIMATE);
+			metrics
 		}
 
 		fn clone_box(&self) -> Box<dyn Controller> {
@@ -7297,11 +7295,9 @@ impl Controller for PacingOnlyController {
 	}
 
 	fn metrics(&self) -> Metrics {
-		Metrics {
-			congestion_window: self.window(),
-			pacing_rate: Some(Self::RATE),
-			..Default::default()
-		}
+		let mut metrics = Metrics::new(self.window());
+		metrics.pacing_rate = Some(Self::RATE);
+		metrics
 	}
 
 	fn clone_box(&self) -> Box<dyn Controller> {
@@ -7579,11 +7575,9 @@ impl Controller for PacketRecorder {
 	}
 
 	fn metrics(&self) -> Metrics {
-		Metrics {
-			congestion_window: self.window,
-			pacing_rate: self.pacing_rate,
-			..Default::default()
-		}
+		let mut metrics = Metrics::new(self.window);
+		metrics.pacing_rate = self.pacing_rate;
+		metrics
 	}
 
 	fn clone_box(&self) -> Box<dyn Controller> {
@@ -8893,12 +8887,7 @@ fn upload(
 #[test]
 fn default_controller_supports_bandwidth_probing() {
 	let factory = transport::Config::default().congestion;
-	let controller = factory.build(congestion::Init {
-		now: Instant::now(),
-		mtu: INITIAL_MTU,
-		rtt: Duration::from_millis(333),
-		seed: 0,
-	});
+	let controller = factory.build(congestion::Init::new(Instant::now(), INITIAL_MTU, Duration::from_millis(333)));
 	assert!(controller.probes());
 	assert!(controller.metrics().pacing_rate.is_some());
 }

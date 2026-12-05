@@ -213,9 +213,10 @@ impl Workers {
 		// concurrently-constructing same-UID group (the bind probe covers one
 		// that already holds it), refuses a size the steering filter could not
 		// address, and binds members in the order the kernel numbers them by.
-		let mut group = match sockets.group(requested, config.count)? {
+		let workers = std::num::NonZeroU16::new(config.count).context("io_uring needs at least one QUIC worker")?;
+		let mut group = match sockets.group(requested, workers)? {
 			Some(group) => group,
-			None => kuic_sock::shard::bind(requested, config.count)
+			None => kuic_sock::shard::bind(requested, workers)
 				.with_context(|| format!("failed to bind the reuseport group on {requested}"))?,
 		};
 		let count = group.count();

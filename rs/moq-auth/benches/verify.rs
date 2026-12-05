@@ -148,10 +148,9 @@ fn generate(root: &Path) {
 		std::fs::create_dir_all(dir.join("dir")).unwrap();
 		public.to_file(dir.join("key.jwk")).unwrap();
 		public.to_file(dir.join("dir").join(format!("{id}.jwk"))).unwrap();
-		KeySet {
-			keys: vec![Arc::new(public)],
-		}
-		.to_file(dir.join("set.jwks"))
+		KeySet::new([public])
+			.unwrap()
+			.to_file(dir.join("set.jwks"))
 		.unwrap();
 		write(&dir.join("token"), &key.sign(&valid()).unwrap());
 		if algorithm == Algorithm::ES256 {
@@ -166,11 +165,10 @@ fn generate(root: &Path) {
 	let dir = root.join("set");
 	std::fs::create_dir_all(&dir).unwrap();
 	for size in SET_SIZES {
-		KeySet {
-			keys: keys[..size].iter().map(|key| Arc::new(verifier(key))).collect(),
-		}
-		.to_file(dir.join(format!("{size}.jwks")))
-		.unwrap();
+		KeySet::new(keys[..size].iter().map(verifier))
+			.unwrap()
+			.to_file(dir.join(format!("{size}.jwks")))
+			.unwrap();
 		write(
 			&dir.join(format!("{size}-last")),
 			&keys[size - 1].sign(&valid()).unwrap(),

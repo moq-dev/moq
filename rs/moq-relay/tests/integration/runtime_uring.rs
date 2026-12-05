@@ -999,10 +999,7 @@ async fn uring_forwards_the_setup_token() {
 	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
 	let addr = relay.quic_addr().unwrap();
 	let mut admissions = relay.admissions().expect("embedded auth");
-	let token = moq_auth::Token {
-		kind: moq_auth::Token::OUT_OF_BAND,
-		value: vec![0x00, 0xff, 0x80, b'x'],
-	};
+	let token = moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, vec![0x00, 0xff, 0x80, b'x']);
 	let expected = token.clone();
 	let deciding = tokio::spawn(async move {
 		for transport in [moq_auth::Transport::Quic, moq_auth::Transport::WebTransport] {

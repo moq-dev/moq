@@ -34,9 +34,10 @@ pub enum Algorithm {
 	EdDSA,
 }
 
-impl From<Algorithm> for jsonwebtoken::Algorithm {
-	fn from(val: Algorithm) -> Self {
-		match val {
+impl Algorithm {
+	/// The `jsonwebtoken` algorithm this names, kept crate-private so that crate stays out of the API.
+	pub(crate) fn jwt(self) -> jsonwebtoken::Algorithm {
+		match self {
 			Algorithm::HS256 => jsonwebtoken::Algorithm::HS256,
 			Algorithm::HS384 => jsonwebtoken::Algorithm::HS384,
 			Algorithm::HS512 => jsonwebtoken::Algorithm::HS512,
@@ -132,51 +133,51 @@ mod tests {
 	#[test]
 	fn test_algorithm_to_jsonwebtoken_algorithm() {
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::HS256),
+			Algorithm::HS256.jwt(),
 			jsonwebtoken::Algorithm::HS256
 		);
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::HS384),
+			Algorithm::HS384.jwt(),
 			jsonwebtoken::Algorithm::HS384
 		);
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::HS512),
+			Algorithm::HS512.jwt(),
 			jsonwebtoken::Algorithm::HS512
 		);
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::ES256),
+			Algorithm::ES256.jwt(),
 			jsonwebtoken::Algorithm::ES256
 		);
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::ES384),
+			Algorithm::ES384.jwt(),
 			jsonwebtoken::Algorithm::ES384
 		);
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::RS256),
+			Algorithm::RS256.jwt(),
 			jsonwebtoken::Algorithm::RS256
 		);
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::RS384),
+			Algorithm::RS384.jwt(),
 			jsonwebtoken::Algorithm::RS384
 		);
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::RS512),
+			Algorithm::RS512.jwt(),
 			jsonwebtoken::Algorithm::RS512
 		);
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::PS256),
+			Algorithm::PS256.jwt(),
 			jsonwebtoken::Algorithm::PS256
 		);
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::PS384),
+			Algorithm::PS384.jwt(),
 			jsonwebtoken::Algorithm::PS384
 		);
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::PS512),
+			Algorithm::PS512.jwt(),
 			jsonwebtoken::Algorithm::PS512
 		);
 		assert_eq!(
-			jsonwebtoken::Algorithm::from(Algorithm::EdDSA),
+			Algorithm::EdDSA.jwt(),
 			jsonwebtoken::Algorithm::EdDSA
 		);
 	}
