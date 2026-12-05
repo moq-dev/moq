@@ -2389,7 +2389,7 @@ export class Producer {
 	}
 
 	/**
-	 * Commit the immutable publisher properties, resolving {@link info}. An omitted `maxAge` is
+	 * Commit the immutable publisher properties, resolving {@link Producer.info | info}. An omitted `maxAge` is
 	 * zero, the live edge only; see {@link InfoInit.maxAge}. Returns `this`.
 	 */
 	accept(info: InfoInit = {}): this {
