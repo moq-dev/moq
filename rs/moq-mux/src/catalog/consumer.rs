@@ -80,15 +80,19 @@ enum Pending<E: CatalogExt> {
 impl<E: CatalogExt> Subscribing<E> {
 	/// Subscribe to the catalog track advertised by `format`.
 	pub fn new(broadcast: &moq_net::broadcast::Consumer, format: CatalogFormat) -> Self {
+		match broadcast.track(format.track()) {
+			Ok(track) => Self::track(track, format),
+			Err(err) => Self {
+				pending: Pending::Failed(err.into()),
+			},
+		}
+	}
+
+	/// Subscribe to `track`, the catalog track `format` names.
+	pub(crate) fn track(track: moq_net::track::Consumer, format: CatalogFormat) -> Self {
 		let pending = match format {
-			CatalogFormat::Hang => match broadcast.track(hang::Catalog::DEFAULT_NAME) {
-				Ok(track) => Pending::Hang(Box::new(super::hang::Consumer::new(track))),
-				Err(err) => Pending::Failed(err.into()),
-			},
-			CatalogFormat::Msf => match broadcast.track(moq_msf::DEFAULT_NAME) {
-				Ok(track) => Pending::Msf(track.subscribe(None).into_inner()),
-				Err(err) => Pending::Failed(err.into()),
-			},
+			CatalogFormat::Hang => Pending::Hang(Box::new(super::hang::Consumer::new(track))),
+			CatalogFormat::Msf => Pending::Msf(track.subscribe(None).into_inner()),
 		};
 		Self { pending }
 	}
