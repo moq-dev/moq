@@ -2,11 +2,11 @@ import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from
 import type * as Audio from "../audio/index.ts";
 import { captureDevice, Device, type DeviceProps } from "./device.ts";
 import { Retry } from "./retry.ts";
-import type { Media } from "./types.ts";
+import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the microphone reads. */
 export type MicrophoneInput = {
-	// Whether to hold the microphone open. Defaults to true. When false the track is stopped and `out.source` clears.
+	// Whether to hold the microphone open. Defaults to true. When false the track is stopped and `out.state` turns `off`.
 	enabled: Getter<boolean>;
 };
 
@@ -20,10 +20,10 @@ export interface MicrophoneProps extends Inputs<MicrophoneInput> {
 
 /** Signals the microphone derives. */
 export type MicrophoneOutput = {
-	// The live microphone track, or undefined while disabled or denied.
+	// The capture's phase: `prompting` covers the permission prompt and any retry of a failed or lost device.
+	state: Getter<State>;
+	// The live microphone track, otherwise undefined.
 	source: Getter<Media | undefined>;
-	/** A terminal capture failure, cleared when a new capture attempt begins. */
-	error: Getter<Error | undefined>;
 };
 
 /** Captures audio from a microphone, tracking the available devices. */
@@ -37,9 +37,10 @@ export class Microphone {
 	/** The live-editable capture constraints. */
 	readonly constraints: Signal<Audio.Constraints | undefined>;
 
+	readonly #state = new Phase();
 	readonly #out = {
-		source: new Signal<Media | undefined>(undefined),
-		error: new Signal<Error | undefined>(undefined),
+		state: this.#state.state,
+		source: this.#state.source,
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<MicrophoneOutput> = this.#out;
@@ -62,7 +63,7 @@ export class Microphone {
 		if (!enabled) {
 			// Being switched off is the app's reset, so a later enable starts with a full budget.
 			this.#retry.refund();
-			this.#out.error.set(undefined);
+			this.#state.set(OFF);
 			return;
 		}
 
@@ -72,9 +73,9 @@ export class Microphone {
 		const constraints = effect.get(this.constraints);
 
 		if (!this.#retry.begin(effect, [device, constraints])) {
-			// `failure` is set only when nothing remains, so a backoff stays quiet.
+			// `failure` is set only when nothing remains, so a backoff stays prompting.
 			const failure = this.#retry.spent();
-			if (failure) this.#out.error.set(failure);
+			this.#state.set(failure ? ended(failure) : { kind: "prompting" });
 
 			// Waiting out a backoff, or out of budget entirely, with the same settings. Either way
 			// a change to what is plugged in is new information worth acting on now, so watch the
@@ -91,7 +92,7 @@ export class Microphone {
 			return;
 		}
 
-		this.#out.error.set(undefined);
+		this.#state.set({ kind: "prompting" });
 
 		const finalConstraints: MediaTrackConstraints = {
 			...constraints,
@@ -116,9 +117,8 @@ export class Microphone {
 			try {
 				stream = await effect.race([media]);
 			} catch (error) {
-				if (effect.abort.aborted) return;
-				if (this.#retry.rejected(error)) return;
-				this.#out.error.set(error instanceof Error ? error : new Error(String(error)));
+				// Either outcome reruns this effect, which reports a spent budget as `ended`.
+				if (!effect.abort.aborted) this.#retry.rejected(error);
 				return;
 			}
 
@@ -138,7 +138,7 @@ export class Microphone {
 			}
 
 			this.#retry.succeeded(effect, track);
-			effect.set(this.#out.source, { audio: { track, kind: "voice" } });
+			this.#state.set({ kind: "live", media: { audio: { track, kind: "voice" } } });
 		});
 	}
 
@@ -146,5 +146,6 @@ export class Microphone {
 	close() {
 		this.#signals.close();
 		this.device.close();
+		this.#state.set(OFF);
 	}
 }

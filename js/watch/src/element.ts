@@ -62,10 +62,6 @@ const OBSERVED = [
 	"video-priority",
 	"audio-priority",
 	"follow",
-	// Renamed to `follow`, observed only to refuse it.
-	"announced",
-	// Renamed to `lookahead`, observed only to refuse it.
-	"buffer",
 	"delay",
 	"lookahead",
 	"stretch",
@@ -285,7 +281,7 @@ export default class MoqWatch extends HTMLElement {
 	/**
 	 * Use this effect for subscriptions that should survive removing and reattaching the element.
 	 * The connection and media handles keep their identity across mounts. When discarding the
-	 * element permanently, call `element.signals.close()` to release its resources.
+	 * element permanently, call {@link close} to release its resources.
 	 */
 	readonly signals = new Effect();
 	#unmount?: () => void;
@@ -479,12 +475,6 @@ export default class MoqWatch extends HTMLElement {
 			else if (name === "video-priority") this.videoPriority = parsePriority("video", newValue);
 			else if (name === "audio-priority") this.audioPriority = parsePriority("audio", newValue);
 			else if (name === "follow") this.follow = parseBoolean(newValue, true);
-			else if (name === "announced" && newValue !== null)
-				throw new Error("moq-watch: `announced` was renamed to `follow`");
-			else if (name === "announced") this.#accept("announced");
-			else if (name === "buffer" && newValue !== null)
-				throw new Error("moq-watch: `buffer` was renamed to `lookahead`");
-			else if (name === "buffer") this.#accept("buffer");
 			else if (name === "delay") this.delay = parseDelay(newValue);
 			else if (name === "lookahead") this.lookahead = parseLookahead(newValue);
 			else if (name === "stretch") this.stretch = parseStretch(newValue);
@@ -774,6 +764,11 @@ export default class MoqWatch extends HTMLElement {
 	set echo(value: string | undefined) {
 		this.#echo.set(parseEcho(value ?? null));
 		this.#accept("echo");
+	}
+
+	/** Release the connection, decoders, and feedback for good; the element plays nothing afterward. */
+	close(): void {
+		this.signals.close();
 	}
 }
 

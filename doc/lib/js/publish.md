@@ -31,8 +31,8 @@ WebCodecs, writes the catalog, and publishes a hang broadcast.
 | `url`, `name` | Relay URL (with `?jwt=` if needed) and broadcast name. |
 | `versions` | Protocol versions to offer, most preferred first, comma-separated like `moq-transport-18,moq-lite-06`. Every stable version by default. |
 | `source` | `camera`, `screen`, or `file`. |
-| `muted`, `invisible` | Stop sending audio, or stop publishing video. A muted rendition stays in the catalog and its listeners stay subscribed, so the next word reaches them at once, as push-to-talk needs; they play the pause as comfort noise. By default the microphone and camera stay open, so unmuting or unhiding is instant and the browser's capture indicators stay lit. |
-| `idle` | What a muted or invisible track does with its device: `hold` (default) keeps it open, `release` closes it so its capture indicator goes dark, and resuming reopens it. A screen share or file stops once both tracks are off. Clearing `source` or removing the element releases everything either way. |
+| `muted`, `visible` | `muted` stops sending audio, and `visible="never"` stops publishing video (`always` by default, the same keywords as `<moq-watch visible>`). A muted rendition stays in the catalog and its listeners stay subscribed, so the next word reaches them at once, as push-to-talk needs; they play the pause as comfort noise. By default the microphone and camera stay open, so unmuting or unhiding is instant and the browser's capture indicators stay lit. |
+| `idle` | What a muted or hidden track does with its device: `hold` (default) keeps it open, `release` closes it so its capture indicator goes dark, and resuming reopens it. A screen share or file stops once both tracks are off. Clearing `source` or removing the element releases everything either way. |
 | `preview` | What the nested element shows: the raw `source` (default), a decoded copy of the `encoded` stream to see what viewers get, or `none`. |
 | `backend` | How a `<canvas>` preview is drawn; see [@moq/video](/lib/js/video). `auto` (default), `webgpu`, or `2d`. |
 | `announce` | When to advertise: once the `source` is live (default), or `always`. Nobody can see or subscribe to the broadcast until it is announced. To keep it out of discovery, use a hidden name with a `.`-prefixed segment; it is still subscribable by name. |
@@ -44,12 +44,14 @@ back into the attributes. An invalid value is refused rather than defaulted: the
 property setter throws, and invalid markup reports a browser `error` event and
 suspends the element until corrected or removed. The
 [README](https://www.npmjs.com/package/@moq/publish) lists types and defaults.
+Removing the element only suspends it, so a reattached element resumes; call
+`el.close()` to release its connection and media for good.
 A nested `<video>` gets the raw capture stream; a `<canvas>` is drawn by the
 element. `<moq-publish-support>` shows what the browser can encode.
 
-Capture failures, such as `NotAllowedError` when permission is refused, land in
-`out.error` on the camera or microphone in `el.sources.video` and
-`el.sources.audio`, and `<moq-publish-ui>` shows them. A refused capture waits
+Every source in `el.sources` reports its phase in `out.state`: `off`, `prompting`,
+`live`, or `ended` with a reason, `dismissed` when permission is refused, and
+`<moq-publish-ui>` shows camera and microphone failures. A refused capture waits
 for a permission, device, or settings change. Apps can toggle the source’s `enabled`
 state off and on to retry after a refusal.
 
@@ -136,7 +138,7 @@ simulcast, drop the element and register several encoders on a
 
 Audio groups carry at least 100 ms by default, so a relay keeps one stream per
 100 ms rather than one per codec frame; the frame that fills a group closes it.
-`el.audio.join` changes that minimum; a join shorter than a frame puts every
+`el.audio.config`'s `join` changes that minimum; a join shorter than a frame puts every
 frame in its own group, and zero is refused. A longer join lets a
 relay keep fewer streams, at the cost of coarser loss: a viewer that falls
 behind skips a whole group. Frames still forward as they are encoded.
@@ -144,7 +146,7 @@ A reader that skips a superseded group at once (a zero `delay.max`, the default
 subscription) loses a group whenever jitter delivers it to a relay together
 with its successor; give that reader a `delay.max` of at least the path's jitter
 rather than lengthening the join. In a room, `Local` takes the same knob as
-`microphone.join` and `screen.audio.join`.
+`microphone.config.join` and `screen.audio.config.join`.
 
 Timestamps are the page's media clock, `MediaClock.now()`, a `Duration` since
 `@moq/clock`'s origin, so every source shares one timeline. The catalog's `sync.clock` maps it to

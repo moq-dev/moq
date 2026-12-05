@@ -64,11 +64,6 @@ const videoRenditions = (source: Broadcast): string[] =>
 const video = (codec: string, broadcast?: string): Catalog.VideoConfig =>
 	({ codec, container: { kind: "legacy" }, broadcast }) as Catalog.VideoConfig;
 
-it("refuses the renamed reload and announced inputs", () => {
-	expect(() => new Broadcast({ reload: true } as never)).toThrow("`reload` was renamed to `follow`");
-	expect(() => new Broadcast({ announced: true } as never)).toThrow("`announced` was renamed to `follow`");
-});
-
 describe("unsupported catalog", () => {
 	it("reports an inline catalog needing a newer player and clears on replacement or disable", async () => {
 		const logged = spyOn(console, "error").mockImplementation(() => {});

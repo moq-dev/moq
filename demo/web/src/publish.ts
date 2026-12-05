@@ -202,7 +202,7 @@ ui.run((effect) => {
 		...(packetLoss != null ? { packetlossperc: packetLoss } : {}),
 		useinbandfec: effect.get(opusFec),
 	};
-	publish.audio.codec.set(config);
+	publish.audio.config.update((prev) => ({ ...prev, codec: config }));
 });
 
 // ---------------------------------------------------------------------------
