@@ -10904,9 +10904,9 @@ pub(super) mod test {
 	}
 
 	/// Source, MoQ frames, exported TS: a +30 s leap the source declared comes out declared, or
-	/// a downstream sees it as an unsignalled timebase change, a stream error. The same leap with nothing set at the source stays unflagged:
-	/// the exporter reports what the source declared, and does not infer a break from a
-	/// timestamp step.
+	/// a downstream sees it as an unsignalled timebase change, a stream error. The same leap
+	/// with nothing set at the source stays unflagged: the exporter reports what the source
+	/// declared, and does not infer a break from a timestamp step.
 	#[tokio::test(start_paused = true)]
 	async fn a_signalled_reset_reaches_the_exported_clock() {
 		const PID: u16 = 0x0061;

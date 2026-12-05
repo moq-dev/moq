@@ -2410,7 +2410,10 @@ mod tests {
 		while let Some(mut group) = consumer.next_group().await.unwrap() {
 			let mut frames = Vec::new();
 			while let Some(frame) = group.read_frame().await.unwrap() {
-				for decoded in wire.decode(frame).unwrap() {
+				let decoded = wire.decode(frame).unwrap();
+				// Only a data track's empty object decodes to nothing: its discontinuity marker.
+				assert!(!decoded.is_empty(), "a data track wrote a marker");
+				for decoded in decoded {
 					frames.push((decoded.timestamp.as_micros().unwrap(), decoded.payload.len()));
 				}
 			}

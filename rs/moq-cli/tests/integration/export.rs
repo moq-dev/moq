@@ -27,7 +27,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// the PCR-rate window and its delay (`ffmpeg -i scte35/bbb5s.ts -c copy -muxrate 400000 -f mpegts
 /// bbb5s_cbr.ts`).
 const LONG: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
-/// The first 2.8 seconds of [`LONG`].
+/// The first 771 packets (about 2.9 s) of [`LONG`].
 const CLIP: &[u8] = LONG.split_at(144_948).0;
 /// Fragmented AV1, which the TS export does not carry.
 const AV1: &[u8] = include_bytes!("../../../moq-mux/src/container/fmp4/test_data/av1.mp4");

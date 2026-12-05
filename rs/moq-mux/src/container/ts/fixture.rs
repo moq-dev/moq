@@ -13,7 +13,7 @@ use crate::container::Frame;
 /// with null packets, so the whole-multiplex rate lands in the catalog exactly.
 pub(super) const BBB5S_CBR: &[u8] = include_bytes!("test_data/bbb5s_cbr.ts");
 
-/// The first 2.8 seconds of [`BBB5S_CBR`], which is all a test cut at `-t 2.8` needs.
+/// The first 771 packets (about 2.9 s, ending mid-PES) of [`BBB5S_CBR`].
 pub(super) const BBB_CBR: &[u8] = BBB5S_CBR.split_at(144_948).0;
 
 /// Builds a transport stream packet by packet.

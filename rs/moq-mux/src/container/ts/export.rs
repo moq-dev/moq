@@ -5955,9 +5955,19 @@ mod tests {
 		// increasing (the `+igndts` fix), and past the first reordered frames it stays at or
 		// before the PTS. The clock runs in continuous ticks, so it keeps climbing as the source
 		// crosses the 33-bit wire boundary (~26.5 h): the wrap is applied only at emission.
-		let wrap = (1u64 << 33) - 20 * 3_600;
-		for (b, start) in [(1, 10_000_000), (3, 10_000_000), (5, 10_000_000), (3, wrap)] {
+		let wrap = 1u64 << 33;
+		for (b, start) in [
+			(1, 10_000_000),
+			(3, 10_000_000),
+			(5, 10_000_000),
+			(3, wrap - 20 * 3_600),
+		] {
 			let pts = decode_order(40, b, 3_600, start);
+			assert_eq!(
+				pts.iter().any(|&p| p >= wrap),
+				start > wrap / 2,
+				"b={b}: crosses the wrap"
+			);
 			assert!(pts.windows(2).any(|w| w[1] < w[0]), "b={b}: stream must reorder PTS");
 			let dts = run_clock(&pts, 0, 0);
 			for (i, win) in dts.windows(2).enumerate() {
