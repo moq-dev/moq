@@ -295,12 +295,7 @@ impl Snapshot {
 		waiter: &kio::Waiter,
 	) -> Poll<Result<&mut moq_json::snapshot::Consumer<Value>, MoqError>> {
 		if let Self::Opening(open) = self {
-			let (_, consumer) = match ready!(open.poll_ok(waiter)) {
-				Ok(opened) => opened,
-				// The reader's own failure, reported as a direct read reports it.
-				Err(moq_mux::Error::Json(err)) => return Poll::Ready(Err(err.into())),
-				Err(err) => return Poll::Ready(Err(err.into())),
-			};
+			let (_, consumer) = ready!(open.poll_ok(waiter))?;
 			*self = Self::Reading(consumer);
 		}
 		match self {
