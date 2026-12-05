@@ -64,11 +64,11 @@ test("a cell-scoped break skips only its cells and expires with its releases", (
 });
 
 test("media controls always use a published lite baseline on both sources", () => {
-	expect(mediaControls(["moq-lite-06", "moq-lite-07-wip"], ["moq-lite-06"])).toEqual([
+	expect(mediaControls(["moq-lite-06", "moq-lite-07"], ["moq-lite-06"])).toEqual([
 		{ source: "current", version: "moq-lite-06" },
 		{ source: "released", version: "moq-lite-06" },
 	]);
-	expect(() => mediaControls(["moq-lite-07-wip"], ["moq-lite-06"])).toThrow("media controls require");
+	expect(() => mediaControls(["moq-lite-07"], ["moq-lite-06"])).toThrow("media controls require");
 });
 
 test("planned breaks never skip same-source media controls", () => {

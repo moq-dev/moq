@@ -1,6 +1,5 @@
-import type * as Catalog from "@moq/hang/catalog";
+import * as Catalog from "@moq/hang/catalog";
 import { u53 } from "@moq/hang/catalog";
-import * as Util from "@moq/hang/util";
 import type * as Msf from "@moq/msf";
 import { Path } from "@moq/net";
 import { base64ToBytes } from "./base64.ts";
@@ -68,6 +67,19 @@ function jitterMillis(value: number): ReturnType<typeof u53> {
 	return u53(value < 0 ? value : Math.ceil(value));
 }
 
+// A frame rate may be fractional (29.97), and zero is no hint, as a Rust publisher can write it.
+function frameRate(value: number): number | undefined {
+	if (value === 0) return undefined;
+	if (!(value > 0 && Number.isFinite(value))) throw new Error(`MSF framerate must be positive: ${value}`);
+	return value;
+}
+
+// A dimension, rate, or channel count hang reads as a whole number of at least one.
+function positive(field: string, value: number): ReturnType<typeof u53> {
+	if (!(value > 0)) throw new Error(`MSF ${field} must be positive: ${value}`);
+	return u53(value);
+}
+
 function toVideoConfig(track: Msf.Track): Catalog.VideoConfig | undefined {
 	if (!track.codec) return undefined;
 
@@ -78,9 +90,9 @@ function toVideoConfig(track: Msf.Track): Catalog.VideoConfig | undefined {
 		codec: track.codec,
 		container,
 		description,
-		codedWidth: track.width != null ? u53(track.width) : undefined,
-		codedHeight: track.height != null ? u53(track.height) : undefined,
-		framerate: track.framerate,
+		codedWidth: track.width != null ? positive("width", track.width) : undefined,
+		codedHeight: track.height != null ? positive("height", track.height) : undefined,
+		framerate: track.framerate != null ? frameRate(track.framerate) : undefined,
 		bitrate: track.bitrate != null ? u53(track.bitrate) : undefined,
 		jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
 		delay: track.delay != null ? delayMillis(track.delay) : undefined,
@@ -94,12 +106,12 @@ function codecAudio(
 	init: Uint8Array | undefined,
 ): { sampleRate: number; numberOfChannels: number } | undefined {
 	if (!init) return undefined;
-	if (Util.Aac.objectType(codec) !== undefined) return Util.Aac.parseConfig(init);
+	if (Catalog.Aac.objectType(codec) !== undefined) return Catalog.Aac.parseConfig(init);
 	if (codec !== "opus") return undefined;
 	try {
 		// Opus decodes at 48 kHz, whatever rate the OpusHead says the source had.
-		const numberOfChannels = Util.Opus.channelCount(init);
-		return numberOfChannels > 0 ? { sampleRate: Util.Opus.DEFAULT_SAMPLE_RATE, numberOfChannels } : undefined;
+		const numberOfChannels = Catalog.Opus.channelCount(init);
+		return numberOfChannels > 0 ? { sampleRate: Catalog.Opus.DEFAULT_SAMPLE_RATE, numberOfChannels } : undefined;
 	} catch {
 		return undefined;
 	}
@@ -112,8 +124,12 @@ function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
 	if (!info) return undefined;
 	const { container, description, init } = info;
 
-	const parsed = track.channelConfig ? Number.parseInt(track.channelConfig, 10) : Number.NaN;
-	const channels = Number.isFinite(parsed) ? parsed : undefined;
+	// Only a decimal count (with an optional `+`, as Rust's u32 parse takes) is a channel count;
+	// anything else is read from the codec config.
+	const channels =
+		track.channelConfig !== undefined && /^\+?\d+$/.test(track.channelConfig)
+			? positive("channelConfig", Number(track.channelConfig))
+			: undefined;
 	// MSF leaves samplerate and channelConfig optional, so read what's missing from the codec config
 	// before guessing: raw, cts, and legacy time each packet from the rate. A CMAF init stays unread
 	// here, since its parser loads lazily and its fragments carry their own sample durations.
@@ -122,11 +138,14 @@ function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
 		codec: track.codec,
 		container,
 		description,
-		sampleRate: u53(track.samplerate ?? derived?.sampleRate ?? DEFAULT_SAMPLE_RATE),
-		numberOfChannels: u53(channels ?? derived?.numberOfChannels ?? DEFAULT_NUMBER_OF_CHANNELS),
+		sampleRate: positive("samplerate", track.samplerate ?? derived?.sampleRate ?? DEFAULT_SAMPLE_RATE),
+		numberOfChannels: positive(
+			"channelConfig",
+			channels ?? derived?.numberOfChannels ?? DEFAULT_NUMBER_OF_CHANNELS,
+		),
 		bitrate: track.bitrate != null ? u53(track.bitrate) : undefined,
 		// MSF cannot advertise decoder warmup, so derive Opus's seek pre-roll.
-		warmup: track.codec === "opus" ? u53(Util.Opus.WARMUP) : undefined,
+		warmup: track.codec === "opus" ? u53(Catalog.Opus.WARMUP) : undefined,
 		jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
 		delay: track.delay != null ? delayMillis(track.delay) : undefined,
 	};
@@ -149,7 +168,7 @@ function namesCatalog(namespace: Path.Valid, base: Path.Valid): boolean {
  * Convert an MSF catalog to a hang catalog, as the player reads it.
  *
  * A track's `role` picks its kind: `video` and `audio` are renditions, and `caption`, `subtitle`,
- * or any other role with a text codec (`vtt`, `ttml`, `utf8`) is text, except `audiodescription`
+ * or any other role with a text codec (`vtt`, `ttml`, `utf8`, `transcript`) is text, except `audiodescription`
  * and `signlanguage`. A track without a role, an `audiodescription` track, and a timeline are
  * dropped, as is a track whose packaging is unusable. A later track with a repeated name removes
  * the earlier one, whatever its namespace or role, even when the later track is itself dropped.
@@ -158,8 +177,8 @@ function namesCatalog(namespace: Path.Valid, base: Path.Valid): boolean {
  * @param base - The catalog's own broadcast path; required when a track names a `namespace`,
  * so a track in another broadcast can be referenced relative to it.
  * @throws If a track's `namespace` cannot be referenced from the catalog, a text track has no codec,
- * or a numeric field is negative or fractional where hang takes a whole number (jitter and delay
- * round up first).
+ * a numeric field is negative or fractional where hang takes a whole number (jitter and delay
+ * round up first), or a dimension, sample rate, or channel count is not positive, or a frame rate is negative.
  */
 export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 	// Track names are untrusted keys; a null prototype keeps `__proto__` an ordinary rendition.
@@ -202,7 +221,7 @@ export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 			(track.role &&
 				track.role !== "audiodescription" &&
 				track.role !== "signlanguage" &&
-				["vtt", "ttml", "utf8"].includes(track.codec ?? ""))
+				["vtt", "ttml", "utf8", "transcript"].includes(track.codec ?? ""))
 		) {
 			const info = toContainer(track);
 			// A player selects usable renditions; an optional unsupported track cannot invalidate A/V.
@@ -215,7 +234,7 @@ export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 				lang: track.lang,
 				label: track.label,
 				container: info.container,
-				jitter: track.jitter != null ? delayMillis(track.jitter) : undefined,
+				jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
 				delay: track.delay != null ? delayMillis(track.delay) : undefined,
 			};
 		}

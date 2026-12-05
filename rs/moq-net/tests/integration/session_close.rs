@@ -109,7 +109,7 @@ async fn setup_with_gate(version: &str, gate: Option<kio::Consumer<bool>>) -> Se
 /// TRACK_INFO creates demand before any SUBSCRIBE, so demand alone cannot gate a drain test.
 #[kio::test]
 async fn track_info_interest_precedes_a_subscription() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let publisher = produce_origin(1);
 		let broadcast = publisher
 			.route("bcast", moq_net::origin::RouteOptions::hidden())
@@ -285,7 +285,7 @@ async fn abort_cuts_a_drain_short_for(version: &str) {
 async fn close_withdraws_announcements_before_closing_the_transport() {
 	for version in [
 		"moq-lite-01",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",
@@ -314,7 +314,7 @@ async fn close_withdraws_announcements_before_closing_the_transport() {
 async fn close_times_out_waiting_for_announcement_acknowledgements() {
 	for version in [
 		"moq-lite-01",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",
@@ -344,7 +344,7 @@ async fn close_without_announcements_waits_on_no_acknowledgement() {
 	for version in [
 		"moq-lite-01",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	] {
@@ -370,7 +370,7 @@ async fn close_without_announcements_waits_on_no_acknowledgement() {
 }
 
 /// The versions whose SUBSCRIBE_END lets a subscriber settle its tail, and FIN, at once.
-const SETTLED_TAIL: [&str; 3] = ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"];
+const SETTLED_TAIL: [&str; 3] = ["moq-lite-05", "moq-lite-06", "moq-lite-07"];
 
 /// A transport ACK is not proof the subscriber read the final group: a receiver may drop
 /// unread bytes on close.
@@ -501,7 +501,7 @@ async fn peer_close_before_receiver_poll_keeps_buffered_tail() {
 async fn unsupported_abort_uses_the_negotiated_session_registry() {
 	for protocol in [
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",
@@ -520,7 +520,7 @@ async fn unsupported_abort_uses_the_negotiated_session_registry() {
 async fn unsupported_close_is_decoded_by_the_negotiated_session_registry() {
 	for protocol in [
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",
@@ -544,7 +544,7 @@ async fn unsupported_close_is_decoded_by_the_negotiated_session_registry() {
 async fn an_unknown_lite_range_abort_is_unspecified_on_every_wire() {
 	for protocol in [
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",
@@ -586,7 +586,7 @@ async fn ended(version: &str, close: impl FnOnce(&MockPair)) -> (Error, moq_net:
 #[kio::test]
 async fn a_session_records_how_it_ended() {
 	use moq_net::stats::Failures;
-	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		let (err, failed) = ended(version, |pair| {
 			pair.client.abort(Error::Stream(moq_net::StreamError::Cancel))
 		})

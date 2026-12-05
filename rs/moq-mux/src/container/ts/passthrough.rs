@@ -301,13 +301,13 @@ impl<E: super::Catalog> Passthrough<E> {
 	/// A passthrough importer publishing one track on `broadcast`, listed in the catalog behind
 	/// `reserved`.
 	///
-	/// Fails with [`NoMpegtsSection`](crate::Error::NoMpegtsSection) when the catalog's extension
+	/// Fails with [`NoMpegtsSection`](crate::container::ts::Error::NoMpegtsSection) when the catalog's extension
 	/// carries no `mpegts` section to list the track in.
 	pub fn new(broadcast: moq_net::broadcast::Producer, reserved: crate::catalog::Reserved<E>) -> crate::Result<Self> {
 		let catalog = reserved.producer();
 		let mut snapshot = catalog.snapshot();
 		let Some(mpegts) = snapshot.ext.mpegts_mut() else {
-			return Err(crate::Error::NoMpegtsSection);
+			return Err(crate::Error::from(crate::container::ts::Error::NoMpegtsSection));
 		};
 		// A rate the catalog already records measured this multiplex; the meter confirms,
 		// replaces, or clears it.
@@ -394,7 +394,7 @@ impl<E: super::Catalog> Passthrough<E> {
 	/// A finish that fails ends the track with an error, so it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<E>> {
 		if let Err(err) = self.end() {
-			// The objects already written stay readable, then subscribers get an error.
+			// A local reader already draining gets the objects already written, then the error.
 			let _ = self.media.end_with(Some(err.reason()));
 			return Err(err);
 		}
@@ -474,7 +474,7 @@ impl<E: super::Catalog> Passthrough<E> {
 				self.scratch.drain(..k);
 				self.sized = true;
 			}
-			Some((_, size)) => return Err(crate::Error::TsPacketSize(size)),
+			Some((_, size)) => return Err(crate::Error::from(crate::container::ts::Error::PacketSize(size))),
 			// No grid starts at any offset tried: leading junk.
 			None => {
 				self.scratch.drain(..checkable);
@@ -533,10 +533,10 @@ impl<E: super::Catalog> Passthrough<E> {
 		let waiting = open.as_ref().map_or(0, |open| open.payload.len() as u64)
 			+ queue.iter().map(|object| object.payload.len() as u64).sum::<u64>();
 		if waiting > GROUP_BYTES_MAX {
-			return Err(crate::Error::PcrGap {
+			return Err(crate::Error::from(crate::container::ts::Error::PcrGap {
 				pid: self.pcr_pid.unwrap_or_default(),
 				bytes: waiting,
-			});
+			}));
 		}
 		Ok(())
 	}

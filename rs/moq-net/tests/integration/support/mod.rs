@@ -117,7 +117,7 @@ impl LazyGroup {
 /// and lite-07's Announce Stream.
 #[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub fn held_uni_streams(version: moq_net::Version) -> usize {
-	usize::from(!version.is_lite() || version.to_string() == "moq-lite-07-wip")
+	usize::from(!version.is_lite() || version.to_string() == "moq-lite-07")
 }
 
 /// A frame time for tests whose frames carry no time of their own.

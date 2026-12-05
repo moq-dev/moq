@@ -16,12 +16,12 @@ import { Timescale, Timestamp } from "../time.ts";
 import { Budget } from "../util/yield.ts";
 import { wireOf } from "../wire.ts";
 import { DataType } from "./stream.ts";
-import { ALPN_04, ALPN_05, ALPN_06, ALPN_07_WIP, Version } from "./version.ts";
+import { ALPN_04, ALPN_05, ALPN_06, ALPN_07, Version } from "./version.ts";
 
 const url = new URL("https://localhost/datagrams");
 const path = Path.from("live");
 
-for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
+for (const alpn of [ALPN_05, ALPN_06, ALPN_07]) {
 	for (const streams of [false, true]) {
 		test(`${alpn}: ${streams ? "same-name kinds" : "datagram-only track"} delivery`, async () => {
 			using clock = manual();
@@ -48,15 +48,15 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 			try {
 				const info = await reader.info();
 				while (datagrams.priority.peek() !== 17) await datagrams.priority.changed();
-				expect(info.priority).toBe(streams && alpn !== ALPN_07_WIP ? 0 : -7);
+				expect(info.priority).toBe(streams && alpn !== ALPN_07 ? 0 : -7);
 				const stamp = Timestamp.fromMicros(1234567);
 				datagrams.write({ timestamp: stamp, payload: new Uint8Array([7, 8]) });
 				const next = await hooks.recvDatagramWire(reader);
 				const received = next?.datagram;
 				// A lite-05/06 body names its sequence, the unrescaled timestamp key; lite-07 has none.
-				expect(next?.wire).toBe(alpn === ALPN_07_WIP ? undefined : 1234567n);
+				expect(next?.wire).toBe(alpn === ALPN_07 ? undefined : 1234567n);
 				// Lite-05/06 drop the wire timestamp, so the datagram carries its sequence as its key.
-				if (alpn === ALPN_07_WIP) expect(received?.timestamp?.asMicros()).toBe(1234567);
+				if (alpn === ALPN_07) expect(received?.timestamp?.asMicros()).toBe(1234567);
 				else {
 					expect(received?.timestamp?.scale).toBeUndefined();
 					expect(received?.timestamp?.value).toBe(1234567);
@@ -87,7 +87,7 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 
 for (const options of [{ datagrams: false }, { datagramReadable: false }]) {
 	test(`unsupported datagram receive setup is refused (${JSON.stringify(options)})`, async () => {
-		const pair = createMockTransportPair(ALPN_07_WIP, options);
+		const pair = createMockTransportPair(ALPN_07, options);
 		const [client, server] = await Promise.all([
 			connect({ url, transport: pair.client }),
 			accept({ url, transport: pair.server }),
@@ -130,7 +130,7 @@ test("lite-07 bounds and prioritizes independent createWritable datagram queues"
 	defined(publication.broadcast.createTrack("audio", { compression: "deflate" }));
 	publication.announce();
 	const other = defined(publication.broadcast.createDatagrams("other", { priority: 7 }));
-	const pair = createMockTransportPair(ALPN_07_WIP, { datagramWritable: "createWritable" });
+	const pair = createMockTransportPair(ALPN_07, { datagramWritable: "createWritable" });
 	Object.defineProperty(pair.server.datagrams, "maxDatagramSize", { value: 900 });
 	const [client, server] = await Promise.all([
 		connect({ url, transport: pair.client }),
@@ -228,7 +228,7 @@ test("lite-07 forwards a priority change made while the previous DATAGRAMS_UPDAT
 	const publication = source.route(path, { hidden: true });
 	const datagrams = defined(publication.broadcast.createDatagrams("audio"));
 	publication.announce();
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const [client, server] = await Promise.all([
 		connect({ url, transport: pair.client }),
 		accept({ url, transport: pair.server, publish: source.consume() }),
@@ -350,7 +350,7 @@ function lagAnswers(transport: MockTransport, lag: number): void {
 // its answer, which may reach the subscriber first, with the track's end too when it finishes at
 // once. The subscriber decodes the answer before it routes the datagram, and routes the datagram
 // before it ends the track.
-for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
+for (const alpn of [ALPN_05, ALPN_06, ALPN_07]) {
 	for (const [lag, finish] of [
 		[0, false],
 		[100, false],
@@ -440,7 +440,7 @@ for (const alpn of [ALPN_05, ALPN_06]) {
 
 // A publisher that writes a last datagram and finishes at once sends the datagram right ahead
 // of its track's end. The subscriber routes the datagram before it ends the track.
-for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
+for (const alpn of [ALPN_05, ALPN_06, ALPN_07]) {
 	test(`${alpn}: a datagram sent right before its end arrives`, async () => {
 		using clock = manual();
 		const source = new Origin();
@@ -476,7 +476,7 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 
 // A burst written right before a track's end can outlast the receive loop's budget, which yields
 // with some of it still queued. The end waits for the loop to read the queue empty.
-for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
+for (const alpn of [ALPN_05, ALPN_06, ALPN_07]) {
 	test(`${alpn}: a burst sent right before its end arrives past a budget yield`, async () => {
 		using clock = manual();
 		// As many as a datagram track buffers unread, past two receive budgets.
@@ -525,7 +525,7 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 
 // A track's end waits a host task for the datagrams received with it. A session close in
 // between finishes the track rather than cutting it off: the publisher already ended it.
-for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
+for (const alpn of [ALPN_05, ALPN_06, ALPN_07]) {
 	test(`${alpn}: a session close right after a datagram track's end keeps the end`, async () => {
 		const source = new Origin();
 		const publication = source.route(path, { hidden: true });
@@ -694,7 +694,7 @@ test("lite-07: an unanswered track's datagrams don't delay another track's last"
 	// Answers "a" on demand.
 	const requested = wireOf(publication.broadcast).requestedDatagrams();
 	publication.announce();
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const hold = holdNextAnswer(pair.server);
 	// Counts the datagrams the publisher sends.
 	const sending = pair.server.datagrams.writable.getWriter();

@@ -35,4 +35,4 @@ remove, and an insert, about four `BTreeMap` descents where an unmerged insert t
 
 ## Related
 
-- [Nightly](/quest/m0/nightly/README.md) - the 11-30 paired regressions this came from
+- [Nightly](/quest/m3/ci/nightly/README.md) - the 11-30 paired regressions this came from

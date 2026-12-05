@@ -222,6 +222,9 @@ export namespace Connection {
 		webtransport?: Connection.WebTransportProps;
 	}
 	export type Redirect = "follow" | "same-host" | "ignore";
+	export interface Sample extends Connection.Stats {
+		at: Clock.Instant;
+	}
 	export interface Session {
 		abort(): void;
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
@@ -285,6 +288,7 @@ export class Connection {
 	readonly liveness: Signals.Getter<Connection.Liveness | undefined>;
 	readonly origin: Signals.Getter<Origin.Table | undefined>;
 	readonly probe: Signals.Getter<Connection.Probe | undefined>;
+	readonly sample: Signals.Getter<Connection.Sample | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;
 	readonly status: Signals.Getter<Connection.Status>;
 	readonly transport: Signals.Getter<Connection.Transport | undefined>;
@@ -490,6 +494,7 @@ export namespace Meta {
 	}
 	export class Group {
 		close(): void;
+		get end(): bigint | undefined;
 		get index(): number;
 		nextHeader(): Promise<Frame.Info | undefined>;
 		readonly start: bigint;
@@ -668,6 +673,7 @@ export const StreamCode: Readonly<{
 	readonly TooFarBehind: StreamCode;
 	readonly Unauthorized: StreamCode;
 	readonly Unroutable: StreamCode;
+	readonly WrongSize: StreamCode;
 	readonly app: (code: number) => StreamCode;
 }>;
 
@@ -829,7 +835,6 @@ export namespace Track {
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
 		demand(): Track.Demand;
-		fail(error: Error): Track.Finished;
 		finish(): Track.Finished;
 		finishAt(end: Track.Position): void;
 		info(): Promise<Track.Info>;

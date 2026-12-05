@@ -10,7 +10,7 @@
 //! reports it [`Action::Established`], so a caller never shows a refusal as connected.
 //!
 //! The policy fails fast until a session is established: the peer accepts the connection
-//! credential (its SETUP, or on moq-lite-07-wip the AUTH_OK to the connection's own
+//! credential (its SETUP, or on moq-lite-07 the AUTH_OK to the connection's own
 //! credential) or drains the session with a GOAWAY. On moq-lite 03/04, which answer the
 //! credential with nothing, staying up past [`Backoff::healthy`] establishes it too; a
 //! version with an answer waits for it however long the session stays up. A failed walk,

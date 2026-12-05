@@ -2,7 +2,6 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import * as Loc from "@moq/loc";
 import { type Group, Errors as NetError, SessionCode, StreamCode, Time, Track, Varint } from "@moq/net";
 import { hooks } from "../../../net/src/internal.ts";
 import { decodeInitSegment, type InitSegment } from "../cmaf/decode.ts";
@@ -10,7 +9,7 @@ import { Format as CmafFormat } from "../cmaf/format.ts";
 import { Consumer, type Read } from "./consumer.ts";
 import type { Format as ContainerFormat } from "./format.ts";
 import { Format as LegacyFormat, Producer as LegacyProducer } from "./legacy.ts";
-import { Format as LocFormat } from "./loc.ts";
+import * as Loc from "./loc.ts";
 import type { Frame } from "./types.ts";
 
 const FIXTURES = JSON.parse(readFileSync(new URL("../cmaf/fixtures.json", import.meta.url), "utf8"));
@@ -1254,7 +1253,7 @@ test("Consumer reads an empty LOC payload as the frame's duration", async () => 
 	]);
 
 	const consumer = new Consumer(replay(track), {
-		format: new LocFormat("video"),
+		format: new Loc.Format("video"),
 		delay: { max: Duration.millis(500) },
 	});
 	await flush();
@@ -1280,7 +1279,7 @@ test("Consumer passes over LOC duration markers", async () => {
 	]);
 
 	const consumer = new Consumer(replay(track), {
-		format: new LocFormat("video"),
+		format: new Loc.Format("video"),
 		delay: { max: Duration.millis(500) },
 	});
 	await flush();
@@ -1305,7 +1304,7 @@ test("Consumer preserves empty Legacy and LOC data frames", async () => {
 		} else {
 			writeLoc(track, [[[0, []]]]);
 		}
-		const format = kind === "legacy" ? new LegacyFormat("data") : new LocFormat();
+		const format = kind === "legacy" ? new LegacyFormat("data") : new Loc.Format();
 		const consumer = new Consumer(replay(track), { format, delay: { max: Duration.millis(500) } });
 		const frame = frameOf(await consumer.next());
 		expect(frame.payload).toEqual(new Uint8Array());

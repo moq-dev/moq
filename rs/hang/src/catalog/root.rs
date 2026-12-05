@@ -336,7 +336,7 @@ impl<E> Catalog<E> {
 	/// Refuse a catalog with an ID naming both a video and an audio rendition, or with a
 	/// rendition field out of range, such as a zero sample rate or a projection out of bounds.
 	///
-	/// Decoding already refuses an out-of-range rendition, so this catches a catalog built by hand.
+	/// Decoding already runs this, so it catches a catalog built by hand.
 	pub fn check_renditions(&self) -> Result<()> {
 		use crate::catalog::Entry;
 
@@ -452,6 +452,7 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 			root.remove("version");
 		}
 		let mut catalog: Self = Wire::deserialize(value)?;
+		catalog.check_renditions()?;
 		catalog.skipped = probe.skipped;
 		Ok(catalog)
 	}
@@ -512,10 +513,7 @@ mod test {
 		let cases: Vec<ParityCase> = serde_json::from_str(include_str!("../../fixtures/catalog-parity.json")).unwrap();
 		let mut failures = Vec::new();
 		for case in cases {
-			let parsed = Catalog::<()>::from_str(&case.catalog.to_string()).and_then(|catalog| {
-				catalog.check_renditions()?;
-				Ok(catalog)
-			});
+			let parsed = Catalog::<()>::from_str(&case.catalog.to_string());
 			match (parsed, case.refused) {
 				(Err(_), true) => {}
 				(Ok(catalog), true) => failures.push(format!("{}: accepted {catalog:?}", case.name)),
@@ -640,19 +638,20 @@ mod test {
 		}
 	}
 
+	/// Decoding refuses an ID naming both a video and an audio rendition, through `FromStr` and
+	/// `Deserialize` alike.
 	#[test]
 	fn cross_kind_duplicate_id_is_refused() {
-		let catalog = Catalog::<()>::from_str(
-			r#"{
-				"video": {"renditions": {"main": {"codec": "avc1.64001f", "container": {"kind": "legacy"}}}},
-				"audio": {"renditions": {"main": {"codec": "opus", "sampleRate": 48000, "numberOfChannels": 2, "container": {"kind": "legacy"}}}}
-			}"#,
-		)
-		.unwrap();
+		let json = r#"{
+			"video": {"renditions": {"main": {"codec": "avc1.64001f", "container": {"kind": "legacy"}}}},
+			"audio": {"renditions": {"main": {"codec": "opus", "sampleRate": 48000, "numberOfChannels": 2, "container": {"kind": "legacy"}}}}
+		}"#;
 		assert!(matches!(
-			catalog.check_renditions(),
+			Catalog::<()>::from_str(json),
 			Err(crate::Error::DuplicateRendition(id)) if id == "main"
 		));
+		let err = serde_json::from_str::<Catalog<()>>(json).unwrap_err();
+		assert!(err.to_string().contains("main"), "{err}");
 	}
 
 	/// A publisher building the catalog by hand is caught before it writes a value every reader refuses.
@@ -731,7 +730,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video_config.coded_width = Some(1280);
 		video_config.coded_height = Some(720);
@@ -802,7 +801,7 @@ mod test {
 					profile: 0x64,
 					constraints: 0x00,
 					level: 0x1f,
-					inline: false,
+					in_band: false,
 				}
 				.into(),
 				description: None,
@@ -899,7 +898,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video_config.container = Container::Legacy;
 
@@ -1491,7 +1490,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.container = Container::Legacy;
 		config
@@ -1697,7 +1696,7 @@ mod test {
 				profile: 0x64,
 				constraints: 0,
 				level: 0x28,
-				inline: false,
+				in_band: false,
 			}),
 		);
 		catalog

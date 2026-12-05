@@ -169,7 +169,7 @@ impl Topology {
 	/// `P` pushes `live` to `A` over lite-07 and to `B` over `secondary`; `S` dials both,
 	/// preferring `A` but pricing `B` cheaper.
 	async fn new(secondary: Version) -> Self {
-		let lite: Version = "moq-lite-07-wip".parse().unwrap();
+		let lite: Version = "moq-lite-07".parse().unwrap();
 		let publisher = produce_origin(1);
 		let cdn_a = produce_origin(A);
 		let cdn_b = produce_origin(3);
@@ -259,7 +259,7 @@ impl Topology {
 	}
 
 	async fn restore_a(&mut self) {
-		let lite: Version = "moq-lite-07-wip".parse().unwrap();
+		let lite: Version = "moq-lite-07".parse().unwrap();
 		self.s_to_a = Some(dial(lite, &self.cdn_a, &self.subscriber, 0, A_COST).await);
 		settle().await;
 	}
@@ -338,7 +338,7 @@ async fn fails_over_and_back(secondary: &str) {
 
 #[kio::test]
 async fn preferred_cdn_fails_over_and_back() {
-	fails_over_and_back("moq-lite-07-wip").await;
+	fails_over_and_back("moq-lite-07").await;
 }
 
 /// A moq-transport `B` carries no identity, so `S` mints one for its route and losing `A`

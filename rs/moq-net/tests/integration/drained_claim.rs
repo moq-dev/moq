@@ -84,16 +84,13 @@ impl Worker {
 	}
 }
 
-/// Read the first frame of `video` at `pool/p` through `relay`. On moq-lite-07 the answer's
-/// exact route carries the claim's identity, so the first subscription reads. Older wires
-/// mint an identity per announcement, so the answer resets the first subscription through
-/// the claim: they wake the worker first.
-async fn watch(version: Version, relay: &origin::Producer) -> String {
-	if version != "moq-lite-07-wip".parse().unwrap() {
-		let cold = relay.consume().request("pool/p", None).await.unwrap();
-		drop(cold.track("video").unwrap().subscribe(None).await);
-		settle().await;
-	}
+/// Read the first frame of `video` at `pool/p` through `relay`. The answer is a job with an
+/// identity of its own, so it resets the first subscription through the claim, on every
+/// wire: wake the worker first.
+async fn watch(relay: &origin::Producer) -> String {
+	let cold = relay.consume().request("pool/p", None).await.unwrap();
+	drop(cold.track("video").unwrap().subscribe(None).await);
+	settle().await;
 	let broadcast = relay.consume().request("pool/p", None).await.unwrap();
 	let mut subscription = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
 	let mut group = subscription.recv_group().await.unwrap().expect("a group");
@@ -110,7 +107,7 @@ async fn drained_claim(version: &str) {
 	let _b = link(version, &b.origin, &relay, 10).await;
 	settle().await;
 
-	assert_eq!(watch(version, &relay).await, "a", "{version}");
+	assert_eq!(watch(&relay).await, "a", "{version}");
 
 	// A closes its output and drains its session, so B wins the path from here on.
 	a.outputs
@@ -123,7 +120,7 @@ async fn drained_claim(version: &str) {
 	kio::clock::sleep(moq_net::cache::DEFAULT_EXPIRY * 2).await;
 
 	assert_eq!(
-		watch(version, &relay).await,
+		watch(&relay).await,
 		"b",
 		"{version}: the relay kept the drained worker's front"
 	);
@@ -140,7 +137,7 @@ async fn a_drained_claims_front_ends_once_unread_lite06() {
 
 #[kio::test]
 async fn a_drained_claims_front_ends_once_unread_lite07() {
-	kio::clock::timeout(TEST_TIMEOUT, drained_claim("moq-lite-07-wip"))
+	kio::clock::timeout(TEST_TIMEOUT, drained_claim("moq-lite-07"))
 		.await
 		.expect("timed out");
 }

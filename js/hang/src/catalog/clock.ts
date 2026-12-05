@@ -1,3 +1,4 @@
+import { Wall } from "@moq/clock";
 import * as z from "zod/mini";
 import { u53Schema } from "./integers.ts";
 
@@ -34,12 +35,11 @@ export type Clock = z.infer<typeof ClockSchema>;
  * The wall-clock time of `pts`, given in `ptsTimescale` units per second, under the broadcast's
  * fixed clock mapping (`wall + pts` after conversion into the clock's timescale).
  *
- * Floored to the millisecond, the precision of a `Date`, and only once: the sum is exact until then.
+ * Floored to the millisecond, and only once: the sum is exact until then.
  * Throws on a zero timescale, a non-integer or unsafe value, or a result outside the JSON-safe
  * integer range.
  */
-// biome-ignore lint/style/noRestrictedGlobals: converts a timestamp, not a clock read.
-export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Date {
+export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Wall {
 	if (!Number.isSafeInteger(clock.wall)) throw new RangeError(`invalid wall clock: ${clock.wall}`);
 	if (!Number.isSafeInteger(clock.timescale) || clock.timescale <= 0 || clock.timescale > 4_294_967_295)
 		throw new RangeError(`invalid timescale: ${clock.timescale}`);
@@ -57,6 +57,5 @@ export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): 
 	if (num > BigInt(Number.MAX_SAFE_INTEGER) * ptsScale)
 		throw new RangeError(`invalid wall clock: ${num / ptsScale} past ${Number.MAX_SAFE_INTEGER}`);
 
-	// biome-ignore lint/style/noRestrictedGlobals: converts a timestamp, not a clock read.
-	return new Date(MOQ_EPOCH_UNIX_MILLIS + Number((num * 1000n) / den));
+	return Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + Number((num * 1000n) / den));
 }

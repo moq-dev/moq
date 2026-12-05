@@ -31,10 +31,10 @@ The `## Unreleased` section is a changelog of `main`, not a net migration from 0
   >
   > - `MoqOriginProducer::create_broadcast(path)` is `route(path, MoqRouteOptions)`, returning a `MoqRoute`. `MoqRoute::broadcast()` is the `MoqBroadcastProducer` to fill.
   > - `MoqBroadcastProducer::announce(MoqRoute)` and `unannounce()` are `MoqRoute::announce()` and `withdraw()`; re-pricing is `set_cost(cost)`. A route is visible at once unless `MoqRouteOptions.hidden`: pass `hidden: true` and call `announce()` after filling the catalog to keep the old create-then-announce order.
-  > - `MoqRouteOptions { hidden, cost, identity, epoch }` replaces the `MoqRoute` record you announced with: the origin builds the hop chain, so `hops` and `anonymous` are gone, and `cold` is gone with no replacement.
+  > - `MoqRouteOptions { hidden, cost, identity }` replaces the `MoqRoute` record you announced with: the origin builds the hop chain, so `hops` and `anonymous` are gone, and `cold` is gone with no replacement.
   > - `MoqOriginProducer::dynamic(prefix, route)` and `MoqOriginDynamic` are `claim(prefix, MoqRouteOptions)` and `MoqClaim`. `requested_broadcast()` is `requested()`, which returns `None` once the claim is retracted or the origin closes instead of `Closed`. `update(route)` is gone; use `set_cost`, `announce`, and `withdraw`.
   > - `MoqBroadcastRequest::accept(broadcast)` is `route(options)`, which returns a `MoqRoute` for the requested path (create it hidden to fill it first, then `announce()`), or `serve(broadcast)` to answer with a broadcast you already hold under the claim's identity.
-  > - `MoqRoute::identity()` and `MoqClaim::identity()` report the stream's `MoqIdentity`, minted at creation and kept across `withdraw` and `announce`. Name a stable one in `MoqRouteOptions.identity` only for a publisher that continues its group starts across restarts, raising `epoch` on each.
+  > - `MoqRoute::identity()` and `MoqClaim::identity()` report the stream's `MoqIdentity`, minted at creation and kept across `withdraw` and `announce`. Pass `MoqStableIdentity { id, epoch }` in `MoqRouteOptions.identity` only for a publisher that continues its group starts across restarts, raising `epoch` on each.
   >
   > Hold the `MoqRoute` (or `MoqClaim`) for as long as the broadcast should stay announced. Dropping or cancelling it retracts the route, while `MoqBroadcastProducer::close()` still ends both; a broadcast handle alone no longer keeps it announced.
   >
@@ -133,7 +133,7 @@ The `## Unreleased` section is a changelog of `main`, not a net migration from 0
   > `MoqBroadcastProducer::encode_audio` is `MoqAudioProducer::new(catalog, options)` and `encode_video` is the async `MoqVideoProducer::open(catalog, options)`, taking the broadcast's `MoqMediaCatalogProducer`. `MoqVideoProducer`'s `write`, `cut`, `set_bitrate`, and `finish` are async: await each before the next, and drop frames a capture callback produces while a call is in flight (`MoqError::Busy`).
   > `MoqBroadcastConsumer::decode_audio` / `decode_video` are `MoqAudioConsumer::subscribe` / `MoqVideoConsumer::subscribe`, taking the broadcast first, then the catalog ID and rendition.
   > The producers' `name()`, `used()`, and `unused()` are gone; read subscriber state through `demand()`. `reset_epoch()` is `reanchor()`.
-  > `MoqVideoEncoderOutput.gop: Option<u32>` (frames) is `join: Option<Duration>`, the group duration: `gop: Some(60)` at 30 fps is `join: Some(Duration::from_secs(2))`; zero is refused. `kind: MoqVideoEncoderKind` is `backend: MoqVideoEncoderBackend`, with the same variants.
+  > `MoqVideoEncoderOutput.gop: Option<u32>` (frames) is `join: Option<Duration>`, the group duration: `gop: Some(60)` at 30 fps is `join: Some(Duration::from_secs(2))`; zero is refused. `kind: MoqVideoEncoderKind` is `backend: Option<MoqVideoEncoderBackend>`: `Auto` is gone, so pass `None` for it and wrap the others in `Some`.
   > `MoqVideoCodec` and `MoqVideoPixelFormat` are objects (`MoqAudioCodec` already was): `MoqVideoCodec::H264` is `MoqVideoCodec::h264()`, `MoqVideoPixelFormat::Rgba` is `MoqVideoPixelFormat::rgba()`.
   > Codec-only `MoqAudioEncoder::new` and the async `MoqVideoEncoder::open` encode without publishing.
   >
@@ -193,6 +193,10 @@ The `## Unreleased` section is a changelog of `main`, not a net migration from 0
 
 ### Missing notes
 
+#### Client defaults leave the idle timeout unset ([#10367](https://github.com/moq-dev/moq/pull/10367))
+
+`moq_client_defaults()` leaves `quic.idle_timeout` unset so each transport uses its own idle timeout. Display the `quic` and `qmux` fields from `moq_idle_timeout_defaults()`, Python's `idle_timeout_defaults()`, or Kotlin's `idleTimeoutDefaults()`. QMux covers WebSocket, TCP, TLS, and Unix sockets. Set the config field only for a user override, which applies to both transports.
+
 #### Groups are created from their first frame ([#9848](https://github.com/moq-dev/moq/pull/9848))
 
 0.4.28's `MoqTrackProducer::append_group()` and `create_group(sequence)` are `append_group(frame)` and `create_group(frame)`, taking the group's first `MoqFrame`: no group exists without one. A group is keyed by its first frame's timestamp, which `MoqGroupProducer::start()` and `MoqGroupConsumer::start()` return (was `sequence()`); on an untimed track write `MoqTimestamp::unscaled(key)`, choosing a key past the newest group. The same rename applies to `MoqMediaGroupConsumer::start()`, `MoqMediaGroupConfig.start`, `fetch_group(name, start)`, and `MoqTrackProducer::finish_at(final_start)`. A start at or before a group the track holds fails with `TimestampMismatch`.
@@ -222,7 +226,7 @@ group.finish()?;
 
 #### Tracks received over moq-lite-05/06 are untimed ([#9954](https://github.com/moq-dev/moq/pull/9954))
 
-A raw or datagram track received over moq-lite-05/06 arrives untimed: `MoqTrackConsumer::info()` reports a null `timescale`, and each frame and datagram carries `MoqTimestamp::unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Sessions negotiate moq-lite-06 by default, so this covers default connections. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected; `Raw` and `Cts` renditions read the transport timestamp and need moq-lite-07. A scale-less track you publish writes timestamp 0 on moq-lite-05/06.
+A raw or datagram track received over moq-lite-05/06 arrives untimed: `MoqTrackConsumer::info()` reports a null `timescale`, and each frame and datagram carries `MoqTimestamp::unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Default sessions negotiate moq-lite-07, so this covers only a hop pinned to or falling back to moq-lite-05/06. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected; `Raw` and `Cts` renditions read the transport timestamp and need every hop on moq-lite-07, or on moq-transport between 0.22 endpoints (`ID_TIMESCALE`). A scale-less track you publish writes timestamp 0 on moq-lite-05/06.
 
 ### Auto-trait changes
 
@@ -316,11 +320,11 @@ Published: 0.5.2 on `origin/release` (`py/moq-rs/pyproject.toml`); HEAD says 0.6
 - "Publishing goes through one `Route` handle": names `route_prefix`, `Publication`, `OriginRequests`, `BroadcastPrepared`, `AnnounceRoute`, and `instance`, none of which 0.5.2 or HEAD has. Replace with:
   > ### Publishing goes through one `Route` handle
   >
-  > - `OriginProducer.create_broadcast(path)` and `Client.create_broadcast(path)` are `route(path, *, hidden=False, cost=0, identity=None, epoch=0)`, returning a `moq.Route`; fill its `broadcast`. `Server.create_broadcast` is gone: see "Clients and servers take config records".
+  > - `OriginProducer.create_broadcast(path)` and `Client.create_broadcast(path)` are `route(path, *, hidden=False, cost=0, identity=None)`, returning a `moq.Route`; fill its `broadcast`. `Server.create_broadcast` is gone: see "Clients and servers take config records".
   > - `BroadcastProducer.announce(route)` and `unannounce()` are `Route.announce()` and `withdraw()`; re-price with `set_cost(cost)`. A route is visible at once unless `hidden=True`: pass it and call `announce()` after filling the catalog to keep the old create-then-announce order.
-  > - `OriginProducer.dynamic(prefix, route)` and `OriginDynamic` are `claim(prefix, *, hidden, cost, identity, epoch)` and `moq.Claim`. `await requested_broadcast()` is `await requested()`, which returns `None` once the claim is retracted or the origin closes; `update(route)` is gone, use `set_cost`, `announce`, and `withdraw`.
+  > - `OriginProducer.dynamic(prefix, route)` and `OriginDynamic` are `claim(prefix, *, hidden, cost, identity)` and `moq.Claim`. `await requested_broadcast()` is `await requested()`, which returns `None` once the claim is retracted or the origin closes; `update(route)` is gone, use `set_cost`, `announce`, and `withdraw`.
   > - `BroadcastRequest.accept(broadcast)` is `route(...)`, returning a `Route` for the requested path (pass `hidden=True` to fill it first, then `announce()`), or `serve(consumer)` to answer with a `BroadcastConsumer` you already hold.
-  > - `Route.identity` and `Claim.identity` are the stream's `moq.Identity`, minted at creation and kept across `withdraw()` and `announce()`. Pass a stable `identity=` only for a publisher that continues its group starts across restarts, raising `epoch` on each.
+  > - `Route.identity` and `Claim.identity` are the stream's `moq.Identity`, minted at creation and kept across `withdraw()` and `announce()`. Pass `identity=moq.StableIdentity(id=id, epoch=epoch)` only for a publisher that continues its group starts across restarts, raising `epoch` on each.
   >
   > Hold the `Route` (or `Claim`) while the broadcast should stay announced: dropping or cancelling it retracts it, while `broadcast.close()` still ends both.
   >
@@ -386,7 +390,7 @@ Published: 0.5.2 on `origin/release` (`py/moq-rs/pyproject.toml`); HEAD says 0.6
   > `broadcast.encode_audio(name, input, output)` is `moq.audio.Producer(catalog, input, output, *, track=name, bandwidth=None)`, and `broadcast.encode_video(input, output)` is `await moq.video.Producer.open(catalog, input, output, *, track=None, bandwidth=None, lower=None)`, where `catalog` is `moq.media.CatalogProducer(broadcast)`. Await each `video.Producer` call (`write`, `cut`, `set_bitrate`, `finish`) before the next; a call made while one is in flight raises `Error.Busy`.
   > `broadcast.decode_audio(name, catalog_audio, output)` / `decode_video(...)` are `await moq.audio.Consumer.subscribe(broadcast, id, rendition, output)` / `await moq.video.Consumer.subscribe(broadcast, id, rendition, output=None)`.
   > The producers' `name()`, `used()`, and `unused()` are gone: read subscriber state through `demand()`. `reset_epoch()` is `reanchor()`.
-  > `VideoEncoderOutput.gop` (frames) is `join: timedelta | None`, the group duration: `gop=60` at 30 fps is `join=timedelta(seconds=2)`. `kind` is `backend` (`moq.video.EncoderBackend`).
+  > `VideoEncoderOutput.gop` (frames) is `join: timedelta | None`, the group duration: `gop=60` at 30 fps is `join=timedelta(seconds=2)`. `kind` is `backend` (`moq.video.EncoderBackend | None`), and `AUTO()` is gone: omit `backend` or pass `None`.
   > `audio.Frame.timestamp` and `video.Frame.timestamp` are `moq.Timestamp`s instead of `timestamp_us`; `audio.EncoderOutput.frame_duration` is a `timedelta`.
   > `moq.audio.Encoder` and `await moq.video.Encoder.open(...)` encode without publishing.
   >
@@ -478,7 +482,7 @@ The top-level media names are gone from `moq` and `moq.types`:
 
 #### Tracks received over moq-lite-05/06 are untimed ([#9954](https://github.com/moq-dev/moq/pull/9954))
 
-Not in this package's input list, but #9954's Impact names `py/moq-rs`. A raw or datagram track received over moq-lite-05/06 arrives untimed: `TrackConsumer.info().timescale` is `None`, and each `Frame` and `Datagram` carries `moq.Timestamp.unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Sessions negotiate moq-lite-06 by default, so this covers default connections. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected.
+Not in this package's input list, but #9954's Impact names `py/moq-rs`. A raw or datagram track received over moq-lite-05/06 arrives untimed: `TrackConsumer.info().timescale` is `None`, and each `Frame` and `Datagram` carries `moq.Timestamp.unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Default sessions negotiate moq-lite-07, so this covers only a hop pinned to or falling back to moq-lite-05/06. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected.
 
 ### Auto-trait changes
 
@@ -520,7 +524,7 @@ Published: 0.5.3 on `origin/release` (`kt/gradle.properties` `moq.version`) and 
   > - `BroadcastProducer.announce(route)` and `unannounce()` are `Route.announce()` and `withdraw()`; re-price with `setCost(cost)`. A route is visible at once unless `RouteOptions(hidden = true)`: set it and call `announce()` after filling the catalog to keep the old create-then-announce order.
   > - `OriginProducer.dynamic(prefix, route)` and `OriginDynamic` are `claim(prefix, RouteOptions())` and `Claim`. `requestedBroadcast()` is `requested()`, returning null once the claim is retracted or the origin closes, and the `requestedBroadcasts()` flow is an extension on `Claim`; cancelling it while it waits retracts the claim. `update(route)` is gone: use `setCost`, `announce`, and `withdraw`.
   > - `BroadcastRequest.accept(broadcast)` is `route(options)`, returning a `Route` for the requested path (create it hidden to fill it first, then `announce()`), or `serve(consumer)` to answer with a `BroadcastConsumer` you already hold.
-  > - `RouteOptions(hidden, cost, identity, epoch)` replaces the `Route` record you announced with: `hops` and `anonymous` are gone, and so is `cold`. `Route.identity()` and `Claim.identity()` report the stream's `Identity`, minted at creation and kept across `withdraw` and `announce`.
+  > - `RouteOptions(hidden, cost, identity)` replaces the `Route` record you announced with: `hops` and `anonymous` are gone, and so is `cold`. `Route.identity()` and `Claim.identity()` report the stream's `Identity`, minted at creation and kept across `withdraw` and `announce`.
   >
   > Hold the `Route` (or `Claim`) for as long as the broadcast should stay announced: closing or cancelling it retracts it, while `BroadcastProducer.end()` still ends both. A `BroadcastProducer` alone no longer keeps it announced.
   >
@@ -578,7 +582,7 @@ Published: 0.5.3 on `origin/release` (`kt/gradle.properties` `moq.version`) and 
   > `BroadcastProducer.encodeAudio` is `dev.moq.audio.Producer(catalog, ProducerOptions(input, output, track, bandwidth))`, and `encodeVideo` is the suspending `dev.moq.video.Producer.open(catalog, ProducerOptions(input, output, track, bandwidth, lower))`, where `catalog` is `dev.moq.media.CatalogProducer(broadcast)`. The video producer's `write`, `cut`, `setBitrate`, and `finish` suspend: finish each before the next (a call made while one is in flight throws `MoqException.Busy`).
   > `BroadcastConsumer.decodeAudio` / `decodeVideo` are `dev.moq.audio.Consumer.subscribe(broadcast, id, rendition, output)` / `dev.moq.video.Consumer.subscribe(broadcast, id, rendition, output)`.
   > The producers' `name()`, `used()`, and `unused()` are gone: read subscriber state through `demand()`. `resetEpoch()` is `reanchor()`.
-  > `VideoEncoderOutput.gop: UInt?` (frames) is `join: java.time.Duration?`, the group duration: `gop = 60u` at 30 fps is `join = Duration.ofSeconds(2)`. `kind: VideoEncoderKind` is `backend: dev.moq.video.EncoderBackend`, and `autoEncoder`, `hardwareEncoder`, `softwareEncoder`, and `namedEncoder` move to `dev.moq.video`.
+  > `VideoEncoderOutput.gop: UInt?` (frames) is `join: java.time.Duration?`, the group duration: `gop = 60u` at 30 fps is `join = Duration.ofSeconds(2)`. `kind: VideoEncoderKind` is `backend: dev.moq.video.EncoderBackend?`, and `hardwareEncoder`, `softwareEncoder`, and `namedEncoder` move to `dev.moq.video`; `autoEncoder` is gone, so leave `backend` null.
   > `dev.moq.audio.Encoder` and the suspending `dev.moq.video.Encoder.open` encode without publishing.
   >
   > ```kotlin
@@ -652,7 +656,7 @@ The root `AudioProducer`, `AudioConsumer`, `AudioFrame`, `AudioCodec`, `AudioSam
 
 #### Tracks received over moq-lite-05/06 are untimed ([#9954](https://github.com/moq-dev/moq/pull/9954))
 
-Not in this package's input list, but #9954's Impact covers every SDK on `moq-ffi`. A raw or datagram track received over moq-lite-05/06 arrives untimed: `TrackConsumer.info().timescale` is null, and each `Frame` and `Datagram` carries `Timestamp.unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Sessions negotiate moq-lite-06 by default, so this covers default connections. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected.
+Not in this package's input list, but #9954's Impact covers every SDK on `moq-ffi`. A raw or datagram track received over moq-lite-05/06 arrives untimed: `TrackConsumer.info().timescale` is null, and each `Frame` and `Datagram` carries `Timestamp.unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Default sessions negotiate moq-lite-07, so this covers only a hop pinned to or falling back to moq-lite-05/06. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected.
 
 ### Auto-trait changes
 

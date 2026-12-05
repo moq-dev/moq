@@ -1036,7 +1036,7 @@ pub(crate) fn in_band_dimensions(
 	payload: &[u8],
 ) -> crate::Result<Option<(u32, u32)>> {
 	let (h265, length_size) = match codec {
-		VideoCodec::H264(h264) if h264.inline => (false, crate::codec::h264::avcc_params(description)?.0),
+		VideoCodec::H264(h264) if h264.in_band => (false, crate::codec::h264::avcc_params(description)?.0),
 		VideoCodec::H265(h265) if h265.in_band => (true, crate::codec::h265::hvcc_params(description)?.0),
 		_ => return Ok(None),
 	};
@@ -1116,7 +1116,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.container = Container::Legacy;
 		config.broadcast = broadcast.map(|rel| Relative::new(rel).unwrap());
@@ -1732,10 +1732,10 @@ mod tests {
 		// A group ending where the next starts leaves nothing between them. The group after the
 		// first is missing whole; the one at 60 ms is cut short after its first frame.
 		group(0).finish_at(20_000).unwrap();
-		requests.drop_groups(20_000..40_000);
+		requests.drop_groups(20_000..40_000).unwrap();
 		group(40_000).finish_at(60_000).unwrap();
 		let cut = group(60_000);
-		requests.drop_groups(60_001..80_000);
+		requests.drop_groups(60_001..80_000).unwrap();
 		group(80_000).finish().unwrap();
 		let _track = track.finish().unwrap();
 
@@ -1787,7 +1787,7 @@ mod tests {
 		let wire = HangWire::legacy(crate::container::Kind::Audio);
 		// Held, so the run before the marker can be lost rather than skipped.
 		let requests = track.requests();
-		requests.drop_groups(1..1_000_000);
+		requests.drop_groups(1..1_000_000).unwrap();
 		for (timestamp, payload) in [(0, b"audio".as_slice()), (1_000_000, b"".as_slice())] {
 			let mut group = Lazy::creating(&track, &requests);
 			wire.write(&mut group.writer(), &[raw_frame(timestamp, payload, true)])

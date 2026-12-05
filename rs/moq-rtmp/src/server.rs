@@ -40,9 +40,7 @@ use futures::stream::FuturesUnordered;
 use hang::catalog::{AudioCodec, AudioCodecKind, VideoCodecKind, VideoConfig};
 use kodecs_rtmp::amf0::Amf0Value;
 use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use kodecs_rtmp::sessions::{
-	FourCcSupport, ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult,
-};
+use kodecs_rtmp::sessions::{FourCcSupport, ServerSessionConfig, ServerSessionEvent, ServerSessionResult};
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::catalog::{CatalogFormat, Stream as CatalogStream};
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
@@ -54,6 +52,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::Result;
 use crate::flv;
+use crate::session::ServerSession;
 use rand::RngExt;
 
 /// Read buffer size for pulling RTMP chunk-stream bytes off the socket.
@@ -492,7 +491,7 @@ impl<S: Stream> Request<S> {
 	/// `play`. The handshake must finish in five seconds; wrap the call in
 	/// [`kio::clock::timeout`] to also bound the wait for a publish or play request.
 	pub async fn handshake(stream: S, peer: SocketAddr) -> Result<Option<Self>> {
-		Ok(accept_until_request(stream, peer).await?)
+		accept_until_request(stream, peer).await.map_err(crate::Error::session)
 	}
 
 	/// The RTMP app name (the path component of `rtmp://host/<app>/<key>`).
@@ -614,7 +613,7 @@ impl<S: Stream> Publish<S> {
 		let results = self
 			.session
 			.accept_request(self.request_id)
-			.map_err(|e| anyhow::anyhow!("rtmp accept publish: {e:?}"))?;
+			.map_err(|e| crate::Error::Session(format!("rtmp accept publish: {e:?}")))?;
 		self.work.extend(results);
 
 		tracing::info!(peer = %self.peer, %path, identity = %publisher.route.identity(), "rtmp publish accepted");
@@ -644,7 +643,7 @@ impl<S: Stream> Publish<S> {
 			// subscribers see it instead of a bare drop's Error::Dropped.
 			Err(err) => {
 				publisher.abort(moq_net::Error::Transport(err.to_string()));
-				return Err(err.into());
+				return Err(crate::Error::session(err));
 			}
 		}
 		Ok(())
@@ -656,7 +655,7 @@ impl<S: Stream> Publish<S> {
 		let results = self
 			.session
 			.reject_request(self.request_id, "NetStream.Publish.Denied", reason)
-			.map_err(|e| anyhow::anyhow!("rtmp reject publish: {e:?}"))?;
+			.map_err(|e| crate::Error::Session(format!("rtmp reject publish: {e:?}")))?;
 
 		// Flush any pending writes plus the rejection so it reaches the client.
 		for result in self.work.drain(..).chain(results) {
@@ -747,7 +746,7 @@ impl<S: Stream> Play<S> {
 		let broadcast = tokio::select! {
 			biased;
 			res = feed_input(&mut self.stream, &mut self.session, &mut self.work) => {
-				res?;
+				res.map_err(crate::Error::session)?;
 				tracing::debug!(peer = %self.peer, %path, "viewer disconnected before play started");
 				return Ok(());
 			}
@@ -782,11 +781,11 @@ impl<S: Stream> Play<S> {
 		// codecs, before telling the viewer playback started.
 		let mut check = moq_mux::catalog::Consumer::new(&broadcast, CatalogFormat::default())
 			.await
-			.map_err(|e| anyhow::anyhow!("init catalog check: {e}"))?;
+			.map_err(|e| crate::Error::Session(format!("init catalog check: {e}")))?;
 		let catalog = tokio::select! {
 			biased;
 			res = feed_input(&mut self.stream, &mut self.session, &mut self.work) => {
-				res?;
+				res.map_err(crate::Error::session)?;
 				tracing::debug!(peer = %self.peer, %path, "viewer disconnected before play started");
 				return Ok(());
 			}
@@ -797,7 +796,7 @@ impl<S: Stream> Play<S> {
 						tracing::debug!(peer = %self.peer, %path, "play catalog ended before a snapshot");
 						return self.refuse("stream not available", moq_net::Error::Stream(moq_net::StreamError::NotFound).into()).await;
 					}
-					Ok(Err(e)) => return Err(anyhow::anyhow!("play catalog: {e}").into()),
+					Ok(Err(e)) => return Err(crate::Error::Session(format!("play catalog: {e}"))),
 					Err(_) => {
 						tracing::debug!(peer = %self.peer, %path, "play catalog resolve timed out");
 						return self.refuse("stream not available", moq_net::Error::Timeout.into()).await;
@@ -822,7 +821,7 @@ impl<S: Stream> Play<S> {
 		let stream = source
 			.catalog::<()>(CatalogFormat::default())
 			.await
-			.map_err(|e| anyhow::anyhow!("init FLV export: {e}"))?
+			.map_err(|e| crate::Error::Session(format!("init FLV export: {e}")))?
 			.select(select);
 		let mut export = FlvExport::new(source, stream)
 			.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay))
@@ -834,7 +833,7 @@ impl<S: Stream> Play<S> {
 		let first_chunk = tokio::select! {
 			biased;
 			res = feed_input(&mut self.stream, &mut self.session, &mut self.work) => {
-				res?;
+				res.map_err(crate::Error::session)?;
 				tracing::debug!(peer = %self.peer, %path, "viewer disconnected before play started");
 				return Ok(());
 			}
@@ -858,9 +857,11 @@ impl<S: Stream> Play<S> {
 		let results = self
 			.session
 			.accept_request(self.request_id)
-			.map_err(|e| anyhow::anyhow!("rtmp accept play: {e:?}"))?;
+			.map_err(|e| crate::Error::Session(format!("rtmp accept play: {e:?}")))?;
 		self.work.extend(results);
-		flush_outbound(&mut self.stream, &mut self.work).await?;
+		flush_outbound(&mut self.stream, &mut self.work)
+			.await
+			.map_err(crate::Error::session)?;
 
 		tracing::info!(peer = %self.peer, %path, "rtmp play accepted");
 
@@ -906,7 +907,7 @@ impl<S: Stream> Play<S> {
 		let results = self
 			.session
 			.reject_request(self.request_id, "NetStream.Play.Failed", reason)
-			.map_err(|e| anyhow::anyhow!("rtmp reject play: {e:?}"))?;
+			.map_err(|e| crate::Error::Session(format!("rtmp reject play: {e:?}")))?;
 
 		for result in self.work.drain(..).chain(results) {
 			if let ServerSessionResult::OutboundResponse(packet) = result {
@@ -1115,6 +1116,19 @@ fn fourcc_label(fourcc: &[u8; 4]) -> String {
 	String::from_utf8_lossy(fourcc).into_owned()
 }
 
+fn without_query(value: &str) -> &str {
+	value.split_once('?').map_or(value, |(prefix, _)| prefix)
+}
+
+/// The app minus one trailing `/`. kodecs-rtmp reports the app verbatim, and FFmpeg and librtmp
+/// dialing `rtmp://host/live//key` send `live/`, which names the same app as `rtmp://host/live/key`.
+fn trim_app(mut app: String) -> String {
+	if app.ends_with('/') {
+		app.pop();
+	}
+	app
+}
+
 /// Run one connection's handshake and connect exchange, returning a [`Request`]
 /// once the client issues `publish` or `play` (or `None` if it disconnects first).
 async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> anyhow::Result<Option<Request<S>>> {
@@ -1158,8 +1172,8 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 						tc_url = dialed;
 						tracing::debug!(
 							%peer,
-							%app_name,
-							tc_url = tc_url.as_deref().unwrap_or(""),
+							app_name = %without_query(&app_name),
+							tc_url = without_query(tc_url.as_deref().unwrap_or("")),
 							caps_ex,
 							client_multitrack = client_capabilities.multitrack,
 							client_video_fourccs = client_capabilities.video.fourccs.len(),
@@ -1186,7 +1200,7 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 							session,
 							request_id,
 							work,
-							app: app_name,
+							app: trim_app(app_name),
 							stream_key,
 							tc_url,
 							peer,
@@ -1206,7 +1220,7 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 							request_id,
 							stream_id,
 							work,
-							app: app_name,
+							app: trim_app(app_name),
 							stream_key,
 							tc_url,
 							peer,
@@ -1273,8 +1287,9 @@ async fn pump<S: Stream>(
 					ServerSessionEvent::PublishStreamFinished { .. } => finished = true,
 					// onMetaData and other script data: the FLV importer reads codec
 					// config from the sequence headers, so script data isn't forwarded.
-					ServerSessionEvent::StreamMetadataChanged { .. }
-					| ServerSessionEvent::UnhandleableAmf0Data { .. } => publisher.metadata.record(),
+					ServerSessionEvent::DataReceived { .. } | ServerSessionEvent::UnhandleableAmf0Data { .. } => {
+						publisher.metadata.record()
+					}
 					other => tracing::trace!(%peer, ?other, "ignoring RTMP event"),
 				},
 				ServerSessionResult::UnhandleableMessageReceived(_) => {
@@ -1340,7 +1355,7 @@ async fn play_pump<S: Stream, C: CatalogStream>(
 				None => {
 					let packet = session
 						.finish_playing(stream_id)
-						.map_err(|e| anyhow::anyhow!("rtmp finish play: {e:?}"))?;
+						.map_err(|e| crate::Error::Session(format!("rtmp finish play: {e:?}")))?;
 					writer.write_all(&packet.bytes).await?;
 					return Ok(());
 				}
@@ -1353,7 +1368,7 @@ async fn play_pump<S: Stream, C: CatalogStream>(
 				}
 				let results = session
 					.handle_input(&buffer[..n])
-					.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
+					.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
 				work.extend(results);
 			}
 		}
@@ -1391,14 +1406,14 @@ async fn send_flv_chunk<W: AsyncWrite + Unpin>(
 	bytes: bytes::Bytes,
 ) -> Result<()> {
 	tags.push(&bytes);
-	while let Some(tag) = tags.next()? {
+	while let Some(tag) = tags.next().map_err(crate::Error::session)? {
 		let ts = RtmpTimestamp::new(tag.timestamp);
 		let packet = match tag.tag_type {
 			flv::TAG_VIDEO => session.send_video_data(stream_id, tag.body, ts, false),
 			flv::TAG_AUDIO => session.send_audio_data(stream_id, tag.body, ts, false),
 			_ => continue,
 		}
-		.map_err(|e| anyhow::anyhow!("rtmp send media: {e:?}"))?;
+		.map_err(|e| crate::Error::Session(format!("rtmp send media: {e:?}")))?;
 		writer.write_all(&packet.bytes).await?;
 	}
 	Ok(())
@@ -1592,6 +1607,19 @@ impl Publisher {
 mod tests {
 	use super::*;
 
+	#[test]
+	fn without_query_keeps_only_the_prefix() {
+		assert_eq!(without_query("live"), "live");
+		assert_eq!(without_query("live?token=sample"), "live");
+		assert_eq!(
+			without_query("rtmps://example.test/live?token=a?b"),
+			"rtmps://example.test/live"
+		);
+		assert_eq!(without_query("live?"), "live");
+		assert_eq!(without_query("?token=sample"), "");
+		assert_eq!(without_query(""), "");
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn a_silent_peer_cannot_hold_a_handshake() {
 		let (_client, server) = tokio::io::duplex(4096);
@@ -1758,13 +1786,12 @@ mod tests {
 		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		let origin = moq_tokio::origin::spawn();
 		let mut publisher = Publisher::new(&origin, "metadata", Default::default()).unwrap();
-		let mut work = VecDeque::from([ServerSessionResult::RaisedEvent(
-			ServerSessionEvent::StreamMetadataChanged {
-				app_name: "live".into(),
-				stream_key: "metadata".into(),
-				metadata: kodecs_rtmp::sessions::StreamMetadata::new(),
-			},
-		)]);
+		let mut work = VecDeque::from([ServerSessionResult::RaisedEvent(ServerSessionEvent::DataReceived {
+			app_name: "live".into(),
+			stream_key: "metadata".into(),
+			data: bytes::Bytes::new(),
+			timestamp: RtmpTimestamp::new(0),
+		})]);
 		// A custom script message goes through the session's own parser.
 		work.extend(session.handle_input(&crate::metadata::cue_point_packet()).unwrap());
 		work.push_back(ServerSessionResult::RaisedEvent(
@@ -1802,9 +1829,9 @@ mod tests {
 		});
 	}
 
-	use kodecs_rtmp::sessions::{
-		ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
-	};
+	use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
+
+	use crate::session::ClientSession;
 
 	/// What the test client asks for once connected.
 	#[derive(Clone, Copy)]
@@ -1821,12 +1848,13 @@ mod tests {
 		let remaining = client_handshake(&mut stream).await;
 		let mut buffer = [0u8; 4096];
 
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
+		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		if !remaining.is_empty() {
 			work.extend(session.handle_input(&remaining).unwrap());
 		}
-		work.push_back(session.request_connection("live".to_string()).unwrap());
+		// What FFmpeg sends for `rtmp://host/live//cam0`; requests report the app as `live`.
+		work.push_back(session.request_connection("live/".to_string()).unwrap());
 
 		loop {
 			while let Some(result) = work.pop_front() {
@@ -1836,10 +1864,10 @@ mod tests {
 					}
 					// Once connected, ask to publish or play; the command is sent
 					// automatically as the createStream round trip completes.
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
 						let result = match mode {
 							ClientMode::Publish => session
-								.request_publishing("cam0".to_string(), PublishRequestType::Live)
+								.request_publishing("cam0".to_string(), PublishMode::Live)
 								.unwrap(),
 							ClientMode::Play => session.request_playback("cam0".to_string()).unwrap(),
 						};
@@ -1879,8 +1907,8 @@ mod tests {
 		vframe.extend_from_slice(&[0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00]);
 
 		let remaining = client_handshake(&mut stream).await;
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
+		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		work.extend(session.handle_input(&remaining).unwrap());
 		work.push_back(session.request_connection("live".to_string()).unwrap());
 		let mut buffer = [0u8; 4096];
@@ -1888,11 +1916,12 @@ mod tests {
 			while let Some(result) = work.pop_front() {
 				match result {
 					ClientSessionResult::OutboundResponse(packet) => stream.write_all(&packet.bytes).await.unwrap(),
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted) => work.push_back(
-						session
-							.request_publishing("cam0".to_string(), PublishRequestType::Live)
-							.unwrap(),
-					),
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work
+						.push_back(
+							session
+								.request_publishing("cam0".to_string(), PublishMode::Live)
+								.unwrap(),
+						),
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestAccepted) => {
 						for body in [&vseq, &vframe] {
 							let data = bytes::Bytes::copy_from_slice(body);
@@ -2036,7 +2065,7 @@ mod tests {
 	async fn client_handshake<S: Stream>(stream: &mut S) -> Vec<u8> {
 		let mut handshake = Handshake::new(PeerType::Client);
 		stream
-			.write_all(&handshake.generate_outbound_p0_and_p1().unwrap())
+			.write_all(&handshake.generate_outbound_p0_and_p1())
 			.await
 			.unwrap();
 		let mut buffer = [0u8; 4096];
@@ -2117,7 +2146,7 @@ mod tests {
 		// Handshake.
 		let mut handshake = Handshake::new(PeerType::Client);
 		stream
-			.write_all(&handshake.generate_outbound_p0_and_p1().unwrap())
+			.write_all(&handshake.generate_outbound_p0_and_p1())
 			.await
 			.unwrap();
 		let mut buffer = [0u8; 4096];
@@ -2141,8 +2170,8 @@ mod tests {
 			}
 		};
 
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
+		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		if !remaining.is_empty() {
 			work.extend(session.handle_input(&remaining).unwrap());
 		}
@@ -2155,7 +2184,7 @@ mod tests {
 					ClientSessionResult::OutboundResponse(packet) => {
 						stream.write_all(&packet.bytes).await.unwrap();
 					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
 						work.push_back(session.request_playback("cam0".to_string()).unwrap());
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::VideoDataReceived { data, .. }) => {
@@ -2199,7 +2228,7 @@ mod tests {
 
 		let mut handshake = Handshake::new(PeerType::Client);
 		stream
-			.write_all(&handshake.generate_outbound_p0_and_p1().unwrap())
+			.write_all(&handshake.generate_outbound_p0_and_p1())
 			.await
 			.unwrap();
 		let mut buffer = [0u8; 4096];
@@ -2223,8 +2252,8 @@ mod tests {
 			}
 		};
 
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
+		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		let mut deserializer = kodecs_rtmp::chunk_io::ChunkDeserializer::new();
 		if let Some(code) = raw_status(&mut deserializer, &remaining) {
 			return Some(code);
@@ -2241,13 +2270,13 @@ mod tests {
 					ClientSessionResult::OutboundResponse(packet) => {
 						stream.write_all(&packet.bytes).await.unwrap();
 					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
 						work.push_back(session.request_playback("cam0".to_string()).unwrap());
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::PlaybackRequestAccepted) => {
 						return Some("NetStream.Play.Start".to_string());
 					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code }) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code, .. }) => {
 						return Some(code);
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::VideoDataReceived { .. })
@@ -2523,7 +2552,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1e,
-			inline: false,
+			in_band: false,
 		};
 
 		let mut catalog = moq_mux::catalog::hang::Catalog::default();
@@ -2540,7 +2569,7 @@ mod tests {
 					profile_space: 0,
 					profile_idc: 1,
 					profile_compatibility_flags: [0x60, 0, 0, 0],
-					tier_flag: false,
+					tier: hang::catalog::Tier::Main,
 					level_idc: 120,
 					constraint_flags: [0x90, 0, 0, 0, 0, 0],
 				},
@@ -2999,7 +3028,7 @@ mod tests {
 		// Client handshake.
 		let mut handshake = Handshake::new(PeerType::Client);
 		stream
-			.write_all(&handshake.generate_outbound_p0_and_p1().unwrap())
+			.write_all(&handshake.generate_outbound_p0_and_p1())
 			.await
 			.unwrap();
 		let mut buffer = [0u8; 4096];

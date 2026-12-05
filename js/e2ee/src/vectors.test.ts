@@ -73,8 +73,7 @@ function credentialFrom(row: Row): Credential {
 	return new Credential({
 		profile: "moq-e2ee-01",
 		context: unhex(row.context),
-		kid: row.kid as number,
-		secret: unhex(row.secret),
+		key: { kid: row.kid as number, secret: unhex(row.secret) },
 	});
 }
 
@@ -260,8 +259,7 @@ test("negative vectors", async () => {
 								new Credential({
 									profile: "moq-e2ee-01",
 									context: encoder.encode(data),
-									kid: 7,
-									secret: unhex(generation.secret),
+									key: { kid: 7, secret: unhex(generation.secret) },
 								}),
 						);
 						break;

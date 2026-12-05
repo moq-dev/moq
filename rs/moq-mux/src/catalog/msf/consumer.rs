@@ -183,7 +183,9 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 				config.broadcast = broadcast;
 				catalog.text.renditions.insert(track.name.clone(), config);
 			}
-			moq_msf::Role::Unknown(_) if matches!(track.codec.as_deref(), Some("vtt" | "ttml" | "utf8")) => {
+			moq_msf::Role::Unknown(_)
+				if matches!(track.codec.as_deref(), Some("vtt" | "ttml" | "utf8" | "transcript")) =>
+			{
 				let mut config = text_config_from_msf(track, &mut init_cache)?;
 				config.broadcast = broadcast;
 				catalog.text.renditions.insert(track.name.clone(), config);
@@ -276,8 +278,10 @@ fn text_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache) 
 		.as_deref()
 		.ok_or_else(|| Error::MissingTextCodec(track.name.clone()))?;
 	// Keep unfamiliar codecs unfamiliar: a guessed WebVTT format could make a player render garbage.
-	let mut config = TextConfig::new(TextFormat::from_str(codec)?);
-	config.role = TextRole::from_str(&track.role.as_ref().unwrap().to_string())?;
+	let Ok(format) = TextFormat::from_str(codec);
+	let mut config = TextConfig::new(format);
+	let Ok(role) = TextRole::from_str(&track.role.as_ref().unwrap().to_string());
+	config.role = role;
 	config.lang = track.lang.clone();
 	config.label = track.label.clone();
 	config.container = container;
@@ -468,7 +472,7 @@ fn cmaf_video_description(track: &moq_msf::Track, init: &[u8], codec: &VideoCode
 			(
 				VideoCodec::H264(codec),
 				Codec::Avc1(mp4_atom::Avc1 { avcc, .. }) | Codec::Avc3(mp4_atom::Avc3 { avcc, .. }),
-			) if codec.inline == matches!(sample, Codec::Avc3(_)) => {
+			) if codec.in_band == matches!(sample, Codec::Avc3(_)) => {
 				avcc.encode_body(&mut description).map_err(crate::Error::mp4)?
 			}
 			(

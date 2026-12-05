@@ -9,8 +9,7 @@ const BUDGET = 32 * 1024 * 1024;
 const credential = new Credential({
 	profile: "moq-e2ee-01",
 	context: new TextEncoder().encode("bench"),
-	kid: 1,
-	secret: crypto.getRandomValues(new Uint8Array(32)),
+	key: { kid: 1, secret: crypto.getRandomValues(new Uint8Array(32)) },
 });
 
 const median = (values: number[]) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)];

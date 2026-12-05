@@ -811,6 +811,28 @@ impl Drop for SourceGuard {
 	}
 }
 
+/// Every handler a session's source answers with, registered before the source is served,
+/// so nothing its requester asks of it first fails `NotFound` or lists as synced.
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+pub(crate) struct SourceHandlers {
+	pub tracks: Requests,
+	pub datagrams: DatagramRequests,
+	pub lister: Lister,
+}
+
+impl SourceHandlers {
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn new(tracks: Requests) -> Self {
+		Self {
+			datagrams: tracks.datagrams(),
+			lister: tracks
+				.lister()
+				.expect("only the source answers its broadcast's listings"),
+			tracks,
+		}
+	}
+}
+
 /// Handles on-demand track creation for a broadcast.
 ///
 /// When a consumer requests a track that doesn't exist, the dynamic producer

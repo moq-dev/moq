@@ -31,23 +31,20 @@ enum Ended {
 /// Read a server stream until it ends, returning the bytes and how it ended
 fn read(pair: &mut Pair, ch: ConnectionHandle, s: StreamId) -> (Vec<u8>, Ended) {
 	let mut recv = pair.server_recv(ch, s);
-	let mut chunks = match recv.read() {
-		Ok(chunks) => chunks,
-		Err(err) => return (Vec::new(), Ended::Failed(err)),
-	};
+	let mut chunks = recv.test_reader();
 	let mut data = Vec::new();
 	let end = loop {
 		match chunks.try_next(usize::MAX) {
-			Poll::Ready(Ok(Some(chunk))) => data.extend_from_slice(&chunk.bytes),
+			Poll::Ready(Ok(Some(chunk))) => data.extend_from_slice(&chunk),
 			Poll::Ready(Ok(None)) => break Poll::Ready(Ok(())),
 			Poll::Ready(Err(e)) => break Poll::Ready(Err(e)),
 			Poll::Pending => break Poll::Pending,
 		}
 	};
-	chunks.finalize();
+
 	let end = match end {
 		Poll::Ready(Ok(())) => Ended::Finished,
-		Poll::Ready(Err(recv::Error::Reset)) => Ended::Reset(recv.received_reset().unwrap().expect("reset")),
+		Poll::Ready(Err(recv::Error::Reset(code))) => Ended::Reset(code),
 		Poll::Ready(Err(e)) => Ended::Failed(e),
 		Poll::Pending => Ended::Pending,
 	};
@@ -170,7 +167,7 @@ fn delivers_prefix_before_error() {
 	// Both halves let go of the stream once the prefix and the reset are through
 	assert_eq!(pair.client_streams(client_ch).send_streams(), 0);
 	assert!(matches!(
-		pair.server_recv(server_ch, s).read(),
+		pair.server_recv(server_ch, s).lease(1),
 		Err(recv::Error::Closed)
 	));
 }
@@ -213,14 +210,15 @@ fn retransmits_lost_prefix() {
 	lose_client_packets(&mut pair);
 	pair.client_send(client_ch, s).reset_at(offset, ERROR).unwrap();
 
-	// The reset arrives first, and withholds the error until the prefix is retransmitted
+	// The reset arrives first: it is observable at once, but reads wait for the prefix to be
+	// retransmitted
 	pair.drive_client();
 	pair.drive_server();
 	assert_eq!(accept(&mut pair, server_ch), s);
 	assert_eq!(read(&mut pair, server_ch, s), (Vec::new(), Ended::Pending));
-	assert_matches!(
+	assert_eq!(
 		pair.server_conn_mut(server_ch).recv_stream(s).received_reset(),
-		Ok(None)
+		Ok(Some(ERROR))
 	);
 
 	pair.drive();
@@ -255,9 +253,10 @@ fn retransmits_lost_reset() {
 	assert_eq!(pair.client_streams(client_ch).send_streams(), 0);
 }
 
-/// Once the prefix has been read, the reset is observable without another read.
+/// The reset is observable as soon as it arrives, before and after the prefix is read, and only
+/// the read that reaches it frees the stream.
 #[test]
-fn received_reset_after_prefix() {
+fn received_reset_around_prefix() {
 	let _guard = subscribe();
 	let mut pair = pair(true);
 	let (client_ch, server_ch) = pair.connect();
@@ -271,18 +270,21 @@ fn received_reset_after_prefix() {
 	pair.drive();
 
 	assert_eq!(accept(&mut pair, server_ch), s);
-	assert_matches!(
-		pair.server_conn_mut(server_ch).recv_stream(s).received_reset(),
-		Ok(None)
-	);
-	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
-	assert_matches!(chunks.next(RELIABLE), Ok(Some(chunk)) if chunk.bytes == MSG[..RELIABLE]);
-	chunks.finalize();
-	assert_matches!(
+	assert_eq!(
 		pair.server_conn_mut(server_ch).recv_stream(s).received_reset(),
 		Ok(Some(ERROR))
 	);
+	let mut recv = pair.server_recv(server_ch, s);
+	let mut chunks = recv.test_reader();
+	assert_matches!(chunks.next(RELIABLE), Ok(Some(chunk)) if chunk == MSG[..RELIABLE]);
+
+	assert_eq!(
+		pair.server_conn_mut(server_ch).recv_stream(s).received_reset(),
+		Ok(Some(ERROR))
+	);
+	let mut recv = pair.server_recv(server_ch, s);
+	assert_eq!(recv.test_reader().next(usize::MAX), Err(recv::Error::Reset(ERROR)));
+	assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
 }
 
 #[test]

@@ -6,12 +6,14 @@ import { $brand } from "zod/mini";
 import { $loose } from "zod/v4/core";
 import { $strip } from "zod/v4/core";
 import { Net } from "@moq/hang";
+import { ZodMiniArray } from "zod/mini";
 import { ZodMiniBase64 } from "zod/mini";
 import { ZodMiniBoolean } from "zod/mini";
 import { ZodMiniCustom } from "zod/mini";
 import { ZodMiniDefault } from "zod/mini";
 import { ZodMiniDiscriminatedUnion } from "zod/mini";
 import { ZodMiniEnum } from "zod/mini";
+import { ZodMiniInt } from "zod/mini";
 import { ZodMiniInt32 } from "zod/mini";
 import { ZodMiniLiteral } from "zod/mini";
 import { ZodMiniNumber } from "zod/mini";
@@ -23,6 +25,21 @@ import { ZodMiniTransform } from "zod/mini";
 import { ZodMiniType } from "zod/mini";
 import { ZodMiniUnion } from "zod/mini";
 import { infer } from "zod/mini";
+
+export namespace Aac {
+	export interface Config {
+		coreSampleRate: number;
+		frameSamples?: 960 | 1024;
+		numberOfChannels: number;
+		sampleRate: number;
+	}
+	export const SAMPLE_RATES: readonly number[];
+	export function audioSpecificConfig(sampleRate: number, channelCount: number): Uint8Array;
+	export function objectType(codec: string): 2 | 5 | 29 | undefined;
+	export function parseConfig(asc: Uint8Array): Aac.Config | undefined;
+	export function pickRate(rate: number): number;
+	export function supportsRate(rate: number): boolean;
+}
 
 export const Audio: {
 	ranked: (renditions: Record<string, AudioConfig>) => [string, AudioConfig][];
@@ -229,6 +246,11 @@ export const FORMATS: readonly ["hang", "msf"];
 
 export type Format = typeof FORMATS[number];
 
+export const Hex: {
+	fromBytes: (bytes: Uint8Array) => Hex;
+	toBytes: (hex: string) => Uint8Array<ArrayBuffer>;
+};
+
 export type Hex = string;
 
 export type Include = infer<typeof IncludeSchema>;
@@ -271,6 +293,18 @@ export const MOQ_EPOCH_UNIX_MILLIS: 1577836800000;
 export type Mode = infer<typeof ModeSchema>;
 
 export const ModeSchema: ZodMiniString<string>;
+
+export namespace Opus {
+	export const DEFAULT_SAMPLE_RATE: 48000;
+	export const SAMPLE_RATES: readonly number[];
+	export const WARMUP: 80;
+	export function channelCount(description: Uint8Array): number;
+	export function packetSamples(packet: Uint8Array): number | undefined;
+	export function pickRate(rate: number): number;
+	export function preSkip(description: Uint8Array): number;
+	export function supportsRate(rate: number): boolean;
+	export function toDOps(description: Uint8Array): Uint8Array;
+}
 
 export const Orientation: {
 	of: (width: number, height: number) => "landscape" | "portrait" | undefined;
@@ -627,6 +661,34 @@ export const TimelineSchema: ZodMiniObject<{
 	interval: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 }, $strip>;
 
+export type Transcript = infer<typeof TranscriptSchema>;
+
+export const TranscriptSchema: ZodMiniObject<{
+	end: ZodMiniNumber<number>;
+	entities: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+		confidence: ZodMiniOptional<ZodMiniNumber<number>>;
+		label: ZodMiniString<string>;
+		value: ZodMiniString<string>;
+		words: ZodMiniObject<{
+			end: ZodMiniInt;
+			start: ZodMiniInt;
+		}, $strip>;
+	}, $strip>>>;
+	final: ZodMiniBoolean<boolean>;
+	id: ZodMiniInt;
+	lang: ZodMiniOptional<ZodMiniString<string>>;
+	speaker: ZodMiniOptional<ZodMiniInt>;
+	start: ZodMiniNumber<number>;
+	text: ZodMiniString<string>;
+	words: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+		confidence: ZodMiniOptional<ZodMiniNumber<number>>;
+		end: ZodMiniNumber<number>;
+		speaker: ZodMiniOptional<ZodMiniInt>;
+		start: ZodMiniNumber<number>;
+		text: ZodMiniString<string>;
+	}, $strip>>>;
+}, $strip>;
+
 export type U53 = number & $brand<"u53">;
 
 export type U8 = number & $brand<"u8">;
@@ -959,7 +1021,7 @@ export function u53(value: number): U53;
 
 export function u8(value: number): U8;
 
-export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Date;
+export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Net.Clock.Wall;
 
 export function watch(broadcast: Net.Broadcast.Consumer, config?: WatchConfig): AsyncIterable<Net.Timed<Root>>;
 ```

@@ -14,10 +14,10 @@
   > ### Playback follows a changing latency with received-audio stretch
   >
   > `Sink::set_latency(duration)?` updates the device callback's playout target without replacing the sink. The duration must be non-zero, fit the current ring (the target at the last device open or rebuild plus three seconds, less a 30 ms window), and stay within `moq_mux::container::DELAY_MAX`. Existing callers need no change: sinks stretch toward `Input::latency` by default. `buffered()` includes output staged by the stretcher, and the new `Sink::finish()` returns a `Drain` that plays it out. Missing input still plays silence; this adds no packet loss concealment.
-- "Capture is one producer with independent consumers": [#8269](https://github.com/moq-dev/moq/pull/8269) removed `encode::Control` (its `start`, `stop`, and `replace` have no replacement), kept `encode::Publication`, made `publish_capture` return `(Publication, Driver)`, renamed `Capture::on_demand` to `retain`, and made `Status::Failed` carry the error. `Bus::capture` is new API, not a migration step. Replace with (this also absorbs "Capture handles are `Control` and `Capture`"):
+- "Capture is one producer with independent consumers": [#8269](https://github.com/moq-dev/moq/pull/8269) removed `encode::Control` (its `start`, `stop`, and `replace` have no replacement), kept `encode::Publication`, made `publish_capture` return `(Publication, Driver)`, changed what `Capture::on_demand` does (since [#10687](https://github.com/moq-dev/moq/pull/10687) a capture encodes continuously unless `on_demand = true` defers encoding, keeping the microphone open), and made `Status::Failed` carry the error. `Bus::capture` is new API, not a migration step. Replace with (this also absorbs "Capture handles are `Control` and `Capture`"):
   > ### Capture is one producer with independent consumers
   >
-  > Opening the device and publishing it are now separate. Open the device once with `capture::Producer::open(config).await?`, take a `capture::Consumer` per destination with `capture.consume()`, and drive `capture.run()` alongside the publish drivers. `encode::PublicationOptions` is `encode::Capture`: build it with `encode::Capture::new(consumer)` and set `encode` and `retain`. Its `capture: capture::Config` field is now the consumer, and its `clock` field is gone: samples are stamped on `catalog.clock()`.
+  > Opening the device and publishing it are now separate. Open the device once with `capture::Producer::open(config).await?`, take a `capture::Consumer` per destination with `capture.consume()`, and drive `capture.run()` alongside the publish drivers. `encode::PublicationOptions` is `encode::Capture`: build it with `encode::Capture::new(consumer)` and set `encode` and `on_demand`. Its `capture: capture::Config` field is now the consumer, and its `clock` field is gone: samples are stamped on `catalog.clock()`.
   >
   > `encode::publish_capture(broadcast, catalog, capture)` is a plain fn returning `Result<(Publication, Driver), Error>`, replacing both the old `async` `publish_capture` and `Publication::new`:
   >
@@ -33,8 +33,8 @@
   > - `Driver<E>` has no type parameter.
   > - `Status::Stopped` is gone, `Status::Failed` is `Failed(Error)`, and `Status::Cancelled` is new (the `Driver` or its `run` future was dropped). `State::failure()` is gone and `State::status()` returns `&Status`; `Status` is no longer `Copy` or `Eq`, so compare with `matches!`.
   > - `encode::Level` is `moq_audio::Level`.
-  > - `Capture::retain` (default `true`) keeps the microphone open and encodes the retained past for each subscriber. Set it `false` to encode continuously. No mode closes the device between subscribers any more.
-  > - A capture failure is terminal: the driver sets `Status::Failed`, serves retained audio until it is served or expires, then returns the failure. There is no automatic reopen; open a new capture and publish again. Dropping the capture producer stops every consumer; dropping one consumer leaves the others running.
+  > - `Capture::on_demand` (default `false`) encodes continuously. Set it `true` to keep the microphone open, retain raw audio up to the track's `max_age`, and encode the retained past only for each subscriber. No mode closes the device between subscribers any more.
+  > - A capture failure is terminal: the driver sets `Status::Failed`, aborts the track at once (discarding retained audio), and returns the failure. There is no automatic reopen; open a new capture and publish again. Dropping the capture producer stops every consumer; dropping one consumer leaves the others running.
   > - Device channel counts above stereo are `Layout::Discrete`, since a microphone array declares no speaker positions. `publish_capture` refuses such a consumer under the default stereo config (and Opus in any config): request mono or stereo through `capture::Config::channels`, or set `encode.config.layout` to that same `Layout::Discrete` for a codec that carries it.
 - "`decode::Options` takes a `Delay` and `estimate` ([#7311](https://github.com/moq-dev/moq/pull/7311), [#7597](https://github.com/moq-dev/moq/pull/7597))": 0.1.24 had `Options::max_age`, not `max_delay`, and no playout `delay` field; `Delay` is `moq_mux::container::Delay` since [#9316](https://github.com/moq-dev/moq/pull/9316), and its `max` is an `Option`. Replace with (this also absorbs "Decoder staleness is `max_delay`"):
   > ### `decode::Options::max_age` is `delay`, with `estimate` ([#4917](https://github.com/moq-dev/moq/pull/4917), [#7311](https://github.com/moq-dev/moq/pull/7311))
@@ -112,7 +112,7 @@ Match the variants instead: `U8Planar | S16Planar | S32Planar | F32Planar` for p
 
 ### Disposition
 
-- Covered by `## Unreleased` (after the corrections above): #4917, #5146, #5687, #6475, #6797 (`Level` at the crate root; its bus never shipped), #7311, #7597, #7706, #7856, #8916, #4184 and `8e7e612d3e` (capture handles), #7238 (`retain` default, in the capture entry), #9316 (`Delay` type, in the `decode::Options` entry).
+- Covered by `## Unreleased` (after the corrections above): #4917, #5146, #5687, #6475, #6797 (`Level` at the crate root; its bus never shipped), #7311, #7597, #7706, #7856, #8916, #4184 and `8e7e612d3e` (capture handles), #7238 (`on_demand` default, in the capture entry), #9316 (`Delay` type, in the `decode::Options` entry).
 - Covered by the Missing notes above: #6398, #6517, #8269 (also the capture replacement entry), #8270, #8395, #8461, #8588, #8851, #9000, #9797, #9923.
 - No note needed:
   - Unreleased API only (no release had it): #7726 and #8273 (bus), #8274 (mix-minus), #7725 (retained audio across a stop), #7942 (a test-trace field; the declared-silence behavior is in the comfort-noise entry), #8722 (`Sink::due`, observer fields), #8906 and #9550 (`abort_unwanted` added then removed; `Producer::requested` is additive; a refused rendition now aborts with `NotFound`, a minor behavior change), #8121 (`Options::join` is a new field), #7607 (bus mix reader), `8c62e88b27` (`is_used` never on audio's producer).
@@ -373,38 +373,40 @@ None.
 
 - Covered by the Missing note above: #10052, #7459, #9366.
 
-## rs/moq-vaapi (moq-vaapi 0.2.1 -> 0.22.0)
+## rs/moq-vaapi (moq-vaapi 0.2.1: retired; now kodecs-vaapi 0.1.0)
 
-### Corrections to `## Unreleased`
-
-None.
+`rs/moq-vaapi` moved to moq-dev/kodecs as `kodecs-vaapi`
+([#10406](https://github.com/moq-dev/moq/pull/10406)), so this crate gets no
+0.22 release; its final patch (0.2.2, pending) only points at `kodecs-vaapi`. `kodecs-vaapi`'s
+`MIGRATE.md` covers only the rename and the encoder `Config` literal, not the
+breaks from #8235, #8921, or #9367. The note below has no guide in this
+repository to live in: put it in the cut's top-level release notes, where `doc/setup/upgrade.md`
+links `kodecs-vaapi`'s guide.
 
 ### Missing notes
 
-#### Only the drivers moq-video uses are public ([#8235](https://github.com/moq-dev/moq/pull/8235), [#8921](https://github.com/moq-dev/moq/pull/8921))
+#### moq-vaapi is now kodecs-vaapi ([#10406](https://github.com/moq-dev/moq/pull/10406), [#8235](https://github.com/moq-dev/moq/pull/8235), [#8921](https://github.com/moq-dev/moq/pull/8921), [#9367](https://github.com/moq-dev/moq/pull/9367))
 
-moq-vaapi now lives in the moq repository and exports only the H.264 and H.265 `encode`, `decode`, `vpp`, and `dmabuf` drivers and the types they take. Everything else leaves the public API; there is no replacement in this crate, so depend on a libva bindings crate directly for raw access:
+Replace `moq-vaapi = "0.2"` with `kodecs-vaapi = "0.1"` and `moq_vaapi::` with `kodecs_vaapi::`. Against `moq-vaapi` 0.2.1, `kodecs-vaapi` 0.1.0 also:
 
-- `moq_vaapi::color::{Color, Matrix}` is `moq_vaapi::{Color, Matrix}`, and `moq_vaapi::codec::Codec` is `moq_vaapi::Codec`.
-- The raw libva bindings (`VA*`, `_VA*`, and `VA_*` constants) are gone, except `VAEntrypoint`, `VAImage`, `VAImageFormat`, `VAProfile`, and the `VA_FOURCC_*`/`VA_RT_FORMAT_*` constants moq-video uses. Name `VAImage` and `VAImageFormat`, not `_VAImage` and `_VAImageFormat`.
-- `moq_vaapi::buffer`, `bitstream_utils`, `codec::{h264, h265}`, `Context`, `Config`, `Picture`, `GenericValue`, `MemoryType`, `SurfaceMemoryDescriptor`, `Resolution`, and the `dmabuf::drm` fourccs are gone, as are the AV1, VP8, VP9, MPEG-2, and JPEG buffer types.
-- `Display::{handle, get_config_attributes, create_context, create_config}` and `Surface::{id, as_id_vec, query_status, query_error}` are private.
-- The crate logs through `tracing` instead of `log`.
-
-#### Image borrows are checked ([#9367](https://github.com/moq-dev/moq/pull/9367))
-
-- `Image::derive_from` takes `&mut Surface`, and `Picture::derive_image` is gone: pass `&mut surface`, or use `Image::create_from` from a shared borrow.
-- `Image` no longer implements `AsMut<[u8]>`. To upload, write through `ImageMut`: `let mut image = ImageMut::create_uninitialized(&mut surface, format)?;`, write `image.as_mut()`, then `image.put()?`. Dropping it without `put` discards the writes, and its bytes start unspecified.
-- `encode::Config::gop` and `Config::new`'s `gop` are `NonZeroU32`.
-- `Encoder::new` fails for an odd or zero width or height.
+- Exports only the H.264 and H.265 `encode`, `decode`, `vpp`, and `dmabuf` drivers and the types they take. Everything else leaves the public API; there is no replacement in this crate, so depend on a libva bindings crate directly for raw access:
+  - `color::{Color, Matrix}` is `kodecs_vaapi::{Color, Matrix}`, and `codec::Codec` is `kodecs_vaapi::Codec`.
+  - The raw libva bindings (`VA*`, `_VA*`, and `VA_*` constants) are gone, except `VAEntrypoint`, `VAImage`, `VAImageFormat`, `VAProfile`, and the `VA_FOURCC_*`/`VA_RT_FORMAT_*` constants moq-video uses. Name `VAImage` and `VAImageFormat`, not `_VAImage` and `_VAImageFormat`.
+  - `buffer`, `bitstream_utils`, `codec::{h264, h265}`, `Context`, `Config`, `Picture`, `GenericValue`, `MemoryType`, `SurfaceMemoryDescriptor`, `Resolution`, and the `dmabuf::drm` fourccs are gone, as are the AV1, VP8, VP9, MPEG-2, and JPEG buffer types.
+  - `Display::{handle, get_config_attributes, create_context, create_config}` and `Surface::{id, as_id_vec, query_status, query_error}` are private.
+- Logs through `tracing` instead of `log`.
+- Takes `&mut Surface` in `Image::derive_from`, and drops `Picture::derive_image`: pass `&mut surface`, or use `Image::create_from` from a shared borrow.
+- No longer implements `AsMut<[u8]>` for `Image`. To upload, write through `ImageMut`: `let mut image = ImageMut::create_uninitialized(&mut surface, format)?;`, write `image.as_mut()`, then `image.put()?`. Dropping it without `put` discards the writes, and its bytes start unspecified.
+- Drops `encode::Config::new`: build `encode::Config` with named fields, setting `codec: Codec::H264`, `device: None`, and `color: Color::infer(height)` for the old constructor's defaults. `gop` is a `NonZeroU32`.
+- Fails `Encoder::new` for an odd or zero width or height.
 
 ### Auto-trait changes
 
-- `_VAImage` and `_VAImageFormat` "lost `Send`" (and `Sync`, `Unpin`, `Copy`, `Debug`, ...) only in the report: [#8921](https://github.com/moq-dev/moq/pull/8921) made the underscore structs unnameable, leaving them reachable only through the `VAImage` and `VAImageFormat` aliases, which cargo-semver-checks does not follow. On HEAD both are plain `#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]` structs of integers, so they are `Send` and `Sync`. Not a #9367 soundness change, as BREAKING.md section 3.10 says; no note beyond naming the aliases (in the #8921 note).
+- `_VAImage` and `_VAImageFormat` "lost `Send`" (and `Sync`, `Unpin`, `Copy`, `Debug`, ...) only in the report: [#8921](https://github.com/moq-dev/moq/pull/8921) made the underscore structs unnameable, leaving them reachable only through the `VAImage` and `VAImageFormat` aliases, which cargo-semver-checks does not follow. Both are plain `#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]` structs of integers, so they are `Send` and `Sync`. Not a #9367 soundness change, as BREAKING.md section 3.10 says; no note beyond naming the aliases (in the Missing note above).
 
 ### Disposition
 
-- Covered by the Missing notes above: #8235, #8921, #9367.
+- Covered by the Missing note above: #10406, #8235, #8921, #9367.
 
 ## js/signals (@moq/signals 0.2.6 -> 0.22.0)
 
@@ -431,6 +433,13 @@ moq-vaapi now lives in the moq repository and exports only the H.264 and H.265 `
 #### `Getter` requires `watch` ([#9921](https://github.com/moq-dev/moq/pull/9921))
 
 `Getter<T>` gains a required `watch(fn)`: it calls `fn` with the current value on a microtask, then on every change. A hand-written `Getter` must add it; `getter()` still accepts a readable by shape.
+
+#### Effect helpers take one shape, without DOM types ([#10695](https://github.com/moq-dev/moq/pull/10695))
+
+- `effect.race(a, b)` takes an array, like the free `race` and `Promise.race`: write `effect.race([a, b])`.
+- `effect.subscribe(signal, fn)` is `effect.watch(signal, fn)`.
+- `Once<T>` refuses a `T` that includes `undefined`, its pending value: use `null` or another sentinel.
+- `effect.event(target, type, listener)` takes any `EventTargetLike` and types the event from the target's `on<type>` handler, else as its generic `Event`; `window`'s `"error"` is an `Event`, not an `ErrorEvent`. Read the target from `event.currentTarget` or a closure instead of `this`, and pass a function, not a `{ handleEvent }` object. `effect.animate`'s callback takes a `number`.
 
 ### Auto-trait changes
 
@@ -708,9 +717,9 @@ None.
   - Updated callers of `@moq/net`, `@moq/hang`, `@moq/json`, `@moq/clock`, or `@moq/pattern` changes, with no `@moq/watch` API change: #9924, #9848, #9800, #9719, #9553, #9720, #9409, #9316, #9265, #9251, #9150, #9151, #9054, #9027, #8955, #8938, #8960, #8638, #8434, #8375, #8366, #8292, #8266, #8063, #7806, #7678, #7736, #7729, #7753, #7681, #7476, #7597, #7489, #7311, #7266, #7077, #7173, #6648, #6753, #6752, #6751, #6750, #6827, #6795, #6496, #6054, #6222, #5678, #5466, #5288, #5314, #5099, #5087, #5070, #4826, #4968, #4916, #4384, #4261, #4032.
   - Unchanged public behavior from internal or tooling work: #8671 (bundle size), #8078 (test timer guard), #6906 and #6477 (API report tooling).
 
-## js/video (@moq/video unpublished -> 0.22.0)
+## js/video (@moq/video, private)
 
-First publish; no `MIGRATE.md` note. `Video.Backend` and `Video.Canvas` reach `@moq/watch` users as new re-exports (additive).
+Never published: [#10683](https://github.com/moq-dev/moq/pull/10683) makes it a private package that `@moq/watch` and `@moq/publish` bundle, so no `MIGRATE.md` note. `Video.Backend` and `Video.Canvas` reach `@moq/watch` users as new re-exports (additive).
 
 ### Corrections to `## Unreleased`
 
@@ -801,7 +810,7 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
 - moq-audio, moq-video, and moq-transcode: the 0.0.27 -> 0.1.0 train shipped 2026-09-24 on `release`, before the merge base `d0b086e71b`, and 0.1.10 through 0.1.24 changed no source in these crates. No published version between the merge base and 0.1.24 broke API, so `## Unreleased` diffs cleanly against 0.1.24 and no transition section is needed.
 - moq-vaapi: the `_VAImage`/`_VAImageFormat` "lost `Send`" report is a cargo-semver-checks false positive from #8921 hiding the underscore names behind aliases.
 - `moq-opus` and `kopus` were never published; Opus first published as `kodecs-opus` 0.1.0 from moq-dev/kodecs, so none needs a note.
-- `@moq/video`, `@moq/obs`, and `@moq/libav` are first publishes; `@moq/ui` is private.
+- `@moq/obs` and `@moq/libav` are first publishes; `@moq/ui`, `@moq/video`, and `@moq/browser` are private ([#10683](https://github.com/moq-dev/moq/pull/10683)).
 - The MoQ Boy retirement note has no `MIGRATE.md` to live in: put it in the cut's top-level release notes or `doc/setup/upgrade.md`. The cut also deprecates `@moq/boy` on npm, yanks or deprecates `moq-boy` on crates.io, and removes `@moq/boy`'s trusted-publisher entry.
 - BREAKING.md's #8977 instruction rewrites the publish #7652 entry; the js/publish correction follows it.
 - Three breaks have no PR number and are dispositioned by commit: `fd114eb41f` (moq-video `Control::cut`), `8e7e612d3e` (capture handles), `8c62e88b27` (track demand via `demand()`).

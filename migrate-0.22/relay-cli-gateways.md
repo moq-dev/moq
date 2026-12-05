@@ -6,6 +6,7 @@ Base: published versions on `origin/release` (merge base d0b086e71b). Candidate:
 
 ### Corrections to `## Unreleased`
 
+- "A client certificate alone lists no hidden routes (#6509)": lite-07 was finalized as `moq-lite-07` (https://github.com/moq-dev/moq/pull/10595). Replace "a peer below moq-lite-07-wip" with "a peer below moq-lite-07".
 - "`Lease::new` validates its grant": release's `Lease::new` returned `Lease`; the entry never says it is now fallible, and it misses the capped-grant refusal. Replace with:
   > `auth::Lease::new` returns `Result<Lease, auth::Error>` and refuses a grant `Grant::validate` refuses, as an auth server's answer already was: one that grants nothing, marks a non-peer upstream, revalidates without a bound, names an invalid tier or label, has expired (refused as `Refusal` reason `expired`), or caps a bitrate, which a lease built this way cannot enforce. Add `?` and fix the grant an embedder builds.
 - "Shutdown reports deadline cuts separately from end reports": `session::View`, `shutdown::Tally`, and `shutdown::Drained` are `#[non_exhaustive]` since [#8268](https://github.com/moq-dev/moq/pull/8268), so "add it to struct literals" is wrong. Replace the second paragraph with:
@@ -351,7 +352,13 @@ api-diff reports `unchanged` because the plugin's Rust surface is only its regis
 
 #### `quic-keep-alive` is `quic-ping-interval` ([#9876](https://github.com/moq-dev/moq/pull/9876), [#7449](https://github.com/moq-dev/moq/pull/7449), [#7347](https://github.com/moq-dev/moq/pull/7347))
 
-`moqsink` and `moqsrc` replace `quic-keep-alive` (milliseconds, default 3000, `0` disabled keep-alives) with `quic-ping-interval` (milliseconds). Its default, and `0`, derive the interval from the idle timeout (3 s against the 10 s default), so QUIC keep-alives can no longer be turned off. Over the WebSocket fallback, `quic-idle-timeout=0` and `quic-ping-interval=0` send nothing to a relay that also has no idle timeout and leaves `quic.ping_interval` unset. Rename the property, or drop a `quic-keep-alive=0`.
+`moqsink` and `moqsrc` replace `quic-keep-alive` (milliseconds, default 3000, `0` disabled keep-alives) with `quic-ping-interval` (milliseconds). Its default, and `0`, derive the interval from the idle timeout (3 s against the 10 s default), so QUIC keep-alives can no longer be turned off. Over the WebSocket fallback, `connect-idle-timeout=none` and `quic-ping-interval=0` send nothing to a relay that also has no idle timeout and leaves `quic.ping_interval` unset. Rename the property, or drop a `quic-keep-alive=0`.
+
+#### `quic-idle-timeout` becomes `connect-idle-timeout` ([#10412](https://github.com/moq-dev/moq/pull/10412))
+
+Replace `quic-idle-timeout=15000` with `connect-idle-timeout=15000ms` or `connect-idle-timeout=15s`. Replace `quic-idle-timeout=0` with `connect-idle-timeout=none` to disable the local timeout. Omit the property to keep the transport defaults (10 s for QUIC, 30 s for WebSocket). An explicit duration applies to both transports.
+
+GObject applications must use the new name and read and write it as a nullable string. In C, use a `gchar *` result with `g_object_get()`, free it with `g_free()`, and pass a string or null to `g_object_set()`. GLib rejects the old name before reading the argument.
 
 #### The `encoder` pad property is removed ([#6595](https://github.com/moq-dev/moq/pull/6595))
 
@@ -372,7 +379,7 @@ None.
 ### Disposition
 
 - Covered by `## Unreleased` (as corrected above): #7942, #5907
-- Covered by the Missing notes above: #9876, #9360, #8478, #7449, #7347, #6636, #6595
+- Covered by the Missing notes above: #10412, #9876, #9360, #8478, #7449, #7347, #6636, #6595
 - No note needed:
   - internal; element and pad properties unchanged: #9967, #9979, #9923, #9924, #9931, #9848, #9875, #9800, #9719, #9794, #9807, #9770, #9714, #9720, #9633, #9529, #9490, #9409, #9316, #9281, #9251, #9130, #9150, #9129, #9054, #9038, #8984, #8955, #8946, #8910, #8977, #8961, #8954, #8960, #8638, #8618, #8588, #8395, #8375, #8220, #8369, #8276, #8371, #8292, #8298, #8247, #8270, #8063, #7806, #7678, #7736, #7864, #7729, #7652, #7345, #7597, #7489, #7360, #7027, #6994, #7172, #6937, #6843, #6752, #6464, #6496, #6612, #6298, #6526, #6482, #5678, #5930, #5725, #5681, #5664, #5562, #5311, #5288, #5350, #4822, #4917, #4708, #4242
   - manifest, docs, or build files only: #9996, #9900, #8852, #7607, #4032
@@ -552,13 +559,13 @@ Not on crates.io or `origin/release`, and it has no `MIGRATE.md`; its first rele
 - "`Config::max_age` of `None` is unlimited ([#7729](https://github.com/moq-dev/moq/pull/7729))": `server::Config::max_age` and `client::Config::max_age` are gone ([#8299](https://github.com/moq-dev/moq/pull/8299)). Replace with:
   > ### Ingest options move to `moq_mux::Ingest` ([#8299](https://github.com/moq-dev/moq/pull/8299), [#7729](https://github.com/moq-dev/moq/pull/7729))
   >
-  > `server::Config::{max_age, bandwidth, udp_bind}` and `client::Config::{max_age, bandwidth, ice_candidates}` are removed. Pass a `moq_mux::Ingest` instead: `Server::publish_router(publisher, ingest)`, or `whip::Request::ingest` for `whip::accept`. `Ingest::max_age` defaults to `hang::container::MAX_AGE` (30 s); `None` sets no publisher limit. `Ingest::rate` caps a WHIP publisher, steering it with REMB and closing a session past the cap plus its burst.
+  > `server::Config::{max_age, bandwidth, udp_bind}` and `client::Config::{max_age, bandwidth, ice_candidates}` are removed. Pass a `moq_mux::Ingest` instead: `Server::publish_router(publisher, ingest, rate)`, or `whip::Request::ingest` for `whip::accept`. `Ingest::max_age` defaults to `hang::container::MAX_AGE` (30 s); `None` sets no publisher limit. A WHIP publisher is capped by the router's `rate` or `whip::Request::rate`, steering it with TIAS and REMB and closing a session past the cap plus its burst.
 - "`moq_net::Path` has no lifetime": `accept` takes a request struct now ([#8299](https://github.com/moq-dev/moq/pull/8299)). Replace with:
   > `server::whip::accept(&server, &publisher, path, offer)` is `whip::accept(&server, whip::Request::new(&publisher, path, offer))`, and `whep::accept(&server, &subscriber, path, offer)` is `whep::accept(&server, whep::Request::new(&subscriber, path, offer))`. The path is an `impl Into<moq_net::Path>`: pass a `Path`, from `moq_net::Path::new(s)?` or `moq_net::Path::from_static`. See moq-net's migration for the rest.
 - "Client calls run the session": `Client::subscribe` is `Client::pull` ([#8949](https://github.com/moq-dev/moq/pull/8949), [#8997](https://github.com/moq-dev/moq/pull/8997)) and `publish` takes a source ([#7192](https://github.com/moq-dev/moq/pull/7192)). Replace the first sentence with:
   > `Client::publish(url, source)` and `Client::pull(url, &broadcast, &catalog)` resolve once the session ends, instead of once it negotiates. `publish` takes a resolved `moq_mux::Source` instead of an origin and path, and `pull` (formerly `subscribe(url, broadcast)`) takes the broadcast and the `moq_mux::catalog::Producer` its renditions are published on; it aborts both with the cause when the session ends.
-- "One router path": `publish_router` also takes the ingest ([#8299](https://github.com/moq-dev/moq/pull/8299)). Replace the second sentence with:
-  > Call `server.publish_router(publisher, ingest)` and `server.subscribe_router(subscriber)` instead.
+- "One router path": `publish_router` also takes the ingest ([#8299](https://github.com/moq-dev/moq/pull/8299)) and the WHIP rate cap. Replace the second sentence with:
+  > Call `server.publish_router(publisher, ingest, rate)` (`rate` is `None` for uncapped) and `server.subscribe_router(subscriber)` instead.
 - "A WHIP `DELETE` lingers": `server::Config::linger` never existed on release and is gone. Replace `server::Config::linger` with `the ingest's moq_mux::Ingest::linger`.
 - "Sessions return their UDP wire source (#5632)": drop. [#6454](https://github.com/moq-dev/moq/pull/6454) removed `wire::Source`; `Client::publish` returns `Result<()>` as on release.
 
@@ -570,7 +577,7 @@ Not on crates.io or `origin/release`, and it has no `MIGRATE.md`; its first rele
 
 #### `Client::new` is fallible ([#8229](https://github.com/moq-dev/moq/pull/8229))
 
-`Client::new(config)` returns `Result<Client>`; add `?`. `client::Config` has no fields left.
+`Client::new(config)` is `Client::new()`, which returns `Result<Client>`; add `?`. `client::Config` is removed ([#10687](https://github.com/moq-dev/moq/pull/10687)).
 
 #### Errors and re-exports ([#8268](https://github.com/moq-dev/moq/pull/8268), [#9930](https://github.com/moq-dev/moq/pull/9930), [#8247](https://github.com/moq-dev/moq/pull/8247))
 

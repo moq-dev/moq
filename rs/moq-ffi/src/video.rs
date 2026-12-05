@@ -4,7 +4,7 @@
 //! [`media::MoqMediaTrackProducer`](crate::media::MoqMediaTrackProducer): that one
 //! takes already-encoded frames, this one takes raw pictures and runs the H.264
 //! / H.265 encode inside the FFI boundary (VideoToolbox on macOS and iOS, Media
-//! Foundation on Windows, MediaCodec on Android, NVENC or VAAPI on Linux, and
+//! Foundation on Windows, MediaCodec on Android, NVENC, VAAPI, or V4L2 on Linux, and
 //! openh264 as the software fallback; no ffmpeg).
 //!
 //! Pixel format, resolution, and framerate are fixed at publish time via
@@ -112,42 +112,46 @@ impl MoqVideoCodec {
 	}
 }
 
-/// Which encoder implementation to use.
+/// A specific encoder or decoder implementation, for when automatic selection picks the
+/// wrong one.
 ///
 /// These bindings compile VideoToolbox (macOS, iOS), Media Foundation (Windows),
-/// MediaCodec (Android), openh264 (software, everywhere), and on Linux NVENC and
-/// VAAPI, which dlopen their driver at runtime and drop out of `Auto` when it is
-/// absent.
+/// MediaCodec (Android), OpenH264 (software), and NVENC/NVDEC, VAAPI, and V4L2 (Linux).
 #[derive(Clone, uniffi::Enum)]
-pub enum MoqVideoEncoderBackend {
-	/// Prefer a platform hardware encoder, falling back to software with a logged
-	/// warning that names why each hardware one was skipped.
-	Auto,
+pub enum MoqVideoBackend {
 	/// Hardware only; fails if none is available. On Android this means
-	/// MediaCodec, whichever encoder the device prefers for the codec, which is a
-	/// software one on a device without hardware for it, such as an emulator. A
-	/// device with no encoder for the codec at all fails.
+	/// MediaCodec, whichever codec the device prefers, which is a software one on a
+	/// device without hardware for it, such as an emulator. A device with no codec
+	/// for the stream at all fails.
 	Hardware,
-	/// Software only (openh264, H.264 only).
+	/// Software only (OpenH264, H.264 only).
 	Software,
 	/// A specific backend that moq-ffi compiles: `"videotoolbox"` (macOS, iOS),
-	/// `"mediafoundation"` (Windows), `"mediacodec"` (Android), `"nvenc"` /
-	/// `"vaapi"` (Linux), or `"openh264"` (software, everywhere).
-	/// Naming one this build lacks fails with a no-encoder error, so reach for
-	/// this only when [`Auto`](Self::Auto) picks the wrong one.
+	/// `"mediafoundation"` (Windows), `"mediacodec"` (Android), `"vaapi"` / `"v4l2"` /
+	/// `"nvenc"` for encoding / `"nvdec"` for decoding (Linux), or `"openh264"` (software).
+	/// Naming one this build lacks fails with a no-encoder or no-decoder error.
 	Named {
-		/// The encoder backend name to open.
+		/// The backend name to open.
 		name: String,
 	},
 }
 
-impl From<MoqVideoEncoderBackend> for moq_video::encode::Backend {
-	fn from(backend: MoqVideoEncoderBackend) -> Self {
+impl From<MoqVideoBackend> for moq_video::encode::Backend {
+	fn from(backend: MoqVideoBackend) -> Self {
 		match backend {
-			MoqVideoEncoderBackend::Auto => Self::Auto,
-			MoqVideoEncoderBackend::Hardware => Self::Hardware,
-			MoqVideoEncoderBackend::Software => Self::Software,
-			MoqVideoEncoderBackend::Named { name } => Self::Named(name),
+			MoqVideoBackend::Hardware => Self::Hardware,
+			MoqVideoBackend::Software => Self::Software,
+			MoqVideoBackend::Named { name } => Self::Named(name),
+		}
+	}
+}
+
+impl From<MoqVideoBackend> for moq_video::decode::Backend {
+	fn from(backend: MoqVideoBackend) -> Self {
+		match backend {
+			MoqVideoBackend::Hardware => Self::Hardware,
+			MoqVideoBackend::Software => Self::Software,
+			MoqVideoBackend::Named { name } => Self::Named(name),
 		}
 	}
 }
@@ -201,9 +205,11 @@ pub struct MoqVideoEncoderOutput {
 	/// refused.
 	#[uniffi(default = None)]
 	pub join: Option<std::time::Duration>,
-	/// Encoder implementation preference. Pass
-	/// [`MoqVideoEncoderBackend::Auto`] unless you need a specific backend.
-	pub backend: MoqVideoEncoderBackend,
+	/// Which encoder to use. `None` prefers a platform hardware encoder, falling
+	/// back to software with a logged warning that names why each hardware one was
+	/// skipped.
+	#[uniffi(default = None)]
+	pub backend: Option<MoqVideoBackend>,
 }
 
 /// Input, codec settings, and publication ownership for a video producer.
@@ -271,7 +277,7 @@ fn video_encoder_config(
 	let framerate = input.framerate.try_into()?;
 	let mut config = moq_video::encode::Config::new(input.width, input.height, framerate);
 	config.codec = output.codec.inner;
-	config.backend = output.backend.clone().into();
+	config.backend = output.backend.clone().map(Into::into).unwrap_or_default();
 	config.bitrate = output.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 	if let Some(join) = output.join {
 		config.join = join;
@@ -955,7 +961,7 @@ impl MoqVideoProducer {
 	}
 }
 
-/// How a subscriber wants decoded video delivered.
+/// How a subscriber wants video decoded and delivered.
 #[derive(Clone, Default, uniffi::Record)]
 pub struct MoqVideoDecoderOutput {
 	/// Ask the decoder to emit frames at this size instead of the stream's
@@ -978,14 +984,32 @@ pub struct MoqVideoDecoderOutput {
 	/// [`MoqVideoDecodedFrame::pixels`] never meets a surface it cannot read.
 	///
 	/// Only a platform with a [`MoqVideoSurface`] variant accepts it (macOS and iOS
-	/// today); [`MoqVideoConsumer::subscribe`] fails with
-	/// [`MoqError::Unsupported`] elsewhere.
+	/// today). On those platforms, surface output uses VideoToolbox. Automatic and
+	/// hardware selection pick it, and software or any other named backend fails with
+	/// [`MoqError::Unsupported`].
 	#[uniffi(default = false)]
 	pub surface: bool,
 	/// Where to start on a track that already holds groups, or `None` for the oldest. Same
 	/// knob as [`MoqAudioDecoderOutput::start`](crate::audio::MoqAudioDecoderOutput::start).
 	#[uniffi(default = None)]
 	pub start: Option<crate::media::MoqDecodeStart>,
+	/// Which decoder to use. `None` prefers a platform hardware decoder, falling
+	/// back to software, and may pick the higher-latency V4L2 decoder on a
+	/// Raspberry Pi 4. Choose software for lower-latency H.264 playback with OpenH264.
+	#[uniffi(default = None)]
+	pub backend: Option<MoqVideoBackend>,
+}
+
+/// A video rendition to subscribe to, and how to decode it, for [`MoqVideoConsumer::subscribe`].
+#[derive(uniffi::Record)]
+pub struct MoqVideoTrackConfig {
+	/// The rendition ID in the catalog.
+	pub id: String,
+	/// The rendition configuration, from the catalog.
+	pub rendition: crate::media::MoqVideo,
+	/// How to decode and deliver it; absent takes the defaults.
+	#[uniffi(default)]
+	pub output: MoqVideoDecoderOutput,
 }
 
 /// A borrowed platform handle to a decoded frame's surface, from
@@ -1008,32 +1032,54 @@ pub enum MoqVideoSurface {
 
 /// One decoded video frame, owning the surface it was decoded into.
 ///
-/// Dropping (or destroying) the frame releases that surface to the decoder's
-/// pool, so hold only the frames you are still using: a consumer that keeps
-/// many stalls decoding once the pool runs dry. The frame outlives its
-/// [`MoqVideoConsumer`], including after [`cancel`](MoqVideoConsumer::cancel),
-/// and may be used and released from any thread.
+/// [`close`](Self::close), or dropping (or destroying) the frame, releases that
+/// surface to the decoder's pool, so hold only the frames you are still using: a
+/// consumer that keeps many stalls decoding once the pool runs dry. The frame
+/// outlives its [`MoqVideoConsumer`], including after
+/// [`cancel`](MoqVideoConsumer::cancel), and may be used and released from any thread.
 #[derive(uniffi::Object)]
 pub struct MoqVideoDecodedFrame {
-	frame: moq_video::Frame,
+	/// `None` once [`close`](Self::close) released it.
+	frame: std::sync::Mutex<Option<moq_video::Frame>>,
+	timestamp: moq_net::Timestamp,
+	size: moq_video::Size,
+}
+
+impl MoqVideoDecodedFrame {
+	fn new(frame: moq_video::Frame) -> Self {
+		Self {
+			timestamp: frame.timestamp,
+			size: frame.size(),
+			frame: std::sync::Mutex::new(Some(frame)),
+		}
+	}
 }
 
 #[uniffi::export]
 impl MoqVideoDecodedFrame {
 	/// Presentation timestamp.
 	pub fn timestamp(&self) -> MoqTimestamp {
-		self.frame.timestamp.into()
+		self.timestamp.into()
 	}
 
 	/// Frame width in pixels: what the stream decoded to, since `resize` is only
 	/// a hint.
 	pub fn width(&self) -> u32 {
-		self.frame.size().width
+		self.size.width
 	}
 
 	/// Frame height in pixels.
 	pub fn height(&self) -> u32 {
-		self.frame.size().height
+		self.size.height
+	}
+
+	/// Release the surface to the decoder's pool here, not when the handle is. Every
+	/// [`surface`](Self::surface) handle is invalid afterward, and later
+	/// [`pixels`](Self::pixels) and [`surface`](Self::surface) calls fail with
+	/// [`MoqError::Closed`]. Closing again is a no-op.
+	pub fn close(&self) {
+		let frame = self.frame.lock().unwrap().take();
+		drop(frame);
 	}
 
 	/// The pixels, converted to `format` on each call: I420 is Y, then U, then V
@@ -1042,7 +1088,8 @@ impl MoqVideoDecodedFrame {
 	///
 	/// A retained surface is downloaded first.
 	pub fn pixels(&self, format: Arc<MoqVideoPixelFormat>) -> Result<Vec<u8>, MoqError> {
-		let surface = &self.frame.surface;
+		let frame = self.frame.lock().unwrap();
+		let surface = &frame.as_ref().ok_or(MoqError::Closed)?.surface;
 		match format.0 {
 			PixelFormat::I420 => surface.to_i420().map(|i420| i420.into_owned().into_data()),
 			PixelFormat::Rgba => surface
@@ -1058,16 +1105,17 @@ impl MoqVideoDecodedFrame {
 	/// in CPU memory.
 	///
 	/// Only a [`surface`](MoqVideoDecoderOutput::surface) decode produces one.
-	pub fn surface(&self) -> Option<MoqVideoSurface> {
-		match &self.frame.surface {
+	pub fn surface(&self) -> Result<Option<MoqVideoSurface>, MoqError> {
+		let frame = self.frame.lock().unwrap();
+		Ok(match &frame.as_ref().ok_or(MoqError::Closed)?.surface {
 			moq_video::Surface::I420(_) => None,
 			#[cfg(any(target_os = "macos", target_os = "ios"))]
 			moq_video::Surface::PixelBuffer(pixels) => Some(MoqVideoSurface::PixelBuffer {
-				pointer: std::ptr::from_ref(pixels.buffer()).addr() as u64,
+				pointer: pixels.buffer().addr().get() as u64,
 			}),
 			#[allow(unreachable_patterns, reason = "a platform whose every surface has a variant")]
 			_ => Some(MoqVideoSurface::Unknown),
-		}
+		})
 	}
 }
 
@@ -1101,14 +1149,16 @@ pub enum MoqVideoRead {
 		/// Where the stopped encoder's media stops.
 		end: MoqTimestamp,
 	},
+	/// A read kind this version of the bindings cannot name yet, carrying no media: read past it.
+	Unknown,
 }
 
 impl MoqVideoRead {
-	/// The binding's read for `read`, or `None` for a kind this binding predates.
-	fn new(read: moq_video::decode::Read) -> Option<Self> {
-		Some(match read {
+	/// The binding's read for `read`.
+	fn new(read: moq_video::decode::Read) -> Self {
+		match read {
 			moq_video::decode::Read::Frame(frame) => Self::Frame {
-				frame: Arc::new(MoqVideoDecodedFrame { frame }),
+				frame: Arc::new(MoqVideoDecodedFrame::new(frame)),
 			},
 			moq_video::decode::Read::Gap {
 				timestamp, duration, ..
@@ -1117,8 +1167,8 @@ impl MoqVideoRead {
 				duration: crate::ffi::duration(duration),
 			},
 			moq_video::decode::Read::End { end, .. } => Self::End { end: end.into() },
-			_ => return None,
-		})
+			_ => Self::Unknown,
+		}
 	}
 }
 
@@ -1128,15 +1178,7 @@ struct VideoConsumerInner {
 
 impl VideoConsumerInner {
 	async fn next(&mut self) -> Result<Option<MoqVideoRead>, MoqError> {
-		loop {
-			let Some(read) = self.consumer.read().await? else {
-				return Ok(None);
-			};
-			// A read this binding predates carries nothing it can report.
-			if let Some(read) = MoqVideoRead::new(read) {
-				return Ok(Some(read));
-			}
-		}
+		Ok(self.consumer.read().await?.map(MoqVideoRead::new))
 	}
 }
 
@@ -1206,48 +1248,62 @@ fn video_config(catalog_video: crate::media::MoqVideo) -> Result<hang::catalog::
 /// Whether [`MoqVideoSurface`] has a variant on this platform, so a frame can retain its surface.
 const HAS_SURFACE: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 
-/// Where the decoder puts each picture. A caller that did not ask for the surface reads CPU
-/// pixels, so let a backend that can decode straight to system memory do that rather than hand
-/// out a surface to download later. A surface the platform has no variant for is refused, since
-/// the caller could neither view it through `surface()` nor always read it through `pixels()`.
-fn decoder_output(surface: bool, has_surface: bool) -> Result<moq_video::Output, MoqError> {
-	match (surface, has_surface) {
-		(false, _) => Ok(moq_video::Output::Cpu),
-		(true, true) => Ok(moq_video::Output::Native),
-		(true, false) => Err(MoqError::Unsupported),
+/// Select the decoder output and ensure a surface request opens VideoToolbox only.
+fn decoder_output(
+	surface: bool,
+	has_surface: bool,
+	backend: moq_video::decode::Backend,
+) -> Result<(moq_video::Output, moq_video::decode::Backend), MoqError> {
+	use moq_video::{Output, decode::Backend};
+	if !surface {
+		return Ok((Output::Cpu, backend));
 	}
+	if !has_surface {
+		return Err(MoqError::Unsupported);
+	}
+	let backend = match backend {
+		Backend::Auto | Backend::Hardware => Backend::Named("videotoolbox".into()),
+		Backend::Named(ref name) if name == "videotoolbox" => backend,
+		_ => return Err(MoqError::Unsupported),
+	};
+	Ok((Output::Native, backend))
 }
 
 #[uniffi::export]
 impl MoqVideoConsumer {
-	/// Subscribe to a video track and decode it inside the bindings.
+	/// Subscribe to a video rendition and decode it inside the bindings, as
+	/// [`MoqMediaTrackConsumer::subscribe`](crate::media::MoqMediaTrackConsumer::subscribe) reads
+	/// one encoded.
 	///
-	/// `catalog_video` comes from the catalog (see
+	/// The rendition comes from the catalog (see
 	/// [`MoqMediaCatalogConsumer::next`](crate::media::MoqMediaCatalogConsumer::next)); the codec
 	/// is read from it. A codec or description this build cannot decode, or a stream every
 	/// decoder's device refuses, returns [`MoqError::UnsupportedConfig`] before decoding starts.
 	/// Also fails with [`MoqError::Unsupported`] when [`surface`](MoqVideoDecoderOutput::surface)
-	/// is set on a platform with no surface to expose.
+	/// is set on a platform or decoder that cannot deliver the surface.
 	///
 	/// A [disabled](crate::media::MoqVideo::enabled) rendition returns [`MoqError::NotFound`]: no
 	/// frames are coming.
 	///
-	/// `id` is the rendition's catalog key. Its [`track`](crate::media::MoqVideo::track), or `id`
-	/// when unset, is subscribed in the broadcast its
+	/// The rendition's [`track`](crate::media::MoqVideo::track), or its `id` when unset, is subscribed in the broadcast its
 	/// [`broadcast`](crate::media::MoqVideo::broadcast) reference names.
 	#[uniffi::constructor]
 	pub async fn subscribe(
 		broadcast: &MoqBroadcastConsumer,
-		id: String,
-		catalog_video: crate::media::MoqVideo,
-		output: MoqVideoDecoderOutput,
+		config: MoqVideoTrackConfig,
 	) -> Result<Arc<MoqVideoConsumer>, MoqError> {
+		let MoqVideoTrackConfig {
+			id,
+			rendition: catalog_video,
+			output,
+		} = config;
 		// Reject the codec and output before resolving: resolving reaches the origin, which can
 		// invoke a dynamic handler and open an upstream subscription we would immediately drop.
 		let reference = catalog_video.broadcast.clone();
 		let cfg = video_config(catalog_video)?;
 		let mut options = moq_video::decode::Options::default();
-		options.decoder.output = decoder_output(output.surface, HAS_SURFACE)?;
+		let backend = output.backend.map(Into::into).unwrap_or_default();
+		(options.decoder.output, options.decoder.backend) = decoder_output(output.surface, HAS_SURFACE, backend)?;
 		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
 
 		options.decoder.scale_hint = output.resize.map(|size| moq_video::Size::new(size.width, size.height));
@@ -1332,12 +1388,29 @@ mod decode_tests {
 	}
 
 	#[test]
-	fn surface_is_refused_where_no_variant_exists() {
-		assert!(matches!(decoder_output(true, false), Err(MoqError::Unsupported)));
-		assert_eq!(decoder_output(true, true).unwrap(), moq_video::Output::Native);
-		// The CPU path never depends on a surface variant.
-		assert_eq!(decoder_output(false, false).unwrap(), moq_video::Output::Cpu);
-		assert_eq!(decoder_output(false, true).unwrap(), moq_video::Output::Cpu);
+	fn surface_decode_requires_videotoolbox() {
+		use moq_video::{Output, decode::Backend};
+		assert!(matches!(
+			decoder_output(true, false, Backend::Auto),
+			Err(MoqError::Unsupported)
+		));
+		let videotoolbox = Backend::Named("videotoolbox".into());
+		for backend in [Backend::Auto, Backend::Hardware, videotoolbox.clone()] {
+			assert_eq!(
+				decoder_output(true, true, backend).unwrap(),
+				(Output::Native, videotoolbox.clone())
+			);
+		}
+		for backend in [Backend::Software, Backend::Named("openh264".into())] {
+			assert!(matches!(
+				decoder_output(true, true, backend.clone()),
+				Err(MoqError::Unsupported)
+			));
+			assert_eq!(
+				decoder_output(false, false, backend.clone()).unwrap(),
+				(Output::Cpu, backend)
+			);
+		}
 	}
 
 	#[test]
@@ -1357,7 +1430,7 @@ mod finish_tests {
 			codec: MoqVideoCodec::h264(),
 			bitrate: None,
 			join: None,
-			backend: MoqVideoEncoderBackend::Software,
+			backend: Some(MoqVideoBackend::Software),
 		};
 		for (numerator, denominator) in [(30_000, 1001), (60_000, 2002), (24_000, 1001)] {
 			let config = video_encoder_config(
@@ -1411,7 +1484,7 @@ mod finish_tests {
 				codec: MoqVideoCodec::h264(),
 				bitrate: Some(500_000),
 				join: None,
-				backend: MoqVideoEncoderBackend::Software,
+				backend: Some(MoqVideoBackend::Software),
 			},
 		)
 		.await
@@ -1473,7 +1546,7 @@ mod rung_tests {
 			codec: MoqVideoCodec::h264(),
 			bitrate: Some(bitrate),
 			join: None,
-			backend: MoqVideoEncoderBackend::Software,
+			backend: Some(MoqVideoBackend::Software),
 		}
 	}
 

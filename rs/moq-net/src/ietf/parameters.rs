@@ -563,23 +563,6 @@ mod tests {
 	}
 
 	#[test]
-	fn test_param_u8_all_versions() {
-		let version = Version::Draft18;
-		round_trip_params(
-			version,
-			|w, v| {
-				encode_params!(w, v, 0x20 => 200u8);
-				Ok(())
-			},
-			|r, v| {
-				decode_params!(r, v, 0x20 => val: Option<u8>);
-				assert_eq!(val, Some(200));
-				Ok(())
-			},
-		);
-	}
-
-	#[test]
 	fn test_param_u8_wire_vectors() -> Result<(), EncodeError> {
 		let version = Version::Draft18;
 		let expected = &[0x01, 0x20, 0xff][..];
@@ -610,24 +593,6 @@ mod tests {
 			|r, v| {
 				decode_params!(r, v, 0x10 => val: Option<bool>);
 				assert_eq!(val, Some(true));
-				Ok(())
-			},
-		);
-	}
-
-	#[test]
-	fn test_param_location_all_versions() {
-		let loc = Location { group: 5, object: 3 };
-		let version = Version::Draft18;
-		round_trip_params(
-			version,
-			|w, v| {
-				encode_params!(w, v, 0x09 => loc.clone());
-				Ok(())
-			},
-			|r, v| {
-				decode_params!(r, v, 0x09 => val: Option<Location>);
-				assert_eq!(val, Some(Location { group: 5, object: 3 }));
 				Ok(())
 			},
 		);

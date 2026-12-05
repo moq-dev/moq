@@ -34,6 +34,7 @@ pub(crate) struct Buffer<K, T> {
 
 enum Handoff<K, T> {
 	Pending(Pending<K, T>),
+	Rejected,
 	Committed(Committed<K, T>),
 }
 
@@ -92,6 +93,7 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		match self.handoff.as_deref()? {
 			Handoff::Pending(pending) => Some(&pending.engine),
 			Handoff::Committed(_) => Some(&self.active),
+			Handoff::Rejected => None,
 		}
 	}
 
@@ -151,7 +153,21 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		{
 			return Err(Error::Retired);
 		}
-		self.writing(&key).push(key, arrival)
+		if let Some(handoff) = self.handoff.as_deref_mut()
+			&& let Handoff::Pending(pending) = handoff
+			&& pending.keys.contains(&key)
+		{
+			let result = pending.engine.push(key, arrival);
+			if result.is_err() {
+				*handoff = Handoff::Rejected;
+			}
+			return result;
+		}
+		self.active.push(key, arrival)
+	}
+	/// Whether the acquiring publisher's own clock refused a frame.
+	pub fn pending_failed(&self) -> bool {
+		matches!(self.handoff.as_deref(), Some(Handoff::Rejected))
 	}
 	pub fn full<Q: Ord + ?Sized>(&mut self, key: &Q, waiter: &kio::Waiter) -> bool
 	where
@@ -1265,14 +1281,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				series.pop_front();
 			}
 		};
-		self.steer.phase.push_back((at, phase));
+		sample(&mut self.steer.phase, (at, phase));
 		window(&mut self.steer.phase);
 		for (key, &(track, decode)) in &floor.tracks {
-			self.steer
-				.tracks
-				.entry(key.clone())
-				.or_default()
-				.push_back((decode, track));
+			sample(self.steer.tracks.entry(key.clone()).or_default(), (decode, track));
 		}
 		self.steer.tracks.values_mut().for_each(window);
 		self.steer.tracks.retain(|_, series| !series.is_empty());
@@ -1728,12 +1740,31 @@ fn since(from: Instant, to: Instant) -> i128 {
 	}
 }
 
-/// The upper envelope of `points`, sorted by time: the slope of its edge over their mean
+/// Keep the window in decode order for expiry and the hull. A change in which track sets
+/// the floor can put its next sample before the previous one.
+fn sample(series: &mut VecDeque<(f64, f64)>, point: (f64, f64)) {
+	if series.back().is_none_or(|&(x, _)| x <= point.0) {
+		series.push_back(point);
+	} else {
+		let index = series.partition_point(|&(x, _)| x <= point.0);
+		series.insert(index, point);
+	}
+}
+
+/// The upper envelope of the decode-ordered samples: the slope of its edge over their mean
 /// time, and where that edge's line is at `now`. A point below the envelope, as queueing
 /// leaves the floor, moves neither unless it lasts past the mean.
 fn envelope(points: &VecDeque<(f64, f64)>, now: f64) -> Option<(f64, f64)> {
-	let mut hull: Vec<(f64, f64)> = Vec::with_capacity(points.len());
+	let mut hull = Vec::with_capacity(points.len());
 	for &(x, y) in points {
+		if let Some(&(last, height)) = hull.last()
+			&& x == last
+		{
+			if y <= height {
+				continue;
+			}
+			hull.pop();
+		}
 		while let [.., (x1, y1), (x2, y2)] = hull[..]
 			&& (y2 - y1) * (x - x1) <= (y - y1) * (x2 - x1)
 		{
@@ -1762,6 +1793,15 @@ mod tests {
 	use super::*;
 
 	const DELAY: Duration = Duration::from_millis(100);
+
+	#[test]
+	fn envelope_keeps_the_upper_floor_when_sample_times_cross() {
+		let mut points = VecDeque::new();
+		for point in [(0.0, 0.0), (3.0, 3.0), (1.0, 2.0), (1.0, -1.0)] {
+			sample(&mut points, point);
+		}
+		assert_eq!(envelope(&points, 3.0), Some((0.5, 3.0)));
+	}
 
 	/// A pending publisher cannot clobber active expected tracks or automatic clock jumps.
 	#[kio::test]
@@ -1809,6 +1849,31 @@ mod tests {
 			panic!("A restart ready");
 		};
 		assert_eq!((next.item, next.generation), ("A restart", 1));
+	}
+
+	#[kio::test]
+	async fn a_drifting_pending_clock_can_be_discarded_independently() {
+		let start = kio::clock::now();
+		let clock = kio::clock::Deadlines::new(start);
+		let _entered = clock.enter();
+		let mut buffer = Buffer::new(Duration::from_millis(500));
+		buffer.start([1], [1]);
+		for frame in 0..3600 {
+			let decode = frame * 500;
+			let at = start.saturating_add(Duration::from_micros(decode * 1001));
+			clock.advance(at);
+			if buffer.push(1, arrival(at, decode, "replacement")).is_err() {
+				break;
+			}
+			while buffer.poll_pending(&kio::Waiter::noop()).is_ready() {}
+		}
+		assert!(buffer.pending_failed());
+		assert!(buffer.poll_pending(&kio::Waiter::noop()).is_pending());
+		buffer.cancel();
+		assert!(!buffer.pending_failed());
+		buffer.push(0, arrival(clock.now(), 0, "active")).unwrap();
+		clock.advance(clock.now().saturating_add(Duration::from_millis(500)));
+		assert_eq!(due(&mut buffer), ["active"]);
 	}
 
 	/// A caller can hold B's first issued item, cancel before adoption, and resume A on its clock.

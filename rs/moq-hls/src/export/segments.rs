@@ -167,8 +167,8 @@ pub(crate) struct Row {
 	/// Whether a later segment started after this one, so its groups are all complete. A gap has
 	/// no groups.
 	pub complete: bool,
-	/// Where its last group's content ends (the next group's pts), when known: a fallback for timing
-	/// its last sample when neither its codec nor a duration marker does.
+	/// Where its last group's content ends, when known: its GROUP_END, else the next group's or a
+	/// marker's pts. It times its last sample when neither its codec nor a duration marker does.
 	pub content: Option<Duration>,
 }
 

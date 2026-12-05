@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from moq_ffi import MoqVideoBackend as Backend
 from moq_ffi import MoqVideoCodec as Codec
 from moq_ffi import (
     MoqVideoConsumer,
@@ -15,15 +16,15 @@ from moq_ffi import (
     MoqVideoProducer,
     MoqVideoProducerOptions,
     MoqVideoRead,
+    MoqVideoTrackConfig,
 )
-from moq_ffi import MoqVideoEncoderBackend as EncoderBackend
 from moq_ffi import MoqVideoEncoderInput as EncoderInput
 from moq_ffi import MoqVideoEncoderOutput as EncoderOutput
 from moq_ffi import MoqVideoFrameRate as FrameRate
 from moq_ffi import MoqVideoPixelFormat as PixelFormat
 from moq_ffi import MoqVideoSurface as Surface
 
-from ._read import End, Gap, _end, _gap
+from ._read import End, Gap, Unknown, _end, _gap
 from ._records import Delay, Timestamp
 from ._stream import _Stream
 from .media import CatalogProducer, DecodeStart, Dimensions, Video
@@ -33,7 +34,8 @@ from .subscribe import BroadcastConsumer
 
 
 class DecodedFrame:
-    """One decoded picture. It owns the decoder's buffer until garbage collected, so drop it promptly."""
+    """One decoded picture. It owns the decoder's buffer until :meth:`close` or garbage collection,
+    so close it once used: a consumer holding many stalls decoding once the pool runs dry."""
 
     def __init__(self, inner: MoqVideoDecodedFrame) -> None:
         self._inner = inner
@@ -51,18 +53,29 @@ class DecodedFrame:
         return self._inner.height()
 
     def pixels(self, format: PixelFormat) -> bytes:
-        """The picture converted to tightly packed CPU pixels in ``format``."""
+        """The picture converted to tightly packed CPU pixels in ``format``.
+
+        Raises ``moq.Error.Closed`` after :meth:`close`.
+        """
         return self._inner.pixels(format)
 
     def surface(self) -> Surface | None:
         """The decoder's platform surface, when the decoder output asked for one: a
         ``Surface.PIXEL_BUFFER`` on macOS and iOS, or ``Surface.UNKNOWN`` for a kind
-        this version cannot name yet."""
+        this version cannot name yet. Raises ``moq.Error.Closed`` after :meth:`close`."""
         return self._inner.surface()
 
+    def close(self) -> None:
+        """Release the picture to the decoder's pool now, invalidating every :meth:`surface`.
 
-Read = DecodedFrame | Gap | End
-"""One item a :class:`Consumer` reads, in delivery order: a decoded picture, or a break between them."""
+        Closing again does nothing.
+        """
+        self._inner.close()
+
+
+Read = DecodedFrame | Gap | End | Unknown
+"""One item a :class:`Consumer` reads, in delivery order: a decoded picture, a break between them,
+or a read kind this version cannot name."""
 
 
 @dataclass(frozen=True)
@@ -91,20 +104,25 @@ class Packet:
 
 @dataclass(frozen=True)
 class DecoderOutput:
-    """What a :class:`Consumer` delivers: an optional resize, a delay, and the decoder's surface (macOS only).
+    """Selects the decoder and configures what a :class:`Consumer` delivers.
 
     ``delay.min`` is the playout delay, where a cold join starts; ``delay.max`` is how
     far behind the live edge a stalled group may fall before it is skipped. ``min`` defaults
     to unstated, which the decoder starts as zero, and ``max`` to zero. ``start`` picks where
     to begin on a track that already holds groups,
-    ``None`` for the oldest: a live player passes ``DecodeStart.LATEST`` so a reopened
-    decoder skips the cached backlog.
+    ``None`` for the oldest: a live player passes ``DecodeStart.LATEST``, which skips the
+    cached backlog but reaches back by the playout delay, as far as the max delay and the
+    track's max age keep groups, so a player switching renditions drops what it already showed.
+    ``backend=None`` prefers a platform hardware decoder, falling back to software, and
+    may pick the higher-latency V4L2 decoder on a Raspberry Pi 4. Use ``Backend.SOFTWARE()`` to choose
+    OpenH264 for H.264.
     """
 
     resize: Dimensions | None = None
     delay: Delay = Delay()
     surface: bool = False
     start: DecodeStart | None = None
+    backend: Backend | None = field(default=None, kw_only=True)
 
     def _ffi(self) -> MoqVideoDecoderOutput:
         return MoqVideoDecoderOutput(
@@ -112,6 +130,7 @@ class DecoderOutput:
             delay=self.delay._ffi(),
             surface=self.surface,
             start=self.start,
+            backend=self.backend,
         )
 
 
@@ -233,7 +252,7 @@ class Consumer(_Stream[Read]):
     """Async iterator of decoded frames, and the :class:`Gap` and :class:`End` breaks
     between them. Construct with :meth:`subscribe`.
 
-    Each frame owns its decoded picture until it is garbage collected;
+    Each frame owns its decoded picture until it is closed or garbage collected;
     ``frame.pixels(format)`` converts it to tightly packed CPU pixels.
     ``output.resize`` is best effort, so read each frame's ``width()`` and ``height()``.
     """
@@ -243,8 +262,8 @@ class Consumer(_Stream[Read]):
         cls, broadcast: BroadcastConsumer, id: str, rendition: Video, output: DecoderOutput | None = None
     ) -> Consumer:
         """Subscribe to the catalog video rendition ``id`` and decode it."""
-        selected = output or DecoderOutput()
-        return cls(await MoqVideoConsumer.subscribe(broadcast._inner, id, rendition, selected._ffi()))
+        config = MoqVideoTrackConfig(id=id, rendition=rendition, output=(output or DecoderOutput())._ffi())
+        return cls(await MoqVideoConsumer.subscribe(broadcast._inner, config))
 
     def __init__(self, inner: MoqVideoConsumer) -> None:
         self._inner = inner
@@ -259,6 +278,8 @@ class Consumer(_Stream[Read]):
             return _gap(value.timestamp, value.duration)
         if isinstance(value, MoqVideoRead.END):
             return _end(value.end)
+        if isinstance(value, MoqVideoRead.UNKNOWN):
+            return Unknown()
         raise TypeError(f"unknown video read: {value!r}")
 
     def cancel(self) -> None:
@@ -304,13 +325,13 @@ class Encoder:
 
 
 __all__ = [
+    "Backend",
     "Codec",
     "Consumer",
     "DecodedFrame",
     "DecoderOutput",
     "Encoder",
     "EncoderInput",
-    "EncoderBackend",
     "EncoderOutput",
     "End",
     "Frame",
@@ -321,4 +342,5 @@ __all__ = [
     "Read",
     "FrameRate",
     "Surface",
+    "Unknown",
 ]

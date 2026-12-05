@@ -1,36 +1,39 @@
 # `@moq/room`
 
 ```ts
-import { Audio } from "@moq/watch";
-import { Connection } from "@moq/net";
-import { Effect } from "@moq/signals";
+import { Audio } from "@moq/publish";
+import { Bandwidth } from "@moq/net";
 import { Getter } from "@moq/signals";
 import { GetterInit } from "@moq/signals";
+import { Inputs } from "@moq/signals";
+import { Origin } from "@moq/net";
 import { Path } from "@moq/net";
+import { Player } from "@moq/watch";
 import { Readonlys } from "@moq/signals";
 import { Root } from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import { Source } from "@moq/publish";
 import { Timed } from "@moq/net";
 import { Track } from "@moq/net";
+import { Video } from "@moq/publish";
 import { Window } from "@moq/json";
 
 export namespace Chat {
-	export type Event = Window.Event<string>;
-	export const HISTORY: Clock.Duration;
-	export const PRIORITY: 10;
-	export class Publisher {
-		constructor(track: Track.Producer);
-		close(): void;
-		static create(broadcast: import("@moq/net").Broadcast.Producer): Chat.Publisher;
-		expire(): void;
-		send(text: string): void;
-	}
-	export class Subscriber {
+	export class Consumer {
 		constructor(track: Track.Subscriber);
 		close(): void;
 		next(): Promise<Timed<Chat.Event> | undefined>;
-		static subscribe(broadcast: import("@moq/net").Broadcast.Consumer): Chat.Subscriber;
+		static subscribe(broadcast: import("@moq/net").Broadcast.Consumer): Chat.Consumer;
+	}
+	export type Event = Window.Event<string>;
+	export const HISTORY: Clock.Duration;
+	export const PRIORITY: 10;
+	export class Producer {
+		constructor(track: Track.Producer);
+		close(): void;
+		static create(broadcast: import("@moq/net").Broadcast.Producer): Chat.Producer;
+		expire(): void;
+		send(text: string): void;
 	}
 	export const TRACK: "chat";
 	export function info(): Pick<Track.Info, "priority" | "timescale">;
@@ -47,24 +50,24 @@ export * as Clock from "@moq/clock";
 export namespace Local {
 	export interface Camera {
 		readonly broadcast: import("@moq/publish").Broadcast;
-		readonly capture: import("@moq/publish").Video.Capture;
+		readonly capture: Video.Capture;
 		readonly enabled: Signal<boolean>;
 		readonly source: Source.Camera;
 	}
 	export interface Microphone {
+		readonly config: Signal<Audio.Config | undefined>;
 		readonly enabled: Signal<boolean>;
-		readonly join: Signal<Clock.Duration>;
 		readonly root: Getter<AudioNode | undefined>;
 		readonly source: Source.Microphone;
 		readonly volume: Signal<number>;
 	}
 	export interface Screen {
 		readonly audio: {
-			readonly join: Signal<Clock.Duration>;
+			readonly config: Signal<Audio.Config | undefined>;
 			readonly root: Getter<AudioNode | undefined>;
 		};
 		readonly broadcast: import("@moq/publish").Broadcast;
-		readonly capture: import("@moq/publish").Video.Capture;
+		readonly capture: Video.Capture;
 		readonly enabled: Signal<boolean>;
 		readonly source: Source.Screen;
 	}
@@ -76,59 +79,70 @@ export class Local {
 	readonly chatting: Signal<boolean>;
 	close(): void;
 	readonly enabled: Signal<boolean>;
-	readonly identity: Getter<Path.Valid>;
+	readonly in: Readonlys<LocalInput>;
 	readonly microphone: Local.Microphone;
-	get preview(): Getter<Metadata.Preview>;
+	readonly out: Readonlys<LocalOutput>;
 	readonly screen: Local.Screen;
 	readonly typing: Signal<boolean>;
 	readonly user: Metadata.UserFields;
 }
 
-export interface LocalProps {
+export type LocalInput = {
+	bandwidth: Getter<Bandwidth.Handle | undefined>;
+	identity: Getter<Path.Valid>;
+	origin: Getter<Origin.Table | undefined>;
+};
+
+export type LocalOutput = {
+	preview: Getter<Metadata.Preview>;
+};
+
+export type LocalProps = Inputs<LocalInput> & {
 	camera?: {
 		enabled?: boolean | Signal<boolean>;
 	};
-	connection: Connection;
 	enabled?: boolean | Signal<boolean>;
 	identity: GetterInit<Path.Valid>;
 	microphone?: {
+		config?: Audio.Config | Signal<Audio.Config | undefined>;
 		enabled?: boolean | Signal<boolean>;
-		join?: Clock.Duration | Signal<Clock.Duration>;
 	};
 	screen?: {
 		audio?: {
-			join?: Clock.Duration | Signal<Clock.Duration>;
+			config?: Audio.Config | Signal<Audio.Config | undefined>;
 		};
 		enabled?: boolean | Signal<boolean>;
 	};
 	user?: Metadata.UserProps;
-}
+};
 
 export class Member {
 	constructor(props: MemberProps);
-	readonly audio: Readonlys<{
-		stats: Getter<Audio.Stats | undefined>;
-		timestamp: Getter<Clock.Duration | undefined>;
-	}>;
 	readonly canvas: Signal<HTMLCanvasElement | undefined>;
 	close(): void;
+	readonly in: Readonlys<MemberInput>;
 	readonly kind: Paths.Kind;
 	readonly muted: Signal<boolean>;
+	readonly out: Readonlys<MemberOutput>;
 	readonly path: Path.Valid;
-	readonly preview: Getter<Metadata.Preview>;
+	readonly player: Player;
 	readonly user: Readonlys<Metadata.UserInput>;
-	readonly video: Readonlys<{
-		stats: Getter<import("@moq/watch").Video.Stats | undefined>;
-		timestamp: Getter<Clock.Duration | undefined>;
-	}>;
 	readonly volume: Signal<number>;
 }
 
-export interface MemberProps {
-	connection: Connection;
+export type MemberInput = {
+	origin: Getter<Origin.Reader | undefined>;
+	viewers: Getter<Pick<Bandwidth.Viewers, "watch"> | undefined>;
+};
+
+export type MemberOutput = {
+	preview: Getter<Metadata.Preview>;
+};
+
+export type MemberProps = Inputs<MemberInput> & {
 	kind: Paths.Kind;
 	path: Path.Valid;
-}
+};
 
 export namespace Metadata {
 	export type Consumed = {
@@ -152,6 +166,9 @@ export namespace Metadata {
 		screen?: boolean;
 		typing?: boolean;
 		video?: boolean;
+	};
+	export type Served = {
+		close: () => void;
 	};
 	export const TRACK: {
 		readonly preview: "hang/preview.json";
@@ -185,7 +202,10 @@ export namespace Metadata {
 		name?: string | Signal<string | undefined>;
 	};
 	export function consume(broadcast: import("@moq/watch").Broadcast): Metadata.Consumed;
-	export function serve(broadcast: import("@moq/publish").Broadcast, user: Metadata.UserInput, preview: Getter<Metadata.Preview>, effect: Effect): void;
+	export function serve(broadcast: import("@moq/publish").Broadcast, { ... }: {
+		preview: Getter<Metadata.Preview>;
+		user: Metadata.UserInput;
+	}): Metadata.Served;
 	export function userFields(props?: Metadata.UserProps): Metadata.UserFields;
 }
 
@@ -207,37 +227,48 @@ export namespace Paths {
 
 export class Remote {
 	constructor(props: RemoteProps);
-	readonly camera: Getter<Member | undefined>;
 	close(): void;
 	readonly identity: Path.Valid;
-	readonly preview: Getter<Metadata.Preview>;
-	readonly screen: Getter<Member | undefined>;
+	readonly in: Readonlys<RemoteInput>;
+	readonly out: Readonlys<RemoteOutput>;
 	readonly user: Readonlys<Metadata.UserInput>;
 }
 
-export interface RemoteProps {
-	camera?: GetterInit<Path.Valid | undefined>;
-	connection: Connection;
+export type RemoteInput = MemberInput & {
+	camera: Getter<Path.Valid | undefined>;
+	screen: Getter<Path.Valid | undefined>;
+};
+
+export type RemoteOutput = {
+	camera: Getter<Member | undefined>;
+	preview: Getter<Metadata.Preview>;
+	screen: Getter<Member | undefined>;
+};
+
+export type RemoteProps = Inputs<RemoteInput> & {
 	identity: Path.Valid;
-	screen?: GetterInit<Path.Valid | undefined>;
-}
+};
 
 export class Room {
-	constructor(props: RoomProps);
+	constructor(props?: RoomProps);
 	close(): void;
-	readonly connection: Connection;
-	readonly enabled: Getter<boolean>;
-	readonly identity: Getter<Path.Valid | undefined>;
-	readonly prefix: Getter<Path.Valid | undefined>;
-	get remotes(): Getter<ReadonlyMap<Path.Valid, Remote>>;
+	readonly in: Readonlys<RoomInput>;
+	readonly out: Readonlys<RoomOutput>;
 }
 
-export interface RoomProps {
-	connection: Connection;
-	enabled?: GetterInit<boolean>;
-	identity?: GetterInit<Path.Valid | undefined>;
-	prefix?: GetterInit<Path.Valid | undefined>;
-}
+export type RoomInput = {
+	enabled: Getter<boolean>;
+	identity: Getter<Path.Valid | undefined>;
+	origin: Getter<Origin.Reader | undefined>;
+	prefix: Getter<Path.Valid | undefined>;
+	viewers: Getter<Pick<Bandwidth.Viewers, "watch"> | undefined>;
+};
+
+export type RoomOutput = {
+	remotes: Getter<ReadonlyMap<Path.Valid, Remote>>;
+};
+
+export type RoomProps = Inputs<RoomInput>;
 
 export function claims(room: string, identity: string): Claims;
 ```

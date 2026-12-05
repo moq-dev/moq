@@ -99,8 +99,8 @@ function answer(requests: Requests, answer: (token: string) => Grant): Issued[] 
 	return issued;
 }
 
-// Every case runs on each version with AUTH streams: moq-lite-07-wip.
-describe.each([Lite.ALPN_07_WIP])("%s", (protocol) => {
+// Every case runs on each version with AUTH streams: moq-lite-07.
+describe.each([Lite.ALPN_07])("%s", (protocol) => {
 	test("a shared handle presents its token on every session", async () => {
 		const handle = new Handle();
 		// Added before any session: it waits for the first.
@@ -722,7 +722,7 @@ describe.each([Lite.ALPN_07_WIP])("%s", (protocol) => {
 
 // Close ends every token here unanswered, so nothing waiting on the setup token stays parked.
 test("closing a session settles its unanswered setup token", async () => {
-	const { client, server } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07_WIP });
+	const { client, server } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07 });
 	const requests = server.auth.requests();
 	try {
 		await requests.next();
@@ -748,7 +748,7 @@ test("lite-07 presents a transiently refused token again after a backoff", async
 	const installed = clock.install();
 	const warned = spyOn(console, "warn").mockImplementation(() => {});
 	const refusals = () => warned.mock.calls.filter(([line]) => line === "auth token refused").length;
-	const { client, server } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07_WIP });
+	const { client, server } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07 });
 	const requests = server.auth.requests();
 	const issued: Issued[] = [];
 	let added = false;
@@ -821,7 +821,7 @@ test("lite-07 presents a shared token again when its retry stream is reset", asy
 	const handle = new Handle();
 	const { client, server } = await connect({
 		publish: new OriginProducer(),
-		protocol: Lite.ALPN_07_WIP,
+		protocol: Lite.ALPN_07,
 		auth: handle,
 	});
 	const requests = server.auth.requests();
@@ -859,7 +859,7 @@ test("lite-07 presents a shared token again when its retry stream is reset", asy
 });
 
 test("lite-07 presents a token added after a GOAWAY only on the successor", async () => {
-	const protocol = Lite.ALPN_07_WIP;
+	const protocol = Lite.ALPN_07;
 	const handle = new Handle();
 	const pair = createMockTransportPair(protocol);
 	const [client, server] = await Promise.all([
@@ -898,7 +898,7 @@ test("lite-07 presents a token added after a GOAWAY only on the successor", asyn
 });
 
 test("lite-07 refuses a token added to a session's own handle after a GOAWAY", async () => {
-	const protocol = Lite.ALPN_07_WIP;
+	const protocol = Lite.ALPN_07;
 	const pair = createMockTransportPair(protocol);
 	const [client, server] = await Promise.all([
 		connectSession({ url, transport: pair.client, publish: new OriginProducer().consume() }),
@@ -918,7 +918,7 @@ test("lite-07 refuses a token added to a session's own handle after a GOAWAY", a
 });
 
 test("lite-07 ignores a draining session's late refusal once its successor granted", async () => {
-	const protocol = Lite.ALPN_07_WIP;
+	const protocol = Lite.ALPN_07;
 	const handle = new Handle();
 	const pair = createMockTransportPair(protocol);
 	const [client, server] = await Promise.all([
@@ -969,7 +969,7 @@ test("lite-07 ignores a draining session's late refusal while its successor retr
 	const installed = clock.install();
 	const warned = spyOn(console, "warn").mockImplementation(() => {});
 	const refusals = () => warned.mock.calls.filter(([line]) => line === "auth token refused").length;
-	const protocol = Lite.ALPN_07_WIP;
+	const protocol = Lite.ALPN_07;
 	const handle = new Handle();
 	const pair = createMockTransportPair(protocol);
 	const [client, server] = await Promise.all([
@@ -1039,7 +1039,7 @@ test("lite-07 ignores a draining session's late refusal while its successor retr
 
 // moq-lite carries patterns, so every grant arrives exactly as issued.
 test("lite-07 a token granted on a draining session stays held until its successor answers", async () => {
-	const protocol = Lite.ALPN_07_WIP;
+	const protocol = Lite.ALPN_07;
 	const handle = new Handle();
 	const pair = createMockTransportPair(protocol);
 	const [client, server] = await Promise.all([
@@ -1086,7 +1086,7 @@ test("a fetch abandoned while its token waits never reaches the wire", async () 
 	const broadcastRoute = origin.route(Path.from("room/x"));
 	const broadcast = broadcastRoute.broadcast;
 	appendFrame(defined(broadcast.createTrack("video")), new Uint8Array([1]));
-	const { client, server, transport } = await connect({ serverPublish: origin, protocol: Lite.ALPN_07_WIP });
+	const { client, server, transport } = await connect({ serverPublish: origin, protocol: Lite.ALPN_07 });
 	const requests = server.auth.requests();
 	const setup = await requests.next();
 	if (!setup) throw new Error("missing setup token");
@@ -1126,7 +1126,7 @@ test("a listing waits for its token before reaching the wire", async () => {
 	const broadcastRoute = origin.route(Path.from("room/x"));
 	const broadcast = broadcastRoute.broadcast;
 	defined(broadcast.createTrack("video"));
-	const { client, server, transport } = await connect({ serverPublish: origin, protocol: Lite.ALPN_07_WIP });
+	const { client, server, transport } = await connect({ serverPublish: origin, protocol: Lite.ALPN_07 });
 	const requests = server.auth.requests();
 	const setup = await requests.next();
 	if (!setup) throw new Error("missing setup token");
@@ -1163,7 +1163,7 @@ test.each(Array.from({ length: 17 }, (_, gap) => gap))(
 		const broadcastRoute = origin.route(Path.from("room/x"));
 		const broadcast = broadcastRoute.broadcast;
 		appendFrame(defined(broadcast.createTrack("video")), new Uint8Array([7]));
-		const { client, server } = await connect({ serverPublish: origin, protocol: Lite.ALPN_07_WIP });
+		const { client, server } = await connect({ serverPublish: origin, protocol: Lite.ALPN_07 });
 		const requests = server.auth.requests();
 		const setup = await requests.next();
 		if (!setup) throw new Error("missing setup token");
@@ -1196,7 +1196,7 @@ test.each(Array.from({ length: 17 }, (_, gap) => gap))(
 	},
 );
 
-test.each([Lite.ALPN_07_WIP])("%s carries prefix grants exactly", async (protocol) => {
+test.each([Lite.ALPN_07])("%s carries prefix grants exactly", async (protocol) => {
 	const { client, server } = await connect({ publish: new OriginProducer(), protocol });
 	const requests = server.auth.requests();
 	const unions: Record<string, [string[], string[]]> = {
@@ -1259,7 +1259,7 @@ test.each([
 // opens one.
 test.each([
 	[Lite.ALPN_06, false],
-	[Lite.ALPN_07_WIP, true],
+	[Lite.ALPN_07, true],
 ])("%s opens an Auth Stream: %p", async (protocol, opens) => {
 	const presented = spyOn(LiteAuthWire.prototype, "present");
 	try {
@@ -1287,7 +1287,7 @@ test("a revoked grant resets its subscriptions with UNAUTHORIZED", async () => {
 	const { client, server } = await connect({
 		publish: clientOrigin,
 		serverPublish: serverOrigin,
-		protocol: Lite.ALPN_07_WIP,
+		protocol: Lite.ALPN_07,
 	});
 	const requests = server.auth.requests();
 	const issued: Issued[] = [];
@@ -1336,7 +1336,7 @@ test("a revoked grant resets its subscriptions with UNAUTHORIZED", async () => {
 });
 
 test("withdrawn queued tokens are pruned before the next application decision", async () => {
-	const { client, server, transport } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07_WIP });
+	const { client, server, transport } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07 });
 	try {
 		const requests = server.auth.requests();
 		const setup = await requests.next();
@@ -1363,7 +1363,7 @@ test("withdrawn queued tokens are pruned before the next application decision", 
 });
 
 test("grants issued while a reply is blocked replace the one still queued", async () => {
-	const { client, server } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07_WIP });
+	const { client, server } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07 });
 	const grants = Array.from({ length: 100 }, (_, i) => grant([`${i}`], []));
 	const original = LiteAuthWire.prototype.grant;
 	// Which of `grants` reached the wire, in order.
@@ -1408,7 +1408,7 @@ test("grants issued while a reply is blocked replace the one still queued", asyn
 
 // Capture the acceptor's actual AUTH writer after a valid setup grant. The following
 // bytes travel through the same connection dispatcher and presenter as a real peer.
-describe.each([Lite.ALPN_07_WIP])("AUTH violations %s", (protocol) => {
+describe.each([Lite.ALPN_07])("AUTH violations %s", (protocol) => {
 	test("a second presenter message closes the session", async () => {
 		const streams: Stream[] = [];
 		const prototype = LiteAuthWire.prototype;

@@ -16,7 +16,7 @@ use support::harness::{MockConnectOptions, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-const VERSIONS: &[&str] = &["moq-lite-07-wip"];
+const VERSIONS: &[&str] = &["moq-lite-07"];
 
 fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 	let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -116,7 +116,7 @@ async fn round(version: &str) -> (Vec<(u64, Option<u64>)>, Option<u64>) {
 	// The bidi stream types: SUBSCRIBE is 2, FETCH is 3 (removed on lite-07).
 	const SUBSCRIBE: u8 = 2;
 	const FETCH: u8 = 3;
-	if version == "moq-lite-07-wip" {
+	if version == "moq-lite-07" {
 		assert!(
 			!fetch_pair.client_transport.bidi_types().contains(&FETCH),
 			"{version}: unexpected FETCH"
@@ -139,7 +139,7 @@ async fn a_finished_group_arrives_with_its_end() {
 	for version in VERSIONS {
 		let (subscribed, fetched) = round(version).await;
 		let whole = match *version {
-			"moq-lite-07-wip" => Some(500),
+			"moq-lite-07" => Some(500),
 			_ => None,
 		};
 		assert_eq!(subscribed, [(0, whole), (1000, None)], "{version}: subscribed");

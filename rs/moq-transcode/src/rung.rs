@@ -51,9 +51,11 @@ const MAX_CONCURRENT_FETCHES: usize = 4;
 ///
 /// Retiring aborts the track at the next group boundary rather than dropping the
 /// task mid-group, so a subscriber reads out the group it is in. It aborts rather
-/// than finishes because only a source finish ends a rung for good (see [`serve`]).
-/// The abort waits on the fetches still in flight, so a group a consumer asked for
-/// before retirement still reaches it.
+/// than finishes because only a source finish ends a rung for good (see [`serve`]),
+/// and with [`moq_net::StreamError::NotFound`] rather than a cancel: the rung gives
+/// up what it never produced, so a reader (an HLS segment, say) answers it as missing
+/// rather than as a failure. The abort waits on the fetches still in flight, so a
+/// group a consumer asked for before retirement still reaches it.
 ///
 /// The same one-shot flag also carries the source catalog's end and a rung's fetches draining.
 #[derive(Clone)]
@@ -151,7 +153,6 @@ impl Rung {
 		let mut config = self.transcode.encoder(self.info.size, framerate);
 		config.bitrate = Some(self.info.bitrate);
 		config.color = Some(color);
-		config.resize = Some(self.transcode.resize.clone());
 		// Every source group boundary is a cut; the join is only a backstop
 		// against pathologically long source groups.
 		config.join = std::time::Duration::from_secs(8);
@@ -211,7 +212,9 @@ impl std::ops::DerefMut for Writing {
 enum Ended {
 	/// The source track finished: finish this one too, once nothing else can add a group.
 	Finished,
-	/// Anything else (retired, closed under us, or the source gone without finishing): abort.
+	/// The ladder retired the rung: abort with NotFound, giving up what it never produced.
+	Retired,
+	/// Anything else (closed under us, or the source gone without finishing): abort.
 	Unfinished,
 }
 
@@ -241,9 +244,10 @@ pub(crate) fn serve(rung: Rung, request: moq_net::track::Request) -> impl Future
 		let (live, fetches) = tokio::join!(live, fetches(&rung, dynamic, &mut finishing));
 
 		// Only a source that finished finishes the track; every other ending aborts it.
-		// A rung retired, closed, or cut off from its source can have its name served
-		// again, and that serve starts over, so a finish here would declare an end below
-		// groups a relay still caches for the name. An abort declares no end.
+		// A rung closed or cut off from its source can have its name served again, and
+		// that serve starts over, so a finish here would declare an end below groups a
+		// relay still caches for the name. An abort declares no end. A retired rung's name
+		// is never minted again, so it ends for good with NotFound.
 		//
 		// Finished here rather than in `live`, because the boundary is only known once
 		// no fetch can still claim a group. `finish` sets the exclusive boundary one
@@ -255,6 +259,12 @@ pub(crate) fn serve(rung: Rung, request: moq_net::track::Request) -> impl Future
 				// Released with `serving`, the last clone, which then no longer aborts it.
 				drop(producer.finish()?);
 				serving.0 = None;
+				Ok(())
+			}
+			(Ok(Ended::Retired), Ok(())) => {
+				serving.0 = None;
+				// Already closed if the name was served anew or its last consumer left meanwhile.
+				let _ = producer.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 				Ok(())
 			}
 			// `serving` aborts the track on drop, so subscribers see an end rather than a stall.
@@ -367,7 +377,7 @@ async fn live(
 
 	loop {
 		if retiring {
-			return Ok(Ended::Unfinished);
+			return Ok(Ended::Retired);
 		}
 
 		tokio::select! {
@@ -691,9 +701,11 @@ async fn fetches(
 		}
 		// The live path's `claims` clone keeps admission open until it ends, so refuse what
 		// arrives meanwhile, beside the drain rather than after it: a fill nobody takes would
-		// leave its fetch waiting on the open live group. The handler drops once the live path
-		// ends, before `serve` ends the track, and its release skips the keys below the newest
-		// group that no fill produced, as any last handle's does.
+		// leave its fetch waiting on the open live group. The refusal is a retryable Cancel even
+		// on a retired rung: the live path or the drain may yet publish the group, and refusing
+		// only what neither will needs per-key coverage this loop doesn't track. The handler
+		// drops once the live path ends, before `serve` ends the track, and its release skips
+		// the keys below the newest group that no fill produced, as any last handle's does.
 		let mut finishing = finishing.clone();
 		let refuse = async move {
 			loop {
@@ -702,7 +714,10 @@ async fn fetches(
 					_ = finishing.wait_for(|finished| *finished) => break,
 					// Refused for now, recording nothing: the fetch ends at once.
 					fill = dynamic.requested_fill() => match fill {
-						Ok(fill) => fill.refuse_groups(fill.floor()..fill.end(), moq_net::Error::Stream(moq_net::StreamError::Cancel)),
+						Ok(fill) => fill.refuse_groups(
+							fill.floor()..fill.end(),
+							moq_net::Error::Stream(moq_net::StreamError::Cancel),
+						),
 						Err(_) => break,
 					},
 				}
@@ -807,9 +822,14 @@ async fn fetch(rung: &Rung, fill: &moq_net::track::FillGroups, sequence: u64, li
 		located = locate(&track, fill, sequence, time) => located,
 		// Placing a time waits on the source's next group while it holds none, and a key past its
 		// newest group on the source producing it, which a retired rung's drain can't. Nothing
-		// says the source lacks it, so it is refused, not dropped.
+		// says the source lacks it, so it is refused, not dropped: a key past the edge as never
+		// produced here, and a time retryably, since the source may already hold its group.
 		() = retire.fired(), if time || ahead => {
-			refuse(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			let refusal = match ahead {
+				true => moq_net::StreamError::NotFound,
+				false => moq_net::StreamError::Cancel,
+			};
+			refuse(moq_net::Error::Stream(refusal));
 			return Ok(());
 		}
 	};
@@ -1057,8 +1077,9 @@ async fn drop_gap(
 		},
 		() = retire.fired() => {
 			// Nothing says the source lost the rest, so it is refused rather than named lost: a
-			// later reader asks the rung that replaces this one.
-			fill.refuse_groups(rest, moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			// later reader asks the rung that replaces this one. The retired rung never produces
+			// it, so it is refused as not found, as `fetch` does past the source's edge.
+			fill.refuse_groups(rest, moq_net::Error::Stream(moq_net::StreamError::NotFound));
 			return Ok(());
 		}
 	};
@@ -1237,7 +1258,7 @@ struct Pipeline {
 impl Pipeline {
 	async fn new(rung: &Rung, session: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Self, Error> {
 		let mut decode = rung.transcode.decoder();
-		decode.scale_hint = scale_hint(rung.info.size, rung.transcode.resize.output);
+		decode.scale_hint = scale_hint(rung.info.size, rung.transcode.output);
 		// A `Sink` for the same reason as the encoder above: a fetch task holds this
 		// pipeline across a group read, so the codec must own its thread.
 		let decoder = moq_video::decode::Sink::open(&rung.config, &decode).await?;
@@ -1497,7 +1518,7 @@ mod tests {
 		let source = moq_net::broadcast::Info::default().produce();
 		let broadcast = source.consume();
 		let config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1749,7 +1770,8 @@ mod tests {
 	}
 
 	/// A fetch of a key past the source's newest group waits for the source to produce it, but a
-	/// retired rung's drain can't: the fetch is refused, not named lost, and the drain finishes.
+	/// retired rung's drain can't: the fetch is refused as never produced (NotFound, not a cancel
+	/// a reader would take for a failure), not named lost, and the drain finishes.
 	#[tokio::test(start_paused = true)]
 	async fn a_retired_fill_refuses_a_group_past_the_source_edge() {
 		let (rung, source, retire) = idle_rung();
@@ -1800,8 +1822,8 @@ mod tests {
 			.expect("the fetch is answered")
 			.unwrap();
 		assert!(
-			matches!(fetched, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
-			"refused, not lost: {fetched:?}"
+			matches!(fetched, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"refused as never produced: {fetched:?}"
 		);
 		drop((asked, video));
 	}
@@ -2294,6 +2316,71 @@ mod tests {
 		assert!(matches!(
 			observed.closed().await,
 			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		));
+	}
+
+	/// A fetch arriving after retirement is refused at once, retryably, rather than waiting on
+	/// a live path that may never write its group.
+	#[tokio::test(start_paused = true)]
+	async fn a_retired_rung_refuses_a_late_fetch_at_once() {
+		let (rung, _source, retire) = idle_rung();
+		let output = moq_net::broadcast::Info::default().produce();
+		let track = output
+			.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let fills = track.requests();
+		retire.send(true).unwrap();
+		let (finished, mut finishing) = tokio::sync::watch::channel(false);
+		let mut running = tokio::spawn(async move { fetches(&rung, fills, &mut finishing).await });
+		// Past the drain's pass over what was already queued.
+		kio::clock::sleep(std::time::Duration::from_millis(10)).await;
+
+		let consumer = track.consume();
+		let wait = std::time::Duration::from_secs(5);
+		let fetched = kio::clock::timeout(wait, consumer.fetch_group(5, None))
+			.await
+			.expect("refused while the live path still runs")
+			.map(drop);
+		assert!(
+			matches!(fetched, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
+			"refused retryably: {fetched:?}"
+		);
+
+		finished.send(true).unwrap();
+		kio::clock::timeout(wait, &mut running)
+			.await
+			.expect("the drain finishes")
+			.unwrap()
+			.unwrap();
+	}
+
+	/// A retired rung gives up its track with NotFound rather than a cancel, so a reader (an HLS
+	/// segment) answers what it never produced as missing rather than as a server error.
+	#[tokio::test(start_paused = true)]
+	async fn a_retired_rung_ends_its_track_as_not_found() {
+		let (rung, source, retire) = idle_rung();
+		// Held open with no groups, so the shared feed waits on it rather than dying with NotFound
+		// as soon as its decoder opens, which would end the rung before it is retired.
+		let _video = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let output = moq_net::broadcast::Info::default().produce();
+		let mut dynamic = output.requests();
+		let view = output.consume();
+		let subscribing = tokio::spawn(async move { view.track("rung").unwrap().subscribe(None).await.unwrap() });
+		let request = dynamic.requested_track().await.unwrap();
+		let running = tokio::spawn(serve(rung, request));
+		let mut track = subscribing.await.unwrap();
+		retire.send(true).unwrap();
+		let wait = std::time::Duration::from_secs(5);
+		kio::clock::timeout(wait, running)
+			.await
+			.expect("a retired rung ends")
+			.unwrap()
+			.unwrap();
+		assert!(matches!(
+			track.recv_group().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
 		));
 	}
 

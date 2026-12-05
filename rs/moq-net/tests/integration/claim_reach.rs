@@ -21,7 +21,7 @@ fn produce_origin(hop: u64) -> origin::Producer {
 }
 
 fn lite07() -> Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 fn prefixes(members: &[&str]) -> Prefixes {
@@ -122,5 +122,8 @@ async fn a_claim_is_shown_no_broader_than_its_grant_through_relays() {
 			.expect("a request beside the grant waits");
 		assert!(matches!(refused, Err(Error::Unroutable)), "at {hop}: {refused:?}");
 	}
+	// The claim answers with a job of its own identity, which resets the first subscription.
+	assert!(first(&two, "a/b/c").await.is_err());
+	settle().await;
 	assert_eq!(first(&two, "a/b/c").await.unwrap(), "a/b/c");
 }

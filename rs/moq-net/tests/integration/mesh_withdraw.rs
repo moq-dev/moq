@@ -177,7 +177,7 @@ pub(super) const PRODUCTION_LATENCY_MS: &[u64] = &[
 /// each neighbour drops every copy at once.
 #[kio::test]
 async fn partial_mesh_withdraw_retracts_once() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let nodes: Vec<_> = (1..=34).map(produce_origin).collect();
 	let mut pairs = Vec::new();
 	for (&(a, b), &ms) in PRODUCTION.iter().zip(PRODUCTION_LATENCY_MS) {
@@ -235,7 +235,7 @@ const STALE_PATHS: &[Link] = &[
 /// withdrawal. On lite-07 the claim's withdrawal is final, so none offers one.
 #[kio::test]
 async fn retracted_relay_ignores_a_stale_path() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let nodes: Vec<_> = (1..=8).map(produce_origin).collect();
 	let mut pairs = Vec::new();
 	for &((a, b), latency) in STALE_PATHS {
@@ -372,7 +372,7 @@ impl Cluster {
 /// [`slow_ring_retracts_once`].
 #[kio::test]
 async fn cross_node_close_retracts_once_lite07() {
-	cross_node_close_retracts_once("moq-lite-07-wip").await;
+	cross_node_close_retracts_once("moq-lite-07").await;
 }
 
 /// The update hold waits out a lite-06 relay's fall back onto a stale path, though each
@@ -468,8 +468,8 @@ async fn late_better_path(mesh: &str, client: &str) -> (Vec<Kind>, Vec<Kind>) {
 /// either version sees the cheaper path as an update in place.
 #[kio::test]
 async fn late_better_path_updates_in_place() {
-	for client in ["moq-lite-06", "moq-lite-07-wip"] {
-		let (published, closed) = late_better_path("moq-lite-07-wip", client).await;
+	for client in ["moq-lite-06", "moq-lite-07"] {
+		let (published, closed) = late_better_path("moq-lite-07", client).await;
 		assert_eq!(published, [Kind::Start, Kind::Update], "{client}");
 		assert_eq!(closed, [Kind::End], "{client}");
 	}
@@ -490,7 +490,7 @@ async fn slow_ring_retracts_once() {
 		((0, 1), ms(141)), ((0, 2), ms(55)), ((2, 3), ms(29)), ((1, 4), ms(135)), ((4, 5), ms(148)), ((3, 5), ms(22)),
 	];
 	use Kind::*;
-	let mut cluster = Cluster::new("moq-lite-07-wip", EDGES, origin::Config::default(), 0, 3).await;
+	let mut cluster = Cluster::new("moq-lite-07", EDGES, origin::Config::default(), 0, 3).await;
 	let (broadcast, _) = cluster.publish("room/a").await;
 	let (client, relays) = cluster.close("room/a", broadcast).await;
 	assert_eq!(client, [End]);
@@ -509,7 +509,7 @@ async fn mesh_retracts_once() {
 		((0, 6), ms(121)), ((3, 7), ms(81)), ((0, 2), ms(96)), ((2, 8), ms(93)), ((5, 8), ms(89)),
 	];
 	use Kind::*;
-	let mut cluster = Cluster::new("moq-lite-07-wip", EDGES, origin::Config::default(), 4, 8).await;
+	let mut cluster = Cluster::new("moq-lite-07", EDGES, origin::Config::default(), 4, 8).await;
 	let (broadcast, _) = cluster.publish("room/a").await;
 	let (client, relays) = cluster.close("room/a", broadcast).await;
 	assert_eq!(client, [End]);
@@ -535,7 +535,7 @@ async fn residual_late_better_path_restarts_on_lite06() {
 async fn assert_capped_withdrawal(edges: &[Link], publisher: usize, watcher: usize) {
 	let mut config = origin::Config::default();
 	config.max_hops = std::num::NonZeroUsize::new(diameter(edges) + 2).unwrap();
-	let mut cluster = Cluster::new("moq-lite-07-wip", edges, config, publisher, watcher).await;
+	let mut cluster = Cluster::new("moq-lite-07", edges, config, publisher, watcher).await;
 	let (broadcast, _) = cluster.publish("room/a").await;
 	let (client, relays) = cluster.close("room/a", broadcast).await;
 	assert_eq!(client.last(), Some(&Kind::End));
@@ -647,7 +647,7 @@ async fn withdrawal_counts(capped: bool, seeds: std::ops::Range<u64>) -> (usize,
 		if capped {
 			config.max_hops = std::num::NonZeroUsize::new(diameter(&edges) + 2).unwrap();
 		}
-		let mut cluster = Cluster::new("moq-lite-07-wip", &edges, config, publisher, 0).await;
+		let mut cluster = Cluster::new("moq-lite-07", &edges, config, publisher, 0).await;
 		let (broadcast, _) = cluster.publish("room/a").await;
 		let (_, relays) = cluster.close("room/a", broadcast).await;
 		for kinds in relays {
@@ -667,7 +667,7 @@ async fn withdrawal_counts(capped: bool, seeds: std::ops::Range<u64>) -> (usize,
 /// ring by itself.
 #[kio::test]
 async fn mixed_version_ring_withdraw_retracts() {
-	let lite07: Version = "moq-lite-07-wip".parse().unwrap();
+	let lite07: Version = "moq-lite-07".parse().unwrap();
 	let lite06: Version = "moq-lite-06".parse().unwrap();
 	let a = produce_origin(1);
 	let b = produce_origin(2);
@@ -758,7 +758,7 @@ async fn assert_mixed_withdrawal(links: &[(usize, usize, &str)], publisher: usiz
 }
 
 const LITE06: &str = "moq-lite-06";
-const LITE07: &str = "moq-lite-07-wip";
+const LITE07: &str = "moq-lite-07";
 
 /// A ring alternating lite-07 and lite-06 links: A-07-B-06-C-07-D-06-A.
 #[kio::test]
@@ -796,7 +796,7 @@ async fn rolling_upgrade_from_lite07_withdraw_retracts() {
 /// the relay does.
 #[kio::test]
 async fn an_upstream_learned_claim_never_reaches_another_upstream() {
-	let lite07: Version = "moq-lite-07-wip".parse().unwrap();
+	let lite07: Version = "moq-lite-07".parse().unwrap();
 	let lite06: Version = "moq-lite-06".parse().unwrap();
 	let first = produce_origin(1);
 	let relay = produce_origin(2);
@@ -832,7 +832,7 @@ async fn an_upstream_learned_claim_never_reaches_another_upstream() {
 /// reaches a moq-lite-07 peer, while one published there does.
 #[kio::test]
 async fn a_node_that_does_not_proxy_keeps_what_it_learned_over_lite06() {
-	let lite07: Version = "moq-lite-07-wip".parse().unwrap();
+	let lite07: Version = "moq-lite-07".parse().unwrap();
 	let lite06: Version = "moq-lite-06".parse().unwrap();
 	let first = produce_origin(1);
 	let app = produce(2, origin::Config::default().update_hold(), false);

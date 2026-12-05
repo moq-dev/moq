@@ -261,7 +261,7 @@ export class SubscribeOk {
 		await params.encode(w, version);
 
 		// Track Properties are the final field, so nothing may follow.
-		await Properties.encode(w, this.properties, version);
+		await Properties.encode(w, this.properties);
 	}
 
 	async encode(w: Writer, version: IetfVersion): Promise<void> {
@@ -277,7 +277,7 @@ export class SubscribeOk {
 		// LARGEST_OBJECT is required once the track has content, so rejecting it would tear
 		// down a session over a parameter compliant publishers must send.
 		const params = await Parameters.decode(r, version, "subscribe-ok");
-		const properties = await Properties.decode(r, version);
+		const properties = await Properties.decode(r);
 
 		return new SubscribeOk({ trackAlias, largest: params.largest, properties });
 	}

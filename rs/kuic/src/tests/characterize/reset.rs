@@ -7,20 +7,20 @@ const CODE: VarInt = VarInt(7);
 /// Every chunk a server stream yields up to its reset, and the reset's code
 fn read_all(pair: &mut Pair, ch: ConnectionHandle, s: StreamId) -> (Vec<u8>, VarInt) {
 	let mut recv = pair.server_recv(ch, s);
-	let mut chunks = recv.read().unwrap();
+	let mut chunks = recv.test_reader();
 	let mut data = Vec::new();
 	loop {
 		match chunks.next(usize::MAX) {
-			Ok(Some(chunk)) => data.extend_from_slice(&chunk.bytes),
+			Ok(Some(chunk)) => data.extend_from_slice(&chunk),
 			Ok(None) => panic!("stream finished"),
-			Err(e) => {
-				assert_eq!(e, recv::Error::Reset);
-				break;
+			Err(recv::Error::Reset(code)) => {
+				// The read that reached the reset freed the stream.
+				assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
+				return (data, code);
 			}
+			Err(e) => panic!("read failed: {e}"),
 		}
 	}
-	chunks.finalize();
-	(data, recv.received_reset().unwrap().expect("reset"))
 }
 
 /// Opens a client uni stream carrying `data`, delivered and accepted by the server
@@ -35,21 +35,79 @@ fn open(pair: &mut Pair, client_ch: ConnectionHandle, server_ch: ConnectionHandl
 	s
 }
 
-#[test]
-fn received_reset_reports_the_code_once() {
-	let _guard = subscribe();
-	let (mut pair, client_ch, server_ch) = connected();
-	let s = open(&mut pair, client_ch, server_ch, b"hello");
-	assert_eq!(pair.server_recv(server_ch, s).received_reset(), Ok(None));
+/// What `received_reset` and `poll_received_reset` report, which must agree
+fn observed(pair: &mut Pair, ch: ConnectionHandle, s: StreamId) -> Result<Option<VarInt>, recv::Error> {
+	let mut recv = pair.server_recv(ch, s);
+	let plain = recv.received_reset();
+	let polled = match recv.poll_received_reset(&kio::Waiter::noop()) {
+		Poll::Ready(Ok(code)) => Ok(Some(code)),
+		Poll::Ready(Err(err)) => Err(err),
+		Poll::Pending => Ok(None),
+	};
+	assert_eq!(plain, polled, "received_reset and poll_received_reset disagree");
+	plain
+}
 
+/// Both reset observers report the reset as soon as it arrives, before, during and after a
+/// partial lease, and free nothing: the lease's unread bytes stay readable, and the stream's
+/// state and stream ID credit stay until a read reaches the reset.
+#[test]
+fn reset_observers_agree_around_a_partial_lease() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected_with(|t| t.limits.max_streams = NonZeroU64::new(1), |_| {});
+	let s = open(&mut pair, client_ch, server_ch, b"hello");
+	assert_eq!(observed(&mut pair, server_ch, s), Ok(None));
+
+	// Take part of a lease and keep it out across the reset.
+	let mut lease = pair.server_recv(server_ch, s).lease(1).unwrap();
+	assert_eq!(lease.copy_to_bytes(2), &b"he"[..]);
+	assert_eq!(observed(&mut pair, server_ch, s), Ok(None));
 	pair.client_send(client_ch, s).reset(CODE).unwrap();
 	pair.drive();
+	assert_eq!(observed(&mut pair, server_ch, s), Ok(Some(CODE)));
+	pair.server_recv(server_ch, s).release(lease);
+	assert_eq!(observed(&mut pair, server_ch, s), Ok(Some(CODE)));
+	pair.drive();
+	assert_eq!(pair.client_streams(client_ch).open(Dir::Uni, Default::default()), None);
 
-	// Observing the reset frees the stream, so every later access finds it closed
-	assert_eq!(pair.server_recv(server_ch, s).received_reset(), Ok(Some(CODE)));
-	assert!(pair.server_recv(server_ch, s).received_reset().is_err());
-	assert_eq!(pair.server_recv(server_ch, s).read().err(), Some(recv::Error::Closed));
+	// The rest stays readable, and the read that reaches the reset frees the stream.
+	let mut recv = pair.server_recv(server_ch, s);
+	let mut chunks = recv.test_reader();
+	assert_eq!(chunks.next(usize::MAX).unwrap().unwrap(), &b"llo"[..]);
+	assert_eq!(observed(&mut pair, server_ch, s), Ok(Some(CODE)));
+	assert_eq!(read_all(&mut pair, server_ch, s), (Vec::new(), CODE));
+	assert_eq!(observed(&mut pair, server_ch, s), Err(recv::Error::Closed));
+	assert_eq!(pair.server_recv(server_ch, s).lease(1).err(), Some(recv::Error::Closed));
 	assert!(pair.server_recv(server_ch, s).stop(CODE).is_err());
+	pair.drive();
+	assert!(
+		pair.client_streams(client_ch)
+			.open(Dir::Uni, Default::default())
+			.is_some()
+	);
+}
+
+/// A reader that abandons a reset stream it observed frees it by stopping it.
+#[test]
+fn stop_frees_an_observed_reset() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected_with(|t| t.limits.max_streams = NonZeroU64::new(1), |_| {});
+	let s = open(&mut pair, client_ch, server_ch, b"hello");
+	pair.client_send(client_ch, s).reset(CODE).unwrap();
+	pair.drive();
+	assert_eq!(observed(&mut pair, server_ch, s), Ok(Some(CODE)));
+	assert_eq!(observed(&mut pair, server_ch, s), Ok(Some(CODE)));
+	pair.drive();
+	assert_eq!(pair.client_streams(client_ch).open(Dir::Uni, Default::default()), None);
+
+	pair.server_recv(server_ch, s).stop(CODE).unwrap();
+	assert_eq!(observed(&mut pair, server_ch, s), Err(recv::Error::Closed));
+	pair.drive();
+	assert!(
+		pair.client_streams(client_ch)
+			.open(Dir::Uni, Default::default())
+			.is_some()
+	);
 }
 
 #[test]
@@ -75,17 +133,16 @@ fn received_reset_on_closed_streams() {
 	assert_eq!(pair.server_recv(server_ch, s).received_reset(), Ok(None));
 	{
 		let mut recv = pair.server_recv(server_ch, s);
-		let mut chunks = recv.read().unwrap();
+		let mut chunks = recv.test_reader();
 		assert!(chunks.next(usize::MAX).unwrap().is_some());
 		assert_eq!(chunks.next(usize::MAX), Ok(None));
-		chunks.finalize();
 	}
 	assert!(pair.server_recv(server_ch, s).received_reset().is_err());
 }
 
-/// A plain RESET_STREAM discards whatever the reader has not read yet, delivered or not
+/// A plain RESET_STREAM leaves the unread tail of a lease available before the reset
 #[test]
-fn chunks_end_in_reset() {
+fn partial_read_ends_in_reset() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, server_ch) = connected();
 	let s = open(&mut pair, client_ch, server_ch, b"hello");
@@ -93,27 +150,23 @@ fn chunks_end_in_reset() {
 	// Part of the stream is read before the reset arrives
 	{
 		let mut recv = pair.server_recv(server_ch, s);
-		let mut chunks = recv.read().unwrap();
-		assert_eq!(chunks.next(2).unwrap().unwrap().bytes, &b"he"[..]);
-		chunks.finalize();
+		let mut chunks = recv.test_reader();
+		assert_eq!(chunks.next(2).unwrap().unwrap(), &b"he"[..]);
 	}
 	pair.client_send(client_ch, s).reset(CODE).unwrap();
 	pair.drive();
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
-	assert_eq!(chunks.next(usize::MAX), Err(recv::Error::Reset));
-	// The end repeats, even after the chunks are finalized
-	assert_eq!(chunks.next(usize::MAX), Err(recv::Error::Reset));
-	chunks.finalize();
-	assert_eq!(recv.read().unwrap().next(usize::MAX), Err(recv::Error::Reset));
-	// Until the code is asked for, which frees the stream
-	assert_eq!(recv.received_reset(), Ok(Some(CODE)));
-	assert_eq!(pair.server_recv(server_ch, s).read().err(), Some(recv::Error::Closed));
+	let mut chunks = recv.test_reader();
+	assert_eq!(chunks.next(usize::MAX).unwrap().unwrap(), &b"llo"[..]);
+	// The read that reaches the reset carries its code and frees the stream.
+	assert_eq!(chunks.next(usize::MAX), Err(recv::Error::Reset(CODE)));
+	assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
+	assert_eq!(pair.server_recv(server_ch, s).lease(1).err(), Some(recv::Error::Closed));
 }
 
 #[test]
-fn chunks_end_in_finished() {
+fn read_ends_in_finished() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, server_ch) = connected();
 	let s = open(&mut pair, client_ch, server_ch, b"hello");
@@ -121,12 +174,12 @@ fn chunks_end_in_finished() {
 	pair.drive();
 
 	let mut recv = pair.server_recv(server_ch, s);
-	let mut chunks = recv.read().unwrap();
-	assert_eq!(chunks.next(usize::MAX).unwrap().unwrap().bytes, &b"hello"[..]);
+	let mut chunks = recv.test_reader();
+	assert_eq!(chunks.next(usize::MAX).unwrap().unwrap(), &b"hello"[..]);
 	assert_eq!(chunks.next(usize::MAX), Ok(None));
 	assert_eq!(chunks.next(usize::MAX), Ok(None));
-	chunks.finalize();
-	assert_eq!(pair.server_recv(server_ch, s).read().err(), Some(recv::Error::Closed));
+
+	assert_eq!(pair.server_recv(server_ch, s).lease(1).err(), Some(recv::Error::Closed));
 }
 
 /// The reader sees exactly the code the writer reset with, across the varint range
@@ -145,15 +198,15 @@ fn reset_codes() {
 		pair.drive();
 		assert_eq!(
 			pair.client_send(client_ch, s).write(&mut &b"y"[..]),
-			Err(send::Error::Stopped)
+			Err(send::Error::Stopped(code))
 		);
 		assert_eq!(pair.client_send(client_ch, s).stopped(), Ok(Some(code)));
 	}
 }
 
-/// Stream ID credit for a reset stream returns only once the reader observes the reset
+/// Stream ID credit for a reset stream returns only once a read reaches the reset
 #[test]
-fn reset_returns_stream_credit_once_observed() {
+fn reset_returns_stream_credit_once_read() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, server_ch) = connected_with(|t| t.limits.max_streams = NonZeroU64::new(1), |_| {});
 	let s = open(&mut pair, client_ch, server_ch, b"hello");
@@ -161,12 +214,11 @@ fn reset_returns_stream_credit_once_observed() {
 	pair.drive();
 	assert_eq!(pair.client_streams(client_ch).open(Dir::Uni, Default::default()), None);
 
-	// Reading up to the reset is not enough: asking for its code frees the stream
-	let mut recv = pair.server_recv(server_ch, s);
-	assert_eq!(recv.read().unwrap().next(usize::MAX), Err(recv::Error::Reset));
+	// Observing the reset is not enough: reading to it frees the stream
+	assert_eq!(pair.server_recv(server_ch, s).received_reset(), Ok(Some(CODE)));
 	pair.drive();
 	assert_eq!(pair.client_streams(client_ch).open(Dir::Uni, Default::default()), None);
-	assert_eq!(read_all(&mut pair, server_ch, s).1, CODE);
+	assert_eq!(read_all(&mut pair, server_ch, s), (Vec::new(), CODE));
 	pair.drive();
 	assert!(
 		pair.client_streams(client_ch)

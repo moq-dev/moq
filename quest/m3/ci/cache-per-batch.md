@@ -8,7 +8,7 @@
 
 Decided 2026-11-30 (maintainer, cross-repo CI planning): heavy suites run on `main` every 6 hours when `main` changed. Cache should warm once per batch, or be deleted if nothing reads it.
 
-Decided 2026-12-01 (maintainer, cross-repo release model): batches are signal only, and each suite runs only when its inputs changed. Releases gate on [moq's release checks](/quest/m0/release-checks.md) on their own candidate, so no release waits on Cache.
+Decided 2026-12-01 (maintainer, cross-repo release model): batches are signal only, and each suite runs only when its inputs changed. Releases gate on [moq's release checks](/quest/m3/ci/release-checks.md) on their own candidate, so no release waits on Cache.
 
 Something reads it, so warm per batch (agent finding, 2026-11-30):
 

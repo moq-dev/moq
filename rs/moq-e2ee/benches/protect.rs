@@ -6,14 +6,18 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use moq_e2ee::credential::Config;
+use moq_e2ee::credential::{Config, Key};
 use moq_e2ee::datagram::Datagram;
 use moq_e2ee::group::Frame;
 use moq_e2ee::{Credential, Profile};
 use moq_net::Timestamp;
 
 fn credential() -> Credential {
-	Credential::new(Config::new(Profile::E2ee01, "bench", 0, [0x11; 32])).unwrap()
+	let key = Key {
+		kid: 0,
+		secret: [0x11; 32],
+	};
+	Credential::new(Config::new(Profile::E2ee01, "bench", key)).unwrap()
 }
 
 /// Each producer is its own publisher instance.

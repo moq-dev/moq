@@ -29,6 +29,7 @@ use std::{
 	time::Duration,
 };
 
+use crate::util::Idle;
 use rangemap::{RangeInclusiveSet, RangeMap, RangeSet};
 
 use super::super::delivered::Delivered;
@@ -88,6 +89,8 @@ pub(super) struct Misses {
 	asking: Option<Asking>,
 	/// The keys still owed by a fill: those of `joins` unanswered, and `unasked`.
 	wanted: RangeSet<u64>,
+	/// The last scan of outstanding fills, retained only while some remain.
+	expiry: Option<Box<Expiry>>,
 	/// The part of `wanted` no fill was asked for yet: past the reader's allowance of asks
 	/// (see [`Self::allowance`]).
 	unasked: RangeSet<u64>,
@@ -146,6 +149,15 @@ pub(super) struct Misses {
 	fed_revision: u64,
 }
 
+/// Reuse the last fill scan until its track, terms, groups, or earliest deadline change.
+struct Expiry {
+	track: kio::Watch<TrackState>,
+	budget: Budget,
+	edge: super::Edge,
+	wall: Option<crate::clock::Instant>,
+	idle: kio::Bridge<Option<Box<Idle>>>,
+}
+
 /// A stale verdict a reader holds: the budget it was judged under, and whose judgement it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stale {
@@ -186,8 +198,7 @@ impl Stale {
 	}
 }
 
-/// A run of misses the reader gives up, for the drop cursor to name, with the budget it was
-/// judged stale under when that is why.
+/// A run of misses the reader gives up, with the verdict the drop cursor names.
 pub(super) type GivenUp = Vec<(ops::Range<u64>, Hole)>;
 
 /// The joins whose fills changed their answer, recorded by each join's own waiter before it
@@ -956,7 +967,8 @@ impl Misses {
 		// The feed's start is unknown until the serving session resolves it, and readers
 		// take nothing from a cache that does not reflect the feed. A fetch still judges the
 		// groups no subscription feeds, which no start the feed resolves to delivers, so an
-		// upstream range waiting past the live edge holds back none of them.
+		// upstream range waiting past the live edge holds back none of them. A group the
+		// subscription already dropped can also be filled.
 		let unresolved = match (&state.start, &state.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
 			(super::FeedStart::Pending(_), _) => return asks,
@@ -970,7 +982,10 @@ impl Misses {
 		// than the upstream's budget changes none. See `TrackState::unfed`. Only runs above the newest
 		// group need a look.
 		let unknown = self.unknown(state, drift);
-		let Some(newest) = state.newest_produced.max(bound).max(unknown) else {
+		// A subscription can account for a group without delivering it. A reader still
+		// owed it asks for history even if no group has arrived on the copy yet.
+		let dropped = state.lost.dropped.iter().next_back().map(|(run, _)| run.end - 1);
+		let Some(newest) = state.newest_produced.max(bound).max(unknown).max(dropped) else {
 			return asks;
 		};
 		// Recorded only once this probe judges, so a feed change seen while it cannot still
@@ -991,7 +1006,10 @@ impl Misses {
 				.into_iter()
 				.flat_map(|unresolved| unresolved.overlapping(&fed))
 			{
-				set.remove(run.start..=run.end - 1);
+				let run = run.start.max(fed.start)..run.end.min(fed.end);
+				for covered in state.lost.not_dropped(&run) {
+					set.remove(covered.start..=covered.end - 1);
+				}
 			}
 			set
 		};
@@ -1401,7 +1419,7 @@ impl Misses {
 			.collect();
 		for (run, budget) in stale {
 			asks.remove(run.clone());
-			self.give_up_stale(run, budget, given_up);
+			self.give_up_stale(run, budget, drift, given_up);
 		}
 		asks
 	}
@@ -1501,7 +1519,7 @@ impl Misses {
 	}
 
 	/// Give up what a fill still owes this reader once it is stale under the reader's budget,
-	/// as the reader skips a stale cached group, parking `waiter` on each run going stale.
+	/// as the reader skips a stale cached group. Park the caller on the shared scan's next wake.
 	/// A fill answers on its handler's time, so an ordered reader would otherwise wait out
 	/// a stalled one for good.
 	///
@@ -1510,8 +1528,62 @@ impl Misses {
 	/// feed has after a stretch shares its successors, so one check judges all of them:
 	/// thousands of runs a fill still owes below the live edge cost one, not one each, plus one
 	/// for each group the cache let go of among them, which a stretch ends below.
-	pub fn expire(&mut self, state: &TrackState, drift: &Drift, given_up: &mut GivenUp, waiter: &kio::Waiter) {
-		let (stale, arrived) = self.expired(state, drift, waiter);
+	fn expire(
+		&mut self,
+		state: &kio::Consumer<TrackState>,
+		drift: &Drift,
+		given_up: &mut GivenUp,
+		waiter: &kio::Waiter,
+	) {
+		let mut expiry = self.expiry.take().unwrap_or_else(|| {
+			Box::new(Expiry {
+				track: kio::Watch::new(state.clone()),
+				budget: drift.budget.clone(),
+				edge: drift.edge.clone(),
+				wall: None,
+				idle: kio::Bridge::default(),
+			})
+		});
+		if expiry.budget != drift.budget || expiry.edge != drift.edge {
+			expiry.budget = drift.budget.clone();
+			expiry.edge = drift.edge.clone();
+			expiry.track.reset();
+		}
+		// Group and drop reads share the scan. Either can park on it before the
+		// other runs, and both must still wake when the same fill expires.
+		expiry.idle.poll(waiter, |slot, cx| {
+			let task = kio::Waiter::new(cx.waker().clone());
+			if !Idle::parked(slot, (), &task)
+				|| expiry.wall.is_some_and(|at| state.read().cache.pool().now_wall() >= at)
+			{
+				expiry.track.reset();
+			}
+			// The cursor already waits for the track changes it needs. Inspect its revision
+			// without waking it for unrelated writes. Groups and clocks notify the nested waiter.
+			let _ = expiry.track.poll(&kio::Waiter::noop(), |state| {
+				let mut idle = Idle::start(slot, &task);
+				expiry.wall = None;
+				let parked = idle.waiter();
+				let (stale, arrived, reusable) = self.expired(state, drift, parked, &mut expiry.wall);
+				if let Some(at) = expiry.wall {
+					state.cache.watch_wall(at, parked);
+				}
+				self.settle_expired(state, drift, given_up, stale, arrived);
+				idle.finish(slot, (), reusable);
+				Poll::<()>::Pending
+			});
+		});
+		self.expiry = Some(expiry);
+	}
+
+	fn settle_expired(
+		&mut self,
+		state: &TrackState,
+		drift: &Drift,
+		given_up: &mut GivenUp,
+		stale: RangeSet<u64>,
+		arrived: RangeSet<u64>,
+	) {
 		if stale.is_empty() && arrived.is_empty() {
 			return;
 		}
@@ -1529,13 +1601,19 @@ impl Misses {
 		for run in stale.iter() {
 			self.give_up(run.start..run.end.min(floor), given_up);
 			for (run, budget) in drift.budget.runs(run.start.max(floor)..run.end) {
-				self.give_up_stale(run, budget, given_up);
+				self.give_up_stale(run, budget, drift, given_up);
 			}
 		}
 	}
 
 	/// What [`Self::expire`] gives up as stale, and what arrived live, parking `waiter`.
-	fn expired(&self, state: &TrackState, drift: &Drift, waiter: &kio::Waiter) -> (RangeSet<u64>, RangeSet<u64>) {
+	fn expired(
+		&self,
+		state: &TrackState,
+		drift: &Drift,
+		waiter: &kio::Waiter,
+		wall: &mut Option<crate::clock::Instant>,
+	) -> (RangeSet<u64>, RangeSet<u64>, bool) {
 		let floor = drift.budget.floor(state.live_floor);
 		// A floor raised after this fill was asked can cut through its wanted run.
 		let mut stale: RangeSet<u64> = self
@@ -1545,6 +1623,7 @@ impl Misses {
 			.collect();
 		let mut arrived = RangeSet::new();
 		let servable = &drift.edge.servable;
+		let mut reusable = true;
 		let mut next = self
 			.wanted
 			.overlapping(&(floor..u64::MAX))
@@ -1552,9 +1631,20 @@ impl Misses {
 			.map(|run| run.start.max(floor));
 		while let Some(from) = next {
 			let bound = state.arrival(from, servable).map(|slot| slot.group.start);
+			// An unfinished or hidden slot can change its own end or become a nearer
+			// presentation successor without a track write. Reuse only gaps with no slot
+			// before their already-started arrival, and keys this pass hands back to the feed.
+			let first = state.lookup.range(from..).next();
+			let own = first.is_some_and(|(&key, _)| key == from);
+			// A resumed group can adopt an earlier prefix without a track write.
+			let stable = first.is_none_or(|(&key, slot)| {
+				Some(key) == bound && slot.group.is_started() && slot.group.live_first_frame() == Some(0)
+			});
 			// A verdict holds only as far as the budget it was judged under.
 			let (budget, edge) = drift.budget.stretch(from);
-			let drifted = state.poll_drifted(from, servable, budget, None, waiter);
+			let drifted = state.poll_drifted_wall(from, servable, budget, None, waiter, |at| {
+				*wall = Some(wall.map_or(at, |old| old.min(at)));
+			});
 			// A group the cache let go of ends the stretch below it, which its arrival bounds, so
 			// the keys above it start a stretch judged by their own successor. The stretch ends
 			// at the next live group or the budget's edge too, and the lookup stops there: past
@@ -1564,12 +1654,16 @@ impl Misses {
 			let mut keys = from..gone.into_iter().chain(ceiling).fold(u64::MAX, u64::min);
 			// A group the cache holds that no walk hands out, such as one the publisher cut, is judged
 			// by its own end, which bounds none of the keys above it: it is a stretch of its own.
-			if state.lookup.contains_key(&from) {
+			if own {
 				keys.end = keys.end.min(from.saturating_add(1));
 			}
 			next = self.stretches(state, keys, bound, drifted, &mut stale, &mut arrived);
+			// An abort before the drift check registered its watch can make it judge
+			// a different successor. Only the original one was checked for a fixed start.
+			reusable &=
+				(stable && first.is_none_or(|(_, slot)| !slot.group.is_aborted())) || (own && arrived.contains(&from));
 		}
-		(stale, arrived)
+		(stale, arrived, reusable)
 	}
 
 	/// Visit the stretches of the wanted runs in `keys` starting below `bound`, all judged
@@ -1658,6 +1752,13 @@ impl Misses {
 		given_up: &mut GivenUp,
 	) {
 		self.update(asking);
+		// Shrinking the wanted set leaves the remaining verdicts valid. A newly
+		// wanted run has never been scanned.
+		if !runs.is_empty()
+			&& let Some(expiry) = &mut self.expiry
+		{
+			expiry.track.reset();
+		}
 		for run in runs.iter() {
 			self.wanted.insert(run.clone());
 			self.unasked.insert(run.clone());
@@ -1775,11 +1876,14 @@ impl Misses {
 		}
 		// Only what a fill still owes can expire.
 		if self.is_waiting() {
-			self.expire(&state.read(), drift, given_up, waiter);
+			self.expire(state, drift, given_up, waiter);
 		}
 		if owes {
 			self.give_up_unasked(given_up);
 			self.give_up_split(given_up);
+		}
+		if !self.is_waiting() {
+			self.expiry = None;
 		}
 	}
 
@@ -1876,20 +1980,23 @@ impl Misses {
 	}
 
 	pub(super) fn give_up(&mut self, groups: ops::Range<u64>, given_up: &mut GivenUp) {
-		self.give_up_judged(groups, None, given_up);
-	}
-
-	/// Give up `groups` as stale under `budget`, a verdict a wider budget reverses.
-	fn give_up_stale(&mut self, groups: ops::Range<u64>, budget: Duration, given_up: &mut GivenUp) {
-		self.give_up_judged(groups, Some(Stale::own(budget)), given_up);
-	}
-
-	fn give_up_judged(&mut self, groups: ops::Range<u64>, stale: Option<Stale>, given_up: &mut GivenUp) {
 		if groups.is_empty() {
 			return;
 		}
-		self.hold_verdict(groups.clone(), stale);
-		given_up.push((groups, Hole::missed(stale.map(|stale| stale.budget))));
+		self.hold_verdict(groups.clone(), None);
+		given_up.push((groups, Hole::missed(None)));
+	}
+
+	/// Keep the expiry budget for reopening the miss and the reader's budget for naming it.
+	fn give_up_stale(&mut self, groups: ops::Range<u64>, budget: Duration, drift: &Drift, given_up: &mut GivenUp) {
+		self.hold_verdict(groups.clone(), Some(Stale::own(budget)));
+		if let Some(naming) = &drift.naming {
+			for (run, named) in naming.runs(groups) {
+				given_up.push((run, Hole::missed(Some(named))));
+			}
+		} else {
+			given_up.push((groups, Hole::missed(Some(budget))));
+		}
 	}
 
 	/// Hold `groups` as given up, judged stale as `stale` if it was, so it is never asked
@@ -2133,6 +2240,9 @@ impl TrackState {
 			for (dropped, _) in self.drops.overlapping(&(from..end)) {
 				awaited.remove(dropped.clone());
 			}
+			for (dropped, _) in self.lost.dropped.overlapping(&(from..end)) {
+				awaited.remove(dropped.clone());
+			}
 		}
 		(end.checked_sub(1), awaited)
 	}
@@ -2332,6 +2442,25 @@ impl Lost {
 		}
 		self.dropped.insert(run.clone(), now);
 		self.order.push_back((now, run));
+	}
+
+	/// Forget every run the feed dropped for itself: a new subscription replacing it may
+	/// deliver them. Their entries in the order expire as usual, forgetting nothing then.
+	pub fn forget_dropped(&mut self) {
+		self.dropped.clear();
+	}
+
+	/// Forget every run the feed dropped from `from` on, past the track's end, where nothing
+	/// exists to ask for. Their entries in the order expire as usual, forgetting nothing then.
+	pub fn forget_dropped_from(&mut self, from: u64) {
+		if from < u64::MAX {
+			self.dropped.remove(from..u64::MAX);
+		}
+	}
+
+	/// The parts of `run` the feed has not itself dropped, even if its floor moved lower.
+	pub(super) fn not_dropped<'a>(&'a self, run: &'a ops::Range<u64>) -> impl Iterator<Item = ops::Range<u64>> + 'a {
+		self.dropped.gaps(run)
 	}
 
 	/// The cache holds `key` again.
@@ -2616,6 +2745,7 @@ mod tests {
 		let coverage = |cap: u64| Some((Cover::new(std::iter::once(0..=cap - 1)), Some(cap)));
 		let drift = |cap: u64| Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: coverage(cap),
@@ -2671,6 +2801,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = |groups: ops::RangeInclusive<u64>| Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: Some((Cover::new(std::iter::once(groups)), Some(5))),
@@ -2726,6 +2857,7 @@ mod tests {
 		let groups = Cover::new(std::iter::once(0..=4));
 		let drift = |budget: Budget| Drift {
 			budget,
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: Some((groups.clone(), Some(5))),
@@ -2791,6 +2923,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -2935,6 +3068,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -2974,7 +3108,7 @@ mod tests {
 			.abort(Error::Stream(crate::StreamError::Cancel))
 			.unwrap();
 		let state = track.state.read();
-		assert!(state.lookup.get(&2).is_some_and(|slot| slot.is_aborted()));
+		assert!(!state.lookup.contains_key(&2), "the track reclaims it at once");
 		let asks = misses.judge(
 			&state,
 			(0, 0, None),
@@ -3018,6 +3152,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3136,6 +3271,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3248,6 +3384,7 @@ mod tests {
 		let state = track.state.read();
 		let drift = Drift {
 			budget: Budget::uniform(budget),
+			naming: None,
 			bound: None,
 			edge: state.drift_edge(&Servable::ALL),
 			coverage: None,
@@ -3325,6 +3462,43 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn adopting_a_prefix_rejudges_a_parked_fill() {
+		let broadcast = crate::broadcast::Info::default().produce();
+		let track = broadcast
+			.create_track(
+				"expiry",
+				crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
+			)
+			.unwrap();
+		let frame = |ms| Frame::new(crate::Timestamp::from_millis(ms).unwrap(), bytes::Bytes::new());
+		let mut prefix = crate::group::Info { start: 10 }.produce();
+		prefix.write_frame(frame(10)).unwrap();
+		let head = prefix.consume().handoff().head().unwrap();
+		let mut successor = track.create_empty(crate::group::Info { start: 10 }).unwrap();
+		successor.start_at(1).unwrap();
+		successor.write_frame(frame(100)).unwrap();
+		let mut edge = track.create_empty(crate::group::Info { start: 120 }).unwrap();
+		edge.write_frame(frame(120)).unwrap();
+		let drift = Drift {
+			budget: Budget::uniform(Duration::from_millis(50)),
+			naming: None,
+			bound: None,
+			edge: track.state.read().drift_edge(&Servable::ALL),
+			coverage: None,
+		};
+		let mut misses = Misses::default();
+		misses.wanted.insert(1..2);
+		let mut given_up = Vec::new();
+		let state = track.state.consume();
+		let waiter = kio::Waiter::noop();
+		misses.expire(&state, &drift, &mut given_up, &waiter);
+		assert!(given_up.is_empty());
+		successor.handle().adopt_head(&head);
+		misses.expire(&state, &drift, &mut given_up, &waiter);
+		assert_eq!(given_up.first().map(|(run, _)| run.clone()), Some(1..2));
+	}
+
 	/// Judging the stretches a fill still owes by their shared successor gives up exactly
 	/// what judging each stretch alone would, as groups arrive, start, abort, or leave the
 	/// cache in any order, on either clock, against a window of one run or several, under one
@@ -3349,7 +3523,7 @@ mod tests {
 					.map(|(&key, _)| key);
 				for at in cached.chain(std::iter::once(run.end)) {
 					for (part, budget) in drift.budget.runs(from..at) {
-						if state.poll_drifted(part.start, &drift.edge.servable, budget, None, &waiter) {
+						if state.poll_drifted_wall(part.start, &drift.edge.servable, budget, None, &waiter, |_| {}) {
 							stale.insert(part);
 						}
 					}
@@ -3383,6 +3557,8 @@ mod tests {
 				)
 				.unwrap();
 			let mut groups = Vec::new();
+			let mut parked = Misses::default();
+			let waiter = kio::Waiter::noop();
 			let millis = || Duration::from_millis(50 + next(200));
 			let budget = match next(2) {
 				0 => Budget::uniform(millis()),
@@ -3433,9 +3609,10 @@ mod tests {
 				let start = next(KEYS);
 				misses.wanted.insert(start..start + 1 + next(6));
 			}
+			parked.wanted = misses.wanted.clone();
 			for step in 0..12 {
 				let key = next(KEYS);
-				match next(6) {
+				match next(8) {
 					0..=2 => {
 						if let Ok(mut group) = track.create_empty(crate::group::Info { start: key }) {
 							if next(4) > 0 {
@@ -3457,17 +3634,26 @@ mod tests {
 					4 => {
 						let _ = track.modify().unwrap().uncache(key);
 					}
-					_ => broadcast.info().pool.step(Duration::from_millis(next(120))),
+					5 => broadcast.info().pool.step(Duration::from_millis(next(120))),
+					6 => {
+						if let Some(group) = groups.iter_mut().find(|group| group.start == key) {
+							group
+								.write_frame(Frame::new(at(key * 20 + 1), bytes::Bytes::new()))
+								.unwrap();
+						}
+					}
+					_ => {}
 				}
 				let state = track.state.read();
 				let drift = Drift {
 					budget: budget.clone(),
+					naming: None,
 					bound: None,
 					edge: state.drift_edge(&servable),
 					coverage: None,
 				};
 				let expected = each(&misses, &state, &drift);
-				let found = misses.expired(&state, &drift, &kio::Waiter::noop());
+				let found = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut None);
 				judged += expected.0.iter().count();
 				assert_eq!(
 					(
@@ -3481,6 +3667,17 @@ mod tests {
 					"round {round} step {step}: wanted {:?}",
 					misses.wanted.iter().collect::<Vec<_>>()
 				);
+				let (stale, arrived) = each(&parked, &state, &drift);
+				drop(state);
+				let mut remaining = parked.wanted.clone();
+				for run in stale.iter().chain(arrived.iter()) {
+					remaining.remove(run.clone());
+				}
+				let mut given_up = Vec::new();
+				parked.expire(&track.state.consume(), &drift, &mut given_up, &waiter);
+				assert_eq!(parked.wanted, remaining, "cached scan, round {round} step {step}");
+				let reported: RangeSet<u64> = given_up.into_iter().map(|(run, _)| run).collect();
+				assert_eq!(reported, stale, "stale verdicts, round {round} step {step}");
 			}
 		}
 		assert!(judged > 100, "only {judged} stale runs judged");
@@ -3579,6 +3776,7 @@ mod tests {
 					let state = track.state.read();
 					let drift = Drift {
 						budget: Budget::uniform(budget),
+						naming: None,
 						bound: None,
 						edge: state.drift_edge(&Servable::ALL),
 						coverage: None,

@@ -11,17 +11,8 @@ interface ConfigType {
 	profile: Profile;
 	/** Opaque bytes both ends agree on as the broadcast's end-to-end identity. */
 	context: Uint8Array;
-	/** Selects among the credentials the application retains; rotating the secret is a new kid. */
-	kid: number;
-	/**
-	 * 32 bytes from a cryptographically secure random generator, or a nonextractable HKDF
-	 * `CryptoKey` imported from them with `deriveBits` usage. Bytes are copied into a
-	 * nonextractable key at construction; the caller may wipe its buffer afterwards.
-	 * WebCrypto cannot report a nonextractable key's length, so a caller passing a
-	 * `CryptoKey` owns the 32-byte rule: any other length derives different keys and fails
-	 * to decrypt against other implementations.
-	 */
-	secret: Uint8Array | CryptoKey;
+	/** The key identifier and secret that rotate together. */
+	key: Credential.Key;
 }
 
 /**
@@ -47,10 +38,11 @@ export class Credential {
 	constructor(config: Credential.Config) {
 		this.profile = parse(config.profile);
 		checkBytes(config.context.byteLength);
-		checkU53(config.kid);
+		const { kid, secret } = config.key;
+		checkU53(kid);
 		this.#context = config.context.slice();
-		this.kid = config.kid;
-		bind(this, this.profile, config.secret);
+		this.kid = kid;
+		bind(this, this.profile, secret);
 	}
 
 	/** Broadcast context bytes, copied so the credential stays immutable. */
@@ -98,4 +90,19 @@ export class Credential {
 export namespace Credential {
 	/** What the application distributes over its own authenticated channel. */
 	export type Config = ConfigType;
+
+	/** A credential key and its rotation identifier. */
+	export interface Key {
+		/** Selects among the credentials the application retains; rotating the secret is a new kid. */
+		kid: number;
+		/**
+		 * 32 bytes from a cryptographically secure random generator, or a nonextractable HKDF
+		 * `CryptoKey` imported from them with `deriveBits` usage. Bytes are copied into a
+		 * nonextractable key at construction; the caller may wipe its buffer afterwards.
+		 * WebCrypto cannot report a nonextractable key's length, so a caller passing a
+		 * `CryptoKey` owns the 32-byte rule: any other length derives different keys and fails
+		 * to decrypt against other implementations.
+		 */
+		secret: Uint8Array | CryptoKey;
+	}
 }

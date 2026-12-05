@@ -559,14 +559,14 @@ fn build_multitrack_broadcast() -> (moq_net::broadcast::Consumer, Vec<Vec<u8>>, 
 			profile: 0x42,
 			constraints: 0xc0,
 			level: description[3],
-			inline: false,
+			in_band: false,
 		});
 		config.container = Container::Legacy;
 		config.description = Some(Bytes::from(description.clone()));
 		config.coded_width = Some(width);
 		config.coded_height = Some(height);
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -591,7 +591,7 @@ fn build_multitrack_broadcast() -> (moq_net::broadcast::Consumer, Vec<Vec<u8>>, 
 	audio_config.container = Container::Legacy;
 	audio_config.description = Some(Bytes::from_static(&ASC));
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -752,7 +752,7 @@ async fn export_without_multitrack_keeps_best_audio_rendition() {
 		let mut publish = |name: &str, config: AudioConfig| {
 			let track = producer.create_track(name, timed()).unwrap();
 			catalog
-				.modify(catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.audio
 				.renditions
@@ -884,13 +884,13 @@ async fn export_rebinds_to_a_better_rendition_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.container = Container::Legacy;
 	config.coded_width = Some(640);
 	config.coded_height = Some(360);
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -912,14 +912,14 @@ async fn export_rebinds_to_a_better_rendition_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1e,
-		inline: false,
+		in_band: false,
 	});
 	config.container = Container::Legacy;
 	config.description = Some(Bytes::from(description.clone()));
 	config.coded_width = Some(1920);
 	config.coded_height = Some(1080);
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -975,13 +975,13 @@ async fn export_unbinds_a_rendition_disabled_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.container = Container::Legacy;
 	config.coded_width = Some(640);
 	config.coded_height = Some(360);
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -996,7 +996,7 @@ async fn export_unbinds_a_rendition_disabled_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1e,
-		inline: false,
+		in_band: false,
 	});
 	config.container = Container::Legacy;
 	config.description = Some(Bytes::from(description.clone()));
@@ -1004,7 +1004,7 @@ async fn export_unbinds_a_rendition_disabled_before_the_header() {
 	config.coded_height = Some(1080);
 	config.enabled = false;
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1022,7 +1022,7 @@ async fn export_unbinds_a_rendition_disabled_before_the_header() {
 	// The small rendition is disabled before its keyframe lands, so the keyframe is no reason
 	// to write a header.
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1044,7 +1044,7 @@ async fn export_unbinds_a_rendition_disabled_before_the_header() {
 	);
 
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1102,7 +1102,7 @@ async fn export_rebinds_to_a_better_audio_rendition_before_the_header() {
 		config.bitrate = Some(bitrate);
 		config.description = Some(Bytes::from_static(asc));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -1119,11 +1119,11 @@ async fn export_rebinds_to_a_better_audio_rendition_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.container = Container::Legacy;
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1146,14 +1146,14 @@ async fn export_rebinds_to_a_better_audio_rendition_before_the_header() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1e,
-		inline: false,
+		in_band: false,
 	});
 	config.container = Container::Legacy;
 	config.description = Some(Bytes::from(description));
 	config.coded_width = Some(1920);
 	config.coded_height = Some(1080);
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1245,13 +1245,13 @@ async fn export_authors_dts_and_composition_time_for_reordered_avc() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	video_config.container = Container::Legacy;
 	video_config.description = Some(Bytes::from(avcc()));
 	video_config.jitter = Some(Duration::from_millis(80));
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1261,7 +1261,7 @@ async fn export_authors_dts_and_composition_time_for_reordered_avc() {
 	audio_config.container = Container::Legacy;
 	audio_config.description = Some(Bytes::from_static(&ASC));
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -1347,7 +1347,7 @@ async fn export_declared(reorder: u8, groups: &[&[u64]], open: bool) -> anyhow::
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	video_config.container = Container::Legacy;
 	video_config.description = Some(Bytes::from(avcc()));
@@ -1356,7 +1356,7 @@ async fn export_declared(reorder: u8, groups: &[&[u64]], open: bool) -> anyhow::
 	audio_config.container = Container::Legacy;
 	audio_config.description = Some(Bytes::from_static(&ASC));
 	{
-		let mut catalog = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut catalog = catalog.modify(None).unwrap();
 		catalog
 			.video
 			.renditions
@@ -1497,12 +1497,12 @@ async fn a_reorder_declared_after_the_header_raises_the_shift() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	config.container = Container::Legacy;
 	config.description = Some(Bytes::from(avcc()));
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1535,7 +1535,7 @@ async fn a_reorder_declared_after_the_header_raises_the_shift() {
 	let mut exported = exporter.next().await.unwrap().expect("the header").to_vec();
 
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -1653,7 +1653,7 @@ async fn a_track_leaving_the_catalog_is_read_to_its_end() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	video_config.container = Container::Legacy;
 	video_config.description = Some(Bytes::from(avcc()));
@@ -1661,7 +1661,7 @@ async fn a_track_leaving_the_catalog_is_read_to_its_end() {
 	audio_config.container = Container::Legacy;
 	audio_config.description = Some(Bytes::from_static(&ASC));
 	{
-		let mut catalog = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut catalog = catalog.modify(None).unwrap();
 		catalog
 			.video
 			.renditions
@@ -1698,12 +1698,7 @@ async fn a_track_leaving_the_catalog_is_read_to_its_end() {
 	}
 
 	// The audio rendition retires before its tail lands; the video carries on.
-	catalog
-		.modify(catalog.next_timestamp())
-		.unwrap()
-		.audio
-		.renditions
-		.remove(&audio_name);
+	catalog.modify(None).unwrap().audio.renditions.remove(&audio_name);
 	audio.write(frame(23, &[0xbe, 0xef], true)).unwrap();
 	let _finished = audio.finish().unwrap();
 	video.write(frame(33, &[0, 0, 0, 1, 0x41], false)).unwrap();
@@ -1739,7 +1734,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video_config.container = Container::Legacy;
 		video_config.description = Some(Bytes::from(avcc()));
@@ -1750,7 +1745,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		let legacy = || crate::catalog::hang::Wire::legacy(crate::container::Kind::Data);
 		let mut add = |name: &str, video: bool| {
 			let track = producer.create_track(producer.unique_name(name), timed()).unwrap();
-			let mut modify = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut modify = catalog.modify(None).unwrap();
 			if video {
 				modify
 					.video
@@ -1798,12 +1793,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 			replacement.write(frame(ms, &[0xbe, 0xef], true)).unwrap();
 			assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
 		}
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.remove(&failed);
+		catalog.modify(None).unwrap().audio.renditions.remove(&failed);
 		video.write(frame(166, &[0, 0, 0, 1, 0x41], false)).unwrap();
 		let _finished = replacement.finish().unwrap();
 		let _finished = video.finish().unwrap();
@@ -1841,7 +1831,7 @@ async fn a_replacement_declaring_reorder_raises_the_shift() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	video_config.container = Container::Legacy;
 	video_config.description = Some(Bytes::from(avcc()));
@@ -1854,7 +1844,7 @@ async fn a_replacement_declaring_reorder_raises_the_shift() {
 		|producer: &mut moq_net::broadcast::Producer, catalog: &mut crate::catalog::Producer, config: &VideoConfig| {
 			let track = producer.create_track(producer.unique_name(".avc1"), timed()).unwrap();
 			catalog
-				.modify(catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -1874,7 +1864,7 @@ async fn a_replacement_declaring_reorder_raises_the_shift() {
 	video.write(frame(0, &[0, 0, 0, 1, 0x65], true)).unwrap();
 	audio.write(frame(0, &[0xde, 0xad], true)).unwrap();
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -1937,7 +1927,7 @@ async fn a_continued_track_wakes_the_export() {
 		config.description = Some(Bytes::from_static(&ASC));
 		config.bitrate = Some(bitrate);
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -2007,11 +1997,11 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: true,
+		in_band: true,
 	});
 	config.container = Container::Legacy;
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -2023,7 +2013,7 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 	config.container = Container::Legacy;
 	config.description = Some(Bytes::from_static(&ASC));
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.audio
 		.renditions
@@ -2053,12 +2043,12 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 		profile: 0x42,
 		constraints: 0xc0,
 		level: 0x1f,
-		inline: false,
+		in_band: false,
 	});
 	config.container = Container::Legacy;
 	config.description = Some(Bytes::from(avcc()));
 	catalog
-		.modify(catalog.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.video
 		.renditions
@@ -2171,12 +2161,7 @@ async fn decode_order_is_independent_of_cross_track_arrival_order() {
 		config.container = Container::Legacy;
 		let mut live = Live::audio(config.clone());
 		let mut other = live.add_track("other", |catalog, name| {
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.audio
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 		});
 		let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
 			.with_delay(
@@ -2310,4 +2295,39 @@ async fn a_joiner_counts_only_the_payload_it_is_sent() {
 		"the frames from the second keyframe on go out: {sent} bytes"
 	);
 	assert_eq!(metered.billed() - catalog, sent as u64);
+}
+
+/// A source that never runs dry, because its backlog is read only as each frame falls due, is
+/// judged on when each frame landed, not on when the export last found it empty: the stale time
+/// reads each frame as sent further ahead of its predecessor than the source sent it, which is
+/// a step in the timeline, not a frame to send.
+#[tokio::test(start_paused = true)]
+async fn a_gated_backlog_is_judged_on_when_each_frame_landed() {
+	use crate::container::test_util::{Live, raw_frame};
+	use hang::catalog::{AAC, AudioConfig};
+	let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
+	config.description = Some(Bytes::from_static(&[0x12, 0x10]));
+	let mut live = Live::audio(config);
+	let delay = Duration::from_millis(100);
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_min(delay).with_max(delay));
+	export.next().await.unwrap().unwrap();
+	live.track.write(raw_frame(0, b"first", true)).unwrap();
+	export.next().await.unwrap().unwrap();
+	// A frame a second the export reads only once it is gated on the one before, so it never
+	// finds the source empty after the first.
+	for index in 1..=20 {
+		tokio::time::advance(Duration::from_secs(1)).await;
+		live.track
+			.write(raw_frame(index * 1_000_000, b"backlog", false))
+			.unwrap();
+	}
+	for index in 1..=20 {
+		let tag = kio::clock::timeout(Duration::from_secs(5), export.next())
+			.await
+			.unwrap_or_else(|_| panic!("frame {index} of the backlog never went out"))
+			.unwrap()
+			.unwrap();
+		assert!(tag.windows(7).any(|part| part == b"backlog"));
+	}
 }
