@@ -4,6 +4,35 @@
 //! holds a small property block (timestamp, optional per-frame
 //! timescale) followed by the codec bitstream. Defaults to microsecond
 //! timestamps. See [draft-ietf-moq-loc-04](https://www.ietf.org/archive/id/draft-ietf-moq-loc-04.html).
+//!
+//! [`Wire`] is the container a track reads and writes; [`encode`] and [`decode`] handle one
+//! [`Frame`] on its own.
+//!
+//! # Wire format
+//!
+//! A LOC frame is laid out as:
+//!
+//! ```text
+//! [varint: properties_length]
+//! [properties_block: properties_length bytes of KVPs]
+//! [codec_bitstream: remaining bytes]
+//! ```
+//!
+//! Each KVP starts with a delta-encoded type id, so properties are serialized in
+//! ascending type order. Even types carry a single varint value, odd types carry
+//! length-prefixed bytes. Recognized types:
+//!
+//! | ID   | Name        | Decoded into       |
+//! |------|-------------|--------------------|
+//! | 0x08 | Timescale   | [`Frame::timescale`] (optional, per-frame override) |
+//! | 0x0d | Video Config | Skipped. The hang catalog's `description` is authoritative. |
+//! | 0x10 | Timestamp   | [`Frame::timestamp`] (required) |
+//!
+//! Any other property is silently skipped on decode and never emitted on
+//! encode. Public properties are not handled here. They belong in the MoQ
+//! object header and are stripped by the transport layer.
+//!
+//! Varint encoding is QUIC-style throughout via [`moq_net::varint`].
 
 use moq_net::{Timescale, Timestamp};
 
