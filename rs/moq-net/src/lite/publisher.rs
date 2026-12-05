@@ -13319,6 +13319,29 @@ mod serve_group_test {
 		assert_eq!(named, Some(short));
 	}
 
+	/// A whole group whose stream fails before its GROUP_END names its span in its drop, which
+	/// tells the rest of the span too, so the end of the track names none of it again.
+	#[kio::test]
+	async fn lite07_a_failed_whole_groups_span_is_not_dropped_again_at_the_end() {
+		let mut track = track_producer("test");
+		let subscriber = track.subscribe(None);
+		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
+		write_group(&mut track, 0, 0);
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		// Group 0's stream failed while its span reached 4.
+		run.ctx
+			.outcomes
+			.dropped
+			.lock()
+			.unwrap()
+			.push((0..4, GroupDrop::Verdict(Hole::Drop)));
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		write_group(&mut track, 6, 6);
+		let _track = track.finish().unwrap();
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		assert_eq!(holes(&mut writer, &log).await, [("drop", 0..4), ("old", 4..6)]);
+	}
+
 	/// A relay forwards no SKIP over a DROP it already forwarded for the same groups: every
 	/// drop is final on the wire, though the track itself records the skip.
 	#[kio::test]
