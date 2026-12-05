@@ -11,11 +11,31 @@ import { Net } from "@moq/watch";
 import { Signals } from "@moq/watch";
 import { Sync } from "@moq/watch";
 import { Text } from "@moq/watch";
+import { Timeline } from "@moq/watch";
+import { TimelineDelay } from "@moq/watch";
 import { Video } from "@moq/watch";
+
+export class MoqSync extends HTMLElement {
+	constructor();
+	attributeChangedCallback(name: "delay" | "cap", oldValue: string | null, newValue: string | null): void;
+	get cap(): Clock.Duration;
+	set cap(value: Clock.Duration);
+	close(): void;
+	connectedCallback(): void;
+	readonly controls: {
+		cap: Signals.Signal<Clock.Duration>;
+		delay: Signals.Signal<TimelineDelay>;
+	};
+	get delay(): TimelineDelay;
+	set delay(value: TimelineDelay);
+	disconnectedCallback(): void;
+	static observedAttributes: readonly ["delay", "cap"];
+	get timeline(): Timeline;
+}
 
 export default class extends HTMLElement {
 	constructor();
-	attributeChangedCallback(name: "delay" | "lookahead" | "stretch" | "url" | "echo" | "name" | "follow" | "volume" | "muted" | "paused" | "visible" | "backend" | "versions" | "video-priority" | "audio-priority" | "announced" | "buffer" | "catalog-format" | "captions", oldValue: string | null, newValue: string | null): void;
+	attributeChangedCallback(name: "delay" | "url" | "lookahead" | "stretch" | "echo" | "name" | "follow" | "volume" | "muted" | "paused" | "visible" | "backend" | "versions" | "video-priority" | "audio-priority" | "announced" | "buffer" | "catalog-format" | "captions", oldValue: string | null, newValue: string | null): void;
 	readonly audio: Audio.Decoder;
 	get audioPriority(): number;
 	set audioPriority(value: number);

@@ -1456,6 +1456,32 @@ describe("Decoder stalls", () => {
 		}
 	});
 
+	it("a pending rendition finishing before its first picture leaves the active one live on the clock", async () => {
+		const { clock, feeds, playback, close } = await cold();
+		// Every track on the clock shares the audio track's class; only video's could finish here.
+		const finish = spyOn(Object.getPrototypeOf(playback.audio), "finish");
+		try {
+			feeds.push(0, sample(0n, 0));
+			await microtasks();
+			// A quality switch subscribes to a rendition whose publisher finishes before it supplies a picture.
+			playback.switchRendition();
+			await microtasks();
+			feeds.push(1, undefined);
+			await microtasks();
+			expect(playback.decoder.out.ended.peek()).toBe(false);
+			expect(finish).not.toHaveBeenCalled();
+			// The active rendition finishing ends video's timeline once its last picture is due.
+			feeds.push(0, undefined);
+			for (let i = 0; i < 12; i++) await clock.advance(100);
+			await microtasks();
+			expect(playback.decoder.out.ended.peek()).toBe(true);
+			expect(finish).toHaveBeenCalledTimes(1);
+		} finally {
+			finish.mockRestore();
+			await close();
+		}
+	});
+
 	it("a declared end clears a stall already raised and stops its stalled time", async () => {
 		const { clock, feeds, playback, stalls, feedback, close } = await cold();
 		const stalled = () => playback.decoder.out.stats.peek()?.stalled.asMillis() ?? 0;

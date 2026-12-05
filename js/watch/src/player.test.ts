@@ -19,6 +19,28 @@ test("Player refuses the renamed reload, announced, and buffer inputs", () => {
 	expect(() => new Player({ buffer: 1000 } as never)).toThrow("`buffer` was renamed to `lookahead`");
 });
 
+test("Player links to a timeline through its catalog clock, and plays apart without one", async () => {
+	const { Timeline } = await import("./timeline.ts");
+	const group = new Timeline();
+	const clock = { wall: Catalog.u53(1_000_000), timescale: 1_000_000 };
+	const timed = new Player({ catalogFormat: "manual", catalog: { sync: { clock } }, timeline: group });
+	const untimed = new Player({ catalogFormat: "manual", catalog: {}, timeline: group });
+	const alone = new Player({ catalogFormat: "manual", catalog: { sync: { clock } } });
+	try {
+		await flush();
+		expect(timed.sync.in.clock.peek()).toEqual(clock);
+		expect(timed.sync.out.timeline.peek()).toEqual({ kind: "joined" });
+		// A catalog without a clock plays apart at once, before it subscribes at the group's delay.
+		expect(untimed.sync.in.clock.peek()).toBeNull();
+		expect(untimed.sync.out.timeline.peek()).toEqual({ kind: "apart" });
+		expect(alone.sync.in.timeline.peek()).toBeUndefined();
+		expect(alone.sync.out.timeline.peek()).toEqual({ kind: "none" });
+	} finally {
+		for (const player of [timed, untimed, alone]) player.close();
+		group.close();
+	}
+});
+
 test.each(["table", "consumer", "structural"] as const)("Player borrows a %s origin", async (role) => {
 	const producer = new Origin.Producer();
 	const consumer = producer.consume();

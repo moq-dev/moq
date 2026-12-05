@@ -222,7 +222,7 @@ export class Decoder {
 			const complete = finish !== undefined || effect.get(active.complete);
 			return { ...startupSpan(ranges, timestamp), complete };
 		});
-		this.#clock = this.sync.track({ target, startup });
+		this.#clock = this.sync.track({ target, startup, video: true });
 		this.#signals.cleanup(() => this.#clock.close());
 		this.#identity = this.#signals.computed((effect) => {
 			const config = effect.get(this.source.out.config);
@@ -515,9 +515,13 @@ export class Decoder {
 		}, BUFFERING);
 	}
 
+	// Only the rendition on screen ends video's timeline: a pending one finishing before its first
+	// picture leaves the active one playing on the shared track.
 	#runEnded(effect: Effect): void {
 		const active = effect.get(this.#active);
-		effect.set(this.#out.ended, active !== undefined && effect.get(active.finish) === "played", false);
+		const played = active !== undefined && effect.get(active.finish) === "played";
+		effect.set(this.#out.ended, played, false);
+		if (played) this.#clock.finish();
 	}
 
 	// Count each stall, and how long it lasted, against the rendition on screen. Each active rendition
@@ -606,8 +610,10 @@ class Rendition {
 	frame = new Signal<VideoFrame | undefined>(undefined);
 
 	// The playout delay is where a cold join starts, and the shared max delay how late it may fall.
-	// Its subscription and its consumer take the same delay.
+	// The consumer reads it exactly; the subscription asks upstream for `#wire` instead.
 	#delay: Getter<Container.Delay>;
+	// What the subscription asks upstream: the delay, under the sync's coarse budget.
+	#wire: Getter<Container.Delay>;
 	#priority: Getter<number>;
 
 	// Network jitter + decode buffer.
@@ -666,6 +672,7 @@ class Rendition {
 		this.tally = props.tally;
 		this.key = props.key;
 		this.#delay = new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max }));
+		this.#wire = new Derived([this.sync.out.delay, this.sync.out.budget], (min, max) => ({ min, max }));
 		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;
 
@@ -718,7 +725,7 @@ class Rendition {
 			broadcast: this.broadcast,
 			track: this.name,
 			priority: this.#priority,
-			delay: this.#delay,
+			delay: this.#wire,
 		});
 		if (!sub) return;
 
@@ -1011,7 +1018,8 @@ class Rendition {
 		if (decoder.state === "configured") await decoder.flush();
 		const last = this.#submitted;
 		if (last !== undefined) await this.clock.wait(last, effect.abort);
-		if (!effect.abort.aborted) this.finish.set("played");
+		if (effect.abort.aborted) return;
+		this.finish.set("played");
 	}
 
 	// A fresh timeline invalidates parked pictures and its previous decoded span. The held picture

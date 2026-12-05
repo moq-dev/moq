@@ -7,6 +7,7 @@ import * as Audio from "./audio/index.ts";
 import { Broadcast, type CatalogFormat } from "./broadcast.ts";
 import { type Delay, STRETCH, Sync } from "./sync.ts";
 import * as Text from "./text/index.ts";
+import type { Timeline } from "./timeline.ts";
 import * as Video from "./video/index.ts";
 import { holdViewer } from "./viewer.ts";
 
@@ -32,6 +33,11 @@ export type PlayerInput = {
 	lookahead: Getter<Duration>;
 	/** How far audio may trail the clock before it skips onto it; zero turns the time stretch off. */
 	stretch: Getter<Duration>;
+	/**
+	 * A {@link Timeline} to play in step with other players on, aligned through each broadcast's
+	 * catalog `sync.clock`, or none to play alone. `player.sync.out.timeline` reads where it stands.
+	 */
+	timeline: Getter<Timeline | undefined>;
 	/** Video rendition and canvas output. */
 	video: {
 		/** Desired video rendition or quality limits. */
@@ -101,7 +107,7 @@ export class Player {
 	};
 	/** Broadcast subscription and effective catalog. */
 	readonly broadcast: Broadcast;
-	/** Shared audio, video, and caption clock. */
+	/** This player's audio, video, and caption clock, which links to the `timeline` input when set. */
 	readonly sync: Sync;
 	/** Selected caption rendition. */
 	readonly text: Text.Source;
@@ -139,6 +145,7 @@ export class Player {
 			delay: getter(props.delay ?? "auto"),
 			lookahead: getter(props.lookahead ?? Duration.ZERO),
 			stretch: getter(props.stretch ?? STRETCH),
+			timeline: getter(props.timeline),
 			video: {
 				target: getter<Video.Target | undefined>(props.video?.target),
 				canvas: getter(props.video?.canvas),
@@ -182,7 +189,18 @@ export class Player {
 		this.text = new Text.Source({ broadcast: this.broadcast, target: this.in.text.target });
 		this.#signals.cleanup(() => this.text.close());
 
-		this.sync = new Sync({ delay: this.in.delay, lookahead: this.in.lookahead, stretch: this.in.stretch });
+		this.sync = new Sync({
+			delay: this.in.delay,
+			lookahead: this.in.lookahead,
+			stretch: this.in.stretch,
+			timeline: this.in.timeline,
+			// Every rendition shares the root catalog's clock, includes too. `null` once a catalog without
+			// one arrived, so a timeline knows at once this member plays apart.
+			clock: this.#signals.computed((effect) => {
+				const catalog = effect.get(this.broadcast.out.catalog);
+				return catalog === undefined ? undefined : (catalog.sync?.clock ?? null);
+			}),
+		});
 		this.#signals.cleanup(() => this.sync.close());
 
 		this.video = new Video.Decoder({
