@@ -175,13 +175,17 @@ impl Drop for MoqJsonSnapshotProducer {
 }
 
 /// Refuse a track another broadcast created, whose catalog entry would advertise a track this
-/// broadcast does not carry. A finished track has left its family, so there is nothing to check.
+/// broadcast does not carry. A finished track has left its family, so its owner cannot be
+/// checked, and it takes no new records anyway.
 fn same_broadcast(state: &crate::producer::BroadcastProducer, family: Option<&Children>) -> Result<(), MoqError> {
 	match family {
-		Some(family) if !family.same(&state.children) => Err(MoqError::Codec {
+		Some(family) if family.same(&state.children) => Ok(()),
+		Some(_) => Err(MoqError::Codec {
 			reason: "the track belongs to another broadcast".into(),
 		}),
-		_ => Ok(()),
+		None => Err(MoqError::Codec {
+			reason: "the track already finished".into(),
+		}),
 	}
 }
 
@@ -189,7 +193,7 @@ fn same_broadcast(state: &crate::producer::BroadcastProducer, family: Option<&Ch
 impl MoqJsonSnapshotProducer {
 	/// Publish `track` as a JSON snapshot track (lossy latest-value), advertised in `broadcast`'s catalog.
 	///
-	/// `track` must come from `broadcast`: one from another broadcast is refused, and its handle
+	/// `track` must be an unfinished track of `broadcast`: any other is refused, and its handle
 	/// stays open.
 	///
 	/// The catalog carries `json.tracks.<name>` (`mode: snapshot`) for as long as the producer
@@ -364,7 +368,7 @@ impl Drop for MoqJsonStreamProducer {
 impl MoqJsonStreamProducer {
 	/// Publish `track` as a JSON stream track (lossless append-log), advertised in `broadcast`'s catalog.
 	///
-	/// `track` must come from `broadcast`: one from another broadcast is refused, and its handle
+	/// `track` must be an unfinished track of `broadcast`: any other is refused, and its handle
 	/// stays open.
 	///
 	/// The catalog carries `json.tracks.<name>` (`mode: stream`) for as long as the producer

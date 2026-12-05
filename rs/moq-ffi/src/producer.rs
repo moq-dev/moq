@@ -644,7 +644,6 @@ pub struct MoqFill {
 	fill: Polled<moq_net::track::FillGroups>,
 	start: moq_net::track::Position,
 	end: u64,
-	order: moq_net::track::Order,
 }
 
 impl MoqFill {
@@ -652,7 +651,6 @@ impl MoqFill {
 		Self {
 			start: fill.start(),
 			end: fill.end(),
-			order: fill.order(),
 			fill: Polled::new(fill),
 		}
 	}
@@ -670,16 +668,18 @@ impl MoqFill {
 		self.end
 	}
 
-	/// The most urgent delivery priority among the readers waiting on it.
+	/// The most urgent delivery priority among the readers waiting on it now.
 	///
 	/// Fails with [`MoqError::Cancelled`] after [`cancel`](Self::cancel).
 	pub fn priority(&self) -> Result<i8, MoqError> {
 		self.fill.peek(|fill| fill.priority()).ok_or(MoqError::Cancelled)
 	}
 
-	/// Which end to fill first.
-	pub fn order(&self) -> MoqOrder {
-		self.order.into()
+	/// Which end to fill first now, as the readers waiting on it change.
+	///
+	/// Fails with [`MoqError::Cancelled`] after [`cancel`](Self::cancel).
+	pub fn order(&self) -> Result<MoqOrder, MoqError> {
+		self.fill.peek(|fill| fill.order().into()).ok_or(MoqError::Cancelled)
 	}
 
 	/// The next group still owed in the fill's order, or null once every group is answered,

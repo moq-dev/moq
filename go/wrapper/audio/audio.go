@@ -213,6 +213,9 @@ func NewRequestedProducer(catalog *media.CatalogProducer, request *moq.TrackRequ
 }
 
 func (o ProducerOptions) ffi() (ffi.MoqAudioProducerOptions, error) {
+	if o.Input.Format == nil {
+		return ffi.MoqAudioProducerOptions{}, fmt.Errorf("audio encoder input needs a Format")
+	}
 	out, err := o.Output.ffi()
 	if err != nil {
 		return ffi.MoqAudioProducerOptions{}, err

@@ -58,7 +58,8 @@ binding: `video.Producer` / `audio.Producer` take a `CatalogProducer`, and
 `await Producer.open(...)` / `await Encoder.open(...)` and its calls return futures; await each
 before the next, since a call made while another runs throws `BusyMoqException`. A standalone
 `audio.Encoder` likewise opens with `await audio.Encoder.open(...)`, and its `encode`, `flush`,
-`setBitrate`, and `finish` return futures. A video `Backend` (`video.Hardware()`, `video.Software()`,
+`setBitrate`, and `finish` return futures, though overlapping calls wait their turn instead of
+throwing. A video `Backend` (`video.Hardware()`, `video.Software()`,
 or `video.Named('openh264')`) picks the encoder or decoder. The codec types live only in these two libraries, not in `package:moq/moq.dart`,
 which exports the wrapper and the generated types its API names; depend on `moq_ffi` for the rest
 of the raw bindings.

@@ -9642,6 +9642,13 @@ async fn data_tracks_from_another_broadcast_are_refused() {
 			result.err()
 		);
 	}
+	// A finished track has left its broadcast, so its owner can't be checked.
+	let finished = broadcast.publish_track("done".into(), Some(timed_info())).unwrap();
+	finished.finish().unwrap();
+	assert!(matches!(
+		MoqJsonStreamProducer::new(&broadcast, &finished),
+		Err(MoqError::Codec { reason }) if reason.contains("finished")
+	));
 	assert_eq!(track.demand().unwrap().name(), "state");
 	assert_eq!(
 		published_catalog(&broadcast)

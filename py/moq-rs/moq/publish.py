@@ -289,7 +289,7 @@ class Fill:
 
     @property
     def order(self) -> MoqOrder:
-        """Which end to fill first."""
+        """Which end to fill first now; raises ``Error.Cancelled`` after :meth:`cancel`."""
         return self._inner.order()
 
     def wanted(self) -> int | None:

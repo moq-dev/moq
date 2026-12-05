@@ -69,9 +69,10 @@ public final class Fill: Sendable {
         get throws { try ffi.priority() }
     }
 
-    /// Which end to fill first.
+    /// Which end to fill first now, as the readers waiting on it change. Throws
+    /// `MoqError.Cancelled` after `cancel()`.
     public var order: Subscription.Order {
-        ffi.order()
+        get throws { try ffi.order() }
     }
 
     /// The next group still owed in the fill's order, or nil once every group is answered or

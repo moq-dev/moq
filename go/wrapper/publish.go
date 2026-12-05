@@ -416,8 +416,9 @@ func (f *Fill) Priority() (int8, error) {
 	return f.inner.Priority()
 }
 
-// Order is which end to fill first.
-func (f *Fill) Order() Order {
+// Order is which end to fill first now, as the readers waiting on it change.
+// It fails with ErrCancelled after Cancel.
+func (f *Fill) Order() (Order, error) {
 	return f.inner.Order()
 }
 
