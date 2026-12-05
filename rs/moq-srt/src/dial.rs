@@ -100,7 +100,7 @@ impl Client {
 		let stream_id = format!("#!::r={},m={}", self.resource, mode.as_str());
 		let mut builder = SrtSocket::builder().latency(self.latency).set(configure);
 		if let Some(passphrase) = passphrase {
-			builder = builder.encryption(0, passphrase.as_str());
+			builder = builder.set(|options| options.encryption.passphrase = Some(passphrase.options()));
 		}
 		let socket = builder.call(self.addr, Some(&stream_id)).await?;
 		let encrypted = passphrase.is_some();

@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use srt_protocol::settings::KeySettings;
-use srt_tokio::options::KeySize;
+use srt_tokio::options::{self, KeySize};
 
 use crate::{Error, Result};
 
@@ -13,7 +13,7 @@ use crate::{Error, Result};
 ///
 /// SRT takes 10 to 79 bytes. Its [`Debug`](fmt::Debug) output hides the text.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Passphrase(String);
+pub struct Passphrase(options::Passphrase);
 
 impl Passphrase {
 	/// The shortest passphrase SRT takes, in bytes.
@@ -26,18 +26,16 @@ impl Passphrase {
 	/// srt-protocol panics when the size a listener keys with differs from the one the caller
 	/// advertised, so the caller's is the only size used. A caller advertising none (libsrt
 	/// without `pbkeylen`) wraps AES-128 keys, which is what `Unspecified` unwraps.
-	pub(crate) fn key_settings(&self, key_size: KeySize) -> Result<KeySettings> {
-		let passphrase = self
-			.0
-			.clone()
-			.try_into()
-			.map_err(|_| Error::InvalidPassphrase(self.0.len()))?;
-		Ok(KeySettings { key_size, passphrase })
+	pub(crate) fn key_settings(&self, key_size: KeySize) -> KeySettings {
+		KeySettings {
+			key_size,
+			passphrase: self.0.clone(),
+		}
 	}
 
-	/// The passphrase as text, for a caller's socket options.
-	pub(crate) fn as_str(&self) -> &str {
-		&self.0
+	/// The passphrase in srt-protocol's form, for a caller's socket options.
+	pub(crate) fn options(&self) -> options::Passphrase {
+		self.0.clone()
 	}
 }
 
@@ -45,10 +43,12 @@ impl TryFrom<String> for Passphrase {
 	type Error = Error;
 
 	fn try_from(text: String) -> Result<Self> {
-		if !(Self::MIN..=Self::MAX).contains(&text.len()) {
-			return Err(Error::InvalidPassphrase(text.len()));
+		let len = text.len();
+		if !(Self::MIN..=Self::MAX).contains(&len) {
+			return Err(Error::InvalidPassphrase(len));
 		}
-		Ok(Self(text))
+		// srt-protocol checks the same bounds, so it can't refuse what passed above.
+		text.try_into().map(Self).map_err(|_| Error::InvalidPassphrase(len))
 	}
 }
 

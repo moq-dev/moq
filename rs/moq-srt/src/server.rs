@@ -340,7 +340,7 @@ impl Pending {
 	async fn accept(self, passphrase: Option<&Passphrase>) -> Result<SrtSocket> {
 		let key_size = self.request.key_size();
 		let keys = match passphrase {
-			Some(passphrase) => Some(passphrase.key_settings(key_size)?),
+			Some(passphrase) => Some(passphrase.key_settings(key_size)),
 			// srt-protocol panics accepting an encrypted caller without a passphrase, so one that
 			// advertises its key size is refused here. A caller advertising none (libsrt without
 			// `pbkeylen`) is indistinguishable from a plaintext one until the panic.
