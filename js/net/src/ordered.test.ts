@@ -1210,9 +1210,9 @@ test("a bounded range refuses its last group past max age", () => {
 			.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 0n }, { start: 2n }] }))
 			.ordered();
 		expect(items(tail)).toEqual([want, "group 2"]);
-		const zero = producer
-			.subscribe(withMax({ delay: { max: Duration.ZERO }, ranges: [{ start: 0n, end: 0n }] }))
-			.ordered();
+		// The reader's own budget still judges only within its range: a live join reaching group 0
+		// under a zero budget, as the Rust `within(Duration::ZERO, 0)`.
+		const zero = producer.subscribe(withMax({ delay: { max: Duration.ZERO }, ranges: [{ end: 0n }] })).ordered();
 		expect(items(zero)).toEqual([want]);
 	}
 });

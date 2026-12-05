@@ -40,8 +40,10 @@ fragment is rewritten with `kept` durations, but its end still comes from the so
 A kept picture can then outlast the declared end: a 10 ms sync picture written as 70 ms after a
 dropped 60 ms leading picture, with the end declared at 30 ms. The normalisation above covers it.
 
-Keep `fmp4::Muxer`'s cap: it limits each sample's own duration to the content end the exporter
-gives.
+Keep `fmp4::Muxer`'s cap: a sample starting before the content end the exporter gives never runs
+past it. One starting at or after that end is contradictory publisher input (a frame at a group's
+GROUP_END presents no further, and none starts inside a later group's span), so it hurts only its
+own broadcast.
 
 ## Related
 
