@@ -2569,6 +2569,7 @@ mod session_tests {
 	#[test]
 	fn a_verdict_is_not_a_lost_source() {
 		for err in [
+			moq_net::Error::ProtocolViolation,
 			moq_net::Error::Stream(moq_net::StreamError::WrongSize),
 			moq_net::Error::Stream(moq_net::StreamError::NotFound),
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
@@ -2582,7 +2583,7 @@ mod session_tests {
 			moq_net::Error::Stream(moq_net::StreamError::Cancel),
 			moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 			moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel)),
-			moq_net::Error::ProtocolViolation,
+			moq_net::Error::Session(moq_net::SessionError::ProtocolViolation),
 			moq_net::Error::Session(moq_net::SessionError::from_code(0x6)),
 		] {
 			assert!(super::source_lost(&err), "{err:?}");
