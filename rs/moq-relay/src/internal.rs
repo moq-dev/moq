@@ -1414,9 +1414,10 @@ mod tests {
 		}
 	}
 
-	/// Drop reasons render only for a relay whose QUIC port runs the demux.
+	/// Drop reasons render only for a relay whose QUIC port runs the demux;
+	/// `metrics_series_are_pinned` pins every reason's zero row.
 	#[tokio::test]
-	async fn demux_metrics_list_every_reason_from_zero() {
+	async fn demux_metrics_render_only_with_the_demux() {
 		use moq_tokio::quic::demux::{Counters, Discard};
 
 		for demux in [None, Some(Counters::default())] {
@@ -1516,16 +1517,12 @@ mod tests {
 		);
 	}
 
-	/// Every registered listener has to appear in the exposition, at zero, before it
-	/// has ever failed.
-	///
-	/// A counter that only springs into existence on the first failure is the shape
-	/// that makes an alert unwritable: `rate(...)` over a series that does not exist
-	/// yet is empty, not zero, so the dashboard is blank on a healthy node and there
-	/// is nothing to notice going missing.
+	/// `Internal` reports its own listener beside the ones handed to it, and an
+	/// exhaustion stall reads as a growing count and a non-zero gauge.
+	/// `metrics_series_are_pinned` pins every listener's zero rows.
 	#[cfg(unix)]
 	#[test]
-	fn accept_metrics_list_every_listener_from_zero() {
+	fn accept_metrics_report_the_internal_listener_and_a_stall() {
 		let web = moq_tokio::accept::Health::new("web");
 		let internal = Internal::new(listening(), moq_net::stats::Registry::disabled()).with_listeners([web.clone()]);
 

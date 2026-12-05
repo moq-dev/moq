@@ -20,7 +20,8 @@ impl Bind {
 		use std::net::ToSocketAddrs;
 		match self {
 			Self::Addr(addr) => Ok(*addr),
-			// The formatted form, so a bracketed IPv6 host (`[::1]`) parses as an address.
+			// The formatted form, so a bracketed IPv6 host an embedder builds by hand
+			// (`[::1]`) parses as an address.
 			Self::Host(host, port) => format!("{host}:{port}")
 				.to_socket_addrs()?
 				.next()
