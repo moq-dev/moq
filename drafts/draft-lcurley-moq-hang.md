@@ -135,9 +135,14 @@ Publishers SHOULD emit lowercase hex; consumers MUST accept either case.
 In contrast, `cmaf` `init` ({{container}}) and {{moqmpegts}} binary fields use base64 ({{!RFC4648, Section 4}}).
 
 ## Track Identity {#identity}
-A track name always refers to the same content and decoder configuration: `codec`, `description`, `container`, plus `displayAspectWidth`, `displayAspectHeight`, and `interlaced` (video) or `sampleRate` and `numberOfChannels` (audio).
+A track name always refers to the same content. The following fields determine a rendition's track identity.
+
+- Video uses `codec`, `description`, `container`, `displayAspectWidth`, `displayAspectHeight`, and `interlaced`.
+- Audio uses `codec`, `description`, `container`, `sampleRate`, and `numberOfChannels`.
+- Text uses `format` and `container`.
+
 Publishers MUST NOT change these fields for an existing track name, and MUST NOT reuse a removed track name with a different identity; identity changes require a new track name (optionally keeping the rendition ID via `track`) or a new broadcast Identity {{moql}}.
-Consumers MAY configure a decoder once per track from the catalog.
+Consumers MAY configure a decoder, demuxer, or cue parser once per track from the catalog.
 
 All other rendition fields (`codedWidth`, `codedHeight`, `bitrate`, `framerate`, `enabled`, `preference`, `color`, `projection`, `stereo`, `layout`, `jitter`, `delay`) and video `display`/`rotation`/`flip` are live state and MAY update in place within their own rules (picture size changes require a keyframe and no out-of-band parameter sets in `description`, within the declared `codec` profile/level).
 
@@ -621,7 +626,7 @@ This document has no IANA actions.
 - Added an optional `track` field to video, audio, text, `json`, and `binary` entries naming the track in its broadcast; the entry's key is its ID and names the track when `track` is absent. A consumer MUST reject a catalog using one ID for both a video and an audio rendition.
 - A `broadcast` reference and an echo `path` are spelled like a path: one with an empty segment or a lone `\` refuses the catalog instead of collapsing.
 - Specified conversion between relative broadcast references and MSF track namespaces without changing track identity.
-- Fixed a track's identity for its name ({{identity}}); every other field updates in place.
+- Fixed a track's identity for its name ({{identity}}), including `format` and `container` for text renditions. Other fields update in place within their own rules.
 - A malformed audio or video rendition ({{malformed}}) refuses the catalog.
 - Added the `transcript` text format ({{transcript}}).
 - Defined `bitrate`, `jitter`, `delay`, `enabled` (replacing `stalled`), video `preference`, `reorder`, `displayAspectWidth`/`displayAspectHeight`, `color`, `projection`, `stereo`, `interlaced`, audio `layout`, `warmup`, Opus pre-skip, ADTS vs raw AAC, `ttml` framing, and MSF text conversion.
