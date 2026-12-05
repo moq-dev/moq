@@ -58,6 +58,13 @@ informative:
     seriesinfo:
       CTA: 861.3
     date: false
+  cea608:
+    title: "Line 21 Data Services"
+    author:
+      - org: CTA
+    seriesinfo:
+      ANSI/CTA: 608-E
+    date: false
 
 --- abstract
 
@@ -331,9 +338,10 @@ type TextSchema = {
 }
 
 type TextConfig = {
-  "format": "vtt" | "ttml" | "utf8" | "transcript" | string,
+  "format": "vtt" | "ttml" | "utf8" | "transcript" | "cea608" | string,
   "role": "subtitle" | "caption" | string | undefined,
   "lang": string | undefined,
+  "channel": string | undefined,
   // plus CommonExtensions except bitrate and enabled
 }
 ~~~
@@ -343,10 +351,12 @@ type TextConfig = {
   - `ttml`: complete W3C IMSC1 TTML document in the `media` time base clipped to the frame; `body` begin MUST match the frame timestamp and `body` end bounds presentation.
   - `utf8`: raw UTF-8 cue displayed from its frame timestamp until the next cue (empty payload clears).
   - `transcript`: one UTF-8 JSON segment revision per frame ({{transcript}}).
+  - `cea608`: one or more raw CEA-608 {{cea608}} byte pairs of the channel `channel` names, odd parity preserved and padding pairs omitted, stamped at the carrying access unit's presentation time. Groups align with the source video's keyframes; decoding is stateful, so a consumer resets its decoder on a track switch, group gap, or discontinuity.
 - `role`: `"subtitle"` (default) or `"caption"`. Unrecognized values MUST NOT be rejected: treat as `"subtitle"` while preserving verbatim on republish.
 - `lang`: BCP-47 {{!RFC5646}} language tag (disambiguate duplicates with `label`).
+- `channel`: the in-band caption channel carried (`CC1` to `CC4` for `cea608`); `label` stays display-only. Unrecognized values MUST be preserved verbatim on republish.
 
-Each frame's container timestamp is the authoritative cue start time; every frame is self-contained, so groups MAY hold multiple frames.
+Each frame's container timestamp is the authoritative cue start time; every frame except `cea608` is self-contained, so groups MAY hold multiple frames.
 An MSF {{moqmsf}} gateway MUST map `codec` <-> `format` and preserve `role`, `lang`, `label`, packaging, and timing, refusing unrepresentable text packaging or missing codecs rather than guessing or dropping tracks.
 
 ### Transcript {#transcript}
@@ -609,6 +619,7 @@ This document has no IANA actions.
 
 - Added `transport.sentBytes` and `transport.uptime`.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
+- Added the `cea608` text `format` and the text `channel` field.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.
 - An HLS or DASH edge places a group on the segment grid by its start rather than its first frame's timestamp, and a hole between groups whose skipped starts the publisher declared is no playhead event.
 - A reader refuses a JSON frame in which an object repeats a member name.

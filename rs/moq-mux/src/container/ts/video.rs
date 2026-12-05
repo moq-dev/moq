@@ -384,6 +384,7 @@ macro_rules! publish {
 		pub(super) fn $name(
 			split: &mut crate::codec::$codec::Split,
 			import: &mut crate::codec::$codec::Import,
+			captions: &mut crate::container::captions::Captions,
 			assembly: &mut Assembly,
 			eof: bool,
 		) -> Result<u64> {
@@ -412,7 +413,12 @@ macro_rules! publish {
 				for mut frame in frames {
 					frame.timestamp = pts;
 					frame.decode = decode;
-					published += u64::from(super::skip_missing_keyframe(import.decode([frame]))?);
+					let (payload, keyframe) = (frame.payload.clone(), frame.keyframe);
+					// Captions follow the pictures the video publishes.
+					if super::skip_missing_keyframe(import.decode([frame]))? {
+						published += 1;
+						captions.access_unit(&payload, None, pts, decode, keyframe)?;
+					}
 				}
 				assembly.clock.commit();
 				if let Some(reorder) = unit.reorder {
