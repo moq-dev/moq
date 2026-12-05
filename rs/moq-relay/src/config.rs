@@ -366,7 +366,11 @@ impl Config {
 				);
 			}
 			if !client.target.tokens.is_empty() {
-				deprecated.toml("[client] tokens", "cluster.token", None);
+				deprecated.toml(
+					"[client] tokens",
+					"a `token` on a cluster.connect peer",
+					Some("cluster.token takes a token file path"),
+				);
 			}
 		}
 		if self.target.url.is_some() {
@@ -381,8 +385,8 @@ impl Config {
 			deprecated.changed(
 				"--connect-token",
 				Some("MOQ_CONNECT_TOKEN"),
-				"--cluster-token / MOQ_CLUSTER_TOKEN",
-				"or a `token` on a cluster.connect peer",
+				"a `token` on a cluster.connect peer",
+				"or a token file path in --cluster-token / MOQ_CLUSTER_TOKEN",
 			);
 		}
 		deprecated
