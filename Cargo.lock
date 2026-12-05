@@ -3691,7 +3691,7 @@ dependencies = [
 
 [[package]]
 name = "kio-macros"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "kio",
  "proc-macro2",
