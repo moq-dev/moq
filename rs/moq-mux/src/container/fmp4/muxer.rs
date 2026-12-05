@@ -492,7 +492,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		config.description = Some(Bytes::from_static(&[1]));
 
@@ -528,7 +528,7 @@ mod tests {
 			profile: 0x64,
 			constraints: 0,
 			level: 0x28,
-			inline: true,
+			in_band: true,
 		}));
 		config.framerate = Some(25.0);
 		let mut muxer = Muxer::video(&config).unwrap();

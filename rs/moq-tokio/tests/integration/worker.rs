@@ -115,7 +115,7 @@ fn bind_workers(
 /// Pinning is off throughout: a CI container may restrict which cores it may run
 /// on, and none of these tests are about placement.
 fn config(count: u16) -> worker::Config {
-	worker::Config::new(count)
+	worker::Config::new(std::num::NonZeroU16::new(count).unwrap())
 }
 
 /// Workers that outlive their owner are a leak with teeth: the threads keep
@@ -815,7 +815,8 @@ async fn a_group_missing_a_member_is_refused() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
 	for taken in [1, 2] {
-		let mut group = kuic_sock::shard::bind("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+		let mut group =
+			kuic_sock::shard::bind("127.0.0.1:0".parse().unwrap(), std::num::NonZeroU16::new(2).unwrap()).unwrap();
 		for _ in 0..taken {
 			group.member().unwrap().expect("a member");
 		}

@@ -227,12 +227,12 @@ impl Processor {
 		Ok(())
 	}
 
-	/// Return the configured render-to-capture delay, zero until one is set.
+	/// Return the configured render-to-capture delay, `None` until one is set.
 	///
 	/// Setting any delay, zero included, replaces Sonora's own delay estimate
-	/// with that hint, so copy this into another processor only once it was set.
-	pub fn stream_delay(&self) -> Duration {
-		self.stream_delay.unwrap_or_default()
+	/// with that hint, so `None` means Sonora still estimates it.
+	pub fn stream_delay(&self) -> Option<Duration> {
+		self.stream_delay
 	}
 
 	#[cfg(all(feature = "capture", feature = "playback"))]
@@ -520,12 +520,13 @@ mod tests {
 	#[test]
 	fn delay_is_typed_and_bounded() {
 		let mut processor = processor();
+		assert_eq!(processor.stream_delay(), None, "unset is not a zero delay");
 		processor.set_stream_delay(Duration::from_millis(140)).unwrap();
-		assert_eq!(processor.stream_delay(), Duration::from_millis(140));
+		assert_eq!(processor.stream_delay(), Some(Duration::from_millis(140)));
 		assert!(processor.set_stream_delay(Duration::from_micros(1)).is_err());
 		assert!(processor.set_stream_delay(Duration::from_millis(501)).is_err());
 		processor.reset();
-		assert_eq!(processor.stream_delay(), Duration::from_millis(140));
+		assert_eq!(processor.stream_delay(), Some(Duration::from_millis(140)));
 	}
 
 	#[test]

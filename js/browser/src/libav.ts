@@ -1,10 +1,18 @@
-import { objectType } from "./aac.ts";
+import * as Catalog from "@moq/hang/catalog";
 
-let loading: Promise<boolean> | undefined;
+interface State {
+	loading?: Promise<boolean>;
+	// The browser's own AudioDecoder, read when the first load starts: a load that fails partway can
+	// leave the polyfill's globals installed, which a retry must not mistake for native support.
+	attempted?: { decoder?: typeof AudioDecoder };
+}
 
-// The browser's own AudioDecoder, read when the first load starts: a load that fails partway can
-// leave the polyfill's globals installed, which a retry must not mistake for native support.
-let attempted: { decoder?: typeof AudioDecoder } | undefined;
+// @moq/watch and @moq/publish each bundle their own copy of this module, while the page has one
+// set of WebCodecs globals, so the load state is kept on the global object for every copy to share.
+const STATE = Symbol.for("@moq/browser/libav");
+const shared = globalThis as { [STATE]?: State };
+shared[STATE] ??= {};
+const state: State = shared[STATE];
 
 /**
  * Load the libav WebCodecs polyfill (Opus, plus AAC decoding) if AudioEncoder/AudioDecoder are missing. Resolves true once available.
@@ -15,18 +23,18 @@ let attempted: { decoder?: typeof AudioDecoder } | undefined;
 export async function polyfill(base?: URL): Promise<boolean> {
 	// The library installs its own globals before its load resolves, so once loading, every caller
 	// waits for it rather than seeing those globals and using an AudioDecoder that refuses AAC.
-	if (loading !== undefined) return await loading;
-	if (!attempted && globalThis.AudioEncoder && globalThis.AudioDecoder) {
+	if (state.loading !== undefined) return await state.loading;
+	if (!state.attempted && globalThis.AudioEncoder && globalThis.AudioDecoder) {
 		return true;
 	}
 
 	// A failed load (say, a dropped network fetch) leaves the next call free to try again.
-	attempted ??= { decoder: globalThis.AudioDecoder };
-	const attempt = load(base, attempted.decoder).catch((err: unknown) => {
-		if (loading === attempt) loading = undefined;
+	state.attempted ??= { decoder: globalThis.AudioDecoder };
+	const attempt = load(base, state.attempted.decoder).catch((err: unknown) => {
+		if (state.loading === attempt) state.loading = undefined;
 		throw err;
 	});
-	loading = attempt;
+	state.loading = attempt;
 	return await attempt;
 }
 
@@ -48,7 +56,8 @@ async function load(base: URL | undefined, native: typeof AudioDecoder | undefin
 	type Config = Parameters<InstanceType<typeof libav.AudioDecoder>["configure"]>[0];
 	// The polyfill refuses every "mp4a" string, so the WebCodecs registry's AAC strings reach
 	// libav's own AAC decoder through the polyfill's libav.js codec escape hatch instead.
-	const aac = (config: Config) => typeof config.codec === "string" && objectType(config.codec) !== undefined;
+	const aac = (config: Config) =>
+		typeof config.codec === "string" && Catalog.Aac.objectType(config.codec) !== undefined;
 	const route = (config: Config): Config =>
 		aac(config) ? { ...config, codec: { libavjs: { codec: "aac" } } } : config;
 

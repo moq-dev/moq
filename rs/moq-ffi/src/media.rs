@@ -975,7 +975,7 @@ impl MoqMediaCatalogProducer {
 		value.flip = properties.flip;
 
 		self.broadcast.upgrade().ok_or(MoqError::Closed)?.with_state(|state| {
-			let mut catalog = state.catalog.modify(state.catalog.next_timestamp())?;
+			let mut catalog = state.catalog.modify(None)?;
 			catalog.video.set_properties(value)?;
 			catalog.commit()?;
 			Ok(())
@@ -993,7 +993,7 @@ impl MoqMediaCatalogProducer {
 		let _guard = crate::ffi::enter();
 		let value: serde_json::Value = serde_json::from_str(&json)?;
 		self.broadcast.upgrade().ok_or(MoqError::Closed)?.with_state(|state| {
-			let mut guard = state.catalog.modify(state.catalog.next_timestamp())?;
+			let mut guard = state.catalog.modify(None)?;
 			guard.set_section(name, value)?;
 			guard.commit()?;
 			Ok(())
@@ -1004,7 +1004,7 @@ impl MoqMediaCatalogProducer {
 	pub fn remove_section(&self, name: String) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.broadcast.upgrade().ok_or(MoqError::Closed)?.with_state(|state| {
-			let mut guard = state.catalog.modify(state.catalog.next_timestamp())?;
+			let mut guard = state.catalog.modify(None)?;
 			guard.remove_section(&name);
 			guard.commit()?;
 			Ok(())
@@ -1247,7 +1247,10 @@ impl MoqMediaTrackStreamProducer {
 		init: MoqVideoInit,
 	) -> Result<Arc<MoqMediaTrackStreamProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let init = init.resolve()?;
+		let init: moq_mux::import::VideoInit<moq_mux::import::StreamFormat> =
+			init.resolve()?.try_into().map_err(|err| MoqError::Codec {
+				reason: format!("init failed: {err}"),
+			})?;
 		broadcast.with_state(|state| {
 			let priority = init.priority;
 			target.import(&state.broadcast, init.format.track_suffix(), |request| {
@@ -1648,12 +1651,14 @@ pub enum MoqMediaRead {
 		/// Where the stopped encoder's media stops.
 		end: MoqTimestamp,
 	},
+	/// A read kind this version of the bindings cannot name yet, carrying no media: read past it.
+	Unknown,
 }
 
 impl MoqMediaRead {
-	/// The binding's form of `read`, or `None` for a read kind added after this one.
-	fn from_read(read: moq_mux::container::Read) -> Option<Self> {
-		Some(match read {
+	/// The binding's form of `read`.
+	fn from_read(read: moq_mux::container::Read) -> Self {
+		match read {
 			moq_mux::container::Read::Frame { frame, .. } => Self::Frame {
 				frame: media_frame(frame),
 			},
@@ -1664,8 +1669,8 @@ impl MoqMediaRead {
 				duration: crate::ffi::duration(duration),
 			},
 			moq_mux::container::Read::End { end, .. } => Self::End { end: end.into() },
-			_ => return None,
-		})
+			_ => Self::Unknown,
+		}
 	}
 }
 
@@ -1929,15 +1934,8 @@ impl MoqMediaTrackConsumer {
 	pub async fn next(&self) -> Result<Option<MoqMediaRead>, MoqError> {
 		self.reads
 			.wait(|media, waiter| {
-				loop {
-					let Some(read) = ready!(media.poll_read(waiter))? else {
-						return Poll::Ready(Ok(None));
-					};
-					// A read kind this binding can't express carries no media: read past it.
-					if let Some(read) = MoqMediaRead::from_read(read) {
-						return Poll::Ready(Ok(Some(read)));
-					}
-				}
+				let read = ready!(media.poll_read(waiter))?;
+				Poll::Ready(Ok(read.map(MoqMediaRead::from_read)))
 			})
 			.await
 	}
@@ -2193,6 +2191,7 @@ mod catalog_tests {
 #[cfg(test)]
 mod timebase_tests {
 	use super::*;
+	use moq_mux::catalog::Stream as _;
 	use std::time::Duration;
 
 	fn source() -> moq_mux::container::fmp4::Muxer {
@@ -2206,13 +2205,12 @@ mod timebase_tests {
 		source
 			.fragment(
 				0,
-				&[moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_scale(seconds, 1).unwrap(),
-					decode: None,
-					payload: bytes::Bytes::from(vec![tag]),
-					keyframe: true,
-					duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
-				}],
+				&[moq_mux::container::Frame::new(
+					moq_net::Timestamp::from_scale(seconds, 1).unwrap(),
+					bytes::Bytes::from(vec![tag]),
+				)
+				.with_keyframe(true)
+				.with_duration(Some(moq_net::Timestamp::from_millis(20).unwrap()))],
 				None,
 			)
 			.unwrap()
@@ -2389,12 +2387,12 @@ mod timebase_tests {
 		for close in [false, true] {
 			let broadcast = MoqBroadcastProducer::new().unwrap();
 			let timebase = MoqMediaTimebase::new(broadcast.clone()).unwrap();
-			let track = broadcast
-				.consume_inner()
-				.unwrap()
-				.track(hang::catalog::Catalog::DEFAULT_NAME)
-				.unwrap();
-			let mut catalog = moq_mux::catalog::hang::Consumer::<Extra>::new(track);
+			let mut catalog = moq_mux::catalog::Consumer::<Extra>::new(
+				&broadcast.consume_inner().unwrap(),
+				moq_mux::catalog::CatalogFormat::Hang,
+			)
+			.await
+			.unwrap();
 			assert!(catalog.poll_next(&kio::Waiter::noop()).is_pending());
 			let weak = Arc::downgrade(&broadcast);
 			if close {
@@ -2414,12 +2412,12 @@ mod timebase_tests {
 	async fn an_unused_timebase_does_not_withhold_the_catalog() {
 		let owner = MoqBroadcastProducer::new().unwrap();
 		let _timebase = MoqMediaTimebase::new(owner.clone()).unwrap();
-		let track = owner
-			.consume_inner()
-			.unwrap()
-			.track(hang::catalog::Catalog::DEFAULT_NAME)
-			.unwrap();
-		let mut reader = moq_mux::catalog::hang::Consumer::<Extra>::new(track);
+		let mut reader = moq_mux::catalog::Consumer::<Extra>::new(
+			&owner.consume_inner().unwrap(),
+			moq_mux::catalog::CatalogFormat::Hang,
+		)
+		.await
+		.unwrap();
 		let catalog = MoqMediaCatalogProducer::new(owner.clone()).unwrap();
 		catalog.set_section("app".into(), "{}".into()).unwrap();
 		assert!(matches!(

@@ -1,5 +1,6 @@
 //! RTSP import: pull an IP camera's session, reconnecting under a fresh identity per run.
 
+use moq_mux::catalog::Stream as _;
 use std::time::Duration;
 
 use anyhow::Context;

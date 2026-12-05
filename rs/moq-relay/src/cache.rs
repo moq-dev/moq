@@ -2,13 +2,15 @@
 //!
 //! The pool itself lives in [`moq_net::cache`]; this module resolves the relay's
 //! size knobs (absolute bytes, a percentage of memory, or a dynamic headroom
-//! governor) into a [`cache::Pool`] shared by every session.
+//! governor, each a [`Size`]) into a [`cache::Pool`] shared by every session.
 
 use std::time::Duration;
 
 use futures::FutureExt;
 use moq_net::cache;
 use serde::{Deserialize, Serialize};
+
+use crate::Size;
 
 /// The headroom a relay targets when `headroom` is unset, so an authenticated
 /// publisher opening tracks is held toward a memory target instead of growing the
@@ -23,7 +25,7 @@ const GOVERNOR_INTERVAL: Duration = Duration::from_secs(5);
 /// The relay reclaims groups after a wall-clock idle window (`duration`, 30s
 /// by default) or under byte pressure.
 /// With none of the knobs set the pool targets 10% of system memory free
-/// (`DEFAULT_HEADROOM`); `headroom = "0"` with no `capacity` leaves it unbounded in
+/// (`DEFAULT_HEADROOM`); `headroom = "none"` with no `capacity` leaves it unbounded in
 /// bytes, so only the LRU window bounds memory.
 #[derive(usage_rs::Args, Clone, Debug, Default, Deserialize, Serialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
@@ -32,16 +34,19 @@ const GOVERNOR_INTERVAL: Duration = Duration::from_secs(5);
 pub struct Config {
 	/// Target bytes of cached group payload, e.g. "8GiB", "512MB", or a
 	/// percentage of memory like "75%" (respecting the cgroup limit when set).
-	/// Unbounded when unset, apart from what `headroom` frees.
+	/// Unbounded when unset or "none", apart from what `headroom` frees; "0" targets
+	/// nothing past each track's newest group.
 	///
 	/// A target that usage converges toward as tracks write, not a hard limit, and it
 	/// counts cached group bytes (payload plus a fixed cost per group), not process
 	/// RSS; leave some slack below physical memory. `headroom` still applies on top.
 	#[usage(long = "cache-capacity", env = "MOQ_CACHE_CAPACITY", setting = "cache.capacity")]
-	pub capacity: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub capacity: Option<Size>,
 
 	/// Target at least this much system memory available, e.g. "2GiB" or "10%".
-	/// Defaults to "10%" (respecting the cgroup limit when set); "0" disables it.
+	/// Defaults to "10%" (respecting the cgroup limit when set); "none" disables it,
+	/// and a zero is refused.
 	///
 	/// Runs a background governor that re-sizes the cache every few seconds
 	/// so the cache soaks up idle memory but is the first thing reclaimed when
@@ -49,10 +54,11 @@ pub struct Config {
 	/// between checks can overshoot it, and the newest group of every live track
 	/// is kept past it, bounded per session by `limits.*.live_edges` instead.
 	/// `capacity` caps that target.
-	/// "0" removes the governor, leaving the cache unbounded unless `capacity`
+	/// "none" removes the governor, leaving the cache unbounded unless `capacity`
 	/// is set: an authenticated publisher can then grow the relay without limit.
 	#[usage(long = "cache-headroom", env = "MOQ_CACHE_HEADROOM", setting = "cache.headroom")]
-	pub headroom: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub headroom: Option<Size>,
 
 	/// Idle window for cached groups, e.g. "30s" or "500ms".
 	///
@@ -105,23 +111,29 @@ impl Config {
 	/// that cluster's [`Driver`](crate::cluster::Driver) is polled, so a caller that
 	/// drops it first (a setup step failing after this point, say) leaves nothing
 	/// sampling memory behind.
+	///
+	/// Refuses a zero `headroom`: "none" is what turns the governor off.
 	pub fn init(&self) -> anyhow::Result<Cache> {
-		let capacity = self.capacity.as_deref().map(parse_limit).transpose()?;
+		let headroom = match self.headroom {
+			Some(headroom) => headroom,
+			None => DEFAULT_HEADROOM.parse().expect("the default headroom parses"),
+		};
+		let headroom = headroom.resolve_nonzero("cache.headroom")?;
+		let capacity = self.capacity.map(|capacity| capacity.resolve()).transpose()?.flatten();
 		let duration = self.duration.map(Into::into);
 		let config = cache::Config::default()
 			.with_capacity(capacity)
 			.with_expiry(duration.unwrap_or(cache::DEFAULT_EXPIRY));
 		let pool = cache::Pool::new(config);
 
-		let headroom = parse_limit(self.headroom.as_deref().unwrap_or(DEFAULT_HEADROOM))?;
 		let mut governed = None;
-		if headroom > 0 {
+		if let Some(headroom) = headroom {
 			tracing::info!(?capacity, headroom, "cache governor enabled");
 			governed = Some(governor(system()?, pool.downgrade(), capacity, headroom).boxed());
 		} else if let Some(capacity) = capacity {
 			tracing::info!(capacity, "cache capacity set");
 		} else {
-			tracing::warn!("cache headroom is 0 and no capacity is set: the cache is unbounded");
+			tracing::warn!("cache headroom is none and no capacity is set: the cache is unbounded");
 		}
 
 		if let Some(duration) = duration {
@@ -136,28 +148,9 @@ impl Config {
 	}
 }
 
-/// Parse a size limit: either absolute bytes ("8GiB", "512MB", "1073741824") or
-/// a percentage of total memory ("75%"), honoring the cgroup limit when set.
-/// Zero is a valid limit, which `headroom` reads as no governor.
-fn parse_limit(value: &str) -> anyhow::Result<u64> {
-	let value = value.trim();
-	if let Some(percent) = value.strip_suffix('%') {
-		let percent: f64 = percent.trim().parse()?;
-		anyhow::ensure!(
-			(0.0..=100.0).contains(&percent),
-			"memory percentage must be within [0, 100], got {percent}"
-		);
-		return Ok((total_memory()? as f64 * percent / 100.0) as u64);
-	}
-	let size: bytesize::ByteSize = value
-		.parse()
-		.map_err(|err| anyhow::anyhow!("invalid size {value:?}: {err}"))?;
-	Ok(size.as_u64())
-}
-
 /// Total memory this process can use: the cgroup limit when confined (e.g. a
 /// container), otherwise physical memory.
-fn total_memory() -> anyhow::Result<u64> {
+pub(crate) fn total_memory() -> anyhow::Result<u64> {
 	let mut sys = system()?;
 	sys.refresh_memory();
 	Ok(match cgroup_limits(&mut sys) {
@@ -244,21 +237,29 @@ mod tests {
 		assert_eq!(cache.duration, None);
 	}
 
-	/// A stock relay is governed; only an explicit zero headroom leaves the pool unbounded.
+	/// A stock relay is governed; only `none` leaves the pool unbounded, and a zero,
+	/// which once meant that, is refused rather than read as zero bytes free.
 	#[test]
-	fn headroom_defaults_to_a_governor_and_zero_disables_it() {
+	fn headroom_defaults_to_a_governor_and_none_disables_it() {
 		assert!(Config::default().init().unwrap().governor.is_some());
+
+		let none = Config {
+			headroom: Some(Size::NONE),
+			..Default::default()
+		};
+		assert!(none.init().unwrap().governor.is_none());
 
 		for zero in ["0", "0%", "0GiB"] {
 			let config = Config {
-				headroom: Some(zero.to_string()),
+				headroom: Some(zero.parse().unwrap()),
 				..Default::default()
 			};
-			assert!(config.init().unwrap().governor.is_none(), "headroom {zero:?}");
+			let err = config.init().err().expect("a zero headroom is refused").to_string();
+			assert!(err.contains("\"none\""), "headroom {zero:?}: {err}");
 		}
 
 		let capped = Config {
-			capacity: Some("1GiB".to_string()),
+			capacity: Some("1GiB".parse().unwrap()),
 			..Default::default()
 		};
 		assert!(
@@ -279,34 +280,28 @@ mod tests {
 		assert_eq!(cache.duration, Some(duration));
 	}
 
+	/// A zero capacity is zero bytes, and `none` is no capacity.
 	#[test]
-	fn parse_limit_bytes() {
-		assert_eq!(parse_limit("8GiB").unwrap(), 8 * 1024 * 1024 * 1024);
-		assert_eq!(parse_limit("512MB").unwrap(), 512 * 1000 * 1000);
-		assert_eq!(parse_limit("1073741824").unwrap(), 1 << 30);
-	}
+	fn capacity_zero_is_zero_and_none_is_unbounded() {
+		let zero = Config {
+			capacity: Some(Size::from(0)),
+			headroom: Some(Size::NONE),
+			..Default::default()
+		};
+		assert_eq!(zero.init().unwrap().pool.capacity(), Some(0));
 
-	#[test]
-	fn parse_limit_percent() {
-		assert_eq!(parse_limit("0%").unwrap(), 0);
-		let half = parse_limit("50%").unwrap();
-		let full = parse_limit("100%").unwrap();
-		assert!(half > 0);
-		// Integer truncation makes 2*half at most `full`, never more.
-		assert!(half <= full && full <= 2 * (half + 1));
-	}
-
-	#[test]
-	fn parse_limit_rejects_garbage() {
-		assert!(parse_limit("lots").is_err());
-		assert!(parse_limit("-1%").is_err());
-		assert!(parse_limit("150%").is_err());
+		let none = Config {
+			capacity: Some(Size::NONE),
+			headroom: Some(Size::NONE),
+			..Default::default()
+		};
+		assert_eq!(none.init().unwrap().pool.capacity(), None);
 	}
 
 	/// A config whose only knob is the headroom governor.
 	fn governed() -> Config {
 		Config {
-			headroom: Some("10%".to_string()),
+			headroom: Some("10%".parse().unwrap()),
 			..Default::default()
 		}
 	}

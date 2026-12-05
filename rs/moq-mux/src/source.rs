@@ -923,7 +923,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1e,
-			inline: false,
+			in_band: false,
 		});
 		escaped.broadcast = Some(Relative::new("../../source").unwrap());
 		let mut sibling = escaped.clone();
@@ -947,7 +947,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1e,
-			inline: false,
+			in_band: false,
 		});
 		let mut disabled = enabled.clone();
 		disabled.enabled = false;

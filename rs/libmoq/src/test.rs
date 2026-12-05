@@ -1215,7 +1215,7 @@ fn audio_enabled_follows_each_snapshot() {
 		let mut state = State::lock();
 		let catalog = state.publish.target(Id::try_from(broadcast).unwrap()).unwrap().catalog;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.audio
 			.renditions
@@ -1361,7 +1361,7 @@ fn publish_catalog_roundtrip() {
 		let mut state = State::lock();
 		let catalog = state.publish.target(Id::try_from(broadcast).unwrap()).unwrap().catalog;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -1711,11 +1711,10 @@ fn raw_loc_video_uses_the_declared_catalog_container() {
 
 	let timestamp_us = 42_000;
 	let payload = b"codec frame";
-	let loc = moq_loc::encode(&moq_loc::Frame {
-		timestamp: timestamp_us,
-		timescale: None,
-		payload: bytes::Bytes::from_static(payload),
-	})
+	let loc = moq_mux::container::loc::encode(&moq_mux::container::loc::Frame::new(
+		timestamp_us,
+		bytes::Bytes::from_static(payload),
+	))
 	.unwrap();
 	let group = id(track_group(track, &loc, micros(timestamp_us)));
 	assert_eq!(moq_publish_group_finish(group), 0);
@@ -6273,7 +6272,7 @@ fn publish_sibling_audio(origin: u32, source_identity: &str) -> (u32, u32, u32) 
 	let name = {
 		let mut state = State::lock();
 		let catalog = state.publish.target(Id::try_from(source).unwrap()).unwrap().catalog;
-		let catalog = catalog.modify(catalog.next_timestamp()).unwrap();
+		let catalog = catalog.modify(None).unwrap();
 		catalog
 			.audio
 			.renditions
@@ -6369,7 +6368,7 @@ fn decoders_cancel_while_resolving_a_sibling() {
 	{
 		let mut state = State::lock();
 		let catalog = state.publish.target(Id::try_from(broadcast).unwrap()).unwrap().catalog;
-		let mut catalog = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut catalog = catalog.modify(None).unwrap();
 		let missing = moq_net::path::Relative::new("./missing").unwrap();
 		let mut audio = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 		audio.broadcast = Some(missing.clone());
@@ -6461,18 +6460,13 @@ fn decode_audio_follows_a_sibling_broadcast_reference() {
 		let mut state = State::lock();
 		let (name, mut config) = {
 			let catalog = state.publish.target(Id::try_from(source).unwrap()).unwrap().catalog;
-			let catalog = catalog.modify(catalog.next_timestamp()).unwrap();
+			let catalog = catalog.modify(None).unwrap();
 			let (name, config) = catalog.audio.renditions.iter().next().expect("one rendition");
 			(name.clone(), config.clone())
 		};
 		config.broadcast = Some(moq_net::path::Relative::new("./source").unwrap());
 		let catalog = state.publish.target(Id::try_from(broadcast).unwrap()).unwrap().catalog;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.audio
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 	}
 
 	let consume = request_broadcast(origin, b"d/pub");
@@ -8315,13 +8309,13 @@ fn implementation_prefixes_the_library() {
 /// Configured tokens reach the dial in order, and an empty one fails it.
 #[test]
 fn tokens_reach_the_dial() {
-	assert!(parsed(&client_config()).connect.tokens.is_empty());
+	assert!(parsed(&client_config()).tokens.is_empty());
 
 	let mut config = client_config();
 	let tokens = [moq_str("a"), moq_str("b")];
 	config.tokens = tokens.as_ptr();
 	config.tokens_len = tokens.len();
-	let parsed = parsed(&config).connect.tokens;
+	let parsed = parsed(&config).tokens;
 	assert_eq!(
 		parsed.iter().map(|token| token.as_str()).collect::<Vec<_>>(),
 		["a", "b"]

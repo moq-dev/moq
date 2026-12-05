@@ -161,24 +161,26 @@ impl Target {
 		let secure = match url.scheme() {
 			"rtmp" => false,
 			"rtmps" => true,
-			other => return Err(anyhow::anyhow!("rtmp url must use rtmp:// or rtmps://, not {other}://").into()),
+			other => {
+				return Err(crate::Error::Session(format!(
+					"rtmp url must use rtmp:// or rtmps://, not {other}://"
+				)));
+			}
 		};
 		let host = url
 			.host()
-			.ok_or_else(|| anyhow::anyhow!("rtmp url is missing a host"))?
+			.ok_or_else(|| crate::Error::Session("rtmp url is missing a host".into()))?
 			.to_owned();
 		if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
-			return Err(anyhow::anyhow!(
-				"rtmp url must be scheme://host[:port]/<app>, with no credentials, query, or fragment"
-			)
-			.into());
+			return Err(crate::Error::Session(
+				"rtmp url must be scheme://host[:port]/<app>, with no credentials, query, or fragment".into(),
+			));
 		}
 		let app = url.path().trim_matches('/');
 		if app.is_empty() || app.contains('/') {
-			return Err(anyhow::anyhow!(
-				"rtmp url path must be the app alone, without the stream key: scheme://host[:port]/<app>"
-			)
-			.into());
+			return Err(crate::Error::Session(
+				"rtmp url path must be the app alone, without the stream key: scheme://host[:port]/<app>".into(),
+			));
 		}
 		let port = url.port().unwrap_or(if secure { 443 } else { 1935 });
 		let tc_url = match url.port() {
@@ -202,7 +204,11 @@ impl Client<Conn> {
 	pub async fn connect(connect: Connect) -> Result<Self> {
 		let target = Target::parse(&connect.url)?;
 		let tls = match (target.secure, connect.tls) {
-			(true, None) => return Err(anyhow::anyhow!("rtmps:// needs a TLS client configuration").into()),
+			(true, None) => {
+				return Err(crate::Error::Session(
+					"rtmps:// needs a TLS client configuration".into(),
+				));
+			}
 			(true, Some(tls)) => Some(tokio_rustls::TlsConnector::from(tls)),
 			(false, _) => None,
 		};
@@ -218,14 +224,14 @@ impl Client<Conn> {
 				Some(connector) => {
 					let name = match &target.host {
 						url::Host::Domain(name) => rustls::pki_types::ServerName::try_from(name.clone())
-							.map_err(|e| anyhow::anyhow!("rtmps host is not a valid TLS name: {e}"))?,
+							.map_err(|e| crate::Error::Session(format!("rtmps host is not a valid TLS name: {e}")))?,
 						url::Host::Ipv4(ip) => rustls::pki_types::ServerName::from(std::net::IpAddr::from(*ip)),
 						url::Host::Ipv6(ip) => rustls::pki_types::ServerName::from(std::net::IpAddr::from(*ip)),
 					};
 					let tls = connector
 						.connect(name, stream)
 						.await
-						.map_err(|e| anyhow::anyhow!("rtmps tls handshake: {e}"))?;
+						.map_err(|e| crate::Error::Session(format!("rtmps tls handshake: {e}")))?;
 					Conn(crate::server::Transport::Tls(Box::new(tls.into())))
 				}
 				None => Conn(crate::server::Transport::Plain(stream)),
@@ -233,7 +239,7 @@ impl Client<Conn> {
 			Self::with_stream_config(conn, &target.app, target.tc_url).await
 		})
 		.await
-		.map_err(|_| anyhow::anyhow!("RTMP connection timed out"))?
+		.map_err(|_| crate::Error::Session("RTMP connection timed out".into()))?
 	}
 }
 
@@ -251,13 +257,14 @@ impl<S: Stream> Client<S> {
 			Self::with_stream_config(stream, &target.app, target.tc_url),
 		)
 		.await
-		.map_err(|_| anyhow::anyhow!("RTMP connect request timed out"))?
+		.map_err(|_| crate::Error::Session("RTMP connect request timed out".into()))?
 	}
 
 	async fn with_stream_config(mut stream: S, app: &str, tc_url: String) -> Result<Self> {
 		let remaining = kio::clock::timeout(crate::server::HANDSHAKE_TIMEOUT, client_handshake(&mut stream))
 			.await
-			.map_err(|_| anyhow::anyhow!("RTMP handshake timed out"))??;
+			.map_err(|_| crate::Error::Session("RTMP handshake timed out".into()))?
+			.map_err(crate::Error::session)?;
 
 		let mut config = ClientSessionConfig::new();
 		config.tc_url = Some(tc_url);
@@ -268,13 +275,13 @@ impl<S: Stream> Client<S> {
 		if !remaining.is_empty() {
 			let results = session
 				.handle_input(&remaining)
-				.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
+				.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
 			work.extend(results);
 		}
 		work.push_back(
 			session
 				.request_connection(app.to_string())
-				.map_err(|e| anyhow::anyhow!("rtmp request connect: {e:?}"))?,
+				.map_err(|e| crate::Error::Session(format!("rtmp request connect: {e:?}")))?,
 		);
 
 		// Pump until the server accepts the connect; queue anything else for the
@@ -291,18 +298,20 @@ impl<S: Stream> Client<S> {
 						code,
 						description,
 					}) => {
-						return Err(anyhow::anyhow!("rtmp connect rejected: {code}: {description}").into());
+						return Err(crate::Error::Session(format!(
+							"rtmp connect rejected: {code}: {description}"
+						)));
 					}
 					ClientSessionResult::RaisedEvent(_) | ClientSessionResult::UnhandleableMessageReceived(_) => {}
 				}
 			}
 			let n = stream.read(&mut buffer).await?;
 			if n == 0 {
-				return Err(anyhow::anyhow!("rtmp server closed during connect").into());
+				return Err(crate::Error::Session("rtmp server closed during connect".into()));
 			}
 			let results = session
 				.handle_input(&buffer[..n])
-				.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
+				.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
 			work.extend(results);
 		}
 
@@ -331,7 +340,7 @@ impl<S: Stream> Client<S> {
 		let request = self
 			.session
 			.request_publishing(stream_key.to_string(), PublishMode::Live)
-			.map_err(|e| anyhow::anyhow!("rtmp request publish: {e:?}"))?;
+			.map_err(|e| crate::Error::Session(format!("rtmp request publish: {e:?}")))?;
 		self.work.push_back(request);
 		self.await_event(Direction::Publish).await?;
 
@@ -346,7 +355,7 @@ impl<S: Stream> Client<S> {
 		let catalog = source
 			.catalog::<()>(moq_mux::catalog::CatalogFormat::default())
 			.await
-			.map_err(|e| anyhow::anyhow!("init FLV export: {e}"))?;
+			.map_err(|e| crate::Error::Session(format!("init FLV export: {e}")))?;
 		let mut export = FlvExport::new(source, catalog)
 			.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay));
 		let mut tags = flv::TagReader::new();
@@ -358,14 +367,14 @@ impl<S: Stream> Client<S> {
 				chunk = export.next() => match chunk? {
 					Some(bytes) => {
 						tags.push(&bytes);
-						while let Some(tag) = tags.next()? {
+						while let Some(tag) = tags.next().map_err(crate::Error::session)? {
 							let ts = RtmpTimestamp::new(tag.timestamp);
 							let result = match tag.tag_type {
 								flv::TAG_VIDEO => self.session.publish_video_data(tag.body, ts, false),
 								flv::TAG_AUDIO => self.session.publish_audio_data(tag.body, ts, false),
 								_ => continue,
 							}
-							.map_err(|e| anyhow::anyhow!("rtmp publish media: {e:?}"))?;
+							.map_err(|e| crate::Error::Session(format!("rtmp publish media: {e:?}")))?;
 							if let ClientSessionResult::OutboundResponse(packet) = result {
 								self.stream.write_all(&packet.bytes).await?;
 							}
@@ -376,7 +385,7 @@ impl<S: Stream> Client<S> {
 						let results = self
 							.session
 							.stop_publishing()
-							.map_err(|e| anyhow::anyhow!("rtmp stop publish: {e:?}"))?;
+							.map_err(|e| crate::Error::Session(format!("rtmp stop publish: {e:?}")))?;
 						self.drain(results).await?;
 						break;
 					}
@@ -390,7 +399,7 @@ impl<S: Stream> Client<S> {
 					let results = self
 						.session
 						.handle_input(&buffer[..n])
-						.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
+						.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
 					self.drain(results).await?;
 				}
 			}
@@ -421,7 +430,7 @@ impl<S: Stream> Client<S> {
 		let request = self
 			.session
 			.request_playback(stream_key.to_string())
-			.map_err(|e| anyhow::anyhow!("rtmp request play: {e:?}"))?;
+			.map_err(|e| crate::Error::Session(format!("rtmp request play: {e:?}")))?;
 		self.work.push_back(request);
 		self.metadata = crate::metadata::Dropped::new(path.as_str());
 		self.await_event(Direction::Play).await?;
@@ -457,7 +466,7 @@ impl<S: Stream> Client<S> {
 			// subscribers see it instead of a bare drop's Error::Dropped.
 			Err(err) => {
 				publisher.abort(moq_net::Error::Transport(err.to_string()));
-				return Err(err.into());
+				return Err(crate::Error::session(err));
 			}
 		}
 		Ok(())
@@ -509,16 +518,20 @@ impl<S: Stream> Client<S> {
 					kio::clock::timeout_at(publisher.media_deadline, self.stream.write_all(&packet.bytes))
 						.await
 						.map_err(|_| {
-							anyhow::anyhow!("remote blocked RTMP control output before the media deadline")
+							crate::Error::Session("remote blocked RTMP control output before the media deadline".into())
 						})??;
 				}
 				ClientSessionResult::RaisedEvent(event) => match event {
 					// A timestamp restart ends this publisher; isolated malformed tags are skipped.
 					ClientSessionEvent::VideoDataReceived { data, timestamp } => {
-						publisher.push(flv::TAG_VIDEO, timestamp.value, &data)?;
+						publisher
+							.push(flv::TAG_VIDEO, timestamp.value, &data)
+							.map_err(crate::Error::session)?;
 					}
 					ClientSessionEvent::AudioDataReceived { data, timestamp } => {
-						publisher.push(flv::TAG_AUDIO, timestamp.value, &data)?;
+						publisher
+							.push(flv::TAG_AUDIO, timestamp.value, &data)
+							.map_err(crate::Error::session)?;
 					}
 					// Codec config arrives in the sequence-header tags, so script
 					// data isn't forwarded.
@@ -528,7 +541,7 @@ impl<S: Stream> Client<S> {
 					ClientSessionEvent::UnhandleableOnStatusCode { code, error }
 						if error || is_status_failure(&code) =>
 					{
-						return Err(anyhow::anyhow!("rtmp play failed by remote: {code}").into());
+						return Err(crate::Error::Session(format!("rtmp play failed by remote: {code}")));
 					}
 					// The remote's clean end of the stream it plays out, after its final media.
 					ClientSessionEvent::UnhandleableOnStatusCode { code, .. }
@@ -567,17 +580,18 @@ impl<S: Stream> Client<S> {
 							// *failure* code; surface it instead of hanging until the peer closes.
 							(Direction::Publish, ClientSessionEvent::PublishRequestRejected { code, description })
 							| (Direction::Play, ClientSessionEvent::PlaybackRequestRejected { code, description }) => {
-								return Err(anyhow::anyhow!(
+								return Err(crate::Error::Session(format!(
 									"rtmp {direction} rejected by remote: {code}: {description}"
-								)
-								.into());
+								)));
 							}
 							// Benign progress codes (e.g. NetStream.Play.Reset, which precedes
 							// .Start) come through here too, so only fail on an error level or code.
 							(_, ClientSessionEvent::UnhandleableOnStatusCode { code, error })
 								if error || is_status_failure(&code) =>
 							{
-								return Err(anyhow::anyhow!("rtmp {direction} rejected by remote: {code}").into());
+								return Err(crate::Error::Session(format!(
+									"rtmp {direction} rejected by remote: {code}"
+								)));
 							}
 							_ => {}
 						},
@@ -586,17 +600,19 @@ impl<S: Stream> Client<S> {
 				}
 				let n = self.stream.read(&mut buffer).await?;
 				if n == 0 {
-					return Err(anyhow::anyhow!("rtmp server closed before {direction} was accepted").into());
+					return Err(crate::Error::Session(format!(
+						"rtmp server closed before {direction} was accepted"
+					)));
 				}
 				let results = self
 					.session
 					.handle_input(&buffer[..n])
-					.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
+					.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
 				self.work.extend(results);
 			}
 		})
 		.await
-		.map_err(|_| anyhow::anyhow!("RTMP {direction} request timed out"))?
+		.map_err(|_| crate::Error::Session(format!("RTMP {direction} request timed out")))?
 	}
 
 	/// Write any outbound packets in `results` and discard the rest.

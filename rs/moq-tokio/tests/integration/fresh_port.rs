@@ -138,8 +138,8 @@ async fn fail(connection: &Connection) {
 	let state = monitor.state_changed(before).await.unwrap();
 	assert!(matches!(
 		state.phase,
-		moq_tokio::connection::Phase::Connecting { failure: Some(_) }
-			| moq_tokio::connection::Phase::Disconnected { failure: Some(_) }
+		moq_tokio::connection::Phase::Connecting { failure: Some(_), .. }
+			| moq_tokio::connection::Phase::Disconnected { failure: Some(_), .. }
 	));
 }
 

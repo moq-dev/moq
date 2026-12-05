@@ -72,7 +72,6 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 			return Poll::Ready(Ok(None));
 		};
 		let catalog = Catalog::from_value(value)?;
-		catalog.check_renditions()?;
 		check_resolvable(&self.base, &catalog)?;
 		Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, at))))
 	}

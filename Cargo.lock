@@ -3983,7 +3983,6 @@ dependencies = [
  "kio",
  "moq-audio",
  "moq-json",
- "moq-loc",
  "moq-mux",
  "moq-net",
  "moq-tokio",
@@ -4624,24 +4623,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-loc"
-version = "0.2.19"
-dependencies = [
- "bytes",
- "moq-net",
- "thiserror 2.0.21",
- "workspace-hack",
-]
-
-[[package]]
-name = "moq-loc-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-loc",
-]
-
-[[package]]
 name = "moq-msf"
 version = "0.5.1"
 dependencies = [
@@ -4672,7 +4653,6 @@ dependencies = [
  "libc",
  "memchr",
  "moq-json",
- "moq-loc",
  "moq-msf",
  "moq-mux",
  "moq-net",
