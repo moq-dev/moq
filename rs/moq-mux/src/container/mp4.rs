@@ -39,7 +39,8 @@ use crate::container::fmp4::{self, Chunk, Error};
 const RESERVED: u64 = 16;
 
 /// The reserved box as a recording writes it, an empty `free` box.
-pub(crate) const FREE: [u8; RESERVED as usize] = [0, 0, 0, RESERVED as u8, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0];
+pub(crate) const FREE: [u8; RESERVED as usize] =
+	[0, 0, 0, RESERVED as u8, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// What a `chpl` box's one-byte counts allow: chapters in the list, and bytes in a title.
 const CHPL_LIMIT: usize = 255;
