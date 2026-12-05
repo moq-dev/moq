@@ -1422,9 +1422,10 @@ pub mod android {
 
 	// SAFETY: an `AImage` is an owned handle to one buffer-queue slot, so it is not
 	// tied to the thread that acquired it. Every method here is a read
-	// (`AImage_getPlane*`, `AImage_getHardwareBuffer`) of an image nothing else can
-	// reach: the decoder acquires it and hands ownership straight out, and it is
-	// never re-acquired. The reader alongside it carries its own assertion. `Sync`
+	// (`AImage_getPlane*`) of an image nothing else can reach: the decoder acquires
+	// it and hands ownership straight out, and it is never re-acquired. The cached
+	// `AHardwareBuffer*` is the image's own, only ever handed out, and valid for as
+	// long as the image is. The reader alongside it carries its own assertion. `Sync`
 	// is load-bearing the same way it is for the CoreVideo pixel buffer, since
 	// moq-transcode fans decoded frames out as `Arc<Frame>`.
 	unsafe impl Send for HardwareBuffer {}
