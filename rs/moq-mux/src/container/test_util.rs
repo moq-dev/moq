@@ -618,6 +618,14 @@ impl std::task::Wake for Woken {
 	}
 }
 
+/// A live join `delay` behind the live edge, also skipping ahead once it lags by more.
+pub(crate) fn live(delay: std::time::Duration) -> moq_net::track::Subscription {
+	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		min: Some(delay),
+		max: Some(delay),
+	})])
+}
+
 /// A live join with no lag limit, so it takes each group still within `max` of the live edge:
 /// what a subscription-wide max age asked before moq-lite-07. Test groups often start at their
 /// sequence, not their time, so a join placed by time alone would land on the newest. Oldest

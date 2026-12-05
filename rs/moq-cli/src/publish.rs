@@ -2375,7 +2375,9 @@ pub(crate) mod tests {
 	async fn benchmark_stream_import() {
 		use std::io::Write;
 
-		const INPUT: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/bbb_cbr.ts");
+		const INPUT: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts")
+			.split_at(144_948)
+			.0;
 		let mut null = [0xff; 188];
 		null[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
 		let padding = null.repeat(INPUT.len() / 188);

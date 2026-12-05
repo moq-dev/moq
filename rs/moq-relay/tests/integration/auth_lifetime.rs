@@ -27,10 +27,7 @@ use moq_net::stats;
 use moq_relay::web;
 use moq_relay::{Config, Connection, Relay, auth, cluster};
 
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
+use crate::{next_update, signed_client, timed};
 
 /// Bounds a wait on the host clock. Under `crate::manual()` it never fires, and nextest's
 /// `terminate-after` bounds the test instead.
@@ -1627,45 +1624,6 @@ async fn mtls_route_source(mtls_peer: bool) -> Option<moq_net::NodeId> {
 	update.route.peer_node()
 }
 
-fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-	let ca_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca keypair");
-	let mut ca_params = rcgen::CertificateParams::new(Vec::new())
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("ca params");
-	ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-	ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign];
-	ca_params
-		.distinguished_name
-		.push(rcgen::DnType::CommonName, "moq test ca");
-	let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).expect("self-signed ca");
-
-	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client keypair");
-	let mut params = rcgen::CertificateParams::new(vec!["client.localhost".to_string()])
-		.map(|mut params| {
-			params.serial_number = Some(1u64.into());
-			params
-		})
-		.expect("client params");
-	params.use_authority_key_identifier_extension = true;
-	params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-	let cert = params.signed_by(&key, &ca).expect("signed client cert");
-
-	let root_path = dir.join("ca.pem");
-	let cert_path = dir.join("client.pem");
-	let key_path = dir.join("client.key.pem");
-	std::fs::write(&root_path, ca.pem()).expect("write ca");
-	std::fs::write(&cert_path, cert.pem()).expect("write client cert");
-	std::fs::write(
-		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
-	)
-	.expect("write client key");
-	(root_path, cert_path, key_path)
-}
-
 /// An in-process decider: grants every admission `grant`, keeping the producers
 /// so a test can revoke a session and the requests so it can check what arrived.
 struct Decider {
@@ -1947,7 +1905,7 @@ async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 	let admission = admissions.next().await.expect("the admission is asked");
 
 	// Only timers decide what follows: the deadline passes with nobody answering, then
-	// the clock stands still, so the close owes nothing to the old fixed cap.
+	// the clock stands still, so the close owes nothing to any other bound.
 	clock.advance(deadline);
 	let connecting = kio::clock::timeout(TIMEOUT, connecting)
 		.await
@@ -1970,8 +1928,8 @@ async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 		.expect("relay exited with an error");
 }
 
-/// Admission has no bound but the handshake deadline: a decision past the old
-/// ten-second cap still admits the session, under a deadline or with `"0"`, which
+/// Admission has no bound but the handshake deadline: a decision after more than
+/// ten seconds still admits the session, under a deadline or with `"0"`, which
 /// sets none. The wait stays under the transport's keep-alive, which a longer jump
 /// of the paused clock would trip on its own.
 #[tokio::test]
@@ -2010,24 +1968,6 @@ async fn a_late_decision_within_the_deadline_admits() {
 			.expect("run returned after the trigger")
 			.expect("relay task panicked")
 			.expect("relay exited with an error");
-	}
-}
-
-/// The next route and whether it is active.
-async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net::announce::Announce, bool)> {
-	match announced.next().await? {
-		moq_net::origin::RouteEvent {
-			kind:
-				moq_net::origin::RouteKind::Start | moq_net::origin::RouteKind::Update | moq_net::origin::RouteKind::Restart,
-			announce: route,
-			..
-		} => Some((route, true)),
-		moq_net::origin::RouteEvent {
-			kind: moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline,
-			announce: route,
-			..
-		} => Some((route, false)),
-		other => panic!("unexpected route event {other:?}"),
 	}
 }
 

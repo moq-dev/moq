@@ -413,7 +413,7 @@ export class Reload {
 	#sequenceHref: string | undefined;
 
 	// The href that exhausted its retry sequence. Survives a page hide/show so resume does
-	// does not restart a sequence that already gave up. Cleared when the URL changes or the
+	// not restart a sequence that already gave up. Cleared when the URL changes or the
 	// loop is disabled.
 	#givenUpHref: string | undefined;
 
@@ -423,7 +423,6 @@ export class Reload {
 	// resume a URL that worked.
 	#establishedHref: string | undefined;
 
-	// Increased by 1 each time to trigger a reload.
 	#tick = new Signal(0);
 
 	// True after the browser freezes or hides the page until it visibly resumes.
@@ -552,7 +551,6 @@ export class Reload {
 		});
 
 		this.#url = this.#signals.computed((effect) => effect.get(this.url)?.href);
-		// Create a reactive root so cleanup is easier.
 		this.#signals.run(this.#connect.bind(this));
 	}
 
@@ -840,7 +838,6 @@ export class Reload {
 					this.#deadline = undefined;
 				}
 			} catch (err) {
-				// Treat teardown as cancellation, not a connection failure.
 				if (signal.aborted) return;
 
 				// An ended auth handle refuses every later session, so no retry can recover.

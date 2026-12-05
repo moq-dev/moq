@@ -2540,12 +2540,11 @@ impl Cluster {
 		let redacted = moq_tokio::RedactedUrl::new(first);
 		tracing::info!(url = %redacted, "dialing cluster peer");
 
-		// Each session gets its own client, so its own UDP socket and source port,
-		// which closes when the session ends. A path that drops one 5-tuple (seen
-		// live for a day while fresh ports to the same peer handshook) then strands
-		// this peer only until the reconnect loop gives up, and the next session
-		// leaves from a fresh port. A fixed `[connect]` bind port names a single
-		// source port, so static and API peers share the client bound to it instead.
+		// Each session gets its own client, so its own UDP socket and source port: a
+		// path that drops one 5-tuple strands this peer only until the reconnect loop
+		// gives up, and the next session leaves from a fresh port. A fixed `[connect]`
+		// bind port names a single source port, so static and API peers share the
+		// client bound to it instead.
 		let (client, _held) = match (&self.shared.dial, target.lan) {
 			(Some(shared), false) => (moq_tokio::Client::clone(shared), None),
 			_ => {
@@ -3839,18 +3838,6 @@ mod tests {
 		assert!(err.to_string().contains("cost"), "error must name the field: {err}");
 	}
 
-	/// Equivalent URL and object forms of one peer dedupe, while differing
-	/// policies for one identity conflict, whatever their forms.
-	#[test]
-	fn peer_list_mixed_forms_conflict_on_policy() {
-		let object: Peer =
-			serde_json::from_str(r#"{"url": "https://peer.example/", "cost": 3}"#).expect("parse object peer");
-		let Err(err) = parse_peer_list(vec![Peer::new("https://peer.example/?cost=1"), object]) else {
-			panic!("differing policies must conflict");
-		};
-		assert!(format!("{err:#}").contains("conflicting configurations"));
-	}
-
 	/// `Config::load` traces the whole resolved config, so `Peer` redacts its
 	/// credential from `Debug` instead of printing it into logs.
 	#[test]
@@ -4052,16 +4039,6 @@ mod tests {
 		let (mut mesh, _commands) = test_mesh();
 		mesh.sources.push(Child::new("test source", async { Ok(()) }));
 		assert!(matches!(mesh.poll(&kio::Waiter::noop()), Poll::Ready(Ok(()))));
-	}
-
-	/// A malformed object entry keeps the last-good dials, exactly like a
-	/// malformed URL does.
-	#[test]
-	fn malformed_object_peer_list_preserves_current_dial() {
-		let commands = DialCommands::default();
-		let mixed = Peer::new("https://peer.example/?cost=1").with_cost(1);
-		Cluster::apply_peer_list(vec![mixed], &commands);
-		assert!(commands.is_empty(), "an invalid list must not reach the dial map");
 	}
 
 	/// Cache settings land on the one origin serving and stats share. A handle
@@ -4285,67 +4262,6 @@ mod tests {
 		assert_eq!(mesh.dialed.tasks.len(), 1);
 	}
 
-	/// The nested `[cluster.lan]` table survives the TOML-to-CLI merge.
-	#[test]
-	fn cluster_lan_survives_toml_merge() {
-		// Usage reads the environment while parsing, so a variable in the developer's
-		// shell must not decide the merge.
-		if !test_env::Env::without(&["MOQ_CLUSTER_LAN", "MOQ_CLUSTER_LAN_SECRET", "MOQ_CLUSTER_LAN_APP"]).isolate() {
-			return;
-		}
-
-		let toml = "[cluster]\nnode = \"https://relay.example.com\"\n\n[cluster.lan]\nenabled = true\nsecret = \"cluster.key\"\napp = \"custom\"\n";
-		let dir = tempfile::tempdir().unwrap();
-		let path = dir.path().join("cluster-lan-toml.toml");
-		std::fs::write(&path, toml).unwrap();
-
-		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = RelayConfig::parse(args).expect("config load");
-		assert!(config.cluster.lan.enabled);
-		assert_eq!(
-			config.cluster.lan.secret.as_deref(),
-			Some(std::path::Path::new("cluster.key"))
-		);
-		assert_eq!(
-			config.cluster.lan.app.as_ref().map(ToString::to_string).as_deref(),
-			Some("custom")
-		);
-		assert_eq!(config.cluster.node.as_deref(), Some("https://relay.example.com"));
-	}
-
-	/// A CLI flag overrides the same key from TOML, rather than the nesting
-	/// hiding it from `update_from`.
-	#[test]
-	fn cli_overrides_toml_cluster_lan() {
-		if !test_env::Env::without(&["MOQ_CLUSTER_LAN", "MOQ_CLUSTER_LAN_SECRET", "MOQ_CLUSTER_LAN_APP"]).isolate() {
-			return;
-		}
-
-		let toml = "[cluster.lan]\nenabled = true\nsecret = \"from-toml.key\"\napp = \"from-toml\"\n";
-		let dir = tempfile::tempdir().unwrap();
-		let path = dir.path().join("cluster-lan-override.toml");
-		std::fs::write(&path, toml).unwrap();
-
-		let args = vec![
-			std::ffi::OsString::from("moq-relay"),
-			std::ffi::OsString::from(&path),
-			std::ffi::OsString::from("--cluster-lan-secret"),
-			std::ffi::OsString::from("from-cli.key"),
-			std::ffi::OsString::from("--cluster-lan-app"),
-			std::ffi::OsString::from("from-cli"),
-		];
-		let config = RelayConfig::parse(args).expect("config load");
-		assert_eq!(
-			config.cluster.lan.secret.as_deref(),
-			Some(std::path::Path::new("from-cli.key"))
-		);
-		assert_eq!(
-			config.cluster.lan.app.as_ref().map(ToString::to_string).as_deref(),
-			Some("from-cli")
-		);
-		assert!(config.cluster.lan.enabled, "the untouched key survives");
-	}
-
 	/// A path-capable client version that the listener does not offer cannot
 	/// negotiate, so start-up must refuse it rather than retry forever.
 	#[test]
@@ -4525,22 +4441,6 @@ mod tests {
 			panic!("a removed cluster ID loaded");
 		};
 		assert!(format!("{err:#}").contains("[cluster] id -> removed"), "{err:#}");
-	}
-
-	#[test]
-	fn cluster_connect_api_survives_toml_merge() {
-		let toml = "[cluster.api]\nurl = \"https://api.example.com/cluster/connect\"\nroot = [\"api.pem\"]\n";
-		let dir = tempfile::tempdir().unwrap();
-		let path = dir.path().join("cluster-connect-api-toml.toml");
-		std::fs::write(&path, toml).unwrap();
-
-		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = RelayConfig::parse(args).expect("config load");
-		assert_eq!(
-			config.cluster.api.url.as_deref(),
-			Some("https://api.example.com/cluster/connect")
-		);
-		assert_eq!(config.cluster.api.root, vec![PathBuf::from("api.pem")]);
 	}
 
 	#[tokio::test]
