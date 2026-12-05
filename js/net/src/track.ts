@@ -3893,6 +3893,10 @@ function opened<T>(group: GroupProducer, write: () => T): T {
 	}
 }
 
+// Why a reader gives up a group: past its own budget, which a wider one may overturn, or past
+// the track's max age, the publisher's, which none does. Mirrors the Rust `Stale`.
+type Stale = "budget" | "maxAge";
+
 // One read pass's view of the budget and the live edge; see Subscriber.#drift.
 type Drift = {
 	// How long each group stays worth delivering, clamped to the track's max age.
@@ -4332,9 +4336,15 @@ export class Subscriber {
 	// judges it wherever this reader's drift stops short of it (see {@link #maxAgePast}), unless
 	// `walked` judges it along a walk.
 	#staleAt(key: bigint, drift: Drift, wake = false, held?: Superseded, walked?: Walked): boolean {
-		if (this.#driftedAt(key, drift, wake, held, walked)) return true;
+		return this.#stale(key, drift, wake, held, walked) !== undefined;
+	}
+
+	// {@link #staleAt}, saying why: the max age first, whose verdict no wider budget overturns.
+	// Mirrors the Rust `TrackState::stale`.
+	#stale(key: bigint, drift: Drift, wake = false, held?: Superseded, walked?: Walked): Stale | undefined {
 		const whole = walked ? undefined : this.#maxAgePast(key, drift);
-		return whole !== undefined && this.#driftedAt(key, whole, wake);
+		if (whole !== undefined && this.#driftedAt(key, whole, wake)) return "maxAge";
+		return this.#driftedAt(key, drift, wake, held, walked) ? "budget" : undefined;
 	}
 
 	// The track's max age against the whole track, as {@link #driftFetched} judges it, when `drift`
@@ -7067,8 +7077,9 @@ export class Subscriber {
 				group.close();
 				continue;
 			}
-			if (this.#staleAt(group.start, drift)) {
-				const dropped = this.#writeOff(group, drift, dispositions);
+			const stale = this.#stale(group.start, drift);
+			if (stale) {
+				const dropped = this.#writeOff(group, drift, stale, dispositions);
 				if (dropped) return dropped;
 				continue;
 			}
@@ -7137,15 +7148,22 @@ export class Subscriber {
 				group.close();
 				continue;
 			}
-			if (hooks.groupFailed(group) || !this.#staleAt(group.start, drift)) return undefined;
+			const stale = hooks.groupFailed(group) ? undefined : this.#stale(group.start, drift);
+			if (!stale) return undefined;
 			groups.splice(index, 1);
-			const dropped = this.#writeOff(group, drift, dispositions);
+			const dropped = this.#writeOff(group, drift, stale, dispositions);
 			if (dropped) return dropped;
 		}
 	}
 
-	// Skip `group`, stale under `drift`, and report it as this read reports what it gives up.
-	#writeOff(group: GroupConsumer, drift: Drift, dispositions: Dispositions): (Recv & { kind: "drop" }) | undefined {
+	// Skip `group`, stale under `drift` for `stale`'s reason, and report it as this read reports
+	// what it gives up.
+	#writeOff(
+		group: GroupConsumer,
+		drift: Drift,
+		stale: Stale,
+		dispositions: Dispositions,
+	): (Recv & { kind: "drop" }) | undefined {
 		group.close();
 		const budget = drift.budget.at(group.start);
 		const named = drift.named.at(group.start);
@@ -7156,10 +7174,10 @@ export class Subscriber {
 			// A cursor #tryDrop reads reports it there.
 			this.#pending = insertDrop(this.#pending, group.start, group.start + 1n, staleHole(named));
 		}
-		// Stale at the bound is final: settled as handed out, compacted the same way, as the
-		// Rust `retire_written_off` does, so nothing counts on this reader to hand it out once
-		// what convicted it leaves.
-		if (drift.bound !== undefined && budget >= drift.bound) this.#handOut(group.start, false);
+		// Stale at the bound, or past the track's max age, is final: settled as handed out,
+		// compacted the same way, as the Rust `retire_written_off` does, so nothing counts on this
+		// reader to hand it out once what convicted it leaves.
+		if (stale === "maxAge" || (drift.bound !== undefined && budget >= drift.bound)) this.#handOut(group.start, false);
 		else this.#skip(group.start, budget);
 		return dropped;
 	}

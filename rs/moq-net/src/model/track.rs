@@ -3416,8 +3416,21 @@ impl TrackState {
 	///
 	/// A group past the track's max age is stale too, judged as [`Self::aged_past`] does.
 	fn is_stale(&self, key: u64, edge: &Edge, budget: Duration) -> bool {
-		key < self.cache_floor(budget)
-			|| (self.lookup.contains_key(&key) && (self.drifted(key, edge, budget) || self.aged_past(key, edge)))
+		self.stale(key, edge, budget).is_some()
+	}
+
+	/// [`Self::is_stale`], saying why: the max age first, whose verdict no wider budget overturns.
+	fn stale(&self, key: u64, edge: &Edge, budget: Duration) -> Option<Stale> {
+		if key < self.cache_floor(budget) {
+			return Some(Stale::Budget);
+		}
+		if !self.lookup.contains_key(&key) {
+			return None;
+		}
+		if self.aged_past(key, edge) {
+			return Some(Stale::MaxAge);
+		}
+		self.drifted(key, edge, budget).then_some(Stale::Budget)
 	}
 
 	/// Whether group `key` is past the track's max age against the whole track, where the
@@ -3448,10 +3461,19 @@ impl TrackState {
 	/// what may give it up later: a group landing above it, or the clock alone, which no fill
 	/// answering or track change marks. Judged whether or not the cache still holds the
 	/// headless copy: an evicted one goes stale all the same.
-	fn poll_head_stale(&self, key: u64, servable: &Servable, budget: Duration, waiter: &kio::Waiter) -> bool {
+	fn poll_head_stale(
+		&self,
+		key: u64,
+		servable: &Servable,
+		budget: Duration,
+		waiter: &kio::Waiter,
+	) -> Option<Stale> {
 		// Parked first, so a group landing above while this judges wakes it.
 		let _ = self.cache.wakes().watch_landing(key, waiter);
-		key < self.cache_floor(budget) || self.poll_drifted(key, servable, budget, None, waiter)
+		if key < self.cache_floor(budget) {
+			return Some(Stale::Budget);
+		}
+		self.poll_stale(key, servable, budget, None, waiter)
 	}
 
 	/// Where a live join placed at `placed` starts for a reader within `budget`, as its
@@ -3624,17 +3646,29 @@ impl TrackState {
 		superseded: Option<&Superseded>,
 		waiter: &kio::Waiter,
 	) -> bool {
+		self.poll_stale(key, servable, budget, superseded, waiter).is_some()
+	}
+
+	/// [`Self::poll_drifted`], saying why: the max age first, as [`Self::stale`] judges it.
+	fn poll_stale(
+		&self,
+		key: u64,
+		servable: &Servable,
+		budget: Duration,
+		superseded: Option<&Superseded>,
+		waiter: &kio::Waiter,
+	) -> Option<Stale> {
 		let wall = |at| self.cache.watch_wall(at, waiter);
-		if self.poll_drifted_wall(key, servable, budget, superseded, waiter, wall) {
-			return true;
-		}
 		// Past the track's max age against the whole track, as [`Self::aged_past`] judges it.
 		// Parked on the whole track's successor and edge, which a landing above `key` the
 		// caller parks on reaches too.
-		match self.max_age_past(key, servable) {
-			Some(bound) => self.poll_drifted_wall(key, &Servable::ALL, bound, None, waiter, wall),
-			None => false,
+		if let Some(bound) = self.max_age_past(key, servable)
+			&& self.poll_drifted_wall(key, &Servable::ALL, bound, None, waiter, wall)
+		{
+			return Some(Stale::MaxAge);
 		}
+		self.poll_drifted_wall(key, servable, budget, superseded, waiter, wall)
+			.then_some(Stale::Budget)
 	}
 
 	/// Judge drift with the caller collecting the wall deadline. A scan over fills needs
@@ -10650,6 +10684,15 @@ impl Taking<'_> {
 	}
 }
 
+/// Why a reader gives up a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stale {
+	/// Past the reader's own budget, which a wider one may overturn.
+	Budget,
+	/// Past the track's max age, the publisher's, which no wider budget overturns.
+	MaxAge,
+}
+
 /// One poll's view of how far this subscription may drift: the clamped budget and the
 /// live edge to measure a candidate group against. Resolved once, then applied to every
 /// group that poll considers.
@@ -13485,11 +13528,11 @@ impl Cursor {
 		state.poll_drifted(key, &drift.edge.servable, drift.budget.at(key), None, waiter);
 	}
 
-	/// Whether the drift budget says to skip group `key`, against a [`Drift`] already resolved
-	/// for this poll.
-	fn poll_stale(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> Poll<Result<bool>> {
+	/// Whether, and why, the drift budget says to skip group `key`, against a [`Drift`] already
+	/// resolved for this poll.
+	fn poll_stale(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> Poll<Result<Option<Stale>>> {
 		self.poll(waiter, |state| {
-			Poll::Ready(Ok(state.is_stale(key, &drift.edge, drift.budget.at(key))))
+			Poll::Ready(Ok(state.stale(key, &drift.edge, drift.budget.at(key))))
 		})
 	}
 
@@ -14108,9 +14151,9 @@ impl Cursor {
 
 			// Drop a group the drift budget has given up on and keep scanning, so one
 			// poll walks a whole backlog off rather than handing it out group by group.
-			if ready!(self.poll_stale(consumer.start, &drift, waiter))? {
+			if let Some(stale) = ready!(self.poll_stale(consumer.start, &drift, waiter))? {
 				self.advance_arrival(consumer.start, taken);
-				self.write_off_stale(consumer.start, consumer.content(), &drift);
+				self.write_off_stale(consumer.start, consumer.content(), &drift, stale);
 				continue;
 			}
 			if self.lacks_head(&consumer) {
@@ -14155,9 +14198,9 @@ impl Cursor {
 			let Some((key, taken)) = lowest else {
 				break;
 			};
-			if !ready!(self.poll_stale(key, drift, waiter))? {
+			let Some(stale) = ready!(self.poll_stale(key, drift, waiter))? else {
 				break;
-			}
+			};
 			// Only a group written off is consumed, for the content it gives up: the fresh one
 			// usually goes out next, consumed by the pick.
 			let content = match taken {
@@ -14166,7 +14209,7 @@ impl Cursor {
 				Taken::Head => head.expect("picked").content(),
 			};
 			self.advance_arrival(key, taken);
-			self.write_off_stale(key, content, drift);
+			self.write_off_stale(key, content, drift, stale);
 		}
 		Poll::Ready(Ok(()))
 	}
@@ -14219,8 +14262,9 @@ impl Cursor {
 	}
 
 	/// Write off group `key`, which the drift budget gave up on, as dropped `Old`:
-	/// skipped for a wider budget to offer again, unless the budget is at its bound.
-	fn write_off_stale(&mut self, key: u64, content: stats::Content, drift: &Drift) {
+	/// skipped for a wider budget to offer again, unless the budget is at its bound or the
+	/// track's max age gave it up.
+	fn write_off_stale(&mut self, key: u64, content: stats::Content, drift: &Drift, stale: Stale) {
 		self.stale.add(content);
 		if self.drops.is_some()
 			&& let Some(end) = key.checked_add(1)
@@ -14229,7 +14273,7 @@ impl Cursor {
 				.pending
 				.insert(key..end, Pending::own(Hole::stale(drift.named(key))));
 		}
-		match drift.bound.is_some_and(|bound| drift.budget.at(key) >= bound) {
+		match stale == Stale::MaxAge || drift.bound.is_some_and(|bound| drift.budget.at(key) >= bound) {
 			// A re-offered group stale at the bound is final.
 			true => self.record.skipped.remove(key),
 			false => self.skip(key, drift.budget.at(key)),
@@ -14326,7 +14370,7 @@ impl Cursor {
 		let polled = self.poll(waiter, |state| {
 			Poll::Ready(Ok(state.poll_head_stale(key, &self.servable, budget, waiter)))
 		});
-		matches!(polled, Poll::Ready(Ok(true)))
+		matches!(polled, Poll::Ready(Ok(Some(_))))
 	}
 
 	/// Write off the heads still asked whose group went stale within this cursor's window,
@@ -14340,10 +14384,10 @@ impl Cursor {
 		let asked: Vec<u64> = heads.fetching.keys().copied().collect();
 		let servable = self.servable.clone();
 		let Poll::Ready(Ok(stale)) = self.poll(waiter, |state| {
-			let stale: Vec<(u64, stats::Content)> = asked
+			let stale: Vec<(u64, stats::Content, Stale)> = asked
 				.iter()
-				.filter(|&&key| state.poll_head_stale(key, &servable, drift.budget.at(key), waiter))
-				.map(|&key| {
+				.filter_map(|&key| Some((key, state.poll_head_stale(key, &servable, drift.budget.at(key), waiter)?)))
+				.map(|(key, stale)| {
 					// An evicted headless copy counts as a group of unknown size.
 					let content = match state.lookup.get(&key) {
 						Some(slot) => slot.group.consume().content(),
@@ -14352,20 +14396,20 @@ impl Cursor {
 							..Default::default()
 						},
 					};
-					(key, content)
+					(key, content, stale)
 				})
 				.collect();
 			Poll::Ready(Ok(stale))
 		}) else {
 			return;
 		};
-		for (key, content) in stale {
+		for (key, content, stale) in stale {
 			if let Some(heads) = &mut self.heads {
 				heads.fetching.remove(&key);
 			}
 			// Counted here, so an ordered walk's pending conviction of it is not counted again.
 			self.seek_pending.remove(&key);
-			self.write_off_stale(key, content, drift);
+			self.write_off_stale(key, content, drift, stale);
 		}
 	}
 
@@ -14534,7 +14578,7 @@ impl Cursor {
 
 			// Skip a group the budget has given up on and keep scanning, so one poll
 			// walks a whole backlog off rather than handing it out group by group.
-			if ready!(self.poll_stale(group.start, &drift, waiter))? {
+			if ready!(self.poll_stale(group.start, &drift, waiter))?.is_some() {
 				// Not counted yet: a conviction is not permanent (the budget can widen,
 				// the edge can be evicted), so the group may still be delivered.
 				// Re-snapshot on every re-examination so the eventual count reflects the
@@ -26087,6 +26131,30 @@ mod test {
 			let mut subscriber = producer.subscribe(within(Duration::ZERO, 0)).ordered();
 			assert_eq!(items(&mut subscriber), [want], "edge at {edge}ms, a zero budget");
 		}
+	}
+
+	/// A group the track's max age gave up stays given up when the reader widens its budget,
+	/// even once the edge that aged it is gone: the publisher's bound, not the reader's budget,
+	/// judged it. Group 0 is 1.6s behind the edge past the range, and within the range only
+	/// 0.9s behind group 1.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_bounded_range_keeps_a_group_past_max_age_given_up_on_widening() {
+		let mut producer = track_producer("test", Info::timed().with_max_age(Duration::from_secs(1)));
+		append_at(&mut producer, 0);
+		append_at(&mut producer, 900);
+		let mut edge = producer.append_next().unwrap();
+		edge.write_frame(Frame::new(
+			Timestamp::from_millis(2_500).unwrap(),
+			bytes::Bytes::from_static(b"x"),
+		))
+		.unwrap();
+		let mut subscriber = producer.subscribe(within(Duration::from_millis(100), 1));
+		assert_eq!(drain(&mut subscriber), vec![1]);
+
+		edge.abort();
+		subscriber.update(within(Duration::from_secs(10), 1)).unwrap();
+		assert_eq!(drain(&mut subscriber), Vec::<u64>::new(), "the max age gave it up for good");
 	}
 
 	/// Drift is measured only against groups the ranges cover: a group in the gap between

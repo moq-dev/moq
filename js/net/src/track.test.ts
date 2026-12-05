@@ -5927,6 +5927,25 @@ test("a widened maxDelay re-offers what it skipped as stale", () => {
 	producer.close();
 });
 
+// A group the track's max age gave up stays given up when the reader widens its budget, even once
+// the edge that aged it is gone: the publisher's bound, not the reader's budget, judged it. Group 0
+// is 1.6s behind the edge past the range, and within the range only 0.9s behind group 1. Mirrors
+// the Rust `a_bounded_range_keeps_a_group_past_max_age_given_up_on_widening`.
+test("a bounded range keeps a group past max age given up on widening", () => {
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(1000) });
+	stampGroup(producer, 0n, 0);
+	stampGroup(producer, 1n, 900);
+	const edge = hooks.createEmpty(producer, 2n);
+	edge.writeFrame({ payload: enc.encode("2500"), timestamp: Timestamp.fromMillis(2500) });
+	const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(100) }, ranges: [{ end: 1n }] }));
+	expect(drainGroups(subscriber)).toEqual([1n]);
+
+	edge.abort();
+	subscriber.update(withMax({ delay: { max: Duration.millis(10_000) }, ranges: [{ end: 1n }] }));
+	expect(drainGroups(subscriber)).toEqual([]);
+	producer.close();
+});
+
 // A group skipped as stale under the current budget is not one the reader may still hand out,
 // until the budget widens past the one it was judged under. Mirrors the Rust test.
 test("a stale skip may be taken only once the budget widens", () => {

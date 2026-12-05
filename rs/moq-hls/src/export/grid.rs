@@ -41,9 +41,10 @@ use moq_net::Timestamp;
 /// than listing a segment per group.
 pub(crate) const MIN_SEGMENT: Duration = Duration::from_secs(1);
 
-/// The rules placing groups into segments, bumped whenever a group may land in another segment
-/// than before, so a segment URL never names different groups on edges running different rules.
-pub(crate) const RULES: u32 = 2;
+/// The rules placing groups into segments and muxing them, bumped whenever a group may land in
+/// another segment or a segment's bytes may differ from before, so a segment URL never names
+/// different media on edges running different rules.
+pub(crate) const RULES: u32 = 3;
 
 /// How far past a line, as a fraction of the segment length, a group may start and still start that
 /// line's segment: a sixteenth, at least a frame at 24 fps on the shortest segment.
