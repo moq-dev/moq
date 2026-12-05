@@ -23,7 +23,7 @@
 //! `openh264` feature providing H.264 software fallback, which a GPU-less host needs. On an NVIDIA GPU the whole pipeline is
 //! GPU-resident: NVDEC decodes and scales in hardware and NVENC encodes the
 //! CUDA frame in place, with no CPU copies. macOS and Windows also resize on
-//! the GPU; set [`Config::resize`]'s output to `Output::Cpu` to decode to CPU
+//! the GPU; set [`Config::output`] to `Output::Cpu` to decode to CPU
 //! pixels and resize there.
 
 #![warn(missing_docs)]

@@ -806,7 +806,7 @@ async fn capture(
 async fn publish_audio(
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer,
-	(config, encode, retain): (moq_audio::capture::Config, moq_audio::encode::Options, bool),
+	(config, encode, on_demand): (moq_audio::capture::Config, moq_audio::encode::Options, bool),
 ) -> anyhow::Result<anyhow::Result<()>> {
 	let mut reopen = Reopen::default();
 	let mut published = false;
@@ -817,7 +817,7 @@ async fn publish_audio(
 			live = Some(kio::clock::Instant::now());
 			let mut options = moq_audio::encode::Capture::new(capture.consume());
 			options.encode = encode.clone();
-			options.retain = retain;
+			options.on_demand = on_demand;
 			let (_publication, driver) =
 				moq_audio::encode::publish_capture(broadcast.clone(), catalog.clone(), options)?;
 			published = true;
