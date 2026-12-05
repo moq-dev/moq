@@ -4761,8 +4761,8 @@ impl SubscribeOnce {
 			return Poll::Ready(ServeEnd::Failed(err));
 		}
 		live.poll_joining(waiter);
-		// An error is the track closing, which the arms below report.
-		if let Poll::Ready(Ok(requested)) = live.dynamic.poll_requested_fill(waiter) {
+		// The track ending, with an error or not, is for the arms below to report.
+		if let Poll::Ready(Ok(Some(requested))) = live.dynamic.poll_requested_fill(waiter) {
 			return Poll::Ready(ServeEnd::Fill(requested));
 		}
 		let _ = group_fetches.poll(waiter);
@@ -5299,7 +5299,7 @@ impl Linger {
 				LingerStep::Closed
 			} else if gate.poll_denied(waiter).is_ready() {
 				LingerStep::Revoked
-			} else if let Poll::Ready(Ok(fill)) = idle.dynamic.poll_requested_fill(waiter) {
+			} else if let Poll::Ready(Ok(Some(fill))) = idle.dynamic.poll_requested_fill(waiter) {
 				LingerStep::Fill(fill)
 			} else {
 				let _ = group_fetches.poll(waiter);
@@ -6096,7 +6096,7 @@ impl LearnTrackStatus {
 		group_fetches: &mut TaskSet,
 		waiter: &kio::Waiter,
 	) {
-		while let Poll::Ready(Ok(fill)) = asked.dynamic.poll_requested_fill(waiter) {
+		while let Poll::Ready(Ok(Some(fill))) = asked.dynamic.poll_requested_fill(waiter) {
 			group_fetches.push(ServeFill::new(
 				this.clone(),
 				broadcast_path.clone(),
@@ -10455,7 +10455,11 @@ mod tests {
 				let dynamic = track.requests();
 				let mut pending = Box::pin(track.consume().fetch_group(0, None));
 				assert!(futures::poll!(pending.as_mut()).is_pending());
-				let request = dynamic.requested_fill().await.expect("group request");
+				let request = dynamic
+					.requested_fill()
+					.await
+					.expect("group request")
+					.expect("a live track");
 				group = Some(pending);
 				accepted = Some(track);
 				Box::pin(subscriber.clone().run_group_fetch(
@@ -18157,7 +18161,7 @@ mod stitch_tests {
 					.await
 					.unwrap();
 				assert!(futures::FutureExt::now_or_never(reading.recv_group()).is_none());
-				let fill = dynamic.requested_fill().await.unwrap();
+				let fill = dynamic.requested_fill().await.unwrap().expect("a live track");
 				let bounded = consumer.fetch_group(last, None);
 				let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 					fill: std::sync::Arc::new(fill),
@@ -18244,7 +18248,7 @@ mod stitch_tests {
 			let waiter = kio::Waiter::noop();
 			assert!(reader.poll_drop(&waiter).is_pending());
 			assert!(reader.poll_recv_group(&waiter).is_pending());
-			let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 				panic!("{version}: missing history was not requested");
 			};
 			assert_eq!((fill.start().group, fill.end()), (0, 3));
@@ -18297,7 +18301,7 @@ mod stitch_tests {
 			.subscribe(track::Subscription::default().with_range(0..3).with_max(None));
 		let waiter = kio::Waiter::noop();
 		assert!(reader.poll_recv_group(&waiter).is_pending());
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("missing history was not requested");
 		};
 		let mut fetching = run.track.consume().fetch_group(1, None);
@@ -18352,7 +18356,7 @@ mod stitch_tests {
 				.await
 				.unwrap();
 			assert!(futures::FutureExt::now_or_never(reading.recv_group()).is_none());
-			let fill = dynamic.requested_fill().await.unwrap();
+			let fill = dynamic.requested_fill().await.unwrap().expect("a live track");
 			assert_eq!(
 				(fill.start().group, fill.end()),
 				(0, 7),
@@ -18556,7 +18560,11 @@ mod stitch_tests {
 			},
 		));
 		assert!(futures::poll!(fetch.as_mut()).is_pending());
-		let fill = dynamic.requested_fill().await.expect("group request");
+		let fill = dynamic
+			.requested_fill()
+			.await
+			.expect("group request")
+			.expect("a live track");
 		let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 			fill: std::sync::Arc::new(fill),
 			timing: Some(Timescale::MILLI),
@@ -18713,7 +18721,11 @@ mod stitch_tests {
 			let dynamic = self.track.requests();
 			let mut fetch = Box::pin(self.track.consume().fetch_group(KEY, None));
 			assert!(futures::poll!(fetch.as_mut()).is_pending());
-			let fill = dynamic.requested_fill().await.expect("group request");
+			let fill = dynamic
+				.requested_fill()
+				.await
+				.expect("group request")
+				.expect("a live track");
 			let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 				fill: std::sync::Arc::new(fill),
 				timing: timescale,
@@ -19909,7 +19921,11 @@ mod joining_fetch_tests {
 		let consumer = track.consume();
 		let mut fetch = Box::pin(consumer.fetch_group(GROUP, None));
 		assert!(futures::poll!(fetch.as_mut()).is_pending());
-		let request = dynamic.requested_fill().await.expect("group request");
+		let request = dynamic
+			.requested_fill()
+			.await
+			.expect("group request")
+			.expect("a live track");
 		let outcome = request.joined();
 		let mut run = Box::pin(subscriber.clone().run_group_fetch(
 			Path::from_static("broadcast"),
@@ -20279,7 +20295,11 @@ mod joining_fetch_tests {
 		let consumer = track.consume();
 		let mut fetch = std::pin::pin!(consumer.fetch_group(GROUP, None));
 		assert!(futures::poll!(fetch.as_mut()).is_pending());
-		let request = dynamic.requested_fill().await.expect("no group requested");
+		let request = dynamic
+			.requested_fill()
+			.await
+			.expect("no group requested")
+			.expect("a live track");
 
 		subscriber
 			.clone()
@@ -20350,7 +20370,11 @@ mod joining_fetch_tests {
 					}
 				));
 				assert!(futures::poll!(fetch.as_mut()).is_pending());
-				let request = dynamic.requested_fill().await.expect("no group requested");
+				let request = dynamic
+					.requested_fill()
+					.await
+					.expect("no group requested")
+					.expect("a live track");
 
 				subscriber
 					.clone()
@@ -20477,7 +20501,11 @@ mod joining_fetch_tests {
 			}
 		));
 		assert!(futures::poll!(fetch.as_mut()).is_pending());
-		let request = dynamic.requested_fill().await.expect("no group requested");
+		let request = dynamic
+			.requested_fill()
+			.await
+			.expect("no group requested")
+			.expect("a live track");
 
 		let serving = kio::clock::sim::spawn(subscriber.clone().run_group_fetch(
 			Path::from_static("broadcast"),

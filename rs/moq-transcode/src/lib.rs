@@ -289,14 +289,6 @@ impl Moving {
 	}
 }
 
-impl Drop for Transcoder {
-	fn drop(&mut self) {
-		// The owner exists before `run` is polled. A cancelled prologue must end the
-		// already registered catalog too. Abort preserves an earlier clean finish or error.
-		self.derived.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use moq_net::frame::Frame;
@@ -305,10 +297,10 @@ mod tests {
 	use crate::testing::{self, *};
 
 	/// Constructing a transcoder registers its catalog synchronously, so even an unpolled
-	/// run future owns published state that must end deliberately when abandoned. The
+	/// run future owns published state, which it drops unfinished when abandoned. The
 	/// output itself stays open while the caller holds it.
 	#[tokio::test(start_paused = true)]
-	async fn an_unpolled_run_cancels_its_registered_catalog() {
+	async fn an_unpolled_run_drops_its_registered_catalog() {
 		let source = moq_net::broadcast::Info::new().produce();
 		let output = moq_net::broadcast::Info::new().produce();
 		let consumer = output.consume();
@@ -320,10 +312,7 @@ mod tests {
 			.await
 			.unwrap();
 		drop(transcoder.run());
-		assert!(matches!(
-			catalog.recv_group().await,
-			Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-		));
+		assert!(matches!(catalog.recv_group().await, Err(moq_net::Error::Dropped)));
 		assert!(
 			!consumer.is_closed(),
 			"the caller's handle decides the output's lifetime"
@@ -1135,7 +1124,11 @@ mod tests {
 		// A past group, the only demand on the rung.
 		let rung = consumer.track("video/120p").unwrap();
 		let fetching = rung.fetch_group(7, None);
-		let request = source_fetches.requested_fill().await.expect("the source track closed");
+		let request = source_fetches
+			.requested_fill()
+			.await
+			.expect("the source track closed")
+			.expect("a live track");
 		let mut group = request.accept(7, None).unwrap().expect("a fresh group");
 		write_keyframe(&mut group);
 		group.finish().unwrap();
@@ -1203,7 +1196,7 @@ mod tests {
 		let _subscriber = rung.subscribe(past).await.unwrap();
 
 		tokio::spawn(async move {
-			while let Ok(request) = source_fetches.requested_fill().await {
+			while let Ok(Some(request)) = source_fetches.requested_fill().await {
 				let mut group = request
 					.accept(request.start().group, None)
 					.unwrap()
@@ -1274,7 +1267,7 @@ mod tests {
 		let _subscriber = rung.subscribe(past).await.unwrap();
 
 		tokio::spawn(async move {
-			while let Ok(request) = source_fetches.requested_fill().await {
+			while let Ok(Some(request)) = source_fetches.requested_fill().await {
 				let mut group = request
 					.accept(request.start().group, None)
 					.unwrap()
@@ -1675,13 +1668,14 @@ mod tests {
 		assert_eq!(replacement.coded_width, Some(160));
 		assert_eq!(replacement.coded_height, Some(120));
 
-		// The retired name gives up its track rather than finishing: its source did not finish.
+		// The retired name is refused rather than finished: its source did not finish. Dropped
+		// while read, it is asked for again, and the ladder no longer serves it.
 		let ended = kio::clock::timeout(std::time::Duration::from_secs(5), retired.recv_group())
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
 			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
-			"a retired rung gives up its track, since only a source finish ends it: {:?}",
+			"a retired rung is refused as NotFound, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 
@@ -1776,13 +1770,14 @@ mod tests {
 		);
 
 		// The retired rung ends its track, so a subscriber reselects rather than
-		// stalling. It gives the track up as NotFound, since its source did not finish.
+		// stalling. It is refused as NotFound, since its source did not finish and the ladder no
+		// longer serves its name.
 		let ended = kio::clock::timeout(std::time::Duration::from_secs(5), retired.recv_group())
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
 			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
-			"a retired rung gives up its track, since only a source finish ends it: {:?}",
+			"a retired rung is refused as NotFound, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 
@@ -2012,7 +2007,11 @@ mod tests {
 
 		// The rung's fetch task is now inside its source read, which is upstream of
 		// both its decoder and the `FillGroups::accept` that claims output group 7.
-		let request = source_fetches.requested_fill().await.expect("the source track closed");
+		let request = source_fetches
+			.requested_fill()
+			.await
+			.expect("the source track closed")
+			.expect("a live track");
 		assert_eq!(request.start().group, 7);
 
 		// Retire the rung with the fetch parked there, and let the retirement land
@@ -2095,7 +2094,8 @@ mod tests {
 		let mut abandoned = kio::clock::timeout(std::time::Duration::from_secs(5), source_fetches.requested_fill())
 			.await
 			.expect("the fetch never reached the source")
-			.expect("the source track closed");
+			.expect("the source track closed")
+			.expect("a live track");
 		assert_eq!(abandoned.start().group, 7);
 
 		// Leave before a single source frame exists. Encoding can only happen
@@ -2113,7 +2113,8 @@ mod tests {
 		let fresh = kio::clock::timeout(std::time::Duration::from_secs(5), source_fetches.requested_fill())
 			.await
 			.expect("the retry never fetched the source")
-			.expect("the source track closed");
+			.expect("the source track closed")
+			.expect("a live track");
 		assert_eq!(fresh.start().group, 7);
 		drop(abandoned);
 
@@ -2812,7 +2813,7 @@ mod tests {
 			.expect("the retired rung never ended its track");
 		assert!(
 			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
-			"a retired rung gives up its track, since only a source finish ends it: {:?}",
+			"a retired rung is refused as NotFound, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 		subscribe(&consumer, "video/120p.2").await;
@@ -3040,7 +3041,7 @@ mod tests {
 	}
 
 	/// A rung finishes only when its source track finishes. Any other end, here
-	/// the source aborting, aborts the rung: a finish would declare an end that a
+	/// the source dropping, drops the rung: a finish would declare an end that a
 	/// later serve of the same name, starting over, could fall below.
 	#[tokio::test(start_paused = true)]
 	async fn a_rung_finishes_only_with_its_source() {
@@ -3068,11 +3069,7 @@ mod tests {
 			group.finish().unwrap();
 			match finish {
 				true => drop(source._track.clone().finish().unwrap()),
-				false => source
-					._track
-					.clone()
-					.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-					.unwrap(),
+				false => drop(source._track),
 			}
 
 			let ended = loop {
@@ -3084,8 +3081,9 @@ mod tests {
 			match finish {
 				true => assert!(ended.is_ok(), "a finished source finishes the rung"),
 				false => assert!(
-					matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
-					"an aborted source aborts the rung"
+					ended.is_err(),
+					"a dropped source drops the rung: {:?}",
+					ended.map(|_| ())
 				),
 			}
 			transcoder.abort();

@@ -34,5 +34,4 @@ Public API: breaking in `moq-net` and `@moq/net` (list every removal/rename in `
 
 ## Related
 
-- [Drop track abort](/quest/m2/drop-track-abort.md) - sibling `m2` PR touching `moq-net` and `js/net`
 - [Latest readers join live by their Min Age](/quest/m4/readers-range-live.md) - also drops `largest() + with_range(...)` in `moq play` and `@moq/room`

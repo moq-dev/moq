@@ -24,8 +24,10 @@ export class Producer<T> {
 
 	// The single group carrying the whole log, opened on the first append.
 	#group?: Moq.Group.Producer;
-	// Whether the track already ended, cleanly or not, so a later finish or abort changes nothing.
+	// Whether the track already ended, cleanly or not, so a later finish or close changes nothing.
 	#closed = false;
+	// The append failure that ended the log, which every later append and finish reports.
+	#failed?: Error;
 
 	/** Wrap a track to publish a record log into it. */
 	constructor(config: Producer.Config<T>) {
@@ -40,14 +42,18 @@ export class Producer<T> {
 	 *
 	 * A record that cannot be written ends the track: a log missing a record is not the
 	 * lossless log this mode promises, so the failure is surfaced rather than papered over with a
-	 * second group. The track is aborted rather than closed cleanly, so a consumer sees the failure
-	 * instead of a log that merely looks complete.
+	 * second group. The track closes without finishing, so a consumer sees it end short instead of
+	 * a log that merely looks complete, and every later append or finish throws the cause.
 	 *
 	 * `at` is when the value was captured, written as its frame timestamp. On a scale-less track it
 	 * is {@link Moq.Time.Timestamp.unscaled} at a group key instead: the first record opens the log's
 	 * group there, and every record carries that group's key.
 	 */
 	append(value: T, at: Moq.Time.Timestamp): void {
+		if (this.#failed) throw this.#failed;
+		// A stale append to an ended log is the caller's mistake, not a hole in the log: refused
+		// before the track does, it can't record a failure that would fail a completed log's finish.
+		if (this.#closed) throw new Error("track is closed");
 		// Encode first: the group opens with its first record, and the record stays uncommitted until
 		// the write lands.
 		let record: Pending;
@@ -57,7 +63,7 @@ export class Producer<T> {
 			if (err instanceof NetError.FrameTooLarge) throw err;
 			// A record that can't be encoded is as lost as one the group rejects: the log is missing it
 			// either way. Nothing was published, so this only has to end the track.
-			this.#abort(err);
+			this.#fail(err);
 			throw err;
 		}
 
@@ -70,42 +76,42 @@ export class Producer<T> {
 		} catch (err) {
 			// The group is live, so the record is a hole in the log and a second group would hand
 			// consumers that gap dressed up as a complete log.
-			this.#abort(err);
+			this.#fail(err);
 			throw err;
 		}
 
 		record.commit();
 	}
 
-	/**
-	 * Abort the track with `err`, so readers see the cause rather than a complete log. Idempotent,
-	 * and a no-op after {@link finish}: the log is already complete.
-	 */
-	abort(err: Error): void {
-		this.#abort(err);
+	#fail(err: unknown): void {
+		this.#failed = err instanceof Error ? err : new Error(String(err));
+		this.close();
 	}
 
-	// End the track with an error, so a consumer sees the failure rather than a clean end.
-	#abort(err: unknown): void {
+	/**
+	 * Release the track without finishing it, so readers see it end short rather than a complete
+	 * log. Idempotent, and a no-op after {@link finish}: the log is already complete.
+	 */
+	close(): void {
 		if (this.#closed) return;
-		const abort = err instanceof Error ? err : new Error(String(err));
-
-		// The track's abort ends the open group with `abort`, so its readers see the cause; the
-		// group's own abort after it only covers a copy the track no longer reaches.
-		this.#track.abort(abort);
 		this.#group?.abort();
 		this.#group = undefined;
+		this.#track.close();
 		this.#closed = true;
 	}
 
-	/** Finish the track, closing the group, and return it as {@link Finished}. */
+	/**
+	 * Finish the track, closing the group, and return it as {@link Finished}. A log a failed append
+	 * already ended can't finish, so this throws that append's cause.
+	 */
 	finish(): Finished {
+		if (this.#failed) throw this.#failed;
 		if (this.#closed) return this;
 		this.#group?.finish();
 		this.#group = undefined;
 		this.#track.finish();
 		this.#track.close();
-		// Terminal only once the track ended, so an abort after a failed finish still reaches readers.
+		// Terminal only once the track ended, so a close after a failed finish still releases it.
 		this.#closed = true;
 		return this;
 	}

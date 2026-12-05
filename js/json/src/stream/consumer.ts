@@ -118,8 +118,8 @@ export class Consumer<T> {
 			}
 
 			const frame = await this.#readFrame(this.#group).catch((err: unknown) => {
-				// An aborted group carries no reason, but a producer that aborts it fails the track
-				// too, so a reader gets the producer's error rather than the group's bare cancel.
+				// An aborted group carries no reason, but a producer that gives it up closes the track
+				// too, so a reader gets the track's error rather than the group's bare cancel.
 				throw this.#track.closed.peek() ?? err;
 			});
 			if (this.#closed) return undefined;

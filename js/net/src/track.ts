@@ -551,7 +551,7 @@ export class Request {
 					return producer.accept(info);
 				} catch (err) {
 					// Refused, so its subscribers see the error instead of waiting on an open request.
-					producer.abort(err instanceof Error ? err : new Error(String(err)));
+					hooks.abortTrack(producer, err instanceof Error ? err : new Error(String(err)));
 					throw err;
 				}
 			},
@@ -561,7 +561,7 @@ export class Request {
 	/** Reject the request with the error its subscribers receive. */
 	reject(err: Error): void {
 		this.#pending.delete(this);
-		this.#producer.abort(err);
+		hooks.abortTrack(this.#producer, err);
 	}
 }
 
@@ -1995,6 +1995,7 @@ export class Producer {
 		};
 		provenOf = (producer) => producer.#proven;
 		hooks.releaseTrack = (producer) => producer.#close(undefined);
+		hooks.abortTrack = (producer, error) => producer.#close(error);
 		hooks.trackReleased = (producer) => producer.#state.closed;
 		hooks.trackFinished = (producer) => producer.#state.end.peek() !== undefined;
 		hooks.onTrackRelease = (producer, listener) => producer.#onRelease.push(listener);
@@ -2378,7 +2379,7 @@ export class Producer {
 				hooks.bindGroupCompression(group, resolved.compression === "deflate");
 			}
 		} catch (err) {
-			this.abort(err instanceof Error ? err : new Error(String(err)));
+			this.#close(err instanceof Error ? err : new Error(String(err)));
 			throw err;
 		}
 		this.#state.info.set(resolved);
@@ -3730,23 +3731,12 @@ export class Producer {
 	}
 
 	/**
-	 * Abort the track and every subscriber, mirroring the error to their open groups. Terminal
-	 * and idempotent.
-	 *
-	 * Subscribers still draining get the finished groups first, then the error. An abort after
-	 * the declared end settled (reached, with every group below it finished) only releases the
-	 * track: readers end cleanly. The groups left behind still age out on the idle cache
-	 * window, so a stale subscriber can't pin them.
-	 */
-	abort(error: Error): void {
-		this.#close(error);
-	}
-
-	/**
 	 * Release this producer. Idempotent.
 	 *
 	 * With an end declared ({@link finish} or {@link finishAt}), the track ends
-	 * there and its subscribers drain to it. Without one, the track aborts: nothing finished it.
+	 * there and its subscribers drain to it. Without one, subscribers end with a `Cancel`
+	 * {@link StreamError}: nothing finished it. The only way to stop a track, mirroring a dropped
+	 * Rust `track::Producer`; refuse a request with an error through `Request.reject` instead.
 	 */
 	close(): void {
 		if (this.#state.end.peek() !== undefined) this.#close(undefined);
@@ -4002,8 +3992,8 @@ export interface WireRecord {
 
 /**
  * A track its producer finished: its end is declared unless it closed first, and it can still
- * take an older group below that end through {@link Finished.requests}, be read, or be aborted or
- * closed, but not append. {@link Producer.finish} returns it,
+ * take an older group below that end through {@link Finished.requests}, be read, or be closed,
+ * but not append. {@link Producer.finish} returns it,
  * mirroring the Rust `track::Finished`; the producer itself still refuses a group at or past the
  * end.
  *
@@ -4023,8 +4013,6 @@ export interface Finished {
 	requests(): Requests;
 	/** Subscribe to this in-process track; see {@link Producer.subscribe}. */
 	subscribe(options?: Subscription): Subscriber;
-	/** Abort the track; see {@link Producer.abort}. */
-	abort(error: Error): void;
 	/** Release the track; see {@link Producer.close}. */
 	close(): void;
 }

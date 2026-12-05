@@ -209,11 +209,8 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 		}
 		Err(err) => Err(err.into()),
 	};
-	if let Err(err) = ran {
-		// Subscribers see why the import failed rather than a dropped producer.
-		importer.abort(moq_net::Error::Transport(format!("{err:#}")));
-		return Err(err);
-	}
+	// A failure returns, dropping the import's tracks unfinished.
+	ran?;
 
 	// The playlist ended: serve the finished broadcast for the linger, so a subscriber that
 	// arrives after the end still gets the tail. An interrupt drops it at once.
@@ -489,10 +486,10 @@ mod test {
 		}
 	}
 
-	/// An announced import that fails, here on a timestamp reset, aborts its tracks and catalog
-	/// with the cause, so subscribers see the failure rather than a dropped producer.
+	/// An announced import that fails, here on a timestamp reset, drops its tracks and catalog
+	/// unfinished, so subscribers see an error rather than a clean end.
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_import_aborts_its_tracks() {
+	async fn a_failed_import_drops_its_tracks() {
 		use moq_mux::container::{Frame, fmp4::Muxer};
 
 		let dir = tempfile::tempdir().unwrap();
@@ -547,7 +544,7 @@ mod test {
 
 		for track in [&mut media, &mut listing] {
 			let ended = ended_with(track).await;
-			assert!(matches!(ended, moq_net::Error::Transport(_)), "{ended:?}");
+			assert!(matches!(ended, moq_net::Error::Dropped), "{ended:?}");
 		}
 	}
 }

@@ -97,12 +97,6 @@ impl Publisher {
 		self.track().demand()
 	}
 
-	/// A handle that aborts the published track without keeping it open, for an owner that
-	/// must end it while this publisher is busy elsewhere.
-	pub fn abort_handle(&self) -> moq_net::track::AbortHandle {
-		self.track().abort_handle()
-	}
-
 	/// The published track. A frame that changes the decoder identity, such as a reopen onto
 	/// another mode or backend, moves the rendition to a newly named one.
 	fn track(&self) -> &moq_net::track::Producer {
@@ -196,8 +190,8 @@ impl Publisher {
 	/// Finalize the track.
 	///
 	/// Consumes the publisher, releasing the splitter. The returned [`Finished`] keeps the track
-	/// and its catalog rendition published, and can still [`abort`](Finished::abort) them. A
-	/// finish that fails ends the track with an error instead.
+	/// and its catalog rendition published. A finish that fails drops the track unfinished
+	/// instead.
 	pub fn finish(self) -> Result<Finished, Error> {
 		// Each publish flushed its access unit, so the splitter holds only input storage.
 		let track = match self.codecs {
@@ -206,19 +200,10 @@ impl Publisher {
 		};
 		Ok(Finished { track })
 	}
-
-	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`].
-	pub fn abort(self, err: moq_net::Error) {
-		match self.codecs {
-			Codecs::H264 { import, .. } => import.abort(err),
-			Codecs::H265 { import, .. } => import.abort(err),
-		}
-	}
 }
 
 /// A video track whose [`Producer`](super::Producer) or [`Publisher`] finished it: every frame
-/// is published, and it can still be watched or aborted, but not written to.
+/// is published, and it can still be watched, but not written to.
 ///
 /// Dropping it releases the track like dropping the producer.
 ///
@@ -236,12 +221,6 @@ impl Finished {
 	/// A watch-only handle to the track's subscriber demand.
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.track.demand()
-	}
-
-	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining
-	/// get the clean end instead once every group below the end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
 	}
 }
 
@@ -506,10 +485,10 @@ mod tests {
 		assert_eq!(rendition.bitrate, Some(6_000_000));
 	}
 
-	/// Finish returns a handle, so abort can still run.
+	/// A finished track keeps its clean end once its handle drops.
 	#[tokio::test]
 	#[cfg(feature = "openh264")]
-	async fn abort_after_finish() {
+	async fn a_dropped_finish_keeps_the_clean_end() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
@@ -534,7 +513,8 @@ mod tests {
 
 		let finished = producer.finish().unwrap();
 		assert!(subscriber.recv_group().await.unwrap().is_some());
-		finished.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		drop(finished);
+		assert!(subscriber.recv_group().await.unwrap().is_none());
 	}
 
 	#[tokio::test]

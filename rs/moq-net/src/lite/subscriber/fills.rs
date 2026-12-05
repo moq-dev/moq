@@ -1251,7 +1251,7 @@ mod tests {
 			.subscribe(Subscription::default().with_max(None).with_range(0..3))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "groups 0..3 are owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("groups 0..3 are a miss");
 		};
 		(reader, fill)

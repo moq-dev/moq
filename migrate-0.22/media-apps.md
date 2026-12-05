@@ -29,12 +29,12 @@
   > tokio::try_join!(capture.run(), driver.run())?;
   > ```
   >
-  > - `Publication::{start, stop, replace}` are gone. Drop the `Driver` to stop, which aborts the track with `Cancel`. To switch input, publish a new consumer as a new track; subscribers follow it through the catalog.
+  > - `Publication::{start, stop, replace}` are gone. Drop the `Driver` to stop, which drops the track unfinished. To switch input, publish a new consumer as a new track; subscribers follow it through the catalog.
   > - `Driver<E>` has no type parameter.
   > - `Status::Stopped` is gone, `Status::Failed` is `Failed(Error)`, and `Status::Cancelled` is new (the `Driver` or its `run` future was dropped). `State::failure()` is gone and `State::status()` returns `&Status`; `Status` is no longer `Copy` or `Eq`, so compare with `matches!`.
   > - `encode::Level` is `moq_audio::Level`.
   > - `Capture::retain` (default `true`) keeps the microphone open and encodes the retained past for each subscriber. Set it `false` to encode continuously. No mode closes the device between subscribers any more.
-  > - A capture failure is terminal: the driver sets `Status::Failed`, aborts the track at once (discarding retained audio), and returns the failure. There is no automatic reopen; open a new capture and publish again. Dropping the capture producer stops every consumer; dropping one consumer leaves the others running.
+  > - A capture failure is terminal: the driver sets `Status::Failed`, drops the track at once (discarding retained audio), and returns the failure. There is no automatic reopen; open a new capture and publish again. Dropping the capture producer stops every consumer; dropping one consumer leaves the others running.
   > - Device channel counts above stereo are `Layout::Discrete`, since a microphone array declares no speaker positions. `publish_capture` refuses such a consumer under the default stereo config (and Opus in any config): request mono or stereo through `capture::Config::channels`, or set `encode.config.layout` to that same `Layout::Discrete` for a codec that carries it.
 - "`decode::Options` takes a `Delay` and `estimate` ([#7311](https://github.com/moq-dev/moq/pull/7311), [#7597](https://github.com/moq-dev/moq/pull/7597))": 0.1.24 had `Options::max_age`, not `max_delay`, and no playout `delay` field; `Delay` is `moq_mux::container::Delay` since [#9316](https://github.com/moq-dev/moq/pull/9316), and its `max` is an `Option`. Replace with (this also absorbs "Decoder staleness is `max_delay`"):
   > ### `decode::Options::max_age` is `delay`, with `estimate` ([#4917](https://github.com/moq-dev/moq/pull/4917), [#7311](https://github.com/moq-dev/moq/pull/7311))
@@ -81,7 +81,7 @@ while let Some(decoded) = decoder.receive()? {
 
 #### `encode::Producer` has no type parameter, and `finish` returns `Finished` ([#6398](https://github.com/moq-dev/moq/pull/6398), [#8395](https://github.com/moq-dev/moq/pull/8395))
 
-`encode::Producer<E>` is `encode::Producer`; `Producer::new` stays generic over the catalog it takes, so only named types change. `Producer::finish(&mut self)` is `finish(self) -> Result<encode::Finished, Error>`. Hold the `Finished` (it keeps `track_name`, `demand`, and `abort`) as long as you held the producer; a producer kept in a field moves out with `Option::take`.
+`encode::Producer<E>` is `encode::Producer`; `Producer::new` stays generic over the catalog it takes, so only named types change. `Producer::finish(&mut self)` is `finish(self) -> Result<encode::Finished, Error>`. Hold the `Finished` (it keeps `track_name` and `demand`) as long as you held the producer; a producer kept in a field moves out with `Option::take`.
 
 #### Volume and peak are on the sink's `Control` ([#8269](https://github.com/moq-dev/moq/pull/8269))
 
@@ -183,7 +183,7 @@ None.
   > - `Publisher` has no catalog type parameter (`Producer<E>` was generic); only named types change.
   > - `publish` takes one `&Encoded`; call it once per access unit.
   > - `tick`, `idle`, and `observe_lag` are gone: delete the calls, and disable a rendition with `Publisher::set_enabled(false)`.
-  > - `finish(&mut self)` is `finish(self) -> Result<encode::Finished, Error>`; hold the `Finished` while the track should stay published, and call `abort` on it.
+  > - `finish(&mut self)` is `finish(self) -> Result<encode::Finished, Error>`; hold the `Finished` while the track should stay published, and drop it to stop.
   >
   > If you ran an `Encoder` or `Sink` by hand and fed its output to the old producer, replace the loop with the new raw-frame producer: `let mut producer = encode::Producer::new(&broadcast, catalog, encode::Options::new(config)).await?;`, then `producer.write(frame).await?` per frame and `producer.finish().await?`. It follows the bandwidth grant, opens its own encoder, and its `cut`, `set_bitrate`, and `discontinuity` are `async`.
 - "Capture takes one `encode::Capture`": [#6517](https://github.com/moq-dev/moq/pull/6517) folded `encode::Options` into `Capture` (there is no `encode` field), [#8269](https://github.com/moq-dev/moq/pull/8269) made `publish_capture` a plain fn returning `(Publication, Driver)`, [#7164](https://github.com/moq-dev/moq/pull/7164) changed the default to encode while unwatched, and [#9923](https://github.com/moq-dev/moq/pull/9923) renamed `kind` to `backend`. Replace with:

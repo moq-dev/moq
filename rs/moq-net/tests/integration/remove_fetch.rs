@@ -294,7 +294,11 @@ async fn one_shot_subscribe_fin_cancel_stops_pending_fill() {
 
 		let fetching =
 			kio::clock::sim::spawn(async move { remote.track("video").unwrap().fetch_group(42, None).await });
-		let fill = requests.requested_fill().await.expect("fill arrives");
+		let fill = requests
+			.requested_fill()
+			.await
+			.expect("fill arrives")
+			.expect("a live track");
 		assert_eq!(fill.start().group, 42);
 		assert_eq!(fill.end(), 43);
 

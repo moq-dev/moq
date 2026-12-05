@@ -65,12 +65,12 @@ pub enum Status {
 	/// Post-processing samples are being encoded and published.
 	Live,
 	/// The source failed, or the driver ended with a conversion, encoding, or
-	/// publishing error. Either aborts the track, discarding any retained history.
+	/// publishing error. Either drops the track unfinished, discarding any retained history.
 	Failed(Error),
 	/// The MoQ track ended, so the driver has stopped.
 	Ended,
 	/// The [`Driver`] or its [`run`](Driver::run) future was dropped before it
-	/// finished, cancelling the track.
+	/// finished, dropping the track unfinished.
 	Cancelled,
 }
 
@@ -259,10 +259,9 @@ impl fmt::Debug for Driver {
 
 impl Drop for Driver {
 	fn drop(&mut self) {
-		// Dropped before `run` finished, e.g. a sibling task failed: say so rather than `Dropped`.
-		if let Some(producer) = self.producer.take() {
-			producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		}
+		// Dropped before `run` finished, e.g. a sibling task failed: the track drops unfinished
+		// before observers learn of the cancellation.
+		drop(self.producer.take());
 		// A no-op once `run` closed the state on its own terminal status.
 		publish_state(&self.state, Status::Cancelled);
 		publish_level(&self.level, Level::default());
@@ -280,8 +279,8 @@ enum End {
 impl Driver {
 	/// Encode until the track closes or the source fails, then end the track.
 	///
-	/// A source failure aborts the track with the failure, discarding any retained history,
-	/// and returns it.
+	/// A source failure drops the track unfinished, discarding any retained history, and returns
+	/// the failure.
 	pub async fn run(mut self) -> Result<(), Error> {
 		let end = self.drive().await;
 		let mut producer = self.producer.take().unwrap();
@@ -290,7 +289,7 @@ impl Driver {
 		let mut finished = None;
 		let result = match end {
 			Ok(End::Failed(failure)) => {
-				producer.abort(moq_net::Error::Transport(failure.to_string()));
+				drop(producer);
 				// The meter goes quiet before observers learn of the failure.
 				self.publish_level(Level::default());
 				self.update(Status::Failed(failure.clone()));
@@ -299,10 +298,10 @@ impl Driver {
 			// The track closed, or encoding or publishing failed.
 			end => {
 				let ended = match end.and_then(|_| producer.set_active(false, now)) {
-					// A finish that fails ends the track with an error itself.
+					// A finish that fails drops the track unfinished itself.
 					Ok(()) => producer.finish().map(|track| finished = Some(track)),
 					Err(err) => {
-						producer.abort(moq_net::Error::Transport(err.to_string()));
+						drop(producer);
 						Err(err)
 					}
 				};
@@ -326,7 +325,7 @@ impl Driver {
 
 	async fn drive(&mut self) -> Result<End, Error> {
 		let producer = self.producer.as_mut().unwrap();
-		let track = producer.track().clone();
+		let track = producer.track()?.clone();
 		let mut retention = Retention {
 			track: track.clone(),
 			retain: self.retain,
@@ -873,7 +872,7 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_source_aborts_the_track_discarding_retained_history() {
+	async fn a_failed_source_drops_the_track_discarding_retained_history() {
 		tokio::task::LocalSet::new()
 			.run_until(async {
 				let Fixture {
@@ -902,7 +901,7 @@ mod tests {
 				assert!(
 					matches!(publication.state().status(), Status::Failed(error) if matches!(error, Error::Capture(message) if message == "device lost"))
 				);
-				// The aborted track leaves the broadcast, so a subscriber arriving after the failure
+				// The dropped track leaves the broadcast, so a subscriber arriving after the failure
 				// finds no retained history to subscribe to.
 				assert!(broadcast.track("audio").is_err());
 				assert!(capture_task.await.unwrap().is_err());
@@ -911,7 +910,7 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn dropping_an_unfinished_driver_cancels_its_track() {
+	async fn dropping_an_unfinished_driver_drops_its_track() {
 		let Fixture {
 			driver,
 			broadcast,
@@ -921,7 +920,7 @@ mod tests {
 		let mut track = subscribe(&broadcast, Duration::ZERO).await;
 		drop(driver);
 		let error = track.read().await.unwrap_err();
-		assert!(format!("{error:?}").contains("Cancel"), "{error:?}");
+		assert!(format!("{error:?}").contains("Dropped"), "{error:?}");
 		let state = publication.changed().await.expect("the cancellation is observed");
 		assert!(matches!(state.status(), Status::Cancelled));
 		assert!(publication.changed().await.is_none());

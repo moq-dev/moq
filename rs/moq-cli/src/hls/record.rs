@@ -945,11 +945,7 @@ mod tests {
 		recorded(dir.path(), "video0").await;
 
 		let Publisher { catalog, video, .. } = publisher;
-		let lost = moq_net::Error::Transport("connection lost".into());
-		for video in video {
-			video.abort(lost.clone());
-		}
-		catalog.abort(lost);
+		drop((video, catalog));
 
 		let ended = kio::clock::timeout(TIMEOUT, recording)
 			.await

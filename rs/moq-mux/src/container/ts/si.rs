@@ -707,20 +707,7 @@ impl<E: catalog::Catalog> Capture<E> {
 		Ok(())
 	}
 
-	/// Abort every track with `err` instead of finishing, removing their catalog
-	/// entries so the map never names an aborted track.
-	pub fn abort(mut self, err: moq_net::Error) {
-		self.unadvertise();
-		for (_, entry) in std::mem::take(&mut self.entries) {
-			if let Some(track) = entry.track {
-				let _ = track.abort(err.clone());
-			}
-		}
-	}
-
-	/// Remove every advertised entry from the catalog's `si` map, once (idempotent:
-	/// entries are marked unadvertised as they go, so the `Drop` after an `abort`
-	/// finds nothing left to do).
+	/// Remove every advertised entry from the catalog's `si` map.
 	fn unadvertise(&mut self) {
 		if !self.entries.values().any(|e| e.advertised) {
 			return;

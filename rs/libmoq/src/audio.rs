@@ -217,14 +217,6 @@ pub(crate) struct AudioEncoder {
 
 type AudioProducer = Shared<AudioEncoder>;
 
-impl crate::publish::Abort for AudioProducer {
-	fn abort(self, err: moq_net::Error) {
-		if let Some(encoder) = self.take() {
-			encoder.producer.abort(err);
-		}
-	}
-}
-
 #[derive(Default)]
 /// The audio encoder, decoder, and decoded frame handle tables.
 pub struct Audio {

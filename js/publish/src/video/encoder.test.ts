@@ -1837,7 +1837,7 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		const failure = new Error("GPU encoder failed");
 		live.fail(failure);
 		await flush();
-		expect(subscriber.closed.peek()).toBe(failure);
+		expect(subscriber.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
 		expect(encoder.out.error.peek()).toBe(failure);
 		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
 		expect((await catalog.latest())?.value.video?.renditions["video/hd"]?.enabled).toBe(false);

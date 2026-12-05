@@ -295,10 +295,8 @@ impl Client {
 			}
 			Ok(())
 		})();
-		if let Err(err) = built {
-			ingest.abort(moq_net::Error::Transport(err.to_string()));
-			return Err(err);
-		}
+		// A failure drops every track unfinished along with the ingest.
+		built?;
 		// The catalog waits for each video rendition's first keyframe, not for this.
 		drop(reserved);
 
@@ -362,10 +360,8 @@ impl Client {
 				ingest.finish()?;
 				Ok(end)
 			}
-			Err(err) => {
-				ingest.abort(moq_net::Error::Transport(err.to_string()));
-				Err(err)
-			}
+			// Returning drops every track unfinished.
+			Err(err) => Err(err),
 		}
 	}
 }
@@ -413,16 +409,6 @@ impl Track {
 				Video::H265 { import, .. } => import.finish().map(drop),
 			},
 			Self::Aac { import, .. } => import.finish().map(drop),
-		}
-	}
-
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::Video(video) => match *video {
-				Video::H264 { import, .. } => import.abort(err),
-				Video::H265 { import, .. } => import.abort(err),
-			},
-			Self::Aac { import, .. } => import.abort(err),
 		}
 	}
 }
@@ -1037,13 +1023,6 @@ impl Ingest {
 			result = result.and(stream.track.finish().map_err(Error::from));
 		}
 		result
-	}
-
-	/// End every track with `err`, so subscribers see the cause.
-	fn abort(&mut self, err: moq_net::Error) {
-		for stream in self.streams.drain(..).flatten() {
-			stream.track.abort(err.clone());
-		}
 	}
 }
 

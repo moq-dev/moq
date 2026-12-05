@@ -3711,7 +3711,12 @@ mod tests {
 		track.received();
 		let dynamic = track.requests();
 		let fetching = track.consume().fetch_group(key, None);
-		let req = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let req = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 		(track, fetching, req)
 	}
 
@@ -3800,7 +3805,12 @@ mod tests {
 				..Default::default()
 			},
 		);
-		let second = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let second = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 
 		let mut fetches = FeedFetches::new(&clock);
 		fetches.push(first, &track.consume());
@@ -4258,7 +4268,14 @@ mod tests {
 		let mut requests = Vec::new();
 		for key in keys {
 			callers.push(track.consume().fetch_group(key, None));
-			requests.push(dynamic.requested_fill().now_or_never().expect("queued").unwrap());
+			requests.push(
+				dynamic
+					.requested_fill()
+					.now_or_never()
+					.expect("queued")
+					.unwrap()
+					.expect("a live track"),
+			);
 		}
 		(track, callers, requests)
 	}
@@ -4482,7 +4499,12 @@ mod tests {
 		let waiter = kio::Waiter::noop();
 		// Reading judges the reader's misses.
 		let _ = reader.poll_recv_group(&waiter);
-		let fill = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 		assert_eq!((fill.start().group, fill.end()), (0, WIDE));
 
 		let mut fetches = FeedFetches::new(&clock);
@@ -4550,7 +4572,8 @@ mod tests {
 			.requested_fill()
 			.now_or_never()
 			.expect("replacement queued")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		fetches.push(req, &track.consume());
 		fetches.poll(&sub, start, &kio::Waiter::noop());
 		assert_eq!(fetches.held.len(), 1);
@@ -7113,7 +7136,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_max(None).with_range(0..4))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "groups 0..4 are owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("groups 0..4 are a miss");
 		};
 		let mut fills = fills::RangeFills::default();
@@ -7164,7 +7187,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_range(0..1))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "group 0 is owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("group 0 is a miss");
 		};
 		let mut fills = fills::RangeFills::default();
@@ -7221,7 +7244,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_range(0..1))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "group 0 is owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("group 0 is a miss");
 		};
 		if lands {
@@ -7319,7 +7342,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_range(0..2))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "groups 0 and 1 are owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("a miss");
 		};
 		let mut fills = fills::RangeFills::default();
@@ -7450,7 +7473,7 @@ mod tests {
 			)
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "the read is owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("the read is a miss");
 		};
 		let mut fills = fills::RangeFills::new(version);
@@ -15225,12 +15248,12 @@ impl FinishedServe {
 				return Poll::Ready(());
 			};
 			match self.dynamic.poll_requested_fill(waiter) {
-				Poll::Ready(Ok(fill)) => {
+				Poll::Ready(Ok(Some(fill))) => {
 					self.take_fill(serve, fill);
 					continue;
 				}
-				// Aborted through another handle: nothing is left to serve.
-				Poll::Ready(Err(_)) => {
+				// Ended or aborted through another handle: nothing is left to serve.
+				Poll::Ready(Ok(None) | Err(_)) => {
 					self.serving = None;
 					return Poll::Ready(());
 				}
@@ -15610,7 +15633,7 @@ impl TrackServeRun {
 					// SUBSCRIBE via RangeFills once TRACK_INFO lands) and single whole-group fills
 					// when a pipelined SUBSCRIBE is already opening (so they deduplicate onto it).
 					// An older wire's fills wait for the copy, which routes each.
-					while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(waiter) {
+					while let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(waiter) {
 						let ranged = self.serve.subscriber.version.has_ranges();
 						if !ranged || (whole_groups(&fill) && (spans_groups(&fill) || pipelined.is_some())) {
 							pending_fills.push(fill);
@@ -16918,11 +16941,12 @@ impl ServeLoop {
 					// which the publisher already ended, so it waits for the finished copy.
 					if !serve.subscriber.version.has_ranges() {
 						match self.dynamic.poll_requested_fill(waiter) {
-							Poll::Ready(Ok(fill)) => {
+							Poll::Ready(Ok(Some(fill))) => {
 								self.take_fill(serve, fill);
 								continue;
 							}
 							Poll::Ready(Err(err)) => return Poll::Ready(ServeEnd::GiveBack(err)),
+							Poll::Ready(Ok(None)) => return Poll::Ready(ServeEnd::GiveBack(Error::Dropped)),
 							Poll::Pending => {}
 						}
 					}
@@ -17043,12 +17067,13 @@ impl ServeLoop {
 					// A fill is bounded and serves readers already waiting, so serve it ahead of
 					// subscription churn.
 					match self.dynamic.poll_requested_fill(waiter) {
-						Poll::Ready(Ok(fill)) => {
+						Poll::Ready(Ok(Some(fill))) => {
 							self.take_fill(serve, fill);
 							continue;
 						}
 						// A live clone can abort the producer with a specific cause.
 						Poll::Ready(Err(err)) => return Poll::Ready(ServeEnd::GiveBack(err)),
+						Poll::Ready(Ok(None)) => return Poll::Ready(ServeEnd::GiveBack(Error::Dropped)),
 						Poll::Pending => {}
 					}
 					match self.serving.poll_subscription_changed(waiter) {

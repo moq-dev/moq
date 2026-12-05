@@ -395,7 +395,7 @@ func (s *Session) Consume() *OriginConsumer {
 // (ErrClosed for code 0, a clean close).
 // moq-lite-05 and newer wait for the peer to receive finished tails; older Lite
 // versions and IETF wait only for transport ACKs.
-// Finish or abort live tracks first; the drain times out after one second.
+// Finish or close live tracks first; the drain times out after one second.
 func (s *Session) Shutdown() {
 	s.inner.Shutdown()
 }

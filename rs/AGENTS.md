@@ -9,8 +9,8 @@ The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 
 # Producer / Consumer & Async (`kio`)
 
-- A `Producer` writes and any number of `Consumer`s read via `kio` (clones share state, last drop closes cleanly, `abort(err)` closes with error). A consumer never keeps its producer or parent alive; a parked clone keeping something alive is a bug.
-- Track/group/frame consumers seeing `Error::Dropped` is a bug (find the unfinished producer drop and `abort` with the real cause); lifecycle watchers like `track::Demand` return `Dropped` after `close()` by design.
+- A `Producer` writes and any number of `Consumer`s read via `kio` (clones share state, last drop closes: cleanly once finished, as dropped otherwise; a group's `abort()` gives it up with `Cancel`, and nothing public closes a track or group with a custom error). A consumer never keeps its producer or parent alive; a parked clone keeping something alive is a bug.
+- A track dropped unfinished ends its readers with `Dropped` by design (a request-served one may renew instead), or `Unroutable` once its broadcast closed, and a group left open by that teardown reads `Dropped` too. Otherwise group/frame consumers seeing `Dropped` is a bug (find the unfinished producer drop); lifecycle watchers like `track::Demand` return `Dropped` after `close()` by design.
 - New logic is `poll_*(&kio::Waiter) -> Poll<...>` with `#[cfg_attr(feature = "async", kio::wrapper)]` (document what it resolves to, not registration). `poll_x` and its async `x` behave the same. Builds without `async` compile no coroutines (`just rs coroutines`).
 - Fixed-order multi-wait `poll_*` uses `#[kio::machine]` with `wait!`; hand-write when waits sit in loops/branches or yield multiple times. Libraries use `kio`, never `tokio::spawn`, `select!`, `tokio::sync`, or `pin!` inside `kio::wait` (single-value channels are a smell).
 

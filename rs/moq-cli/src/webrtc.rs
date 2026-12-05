@@ -102,7 +102,8 @@ pub async fn connect_import(target: ImportTarget, url: Url, identity: moq_net::I
 
 	let announce = async {
 		let mut updates = catalog.consume()?;
-		// The pull ends the catalog when its session ends, and reports why itself.
+		// Only waits for the first catalog: the pull finishes the catalog when its session ends
+		// cleanly, and either way ends the select below and reports why itself.
 		if let Ok(Some(_)) = updates.next().await {
 			route.announce().context("failed to announce broadcast")?;
 			tracing::info!(%name, "publishing WHEP broadcast");

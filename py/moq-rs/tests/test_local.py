@@ -520,10 +520,20 @@ async def test_finish_serves_until_closed():
     assert isinstance(await next_route(announced), moq.AnnounceEventAbsent)
 
 
+async def requested(dynamic: moq.BroadcastRequests, consumer: moq.BroadcastConsumer, name: str):
+    """Subscribe to `name` and return the request the subscribe makes, with the pending subscribe."""
+    subscribe = asyncio.ensure_future(consumer.subscribe_track(name))
+    request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
+    assert request.name == name
+    return request, subscribe
+
+
 async def test_release_ends_an_on_demand_track():
-    """Released once unwanted, a track ends; a reader that joined since is served by the next request."""
+    """Released once unwanted, a track ends; a reader of one a request served is served by the next request."""
     broadcast = moq.BroadcastProducer()
     dynamic = broadcast.requests()
+    consumer = broadcast.consume()
 
     idle = broadcast.publish_track("idle")
     demand = idle.demand()
@@ -532,10 +542,16 @@ async def test_release_ends_an_on_demand_track():
     with pytest.raises(moq.Error.Closed):
         await asyncio.wait_for(demand.wanted_changed(), timeout=5.0)
 
-    track = broadcast.publish_track("status")
-    demand = track.demand()
-    await asyncio.wait_for(until_wanted(demand, False), timeout=5.0)
-    late = await broadcast.consume().subscribe_track("status")
+    # Published upfront, a track is never asked for again: its reader fails.
+    upfront = broadcast.publish_track("upfront")
+    reader = await consumer.subscribe_track("upfront")
+    del upfront
+    with pytest.raises(moq.Error.Dropped):
+        await asyncio.wait_for(reader.read_frame(), timeout=5.0)
+
+    request, subscribe = await requested(dynamic, consumer, "status")
+    track = request.accept()
+    late = await asyncio.wait_for(subscribe, timeout=5.0)
     del track
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
     assert request is not None
@@ -552,12 +568,14 @@ async def test_native_encoders_serve_a_renewal():
     """A native encoder serves a track asked for again after its producer was released while read."""
     broadcast = moq.BroadcastProducer()
     dynamic = broadcast.requests()
+    consumer = broadcast.consume()
     catalog = moq.media.CatalogProducer(broadcast)
 
     mic = moq.audio.EncoderInput(format=moq.audio.SampleFormat.F32, sample_rate=48_000, channels=1)
     opus = moq.audio.EncoderOutput(codec=moq.audio.Codec.opus())
-    audio = moq.audio.Producer(catalog, mic, opus, track="mic")
-    late = await broadcast.consume().subscribe_track("mic")
+    request, subscribe = await requested(dynamic, consumer, "mic")
+    audio = moq.audio.Producer.requested(catalog, request, mic, opus)
+    late = await asyncio.wait_for(subscribe, timeout=5.0)
     del audio
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
     assert request is not None
@@ -578,8 +596,9 @@ async def test_native_encoders_serve_a_renewal():
         codec=moq.video.Codec.h264(),
         backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.SOFTWARE()),
     )
-    video = await moq.video.Producer.open(catalog, camera, h264, track="camera")
-    late = await broadcast.consume().subscribe_track("camera")
+    request, subscribe = await requested(dynamic, consumer, "camera")
+    video = await moq.video.Producer.requested(catalog, request, camera, h264)
+    late = await asyncio.wait_for(subscribe, timeout=5.0)
     del video
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
     assert request is not None
@@ -821,14 +840,12 @@ async def test_json_stream_roundtrip():
 
 
 async def test_json_release_ends_an_on_demand_track():
-    """A released JSON stream ends like a raw track: a reader that joined since is served by the next request."""
+    """A released JSON stream ends like a raw track: a reader of one a request served is served by the next request."""
     broadcast = moq.BroadcastProducer()
     dynamic = broadcast.requests()
-    producer = moq.json.StreamProducer(broadcast, broadcast.publish_track("events", moq.TrackInfo(timescale=1_000)))
-    demand = producer.demand()
-    await asyncio.wait_for(until_wanted(demand, False), timeout=5.0)
-
-    late = moq.json.StreamConsumer(await broadcast.consume().subscribe_track("events"))
+    request, subscribe = await requested(dynamic, broadcast.consume(), "events")
+    producer = moq.json.StreamProducer(broadcast, request.accept(moq.TrackInfo(timescale=1_000)))
+    late = moq.json.StreamConsumer(await asyncio.wait_for(subscribe, timeout=5.0))
     del producer
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
     assert request is not None
@@ -1180,11 +1197,14 @@ def test_raw_group_skip_is_final():
         requests.create_group(b"", moq.Timestamp.unscaled(0))
 
 
-def test_raw_track_abort_after_finish():
+def test_raw_track_close_after_finish():
     broadcast = moq.BroadcastProducer()
     track = broadcast.publish_track("t")
     track.finish()
-    track.abort(409)
+    track.close()
+    track.close()
+    with pytest.raises(moq.Error.Closed):
+        track.write_frame(b"late", moq.Timestamp.unscaled(0))
 
 
 def test_raw_track_write_after_finish_fails():

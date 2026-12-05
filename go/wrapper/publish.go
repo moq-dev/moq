@@ -163,9 +163,10 @@ func (d *TrackDemand) Wanted() bool {
 	return d.inner.Wanted()
 }
 
-// WantedChanged blocks until Wanted changes and returns it. The first call returns at once.
-// End a track nobody wants by closing its producer once this returns false: a
-// reader that joined since is served by the next request for the track while a request handler is live.
+// WantedChanged blocks until Wanted changes and returns it. The first call returns at once. End a
+// track nobody wants by closing its producer once this returns false: a reader that joined since
+// reads Dropped, unless the producer served a track request and a request handler is live, which
+// the next request for the track then serves.
 func (d *TrackDemand) WantedChanged(ctx context.Context) (bool, error) {
 	return d.inner.WantedChanged(ctx)
 }
@@ -226,14 +227,10 @@ func (t *TrackProducer) Largest() (*Position, error) {
 	return t.inner.Largest()
 }
 
-// Abort closes the track with an application error code.
-func (t *TrackProducer) Abort(errorCode uint16) error {
-	return t.inner.Abort(errorCode)
-}
-
-// Close releases the producer on the calling goroutine without finishing its track: a
-// track nobody wants ends cleanly, and a reader that joined since is served by the next
-// request for it while a request handler is live. The producer is unusable afterwards.
+// Close releases the producer on the calling goroutine without finishing its track: a track nobody
+// wants ends cleanly, and a reader that joined since reads Dropped, unless this track served a
+// request and a request handler is live, which the next request for it then serves. The producer is
+// unusable afterwards.
 func (t *TrackProducer) Close() { t.inner.Destroy() }
 
 // Consume reads directly from this producer's track. subscription tunes delivery
@@ -251,7 +248,7 @@ func (t *TrackProducer) Consume(subscription *Subscription) (*TrackConsumer, err
 }
 
 // Finish ends the track at the live edge, or past the highest group a requests drop gave up
-// above it. The handle remains so Abort can still run.
+// above it. The handle remains for groups below its end until Close.
 func (t *TrackProducer) Finish() error {
 	return t.inner.Finish()
 }
@@ -329,10 +326,11 @@ type TrackRequests struct {
 	inner *ffi.MoqTrackRequests
 }
 
-// RequestedFill waits for the next fill, failing with the track's cause once it is aborted.
-// (nil, nil) is for a track no reader can ask a fill of again, which this handler never sees
-// yet: it holds the track open, so a finished or released track keeps asking while readers do.
-// Cancel it to stop serving.
+// RequestedFill waits for the next fill, failing with the track's cause once it is aborted, and
+// as cancelled or (nil, nil), whichever comes first, once its broadcast closes. It returns
+// (nil, nil) once the track ends: when its producer closes unfinished, or for a finished track,
+// which its broadcast keeps for late readers, when the broadcast closes. This handler doesn't
+// keep the track open, so a fill loop ends with it. Cancel it to stop serving sooner.
 func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
 	inner, err := bridge.Call(ctx, nil, d.inner.RequestedFill)
 	if err != nil || inner == nil {

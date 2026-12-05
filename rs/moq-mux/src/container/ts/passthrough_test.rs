@@ -536,14 +536,14 @@ fn a_catalog_without_the_section_is_refused() {
 /// The section describes the track for as long as the importer lives, however the track ends.
 #[tokio::test(start_paused = true)]
 async fn the_section_goes_with_the_importer() {
-	for abort in [false, true] {
+	for dropped in [false, true] {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, config()).unwrap();
 		let mut passthrough = Passthrough::new(broadcast.clone(), catalog.reserve()).unwrap();
 		passthrough.decode(KYRION_H264).unwrap();
-		assert!(catalog.snapshot().ext.mpegts.passthrough.is_some(), "abort {abort}");
-		if abort {
-			passthrough.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		assert!(catalog.snapshot().ext.mpegts.passthrough.is_some(), "dropped {dropped}");
+		if dropped {
+			drop(passthrough);
 		} else {
 			let passthrough = passthrough.finish().unwrap();
 			assert!(
@@ -552,7 +552,7 @@ async fn the_section_goes_with_the_importer() {
 			);
 			drop(passthrough);
 		}
-		assert!(catalog.snapshot().ext.mpegts.passthrough.is_none(), "abort {abort}");
+		assert!(catalog.snapshot().ext.mpegts.passthrough.is_none(), "dropped {dropped}");
 	}
 }
 

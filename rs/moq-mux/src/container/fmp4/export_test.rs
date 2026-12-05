@@ -30,7 +30,7 @@ const RECORDING_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(
 async fn avc3_source_to_cmaf_export_roundtrip() {
 	let mut live = Live::avc3();
 	live.track.write(video_frame(0, true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let init = chunk_now(&mut exporter)
@@ -103,7 +103,7 @@ async fn legacy_aac_source_to_cmaf_export_synthesizes_esds() {
 
 	let mut live = Live::audio(config);
 	live.track.write(raw_frame(0, &[0x01, 0x02, 0x03, 0x04], true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let init = chunk_now(&mut exporter)
@@ -173,7 +173,7 @@ async fn vp8_source_to_cmaf_export_synthesizes_vp08() {
 			true,
 		))
 		.unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let init = chunk_now(&mut exporter)
@@ -320,7 +320,7 @@ async fn vp9_source_to_cmaf_export_synthesizes_vp09() {
 			.insert(name, config);
 	});
 	live.track.write(raw_frame(0, &[0x82, 0x49, 0x83, 0x42], true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let init = chunk_now(&mut exporter)
@@ -390,7 +390,7 @@ async fn av1_source_to_cmaf_export_synthesizes_av01() {
 			.insert(name, config);
 	});
 	live.track.write(raw_frame(0, &[0x12, 0x00, 0x0a, 0x0b], true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	let init = chunk_now(&mut exporter)
@@ -573,7 +573,7 @@ async fn next_chunk_reports_segment_metadata() {
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(video_frame(33_000, false)).unwrap();
 	live.track.write(video_frame(66_000, true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	// Sub-GOP cap so GOP 0 splits into two parts (the trailing part non-independent).
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
@@ -723,7 +723,7 @@ async fn ntsc_tail_uses_a_representable_catalog_cadence() {
 			.insert(name, config);
 	});
 	live.track.write(video_frame(0, true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	chunk_now(&mut exporter)
@@ -752,7 +752,7 @@ async fn unusable_framerate_uses_the_standard_fallback_rate() {
 			.insert(name, config);
 	});
 	live.track.write(raw_frame(0, &[0x82, 0x00], true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	chunk_now(&mut exporter)
@@ -1169,7 +1169,7 @@ async fn export_av(group: u64) -> (Vec<(u32, usize)>, (u32, u32)) {
 			.write(raw_frame(i * 20_000, &[0x08, 0xaa, 0xbb, 0xcc], i % group == 0))
 			.unwrap();
 	}
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let _finished = audio.finish().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
@@ -1231,7 +1231,7 @@ async fn video_that_ends_first_writes_its_tail_in_order() {
 	for i in 0..6u64 {
 		live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
 	}
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	// The audio runs on for another half second in 100 ms groups, always ready.
 	for i in 0..30u64 {
 		audio
@@ -1697,7 +1697,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 			replacement = Some(add_opus(&mut live).0);
 			fragments.extend(drain_now(&mut exporter).await);
 		}
-		audio.abort(moq_net::Error::Transport("audio device lost".into()));
+		drop(audio);
 		live.track.write(video_frame(100_000, true)).unwrap();
 		// Unless the publisher retires the failed rendition in the snapshot that lists its
 		// replacement, before the export reads the failure.
@@ -1765,7 +1765,7 @@ async fn a_continued_track_wakes_the_export() {
 	let mut cx = std::task::Context::from_waker(&waker);
 	let mut next = Box::pin(exporter.next_chunk());
 	assert!(next.as_mut().poll(&mut cx).is_pending());
-	live.track.abort(moq_net::Error::Transport("audio device lost".into()));
+	drop(live.track);
 	// The failure wakes the export, whose next poll continues the track on the replacement.
 	assert!(woken.take(), "the failure woke the export");
 	assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -1820,7 +1820,7 @@ async fn a_track_failing_before_its_config_leaves_the_init_to_the_rest() {
 		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
 	let early = kio::clock::timeout(std::time::Duration::from_millis(1), exporter.next_chunk()).await;
 	assert!(early.is_err(), "the init waits on the video's config: {early:?}");
-	live.track.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(live.track);
 	write_audio(&mut audio, 100_000, 5);
 
 	let init = chunk_now(&mut exporter).await.init().expect("init");
@@ -1852,16 +1852,16 @@ async fn a_track_failing_before_its_config_leaves_the_init_to_the_rest() {
 	);
 }
 
-/// With nothing else reading, a failed track still fails the export.
+/// With nothing else reading, a track dropped unfinished still fails the export.
 #[tokio::test(start_paused = true)]
-async fn the_last_failed_track_fails_the_export() {
+async fn the_last_dropped_track_fails_the_export() {
 	let mut live = Live::avc3();
 	live.track.write(video_frame(0, true)).unwrap();
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
 	chunk_now(&mut exporter).await.init().expect("init");
-	live.track.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(live.track);
 	let err = error_now(&mut exporter).await;
-	assert!(err.to_string().contains("camera lost"), "{err:?}");
+	assert!(matches!(err, crate::Error::Moq(moq_net::Error::Dropped)), "{err:?}");
 }
 
 /// Catalog hints that don't reach the sample entry may churn; a change that does fails
@@ -2155,7 +2155,7 @@ async fn a_new_parameter_set_stays_in_band() {
 	let sps2: &[u8] = &[0x67, 0x42, 0xc0, 0x1f, 0xde, 0xad, 0xbe, 0xee];
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(annexb_frame(33_000, &[sps2, PPS, IDR])).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
@@ -2209,7 +2209,7 @@ async fn split_parameter_sets_case(
 	live.track.write(frame(0, &leading, true)).unwrap();
 	live.track.write(frame(0, &[idr], idr_opens_group)).unwrap();
 	live.track.write(frame(33_000, &[delta], false)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
@@ -2292,7 +2292,7 @@ async fn an_in_band_keyframe_without_parameter_sets_fails() {
 	chunk_now(&mut exporter).await.init().expect("init");
 
 	live.track.write(annexb_frame(0, &[IDR])).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let err = error_now(&mut exporter).await;
 	assert!(
 		matches!(
@@ -2654,7 +2654,7 @@ async fn a_bare_keyframe_is_prefixed_with_cached_parameter_sets() {
 	let mut live = Live::avc3();
 	live.track.write(video_frame(0, true)).unwrap();
 	live.track.write(annexb_frame(33_000, &[IDR])).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
@@ -2771,7 +2771,7 @@ async fn avc3_with_a_record_exports_as_avc3() {
 			duration: None,
 		})
 		.unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 
 	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
@@ -2793,7 +2793,7 @@ async fn high10_waits_for_its_sps() {
 	assert!(pending.is_err(), "an init before the SPS: {pending:?}");
 
 	live.track.write(video_frame(0, true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let mp4_atom::Codec::Avc1(avc1) = video_codec(&init) else {
 		panic!("expected an avc1 sample entry");
@@ -2861,7 +2861,7 @@ async fn annexb_without_dimensions_waits_for_the_sps() {
 	let sps = crate::codec::h264::fixtures::SPS_IPB;
 	let pps = crate::codec::h264::fixtures::PPS;
 	live.track.write(annexb_frame(0, &[sps, pps, IDR])).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	let init = chunk_now(&mut exporter).await.init().expect("init");
 	let mp4_atom::Codec::Avc1(avc1) = video_codec(&init) else {
 		panic!("expected an avc1 sample entry built from the SPS");
@@ -3230,7 +3230,7 @@ async fn the_start_follows_the_min_delay_apart_from_the_skip_budget() {
 		for i in 0..30u64 {
 			live.track.write(video_frame(i * 33_000, i % 3 == 0)).unwrap();
 		}
-		live.track.end_with(None).unwrap();
+		live.track.end().unwrap();
 
 		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
 			.with_delay(

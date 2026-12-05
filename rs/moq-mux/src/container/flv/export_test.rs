@@ -1389,7 +1389,7 @@ async fn export_declared(reorder: u8, groups: &[&[u64]], open: bool) -> anyhow::
 	}
 	match open {
 		true => video.cut(None).unwrap(),
-		false => video.end_with(None).unwrap(),
+		false => video.finish_in_place().unwrap(),
 	}
 	let mut audio = crate::container::Producer::new(
 		audio_track,
@@ -1789,7 +1789,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 			replacement = Some(add(".aac", false));
 			assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
 		}
-		audio.abort(moq_net::Error::Transport("audio device lost".into()));
+		drop(audio);
 		video.write(frame(33, &[0, 0, 0, 1, 0x41], false)).unwrap();
 		assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
 		let mut replacement = replacement.unwrap_or_else(|| add(".aac", false));
@@ -1887,7 +1887,7 @@ async fn a_replacement_declaring_reorder_raises_the_shift() {
 	let mut exported = Vec::new();
 	assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
 
-	video.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(video);
 	assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
 	video_config.reorder = Some(2);
 	let mut replacement = add_video(&mut producer, &mut catalog, &video_config);
@@ -1969,7 +1969,7 @@ async fn a_continued_track_wakes_the_export() {
 	let mut cx = std::task::Context::from_waker(&waker);
 	let mut next = Box::pin(exporter.next());
 	assert!(next.as_mut().poll(&mut cx).is_pending());
-	high.abort(moq_net::Error::Transport("audio device lost".into()));
+	drop(high);
 	assert!(woken.take(), "the failure woke the export");
 	assert!(next.as_mut().poll(&mut cx).is_pending());
 	low.write(frame(200, &[0xbe, 0xef])).unwrap();
@@ -2043,7 +2043,7 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 	assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
 	assert!(exported.is_empty(), "the header waits on the video's config");
 
-	video.abort(moq_net::Error::Transport("camera lost".into()));
+	drop(video);
 	audio.write(frame(20)).unwrap();
 	assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
 
@@ -2152,7 +2152,7 @@ async fn delay_drops_late_frames_and_drains_the_final_frame() {
 	live.track.write(raw_frame(20_000, b"expired", true)).unwrap();
 	// Sent a delay ahead: any further would be a step in its timeline, which re-acquires.
 	live.track.write(raw_frame(300_000, b"final", true)).unwrap();
-	live.track.end_with(None).unwrap();
+	live.track.finish_in_place().unwrap();
 	live.catalog.finish().unwrap();
 	let final_frame = export.next().await.unwrap().unwrap();
 	assert!(final_frame.windows(5).any(|part| part == b"final"));

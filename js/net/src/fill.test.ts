@@ -265,7 +265,7 @@ test("fill: an answer aborted below the end does not hold the end open", async (
 		if (!parked) track.finishAt({ group: 2n, frame: 0 });
 		await yieldNow();
 		expect(track.closed.peek()).toBeNull();
-		track.abort(new Error("boom"));
+		hooks.abortTrack(track, new Error("boom"));
 		expect(track.closed.peek()).toBeNull();
 
 		requests.close();
@@ -609,6 +609,23 @@ test("fill: closing a fill drops what is still wanted, and closing the handler d
 	await expect(wireOf(broadcast).fetchGroup("video", 2n)).rejects.toBeInstanceOf(NotFound);
 
 	broadcast.close();
+});
+
+test("fill: a held handler keeps no track open, and its fill loop ends with the track", async () => {
+	for (const finished of [false, true]) {
+		const { broadcast, track } = resumed(5n);
+		const requests = track.requests();
+		const waiting = requests.requestedFill();
+		const reader = track.subscribe(history);
+		if (finished) track.finish();
+		track.close();
+		expect(await waiting).toBeUndefined();
+		expect(await requests.requestedFill()).toBeUndefined();
+		// Its readers end with the track, the handle still held.
+		const ended = drain(reader).then(() => true);
+		expect(await Promise.race([ended, yieldNow().then(() => false)])).toBe(true);
+		broadcast.close();
+	}
 });
 
 test("fill: an aborted group records nothing, so a fetch of it asks the handler again", async () => {

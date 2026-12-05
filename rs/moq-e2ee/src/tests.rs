@@ -797,22 +797,20 @@ fn reproduced_track_resumes_above_its_marks() {
 }
 
 #[test]
-fn refused_track_is_aborted() {
+fn refused_track_is_dropped() {
 	let generation = test_generation();
 	let net = net_track(generation.name("video").unwrap().as_str());
+	let demand = net.demand();
 	let unnameable = "x".repeat(65536);
 	assert_eq!(
 		generation
-			.produce(net.clone(), &unnameable)
+			.produce(net, &unnameable)
 			.map(|_| ())
 			.unwrap_err()
 			.to_string(),
 		"identity"
 	);
-	assert!(matches!(
-		net.poll_closed(&kio::Waiter::noop()),
-		Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
-	));
+	assert!(matches!(demand.poll_closed(&kio::Waiter::noop()), Poll::Ready(Ok(()))));
 }
 
 /// An application protects a single track it already holds, under a name both ends agree on,
@@ -1712,18 +1710,6 @@ fn cancellation_ends_consumer() {
 	read_frame(&mut group);
 	assert!(matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(None))));
 	assert!(matches!(pair.consumer.poll_recv_group(&waiter), Poll::Ready(Ok(None))));
-}
-
-#[test]
-fn abort_carries_its_error() {
-	let pair = pair("video");
-	pair.producer
-		.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound))
-		.unwrap();
-	assert!(matches!(
-		pair.net.poll_closed(&kio::Waiter::noop()),
-		Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
-	));
 }
 
 #[test]

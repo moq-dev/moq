@@ -232,7 +232,7 @@ pub struct Import<E: catalog::Catalog = ()> {
 	described: bool,
 	/// Carried PIDs already warned about a TS-scrambled packet.
 	scrambled: HashSet<u16>,
-	/// Whether input is still accepted: [`finish`](Self::finish) or [`abort`](Self::abort) ends it.
+	/// Whether input is still accepted: [`finish`](Self::finish) or a failure ends it.
 	input: crate::container::Input,
 }
 
@@ -1211,7 +1211,7 @@ impl<E: catalog::Catalog> Import<E> {
 		let generation = self.placement.generation + 1;
 		let (mut units, mut unplaced) = (0, 0);
 		// Each route stays in its map until it has finished, so a failure on the way leaves it
-		// for `abort` to end with the cause.
+		// to drop unfinished with the import.
 		if let Some(section) = self.sections.get_mut(&pid.as_u16()) {
 			section.settle(&self.placement);
 			(units, unplaced) = section.release(&self.timebase, &self.pts, generation)?;
@@ -1544,19 +1544,17 @@ impl<E: catalog::Catalog> Import<E> {
 		Ok(())
 	}
 
-	/// Refuse the undecoded stream on `pid` rather than carry it altered: its track ends with an
-	/// error and leaves the catalog, and the PID is dropped from here on.
+	/// Refuse the undecoded stream on `pid` rather than carry it altered: its track drops and
+	/// leaves the catalog, and the PID is dropped from here on.
 	fn refuse(&mut self, pid: Pid, why: &str) -> Result<()> {
 		self.pending.remove(&pid);
 		self.headers.remove(&pid);
-		if let Some(section) = self.retire_section(pid) {
-			section.abort(moq_net::Error::Unsupported);
-		}
+		drop(self.retire_section(pid));
 		// MPEG-1/2 video still paces the program once its PES are refused.
 		let clock = match self.retire_stream(pid) {
 			Some(stream) => {
 				let video = stream.video();
-				stream.abort(moq_net::Error::Unsupported);
+				drop(stream);
 				video
 			}
 			None => false,
@@ -1793,8 +1791,7 @@ impl<E: catalog::Catalog> Import<E> {
 	/// Input held while a step was judged is read first, failing with
 	/// [`Restarted`](Error::Restarted) if it reaches one, since this import would drop the
 	/// broadcast after it. A step [`decode`](Self::decode) already reported ends the identity
-	/// there instead. A finish that fails aborts every track with the cause, so it can't be
-	/// retried.
+	/// there instead. A finish that fails drops every track unfinished, so it can't be retried.
 	pub fn finish(mut self) -> Result<Finished<E>> {
 		self.finish_in_place()?;
 		Ok(Finished { import: self })
@@ -1933,38 +1930,28 @@ impl<E: catalog::Catalog> Import<E> {
 		&self.crc_errors
 	}
 
-	/// Abort every track with `err` instead of finishing, so subscribers see the
-	/// real cause rather than [`moq_net::Error::Dropped`]. Buffered PES is discarded.
-	/// Consumes the importer.
-	///
-	/// Unlike a drop, this leaves the tracks' HLS records to the catalog, whose abort fails them
-	/// rather than ending them as a complete recording.
-	pub fn abort(mut self, err: moq_net::Error) {
-		self.fail(err.into());
+	/// Drop every track unfinished with `cause`, which later calls report, and release the
+	/// catalog: nothing is left to wait for.
+	pub(super) fn fail(&mut self, cause: crate::Error) {
+		self.input = crate::container::Input::Failed(cause);
+		self.release();
 	}
 
-	/// Abort every track with `cause`, which later calls report, and release the catalog: nothing
-	/// is left to wait for.
-	pub(super) fn fail(&mut self, cause: crate::Error) {
-		let err = cause.reason();
-		self.input = crate::container::Input::Failed(cause);
-		for stream in std::mem::take(&mut self.streams).into_values() {
-			stream.abort(err.clone());
-		}
-		for section in std::mem::take(&mut self.sections).into_values() {
-			section.abort(err.clone());
-		}
-		let si = std::mem::replace(
+	/// Drop every track unfinished and release the catalog.
+	fn release(&mut self) {
+		self.streams.clear();
+		self.sections.clear();
+		// Its drop unadvertises the entries before the tracks go.
+		drop(std::mem::replace(
 			&mut self.si,
 			super::si::Capture::new(self.broadcast.clone(), self.catalog.clone()),
-		);
-		si.abort(err);
+		));
 		self.initial_reservation = None;
 	}
 }
 
 /// A TS import that [finished](Import::finish): every track has ended, and they can still be
-/// read or aborted, but it takes no more input.
+/// read, but it takes no more input.
 ///
 /// Dropping it releases the tracks and their catalog renditions, as dropping the [`Import`] does.
 ///
@@ -1983,21 +1970,13 @@ impl<E: catalog::Catalog> Finished<E> {
 	pub fn stats(&self) -> stats::Snapshot {
 		self.import.stats()
 	}
-
-	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
-	/// clean end instead once every group below its end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
-	}
 }
 
 impl<E: catalog::Catalog> Drop for Import<E> {
-	/// End the input unless it already ended.
+	/// Drop the tracks of an input that never finished unfinished, in the order a failure does.
 	fn drop(&mut self) {
-		if matches!(self.input, crate::container::Input::Open)
-			&& let Err(err) = self.finish_in_place()
-		{
-			tracing::warn!(%err, "failed to finish a dropped TS import");
+		if matches!(self.input, crate::container::Input::Open) {
+			self.release();
 		}
 	}
 }
@@ -2381,12 +2360,8 @@ impl<E: catalog::Catalog> SectionStream<E> {
 	}
 
 	fn finish(&mut self) -> Result<()> {
-		self.track.end_with(None)?;
+		self.track.finish_in_place()?;
 		Ok(())
-	}
-
-	fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
 	}
 }
 
@@ -2629,12 +2604,8 @@ impl<E: catalog::Catalog> PesPacketStream<E> {
 	}
 
 	fn finish(&mut self) -> Result<()> {
-		self.track.end_with(None)?;
+		self.track.finish_in_place()?;
 		Ok(())
-	}
-
-	fn abort(self, err: moq_net::Error) {
-		self.track.abort(err);
 	}
 }
 
@@ -3398,18 +3369,6 @@ impl<E: catalog::Catalog> Stream<E> {
 		Ok(0)
 	}
 
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Stream::H264 { import, .. } => import.abort(err),
-			Stream::H265 { import, .. } => import.abort(err),
-			Stream::Aac(stream) => stream.abort(err),
-			Stream::Opus(stream) => stream.abort(err),
-			Stream::Legacy(stream) => stream.abort(err),
-			Stream::PesPacket(stream) => stream.abort(err),
-			Stream::Clock | Stream::Ignored => {}
-		}
-	}
-
 	/// Whether the stream's PTS keeps a cadence `PTS_error` grades. Verbatim streams with none
 	/// (SCTE-35, DVB subtitles) are left ungraded rather than watched against an invented one.
 	fn cadenced(&self) -> bool {
@@ -4110,12 +4069,6 @@ impl<E: CatalogExt> AacStream<E> {
 		}
 		Ok(drained)
 	}
-
-	fn abort(mut self, err: moq_net::Error) {
-		if let Some(import) = self.import.take() {
-			import.abort(err);
-		}
-	}
 }
 
 /// One Opus elementary stream. The channels come from the PMT descriptors and the rate
@@ -4185,10 +4138,6 @@ impl OpusStream {
 		// The last group ends where its last packet does, rather than at an end estimated from cadence.
 		self.close_group()?;
 		Ok(self.import.finish_in_place()?)
-	}
-
-	fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
 	}
 }
 
@@ -4740,12 +4689,6 @@ impl<E: CatalogExt> LegacyStream<E> {
 		}
 		Ok(drained)
 	}
-
-	fn abort(mut self, err: moq_net::Error) {
-		if let Some(import) = self.import.take() {
-			import.abort(err);
-		}
-	}
 }
 
 /// Swallow a [`MissingKeyframe`](crate::container::MissingKeyframe) from a video
@@ -4999,7 +4942,7 @@ pub(super) mod test {
 
 	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
-	async fn abort_summarizes_the_final_damage_burst() {
+	async fn a_drop_summarizes_the_final_damage_burst() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut import = super::Import::new(broadcast, catalog.reserve());
@@ -5008,7 +4951,7 @@ pub(super) mod test {
 		for _ in 0..3 {
 			import.damage(pid, &error).unwrap();
 		}
-		import.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		drop(import);
 		logs_assert(|lines| {
 			let summary: Vec<_> = lines
 				.iter()
@@ -5017,7 +4960,7 @@ pub(super) mod test {
 			if summary.len() == 1 && summary[0].contains("count=2") {
 				Ok(())
 			} else {
-				Err(format!("expected the aborted burst's two drops, got {summary:?}"))
+				Err(format!("expected the final burst's two drops, got {summary:?}"))
 			}
 		});
 	}
@@ -8504,10 +8447,10 @@ pub(super) mod test {
 		}
 	}
 
-	/// A finish that fails is final: every track aborts with the cause rather than staying open,
-	/// and later calls report it instead of finishing again or accepting input.
+	/// A finish that fails is final: every track drops unfinished rather than staying open, and
+	/// later calls report it instead of finishing again or accepting input.
 	#[tokio::test]
-	async fn a_failed_finish_aborts_every_track() {
+	async fn a_failed_finish_drops_every_track() {
 		use crate::catalog::hang::Catalog;
 		use crate::container::ts::catalog::Ext;
 
@@ -8542,7 +8485,7 @@ pub(super) mod test {
 		let ended = kio::clock::timeout(Duration::from_millis(50), track.recv_group())
 			.await
 			.expect("the track ends");
-		assert!(ended.is_err(), "the track aborts rather than finishing");
+		assert!(ended.is_err(), "the track drops rather than finishing");
 
 		let retried = import.finish_in_place().unwrap_err();
 		assert!(
@@ -11896,7 +11839,10 @@ pub(super) mod test {
 			matches!(&err, super::Error::Malformed(msg) if msg.contains("without a media timestamp")),
 			"{err:#}"
 		);
-		assert!(import.sections.contains_key(&0x21), "the route is left for `abort`");
+		assert!(
+			import.sections.contains_key(&0x21),
+			"the route is left to drop with the import"
+		);
 	}
 
 	/// A PMT dropping a section PID past a lone PCR ends it as end of input would: the section

@@ -79,16 +79,6 @@ impl Producer {
 		drop(self.inner.finish()?);
 		Ok(())
 	}
-
-	/// Abort the track with `err`, consuming the handle.
-	///
-	/// # Errors
-	///
-	/// A net error if the track is already closed.
-	pub fn abort(self, err: moq_net::Error) -> Result<()> {
-		self.inner.abort(err)?;
-		Ok(())
-	}
 }
 
 impl fmt::Debug for Producer {

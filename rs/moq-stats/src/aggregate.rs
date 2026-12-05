@@ -1658,8 +1658,8 @@ mod tests {
 	#[allow(dead_code, reason = "held for their drop, never read")]
 	struct NodeBroadcast {
 		source: origin::Route,
-		bucket: moq_json::snapshot::Producer<BucketFrame>,
-		track: track::Producer,
+		/// The bucket track and its writer, dropped to fail the node's reader.
+		writer: Option<(moq_json::snapshot::Producer<BucketFrame>, track::Producer)>,
 		frame: TrafficFrame,
 		epoch: Epoch,
 	}
@@ -1693,8 +1693,7 @@ mod tests {
 				.expect("create track");
 			let config = moq_json::snapshot::Config::default().with_deltas(false);
 			Self {
-				bucket: moq_json::snapshot::Producer::new(track.clone(), config),
-				track,
+				writer: Some((moq_json::snapshot::Producer::new(track.clone(), config), track)),
 				source,
 				frame: TrafficFrame::new(),
 				epoch,
@@ -1714,15 +1713,14 @@ mod tests {
 				epoch: self.epoch.clone(),
 				tiers: BTreeMap::from([(String::new(), bucket)]),
 			};
-			self.bucket.update(&frame, next_stamp(&self.track)).expect("publish");
+			let (bucket, track) = self.writer.as_mut().expect("traffic not failed");
+			bucket.update(&frame, next_stamp(track)).expect("publish");
 		}
 
-		/// Fail the node's reader while the broadcast stays announced.
-		fn fail_traffic(&self) {
-			self.track
-				.clone()
-				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-				.unwrap();
+		/// Fail the node's reader while the broadcast stays announced: the track, created upfront,
+		/// drops unfinished while read, so its reader reads `Dropped`.
+		fn fail_traffic(&mut self) {
+			self.writer = None;
 		}
 	}
 
@@ -1832,7 +1830,7 @@ mod tests {
 
 		node.lister.remove(broadcast::Kind::Track, node.name.clone()).unwrap();
 		node.lister.add(node.name.clone(), timed()).unwrap();
-		// The relist re-arms one retry. The in-process route resumes an aborted
+		// The relist re-arms one retry. The in-process route resumes a dropped
 		// track itself, so refusing that resume is what ends the read and spends
 		// the retry. Each newer snapshot re-arms it for one more copy; a copy
 		// holding only replays earns none.
@@ -1860,10 +1858,9 @@ mod tests {
 					assert!(update.is_pending(), "replayed {bytes} bytes at {stamp}");
 				}
 			}
-			track
-				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-				.unwrap();
-			node.refuse("the route to resume the aborted track");
+			drop(writer);
+			drop(track);
+			node.refuse("the route to resume the dropped track");
 		}
 		assert!(node.request().is_none(), "a replay re-armed the retry");
 	}
@@ -1879,10 +1876,9 @@ mod tests {
 		let mut writer = moq_json::snapshot::Producer::new(track.clone(), Default::default());
 		writer.update(&node.snapshot(100), stamp).unwrap();
 		assert!(node.poll().is_ready());
-		track
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
-		node.refuse("the route to resume the aborted track");
+		drop(writer);
+		drop(track);
+		node.refuse("the route to resume the dropped track");
 
 		// The retry's copy replays the last snapshot, which re-arms nothing, then
 		// ends cleanly: the node waits for the listing's next offer, with nothing

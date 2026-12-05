@@ -300,11 +300,13 @@ mod tests {
 			moq_net::origin::RouteKind::Restart,
 			"the derivative path never goes absent across a source restart"
 		);
+		// Dropped with its ladder, the retired catalog ends with an error: a clean end would tell
+		// readers the content finished rather than moved to the new identity.
 		loop {
 			match old_catalog.recv_group().await {
 				Ok(Some(_)) => continue,
-				Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)) => break,
-				_ => panic!("the retired catalog must report deliberate cancellation"),
+				Err(_) => break,
+				Ok(None) => panic!("the retired catalog ended cleanly"),
 			}
 		}
 		assert!(!second.is_closed(), "the new ladder serves immediately");

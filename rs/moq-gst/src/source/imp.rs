@@ -3719,8 +3719,8 @@ mod session_tests {
 		};
 		super::RUNTIME.block_on(buffers.recv()).unwrap();
 
-		// An abort drops what its readers have yet to take, so it waits for the frame above.
-		producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		// A drop discards what its readers have yet to take, so it waits for the frame above.
+		drop(producer);
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 
 		// The identity serves the track again, with the frame the pad already played.
@@ -4757,11 +4757,7 @@ mod session_tests {
 			)
 		});
 		// The pad plays out the failure while the identity is still announced.
-		first
-			.video
-			.take()
-			.unwrap()
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		drop(first.video.take().unwrap());
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 		first.route.as_ref().unwrap().withdraw();
 		await_event(&mut follow, |event| {

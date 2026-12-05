@@ -235,12 +235,6 @@ impl<T: Serialize> Snapshot<T> {
 		drop(self.inner.finish()?);
 		Ok(())
 	}
-
-	/// Abort the track with `err`, which consumers see in place of a clean end, and retire its
-	/// catalog entry.
-	pub fn abort(self, err: moq_net::Error) -> crate::Result<()> {
-		Ok(self.inner.abort(err)?)
-	}
 }
 
 /// Publishes an append-log JSON track, advertised in the catalog for as long as this handle lives.
@@ -281,8 +275,8 @@ impl<T: Serialize> Stream<T> {
 
 	/// Create a subscriber for the underlying track.
 	///
-	/// Still hands one back once a failed write has ended the log: the subscriber surfaces the abort
-	/// on its first read.
+	/// Still hands one back once a failed write has released the log: the subscriber sees it end on
+	/// its first read.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		self.inner.consume()
 	}
@@ -336,12 +330,6 @@ impl<T: Serialize> Stream<T> {
 		// Retired along with the entry, as promised.
 		drop(self.inner.finish()?);
 		Ok(())
-	}
-
-	/// Abort the track with `err`, which consumers see in place of a clean end, and retire its
-	/// catalog entry.
-	pub fn abort(self, err: moq_net::Error) -> crate::Result<()> {
-		Ok(self.inner.abort(err)?)
 	}
 }
 
@@ -740,16 +728,24 @@ mod test {
 			}
 		}
 
-		let (mut broadcast, catalog) = catalog();
+		let (broadcast, catalog) = catalog();
 		let mut requests = broadcast.requests();
 		let listed = std::sync::Arc::new(Listed {
 			catalog: catalog.clone(),
 			at_wake: Default::default(),
 		});
+		// Served from a request, as only such a track is asked for again once dropped while read.
+		let consumer = broadcast.consume();
+		let mut reader = std::pin::pin!(consumer.track("status").unwrap().subscribe(None));
+		assert!((&mut reader).now_or_never().is_none());
+		let Poll::Ready(Ok(request)) = requests.poll_requested_track(&kio::Waiter::noop()) else {
+			panic!("the reader asks for the track");
+		};
+		let net = request.accept(timed().with_compression(moq_net::track::Compression::Deflate));
 		let status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default(), Options::default())
+			.json_snapshot::<Value>(net, Config::default(), Options::default())
 			.unwrap();
-		let _reader = status.consume();
+		let _reader = reader.now_or_never().unwrap().unwrap();
 		let waiter = kio::Waiter::new(std::task::Waker::from(listed.clone()));
 		assert!(requests.poll_requested_track(&waiter).is_pending());
 
@@ -950,6 +946,8 @@ mod test {
 			"a record after the failure would land on a track the retired entry no longer advertises"
 		);
 
+		// Dropping the failed log ends its reader unfinished.
+		drop(chat);
 		let waiter = kio::Waiter::noop();
 		assert!(matches!(track.poll_recv_group(&waiter), Poll::Ready(Err(_))));
 	}

@@ -408,10 +408,10 @@ impl TryFrom<MoqAudioFrame> for moq_audio::Frame {
 /// passed at publish time.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
-/// `Internal`) with no request handler, or when this producer served such a request and no
-/// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
-/// moq-transport reader sees as `Internal`: its wire has no such code.
+/// does reads `Dropped` (a remote reader sees `Internal`), unless this producer served a track
+/// request and a request handler is live: then the broadcast's next request for the track serves
+/// it, once per join so a handler failing every time cannot loop. Still open when its broadcast
+/// closes, it is released then, and a reader still reading reads `Unroutable`.
 #[derive(uniffi::Object)]
 pub struct MoqAudioProducer {
 	inner: std::sync::Mutex<Option<moq_audio::encode::Producer>>,
@@ -422,14 +422,15 @@ pub struct MoqAudioProducer {
 	children: crate::producer::Children,
 }
 
-// Closed with its broadcast before its finish, the track ends with the close's cause.
+// Closed with its broadcast before its finish, the track is released as a drop would.
 impl crate::producer::Child for MoqAudioProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::runtime().enter();
-		if let Some(producer) = self.inner.lock().unwrap().take() {
+		let producer = self.inner.lock().unwrap().take();
+		if producer.is_some() {
 			self.reservation.lock().unwrap().take();
-			producer.abort(err);
 		}
+		drop(producer);
 	}
 }
 

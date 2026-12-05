@@ -12,6 +12,21 @@ import 'package:test/test.dart' hide Retry;
 const timeout = Duration(seconds: 10);
 
 /// The next announce event.
+/// Subscribe to [name], returning the request it makes and the subscribe its answer completes.
+Future<(TrackRequest, Future<TrackConsumer>)> requested(
+  BroadcastProducer broadcast,
+  BroadcastRequests requests,
+  String name,
+) async {
+  final subscribe = broadcast
+      .consume()
+      .subscribeTrack(name: name, subscription: null)
+      .timeout(timeout);
+  final request = (await requests.requestedTrack().timeout(timeout))!;
+  expect(request.name(), name);
+  return (request, subscribe);
+}
+
 Future<AnnounceEvent> nextRoute(AnnounceConsumer announced) async {
   final event = await announced.next().timeout(timeout);
   if (event == null) throw StateError('announce stream ended');
@@ -220,13 +235,21 @@ void main() {
       throwsA(isA<ClosedMoqException>()),
     );
 
-    final track = broadcast.publishTrack(name: 'status', info: null);
-    final demand = track.demand();
-    while (await demand.wantedChanged().timeout(timeout)) {}
-    final late = await broadcast
+    // Published upfront, a track is never asked for again: its reader fails.
+    final upfront = broadcast.publishTrack(name: 'upfront', info: null);
+    final reader = await broadcast
         .consume()
-        .subscribeTrack(name: 'status', subscription: null)
+        .subscribeTrack(name: 'upfront', subscription: null)
         .timeout(timeout);
+    upfront.dispose();
+    await expectLater(
+      reader.readFrame().timeout(timeout),
+      throwsA(isA<DroppedMoqException>()),
+    );
+
+    final (served, subscribe) = await requested(broadcast, requests, 'status');
+    final track = served.accept(info: null);
+    final late = await subscribe;
     track.dispose();
 
     final request = (await requests.requestedTrack().timeout(timeout))!;
@@ -1122,27 +1145,32 @@ void main() {
     final requests = broadcast.requests();
     final catalog = moq_media.CatalogProducer(broadcast: broadcast);
 
-    moq_audio.ProducerOptions mic(String? track) => moq_audio.ProducerOptions(
+    final mic = moq_audio.ProducerOptions(
       input: moq_audio.EncoderInput(
         format: moq_audio.SampleFormat.f32,
         sampleRate: 48000,
         channels: 1,
       ),
       output: moq_audio.EncoderOutput(codec: moq_audio.Codec.opus()),
-      track: track,
     );
-    final audio = moq_audio.Producer(catalog: catalog, options: mic('mic'));
-    var late = await broadcast
-        .consume()
-        .subscribeTrack(name: 'mic', subscription: null)
-        .timeout(timeout);
+    final (micRequest, micSubscribe) = await requested(
+      broadcast,
+      requests,
+      'mic',
+    );
+    final audio = moq_audio.Producer.requested(
+      catalog: catalog,
+      request: micRequest,
+      options: mic,
+    );
+    var late = await micSubscribe;
     audio.dispose();
     var request = (await requests.requestedTrack().timeout(timeout))!;
     expect(request.name(), 'mic');
     final served = moq_audio.Producer.requested(
       catalog: catalog,
       request: request,
-      options: mic(null),
+      options: mic,
     );
     for (var i = 0; i < 3; i++) {
       served.write(
@@ -1155,35 +1183,36 @@ void main() {
     expect(await late.readFrame().timeout(timeout), isNotNull);
     late.cancel();
 
-    moq_video.ProducerOptions camera(String? track) =>
-        moq_video.ProducerOptions(
-          input: moq_video.EncoderInput(
-            format: moq_video.PixelFormat.rgba(),
-            width: 320,
-            height: 240,
-            framerate: moq_video.FrameRate(numerator: 30, denominator: 1),
-          ),
-          output: moq_video.EncoderOutput(
-            codec: moq_video.Codec.h264(),
-            backend: moq_video.SoftwareEncoder(),
-          ),
-          track: track,
-        );
-    final video = await moq_video.Producer.open(
-      catalog: catalog,
-      options: camera('camera'),
+    final camera = moq_video.ProducerOptions(
+      input: moq_video.EncoderInput(
+        format: moq_video.PixelFormat.rgba(),
+        width: 320,
+        height: 240,
+        framerate: moq_video.FrameRate(numerator: 30, denominator: 1),
+      ),
+      output: moq_video.EncoderOutput(
+        codec: moq_video.Codec.h264(),
+        backend: moq_video.SoftwareEncoder(),
+      ),
     );
-    late = await broadcast
-        .consume()
-        .subscribeTrack(name: 'camera', subscription: null)
-        .timeout(timeout);
+    final (cameraRequest, cameraSubscribe) = await requested(
+      broadcast,
+      requests,
+      'camera',
+    );
+    final video = await moq_video.Producer.requested(
+      catalog: catalog,
+      request: cameraRequest,
+      options: camera,
+    );
+    late = await cameraSubscribe;
     video.dispose();
     request = (await requests.requestedTrack().timeout(timeout))!;
     expect(request.name(), 'camera');
     final next = await moq_video.Producer.requested(
       catalog: catalog,
       request: request,
-      options: camera(null),
+      options: camera,
     );
     await next.write(
       frame: moq_video.Frame(
@@ -1198,23 +1227,16 @@ void main() {
     broadcast.close();
   });
 
-  test('JSON release serves a reader that joined late', () async {
+  test('JSON release serves a reader of a requested track', () async {
     final broadcast = BroadcastProducer();
     final requests = broadcast.requests();
     final info = MoqTrackInfo(timescale: 1000000, refresh: MoqTrackRefresh());
+    final (served, subscribe) = await requested(broadcast, requests, 'events');
     final producer = moq_json.StreamProducer(
       broadcast: broadcast,
-      track: broadcast.publishTrack(name: 'events', info: info),
+      track: served.accept(info: info),
     );
-    final demand = producer.demand();
-    while (await demand.wantedChanged().timeout(timeout)) {}
-
-    final late = moq_json.StreamConsumer(
-      track: await broadcast
-          .consume()
-          .subscribeTrack(name: 'events', subscription: null)
-          .timeout(timeout),
-    );
+    final late = moq_json.StreamConsumer(track: await subscribe);
     producer.dispose();
 
     final request = (await requests.requestedTrack().timeout(timeout))!;

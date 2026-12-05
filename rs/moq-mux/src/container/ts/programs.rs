@@ -606,7 +606,8 @@ impl Programs {
 			.filter(|(_, program)| leaving(program))
 			.map(|(index, program)| (index, (program.import.stats(), program.import.errors().clone())))
 			.collect();
-		// A refusal leaves every program listed, so the caller's abort reaches them all.
+		// A refusal leaves every program listed, so dropping the importer after it ends them all
+		// unfinished.
 		for program in self.programs.iter_mut().filter(|program| leaving(program)) {
 			tracing::info!(
 				program = program.number,
@@ -937,8 +938,8 @@ impl Programs {
 	/// The finished tracks stay servable while the [`Finished`] programs are held, so hand them and
 	/// their [`broadcasts`](Finished::broadcasts) to a [`Linger`](crate::Linger) to keep them up for
 	/// late subscribers. Fails when the input ended before its PAT listed a program or any program
-	/// declared a track. A finish that fails aborts every program with the cause, so it can't be
-	/// retried.
+	/// declared a track. A finish that fails drops every program's tracks unfinished, so it can't
+	/// be retried.
 	pub fn finish(mut self) -> Result<Finished> {
 		if let Err(err) = self.end() {
 			self.fail(err.clone().into());
@@ -973,22 +974,17 @@ impl Programs {
 			.collect()
 	}
 
-	/// Abort every program's catalog and media tracks with `err`. Consumes the importer.
-	pub fn abort(mut self, err: moq_net::Error) {
-		self.fail(err.into());
-	}
-
-	/// Abort every program's catalog and media tracks with `cause`.
+	/// Drop every program's media tracks unfinished, which retires them from its catalog, and
+	/// refuse later input with `cause`.
 	fn fail(&mut self, cause: crate::Error) {
 		for program in &mut self.programs {
-			program.catalog.clone().abort(cause.reason());
 			program.import.fail(cause.clone());
 		}
 	}
 }
 
 /// Every program of a multiplex [finished](Programs::finish): every track has ended, and they can
-/// still be read or aborted, but it takes no more input.
+/// still be read, but it takes no more input.
 ///
 /// Dropping it releases every program's tracks, which leave their broadcasts' listings.
 ///
@@ -1011,11 +1007,6 @@ impl Finished {
 	/// Every program's counters in one map; see [`Programs::stats`].
 	pub fn stats(&self) -> stats::Snapshot {
 		self.programs.stats()
-	}
-
-	/// Abort every program's catalog and media tracks with `err`; see [`Programs::abort`].
-	pub fn abort(self, err: moq_net::Error) {
-		self.programs.abort(err);
 	}
 }
 
@@ -1821,7 +1812,8 @@ mod test {
 	}
 
 	/// A dropped program that cannot finish refuses the multiplex, as at the end of the input,
-	/// and stays listed for the abort that follows, so its subscribers see the cause.
+	/// and stays listed, so dropping the importer leaves its catalog unfinished rather than
+	/// finished.
 	#[tokio::test(start_paused = true)]
 	async fn a_retired_program_that_cannot_finish_refuses_the_multiplex() {
 		let origin = crate::source::produce_origin();
@@ -1851,18 +1843,20 @@ mod test {
 			matches!(&err, Error::Malformed(msg) if msg.contains("without a media timestamp")),
 			"{err}"
 		);
-		programs.abort(moq_net::Error::Transport("decode failed".into()));
+		drop(programs);
 		let err = loop {
 			match catalog.next().await {
 				Ok(Some(_)) => {}
 				other => break other.unwrap_err(),
 			}
 		};
-		assert!(matches!(err, crate::Error::Moq(moq_net::Error::Transport(ref reason)) if reason == "decode failed"));
+		assert!(matches!(err, crate::Error::Moq(moq_net::Error::Dropped)), "{err}");
 	}
 
+	/// Dropping the importer leaves every program's catalog unfinished rather than ending it
+	/// cleanly.
 	#[tokio::test(start_paused = true)]
-	async fn internal_program_abort_preserves_the_catalog_error() {
+	async fn dropped_programs_leave_every_catalog_unfinished() {
 		let origin = crate::source::produce_origin();
 		let mut programs = Programs::new(
 			origin,
@@ -1871,7 +1865,7 @@ mod test {
 		);
 		programs.decode(&two_programs()).unwrap();
 		let mut consumers: Vec<_> = programs.programs.iter().map(|p| p.catalog.consume().unwrap()).collect();
-		programs.abort(moq_net::Error::Transport("decode failed".into()));
+		drop(programs);
 		for consumer in &mut consumers {
 			let err = loop {
 				match consumer.next().await {
@@ -1879,9 +1873,7 @@ mod test {
 					other => break other.unwrap_err(),
 				}
 			};
-			assert!(
-				matches!(err, crate::Error::Moq(moq_net::Error::Transport(ref reason)) if reason == "decode failed")
-			);
+			assert!(matches!(err, crate::Error::Moq(moq_net::Error::Dropped)), "{err}");
 		}
 	}
 

@@ -21,11 +21,6 @@ export interface Finished<T> {
 	readonly end: number;
 	/** The window's absolute indices; see {@link Producer.range}. */
 	readonly range: Span;
-	/**
-	 * Mirrors the Rust `window::Finished::abort`, and like it changes nothing a reader sees: every group
-	 * finished, so readers still draining get the rest of the window and its clean end, not `err`.
-	 */
-	abort(err: Error): void;
 }
 
 /**
@@ -62,6 +57,8 @@ export class Producer<T> {
 	#unwatch?: () => void;
 	// A scale-less refresh that waits for a key past the newest group's, which the next write answers.
 	#deferred = false;
+	// The refresh failure that stopped publishing, which every later edit and finish reports.
+	#failed?: Error;
 
 	/** Wrap a track to publish a window into it. */
 	constructor(config: Producer.Config) {
@@ -86,12 +83,14 @@ export class Producer<T> {
 			return;
 		}
 
-		// Nobody awaits a refresh, so a failed write has no caller to report to. Abort the track rather
-		// than leave its newest group without the window, where a joiner would wait.
+		// Nobody awaits a refresh, so a failed write has no caller to report to. Keep the cause for
+		// later calls and close the track rather than leave its newest group without the window, where
+		// a joiner would wait.
 		try {
 			this.#write(this.#encoder.snapshot(), at);
 		} catch (err) {
-			this.#close(err instanceof Error ? err : new Error(String(err)));
+			this.#failed = err instanceof Error ? err : new Error(String(err));
+			this.close();
 		}
 	}
 
@@ -152,6 +151,7 @@ export class Producer<T> {
 	}
 
 	#assertOpen(): void {
+		if (this.#failed) throw this.#failed;
 		if (this.#finished) throw new Error("track is closed");
 	}
 
@@ -194,35 +194,37 @@ export class Producer<T> {
 		group.finish();
 	}
 
-	/** Finish the track, closing any open group, and return it as {@link Finished}. */
+	/**
+	 * Finish the track, closing any open group, and return it as {@link Finished}. Throws the failure
+	 * that stopped a refresh instead, which already released the track.
+	 */
 	finish(): Finished<T> {
-		this.#close();
+		if (this.#failed) throw this.#failed;
+		this.#close(true);
 		return this;
 	}
 
 	/**
-	 * Abort the track with `err`, so readers see the cause rather than a complete window. Idempotent,
-	 * and a no-op after {@link finish}: the window is already complete.
+	 * Release the track without finishing it, so readers see it end short rather than a complete
+	 * window. Idempotent, and a no-op after {@link finish}: the window is already complete.
 	 */
-	abort(err: Error): void {
-		this.#close(err);
+	close(): void {
+		this.#close(false);
 	}
 
-	#close(abort?: Error): void {
+	#close(finish: boolean): void {
 		if (this.#finished) return;
 		this.#finished = true;
 		this.#unwatch?.();
 		this.#unwatch = undefined;
 
-		if (abort) {
-			// The track's abort ends the open group with `abort` first, so its readers see the cause.
-			this.#track.abort(abort);
-			this.#group?.abort();
-		} else {
+		if (finish) {
 			this.#group?.finish();
 			this.#track.finish();
-			this.#track.close();
+		} else {
+			this.#group?.abort();
 		}
+		this.#track.close();
 		this.#group = undefined;
 	}
 }

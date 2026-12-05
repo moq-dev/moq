@@ -694,7 +694,7 @@ export class Encoder {
 				if (encoder.state !== "closed") encoder.close();
 				// The broadcast owns this static track across gaps (a disable, or with `onDemand: "all"` a demand
 				// gap). Close the current group, marking the break so a later subscriber resumes on the same
-				// track without the pre-gap group reading as live. A fatal encoder error aborts the track instead.
+				// track without the pre-gap group reading as live. A fatal encoder error closes the track instead.
 				if (track.closed.peek() === undefined) producer.discontinuity();
 			}
 		});
@@ -705,7 +705,7 @@ export class Encoder {
 		if (failure.peek()) return;
 		const cause = error instanceof Error ? error : new Error(String(error));
 		failure.set(cause);
-		track.abort(cause);
+		track.close();
 	}
 
 	// Publishes the catalog for the probe: its codec string, the coded-size ceiling, and the bitrate and

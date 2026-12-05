@@ -55,7 +55,9 @@ import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -113,6 +115,24 @@ class SmokeTest {
             assertNull(producer.priorityChanged(12))
             producer.finish()
             requests.cancel()
+        }
+    }
+
+    @Test
+    fun `ending a datagram producer releases it under a suspended priority wait`() = runTest {
+        BroadcastProducer().use { broadcast ->
+            broadcast.createDatagrams("events", null).use { producer ->
+                val reader = broadcast.consume().datagrams("events")
+                // Undispatched, so the wait is parked natively, holding the handle, before the end.
+                val wait =
+                    async(start = CoroutineStart.UNDISPATCHED) {
+                        runCatching { producer.priorityChanged(producer.priority()) }
+                    }
+                producer.end()
+                assertIs<MoqException.Cancelled>(wait.await().exceptionOrNull())
+                assertFailsWith<MoqException.Dropped> { reader.recv() }
+                assertFailsWith<MoqException.Closed> { producer.priority() }
+            }
         }
     }
 
@@ -464,6 +484,20 @@ class SmokeTest {
         }
     }
 
+    /**
+     * Subscribe to [name], returning the request it makes and the subscribe its answer completes.
+     */
+    private suspend fun CoroutineScope.requested(
+        broadcast: BroadcastProducer,
+        requests: BroadcastRequests,
+        name: String,
+    ): Pair<TrackRequest, Deferred<TrackConsumer>> {
+        val subscribe = async { broadcast.consume().subscribeTrack(name, null) }
+        val request = assertNotNull(requests.requestedTrack())
+        assertEquals(name, request.name())
+        return request to subscribe
+    }
+
     @Test
     fun `releasing a producer ends an on-demand track`() = runTest {
         BroadcastProducer().use { broadcast ->
@@ -474,10 +508,15 @@ class SmokeTest {
                 idle.close()
                 assertFailsWith<MoqException.Closed> { idleDemand.wantedChanged() }
 
-                val track = broadcast.publishTrack("status", null)
-                val demand = track.demand()
-                while (demand.wantedChanged()) {}
-                val late = broadcast.consume().subscribeTrack("status", null)
+                // Published upfront, a track is never asked for again: its reader fails.
+                val upfront = broadcast.publishTrack("upfront", null)
+                val reader = broadcast.consume().subscribeTrack("upfront", null)
+                upfront.close()
+                assertFailsWith<MoqException.Dropped> { reader.readFrame() }
+
+                val (served, subscribe) = requested(broadcast, requests, "status")
+                val track = served.accept(null)
+                val late = subscribe.await()
                 track.close()
 
                 val request = assertNotNull(requests.requestedTrack())
@@ -775,7 +814,8 @@ class SmokeTest {
     }
 
     /**
-     * A native encoder serves a track asked for again after its producer was released while read.
+     * A native encoder serves a track asked for again after the producer serving its request was
+     * released while read.
      */
     @Test
     fun `native encoders serve a renewal`() = runTest {
@@ -792,8 +832,9 @@ class SmokeTest {
                             ),
                         output = AudioEncoderOutput(codec = AudioCodec.opus()),
                     )
-                val audio = AudioProducer(catalog, mic.copy(track = "mic"))
-                var late = broadcast.consume().subscribeTrack("mic", null)
+                val (micRequest, micSubscribe) = requested(broadcast, requests, "mic")
+                val audio = AudioProducer.requested(catalog, micRequest, mic)
+                var late = micSubscribe.await()
                 audio.close()
                 var request = assertNotNull(requests.requestedTrack())
                 assertEquals("mic", request.name())
@@ -824,8 +865,9 @@ class SmokeTest {
                                 backend = softwareEncoder,
                             ),
                     )
-                val video = VideoProducer.open(catalog, camera.copy(track = "camera"))
-                late = broadcast.consume().subscribeTrack("camera", null)
+                val (cameraRequest, cameraSubscribe) = requested(broadcast, requests, "camera")
+                val video = VideoProducer.requested(catalog, cameraRequest, camera)
+                late = cameraSubscribe.await()
                 video.close()
                 request = assertNotNull(requests.requestedTrack())
                 assertEquals("camera", request.name())
@@ -844,15 +886,13 @@ class SmokeTest {
     }
 
     @Test
-    fun `json release serves a reader that joined late`() = runTest {
+    fun `json release serves a reader of a requested track`() = runTest {
         BroadcastProducer().use { broadcast ->
             broadcast.requests().use { requests ->
                 val info = TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000uL)
-                val producer = StreamProducer(broadcast, broadcast.publishTrack("events", info))
-                val demand = producer.demand()
-                while (demand.wantedChanged()) {}
-
-                val late = StreamConsumer(broadcast.consume().subscribeTrack("events", null))
+                val (served, subscribe) = requested(broadcast, requests, "events")
+                val producer = StreamProducer(broadcast, served.accept(info))
+                val late = StreamConsumer(subscribe.await())
                 producer.close()
 
                 val request = assertNotNull(requests.requestedTrack())
