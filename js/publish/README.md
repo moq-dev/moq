@@ -85,7 +85,7 @@ A nested `<video>` shows the raw capture; a `<canvas>` is drawn by the element.
 Capture failures are observable through `el.sources.video`, `el.sources.audio`,
 and `el.sources.file`. Every source reports its phase in `out.state`: `off`,
 `prompting`, `live` with its media, or `ended` with a reason (`dismissed` when
-permission is refused or a picker dismissed, `stopped`, or `error` with the `Error`). A refused capture is not retried until permission, device selection,
+permission is refused or a picker dismissed, `stopped` when a screen share ends, or `error` with the `Error`). A refused capture is not retried until permission, device selection,
 constraints, or the source's enabled state changes. `<moq-publish-ui>` shows
 camera and microphone failures in its status badge.
 

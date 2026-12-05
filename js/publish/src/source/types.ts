@@ -10,7 +10,8 @@ export type Media = {
 
 /** Why a source stopped producing media. */
 export type End =
-	// The capture ended on its own: the user stopped sharing, or the device or surface went away.
+	// A screen share ended on its own: the user stopped sharing, or the surface went away. A camera
+	// or microphone that goes away and can't be reopened reports the reopen's `error` instead.
 	| { reason: "stopped" }
 	// The user dismissed the picker or refused permission.
 	| { reason: "dismissed" }
