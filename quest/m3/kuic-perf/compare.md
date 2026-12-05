@@ -1,0 +1,72 @@
+# [M] One command measures a kuic change against its merge-base
+
+## Goal
+
+On the measurement host, one command takes a kuic branch, builds it and
+its merge-base with `main`, and reports what
+[the rule](/quest/m3/kuic-perf/README.md) asks a PR to record:
+instructions for every counted kuic row, code size, and, when either
+moved, cycles and instruction-cache refills per instruction with the run's
+own A/A noise. It prints the table a PR pastes under `## Validation`, and
+exits non-zero on a miss. `rs/kuic/AGENTS.md` then names the command where
+it names a procedure today, and `bench/README.md` documents it.
+
+## Plan
+
+The epic's README has the decisions, the measured facts about the
+measurement host, and the procedure this replaces step for step.
+Recommended, for the implementer to confirm:
+
+- **Wrap what exists; add only what is missing.** Instructions are swole's
+  `sim` through `sh/rs/instructions.sh`, given a way to select one
+  package's targets without a file of row names. The hardware pass is
+  swole's `bench` once
+  [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) has moved
+  kuic's benches to its harness (`just bench <base> -- -p kuic ...`
+  already holds the benchmark lock and splits its events into passes the
+  CPU can count), and `perf stat` on the bench binaries until then.
+  Prototype scripts for the `perf stat` form (`run.sh`, `analyze.py`) are
+  on the local branch `proto/quic-ext/notes` in the maintainer's checkout,
+  under `proto-notes/iterate1/hw/`.
+- **What swole lacks goes to swole.** Three things the rule needs were
+  measured to matter and are not known to be in swole's `bench` mode: the
+  instruction cache counted with the vendor's refill events where the
+  generic miss event is noise, an A/A from a second copy of the base
+  binary, and every run pinned to one core of one type on a CPU that mixes
+  two. Check each against swole first; what is missing is a quest in
+  kixel-ai/swole, with a local fallback here only while it is open.
+- **Hardware only when needed.** The exact count and the code size run
+  always. The hardware pass runs when either moved, or on request, since
+  it needs the quiet host and about ten minutes.
+- **It refuses a number it cannot stand behind.** A build that went
+  through `mbx`, a multiplexed event, an A/A outside a sane band (a host
+  that was not quiet), a base that does not build: each is an error naming
+  the cause, never a row in the table.
+- **Bounds from the rule, in one place.** No row more than 1% over for a
+  connection that negotiated no extension; the control rows unmoved unless
+  the PR touched their code; cycles and refills per instruction inside the
+  A/A. A miss prints the functions that moved (a Callgrind diff of the
+  symbol builds, `cargo bloat`).
+- **Rows a PR adds, and rows only the head can run,** follow the rule in
+  the epic's README: bench-only commits applied to the merge-base where it
+  can run the workload, otherwise compared at the head.
+
+Verify it two ways:
+
+- **A known miss.** Run it on
+  [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)'s head
+  `b2de74da6` against that head's merge-base: it reports rows over the
+  bound. Planning counted 51 of 115, the worst 4.0% over, with the warmed
+  rows applied to both sides.
+- **A known pass.** Run it with the base as its own head: no row moves,
+  and the hardware figures sit inside the A/A it measured.
+
+Public API: none. Wire: none.
+
+## Hosts
+
+- linux - Callgrind and `perf_event_open`
+
+## Waiting
+
+- moq-dev/moq: [moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010) lands. It adds `quest/m3/quic-multipath/counted-rows.md` (warmed receive, send, and handshake rows, and a count `mbx` cannot change), which this builds on. Once that file is on `main`, replace this item with a `Required` link to it.
