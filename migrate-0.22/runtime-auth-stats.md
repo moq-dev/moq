@@ -156,10 +156,10 @@ if producer.close().is_err() { inspect(&producer.read()); }
   > endpoint instead of one per connection.
 - "Workers are unpinned by default (#5688)": `with_pin` is removed. Replace the second sentence and the example with:
   > Set the `pin` field to keep pinning; `worker::Config::auto()` sizes the group to the
-  > process's cores.
+  > process's cores. The count is a `NonZeroU16` ([#10684](https://github.com/moq-dev/moq/pull/10684)).
   >
   > ```rust
-  > let mut workers = moq_tokio::worker::Config::new(8);
+  > let mut workers = moq_tokio::worker::Config::new(std::num::NonZeroU16::new(8).unwrap());
   > workers.pin = true;
   > ```
 - "Accepted sessions return their driver task (#5562)": drop. `server::Request::ok()` returns `Session` again ([#6529](https://github.com/moq-dev/moq/pull/6529)), as in 0.19.38.

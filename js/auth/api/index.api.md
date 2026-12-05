@@ -765,7 +765,7 @@ export const RefusalSchema: ZodMiniObject<{
 		malformed: "malformed";
 		refused: "refused";
 	}>>>;
-	root: ZodMiniOptional<ZodMiniString<string>>;
+	root: ZodMiniOptional<ZodMiniPipe<ZodMiniString<string>, ZodMiniTransform<string | undefined, string>>>;
 	tier: ZodMiniOptional<ZodMiniString<string>>;
 }, $strip>;
 
