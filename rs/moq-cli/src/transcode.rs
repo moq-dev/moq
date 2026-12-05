@@ -131,7 +131,7 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		"software" => moq_video::decode::Backend::Software,
 		name => moq_video::decode::Backend::Named(name.to_string()),
 	};
-	config.resize.output = args.frames.0;
+	config.output = args.frames.0;
 	if let Some(serving) = args.encoder_sessions {
 		config.sessions = moq_transcode::Sessions::new(serving);
 	}

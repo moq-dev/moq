@@ -391,7 +391,7 @@ const HAS_SURFACE: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn surface(frame: &moq_video::Frame) -> *const c_void {
 	match &frame.surface {
-		moq_video::Surface::PixelBuffer(pixels) => std::ptr::from_ref(pixels.buffer()).cast(),
+		moq_video::Surface::PixelBuffer(pixels) => pixels.buffer().as_ptr().cast_const(),
 		_ => std::ptr::null(),
 	}
 }

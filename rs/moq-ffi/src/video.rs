@@ -1089,7 +1089,7 @@ impl MoqVideoDecodedFrame {
 			moq_video::Surface::I420(_) => None,
 			#[cfg(any(target_os = "macos", target_os = "ios"))]
 			moq_video::Surface::PixelBuffer(pixels) => Some(MoqVideoSurface::PixelBuffer {
-				pointer: std::ptr::from_ref(pixels.buffer()).addr() as u64,
+				pointer: pixels.buffer().addr().get() as u64,
 			}),
 			#[allow(unreachable_patterns, reason = "a platform whose every surface has a variant")]
 			_ => Some(MoqVideoSurface::Unknown),

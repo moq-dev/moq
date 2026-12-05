@@ -48,8 +48,10 @@ pub enum Error {
 	Mux(#[from] moq_mux::Error),
 
 	/// HTTP transport failed while dialing a WHIP or WHEP endpoint.
+	///
+	/// Opaque, so the HTTP client is not part of this crate's API.
 	#[error("http error: {0}")]
-	Http(std::sync::Arc<reqwest::Error>),
+	Http(std::sync::Arc<dyn std::error::Error + Send + Sync>),
 
 	/// A WHIP or WHEP endpoint rejected the HTTP request.
 	#[error("HTTP endpoint returned status {0}")]

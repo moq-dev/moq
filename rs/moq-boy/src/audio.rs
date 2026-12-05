@@ -32,7 +32,7 @@ impl AudioEncoder {
 		options.config = moq_audio::encode::Config::from_input(moq_audio::encode::Codec::Opus, &input);
 		options.config.bitrate = Some(OPUS_BITRATE);
 
-		let producer = moq_audio::encode::Producer::new(&mut broadcast, catalog, input, &options)?;
+		let producer = moq_audio::encode::Producer::new(&broadcast, catalog, input, &options)?;
 		Ok(Self { producer })
 	}
 
