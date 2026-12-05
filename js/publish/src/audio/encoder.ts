@@ -101,19 +101,31 @@ export type EncoderInput = {
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
 };
 
+/** Encoder tuning knobs. All optional; the encoder picks a default for anything left unset. */
+export interface Config {
+	/** Codec selection plus its encoder settings. (default: "opus") */
+	codec?: Codec;
+
+	/**
+	 * The time between join points: the minimum audio each group carries. The frame that reaches it
+	 * closes the group, so the relay sees it finish without waiting for the next, and frames still
+	 * forward as they are encoded. A longer join costs the relay fewer streams but makes loss coarser:
+	 * a viewer that falls behind skips a whole group. Anything but a positive duration refuses the
+	 * rendition. (default: 100 ms, {@link Container.JOIN})
+	 */
+	join?: Duration;
+}
+
 /** Constructor options: the wired inputs plus the live-editable tuning knobs. */
 export type EncoderProps = Inputs<EncoderInput> & {
-	// User tuning knobs. Seed a value or wire a Signal; also live-editable via the matching field.
+	// Linear gain applied before encoding. Seed a value or wire a Signal; also live-editable via `encoder.volume`.
 	volume?: number | Signal<number>;
 
 	// Send no audio while true, keeping the rendition enabled and its subscribers attached. Defaults to false.
 	muted?: boolean | Signal<boolean>;
 
-	// Codec selection plus encoder settings. Defaults to "opus".
-	codec?: Codec | Signal<Codec>;
-
-	// The time between join points: the frame that brings a group to this much audio closes it. Defaults to 100 ms.
-	join?: Duration | Signal<Duration>;
+	// Codec and join tuning. Seed a value or wire a Signal; also live-editable via `encoder.config`.
+	config?: Config | Signal<Config | undefined>;
 };
 
 /** Signals the encoder derives. */
@@ -169,16 +181,8 @@ export class Encoder {
 	 * at once; each muted span is a declared end, which a player fills as intentional silence.
 	 */
 	readonly muted: Signal<boolean>;
-	/** The live-editable codec selection plus its encoder settings. */
-	readonly codec: Signal<Codec>;
-	/**
-	 * The time between join points: the minimum audio each group carries. The frame that reaches it
-	 * closes the group, so the relay sees it finish without waiting for the next, and frames still
-	 * forward as they are encoded. Defaults to 100 ms ({@link Container.JOIN}). A longer join costs
-	 * the relay fewer streams but makes loss coarser: a viewer that falls behind skips a whole group.
-	 * A join that is not a positive, finite duration refuses the rendition.
-	 */
-	readonly join: Signal<Duration>;
+	/** The live-editable tuning knobs. See {@link Config}. */
+	readonly config: Signal<Config | undefined>;
 
 	/**
 	 * The capture supplying this rendition, or undefined while none is wired.
@@ -272,13 +276,6 @@ export class Encoder {
 	#held = false;
 
 	constructor(name: string, props?: EncoderProps) {
-		// `source` moved to Audio.Capture, which renditions share. TypeScript catches this, but a
-		// plain JS caller would otherwise get an encoder with nothing attached: no catalog, no
-		// audio, and nothing to explain why.
-		if (props && "source" in props) {
-			throw new Error("Audio.Encoder: `source` moved to Audio.Capture; construct one and pass `capture`");
-		}
-
 		this.name = name;
 		this.in = {
 			enabled: getter(props?.enabled ?? true),
@@ -288,8 +285,7 @@ export class Encoder {
 		};
 		this.volume = Signal.from(props?.volume ?? 1);
 		this.muted = Signal.from(props?.muted ?? false);
-		this.codec = Signal.from<Codec>(props?.codec ?? "opus");
-		this.join = Signal.from(props?.join ?? Container.JOIN);
+		this.config = Signal.from(props?.config);
 
 		// Only the capture graph has a node to expose.
 		this.#signals.run((effect) => {
@@ -378,7 +374,7 @@ export class Encoder {
 
 	// Any notification of the encoder settings re-arms a failure, including a setting mutated in place.
 	#runSettingsRecovery(effect: Effect): void {
-		effect.get(this.codec);
+		effect.get(this.config);
 		this.#rearm();
 	}
 
@@ -540,7 +536,7 @@ export class Encoder {
 	// rather than tearing down. A config probed once is reused, so the catalog flips back without
 	// waiting on a probe.
 	#runConfig(effect: Effect): void {
-		const join = effect.get(this.join);
+		const join = effect.get(this.config)?.join ?? Container.JOIN;
 		if (!Duration.is(join) || join.isZero()) {
 			// The broadcast reads every registered rendition's spacing, listed or not.
 			this.#spacing.set(undefined);
@@ -555,7 +551,7 @@ export class Encoder {
 			return;
 		}
 
-		const resolved = resolve(captured, effect.get(this.codec));
+		const resolved = resolve(captured, effect.get(this.config)?.codec ?? "opus");
 		// Set before the config is listed, so the catalog's first listing declares it.
 		this.#spacing.set(groupSpacing(join, resolved));
 		const source = capture ? effect.get(capture.in.source) : undefined;
@@ -663,7 +659,7 @@ export class Encoder {
 	// Collect the encode-only Opus knobs that are set, reading the codec through the effect so the
 	// encoder reconfigures when it changes. Undefined values are omitted so the browser keeps its defaults.
 	#opusOptions(effect: Effect): OpusEncoderConfigExt {
-		const codec = normalizeCodec(effect.get(this.codec));
+		const codec = normalizeCodec(effect.get(this.config)?.codec ?? "opus");
 		const opus: OpusEncoderConfigExt = {};
 		if (codec.mime !== "opus") return opus;
 

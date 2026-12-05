@@ -24,17 +24,17 @@ export function info(): Pick<Track.Info, "priority" | "timescale"> {
 }
 
 /** Publishes chat messages and retires them after ten seconds, including while idle. */
-export class Publisher {
+export class Producer {
 	#track: Track.Producer;
 	#producer: Json.Window.Producer<string>;
 	#expires = new Signal<Instant[]>([]);
 	#signals = new Effect();
 
 	/** Create the chat track on a broadcast. */
-	static create(broadcast: Broadcast.Producer): Publisher {
+	static create(broadcast: Broadcast.Producer): Producer {
 		const track = broadcast.createTrack(TRACK, info());
 		if (!track) throw new Error(`the track ${TRACK} already exists`);
-		return new Publisher(track);
+		return new Producer(track);
 	}
 
 	/** Publish a chat window over an existing track. */
@@ -57,7 +57,7 @@ export class Publisher {
 		this.#expires.update((expires) => [...expires, now().saturatingAdd(HISTORY)]);
 	}
 
-	/** Retire elapsed messages now; the publisher also schedules this automatically. */
+	/** Retire elapsed messages now; the producer also schedules this automatically. */
 	expire(): void {
 		const at = now();
 		const expires = this.#expires.peek();
@@ -76,7 +76,7 @@ export class Publisher {
 }
 
 /** Reads changes to a participant's retained chat window. */
-export class Subscriber {
+export class Consumer {
 	#track: Track.Subscriber;
 	#consumer: Json.Window.Consumer<unknown>;
 
@@ -84,8 +84,8 @@ export class Subscriber {
 	 * Subscribe to the newest retained window on a broadcast: the default subscription joins at the
 	 * latest group, so older windows are never replayed.
 	 */
-	static subscribe(broadcast: Broadcast.Consumer): Subscriber {
-		return new Subscriber(broadcast.track(TRACK).subscribe());
+	static subscribe(broadcast: Broadcast.Consumer): Consumer {
+		return new Consumer(broadcast.track(TRACK).subscribe());
 	}
 
 	/** Read window changes from an existing subscription, starting where its ranges place it. */

@@ -163,7 +163,7 @@ test("catalog producer advertises the page clock from the first snapshot", async
 
 	// A timestamp stamped the way capture does (the clock's instant in microseconds) maps onto the
 	// wall clock the page was reading at that instant.
-	const wall = Catalog.wallClockTime(mapping, 5_000_000, 1_000_000).getTime();
+	const wall = Catalog.wallClockTime(mapping, 5_000_000, 1_000_000).asUnixMillis();
 	expect(wall).toBe(Manual.WALL_START.asUnixMillis() + 5000);
 
 	// Later edits keep the mapping, even across a system-clock adjustment: it is fixed for the broadcast.
