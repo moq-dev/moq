@@ -11,9 +11,9 @@ Decided 2026-12-04 (maintainer, `/quest-plan` of the pre-`0.22.0` API cut): ✅ 
 Scope:
 
 1. **Cut `@moq/hang/util` (`js/hang`):**
-   - Move only the browser/LGPL helper modules (`hacks.ts`, which reads `navigator.userAgent` at import time and violates `"sideEffects": false`, plus `libav.ts`, `assets.ts`, and `gesture.ts`) into a private workspace package bundled by `@moq/watch` and `@moq/publish` (following `@moq/ui`).
-   - Keep `aac.ts`, `hex.ts`, and `opus.ts` (imported by `js/hang/src/container/legacy.ts:8-10`) as internal, non-exported modules inside `@moq/hang` so published `@moq/hang` has zero dependency on any private package.
-   - Remove the `./util` export from `js/hang/package.json` and remove the `@moq/libav` dependency from `@moq/hang` so catalog/container-only consumers stay SSR/Node-safe and LGPL-free.
+   - Move only the browser/LGPL helper modules (`hacks.ts`, which reads `navigator.userAgent` at import time and violates `"sideEffects": false`, plus `libav.ts`, `assets.ts`, and `gesture.ts`) into a private workspace package bundled by `@moq/watch` and `@moq/publish` (following `@moq/ui`), migrating all `js/watch`, `js/publish`, and interop (`test/interop/clients/js-native/subscribe.ts:31`, `test/interop/compat/client.ts:6`) `Libav`/browser-helper imports.
+   - Keep `aac.ts`, `hex.ts`, and `opus.ts` (imported by `js/hang/src/container/legacy.ts:8-10`) inside `@moq/hang` so published `@moq/hang` has zero dependency on any private package, and expose the needed AAC, Opus, and hex operations through `@moq/hang`'s existing catalog or container entry points, migrating `js/watch/src/msf.ts:110`, `js/publish/src/audio/encoder.ts:1043`, and the interop clients (`test/interop/clients/js-native/subscribe.ts:31`, `test/interop/compat/client.ts:6`) in the same cut.
+   - Remove the `./util` export (`js/hang/package.json`, `js/hang/api/util.api.md`) and remove the `@moq/libav` dependency from `@moq/hang` so catalog/container-only consumers stay SSR/Node-safe and LGPL-free.
 2. **Privatize `@moq/video` and `@moq/stats`:**
    - Mark `js/video/package.json` `"private": true` and bundle its 2 exports (`Renderer`, `rotateDimensions`) into `@moq/watch` and `@moq/publish` (like `@moq/ui`), updating `js/watch/api/index.api.md` and `js/publish/api/index.api.md` if re-exported symbols move.
    - Mark `js/stats/package.json` `"private": true` (avoids publishing `0.22.0` with raw `snake_case` wire fields, `NodeEvent.active: boolean`, missing `Consumer.close()`, and collision with `Hang.Stats`).
