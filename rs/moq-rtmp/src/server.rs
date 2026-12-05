@@ -1118,6 +1118,15 @@ fn without_query(value: &str) -> &str {
 	value.split_once('?').map_or(value, |(prefix, _)| prefix)
 }
 
+/// The app minus one trailing `/`. kodecs-rtmp reports the app verbatim, and FFmpeg and librtmp
+/// dialing `rtmp://host/live//key` send `live/`, which names the same app as `rtmp://host/live/key`.
+fn trim_app(mut app: String) -> String {
+	if app.ends_with('/') {
+		app.pop();
+	}
+	app
+}
+
 /// Run one connection's handshake and connect exchange, returning a [`Request`]
 /// once the client issues `publish` or `play` (or `None` if it disconnects first).
 async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> anyhow::Result<Option<Request<S>>> {
@@ -1189,7 +1198,7 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 							session,
 							request_id,
 							work,
-							app: app_name,
+							app: trim_app(app_name),
 							stream_key,
 							tc_url,
 							peer,
@@ -1209,7 +1218,7 @@ async fn accept_until_request<S: Stream>(mut stream: S, peer: SocketAddr) -> any
 							request_id,
 							stream_id,
 							work,
-							app: app_name,
+							app: trim_app(app_name),
 							stream_key,
 							tc_url,
 							peer,
@@ -1842,7 +1851,8 @@ mod tests {
 		if !remaining.is_empty() {
 			work.extend(session.handle_input(&remaining).unwrap());
 		}
-		work.push_back(session.request_connection("live".to_string()).unwrap());
+		// What FFmpeg sends for `rtmp://host/live//cam0`; requests report the app as `live`.
+		work.push_back(session.request_connection("live/".to_string()).unwrap());
 
 		loop {
 			while let Some(result) = work.pop_front() {
