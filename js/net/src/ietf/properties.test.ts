@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
+import { StreamCode, Stream as StreamError } from "../error.ts";
 import { concat, encodeVarint, Reader, Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
-import { StreamCode, Stream as StreamError } from "../error.ts";
 import { decode, encode, forwarded, MAX_FORWARDED, type Properties, type Property } from "./properties.ts";
 import { type IetfVersion, Version, versionName } from "./version.ts";
 
