@@ -54,4 +54,4 @@ code block here was compiled; the cut's compile check covers them.
 
 Stubs for the cut's top-level release notes; the maintainer writes the copy.
 
-- Known limitation: a first-party `request(path)` holder can fail on a cold on-demand claim's first job ([#10521](https://github.com/moq-dev/moq/issues/10521), [quest](/quest/m3/cold-claim-refusal.md)).
+- Known limitation: a first-party `request(path)` holder can fail on a cold on-demand claim's first job ([#10521](https://github.com/moq-dev/moq/issues/10521), [quest](/quest/m1/cold-claim-refusal.md)).

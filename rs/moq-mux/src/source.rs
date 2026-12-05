@@ -762,6 +762,100 @@ mod tests {
 		assert!(!late.is_closed());
 	}
 
+	/// A worker claiming `job` behind a lite-07 session, answering each request with a job of
+	/// its own identity whose `video` track carries one finished group, tagged by the job's
+	/// number.
+	struct ColdWorker {
+		origin: moq_net::origin::Producer,
+		jobs: std::sync::Arc<Mutex<Vec<(moq_net::origin::Route, moq_net::track::Producer)>>>,
+		_handler: tokio::task::JoinHandle<()>,
+	}
+
+	impl ColdWorker {
+		fn new() -> Self {
+			let origin = crate::container::test_util::origin();
+			let claim = origin.claim("job", moq_net::origin::RouteOptions::default()).unwrap();
+			let jobs = std::sync::Arc::new(Mutex::new(Vec::new()));
+			let served = jobs.clone();
+			let handler = tokio::spawn(async move {
+				while let Some(request) = claim.requested().await {
+					let job = request.route(moq_net::origin::RouteOptions::hidden()).unwrap();
+					let video = job
+						.broadcast()
+						.create_track(
+							"video",
+							moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+						)
+						.unwrap();
+					let tag = format!("job{}", served.lock().unwrap().len());
+					let frame = moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), tag.into_bytes());
+					video.append_group(frame).unwrap().finish().unwrap();
+					job.announce().unwrap();
+					served.lock().unwrap().push((job, video));
+				}
+			});
+			Self {
+				origin,
+				jobs,
+				_handler: handler,
+			}
+		}
+
+		fn served(&self) -> usize {
+			self.jobs.lock().unwrap().len()
+		}
+	}
+
+	/// The payload of the first frame `subscriber` delivers.
+	async fn first_frame(subscriber: &mut moq_net::track::Subscriber) -> String {
+		let mut group = subscriber.recv_group().await.unwrap().expect("a group");
+		let frame = group.read_frame().await.unwrap().expect("a frame");
+		String::from_utf8(frame.payload.to_vec()).unwrap()
+	}
+
+	/// A reader resolving a cold on-demand path through a peer's claim gets the claim's
+	/// broadcast, which the job's own announcement supersedes before any track opens. The
+	/// source follows past it onto the job, then holds the job.
+	#[tokio::test(start_paused = true)]
+	#[ignore = "fails until the hand-off quest/m1/cold-claim-refusal.md waits on is decided"]
+	async fn a_cold_claims_first_job_is_read_through_a_session() {
+		use crate::container::test_util::Link;
+
+		let timeout = std::time::Duration::from_secs(5);
+		let worker = ColdWorker::new();
+		let _catalog = worker.origin.route("room/pub", Default::default()).unwrap();
+		let viewer = crate::container::test_util::origin();
+		let _link = Link::new(&worker.origin, &viewer).await;
+		let consumer = viewer.consume();
+		let catalog = kio::clock::timeout(timeout, consumer.request("room/pub", None))
+			.await
+			.expect("the catalog resolves")
+			.unwrap();
+		let source = Source::new(consumer.clone(), catalog);
+
+		// A sibling under the cold claim.
+		let sibling = Relative::new("../job/cam").unwrap();
+		let mut subscriber = kio::clock::timeout(timeout, source.subscribe_track(Some(&sibling), "video"))
+			.await
+			.expect("the sibling's track opens")
+			.expect("the sibling follows onto the job");
+		assert_eq!(first_frame(&mut subscriber).await, "job0");
+		assert_eq!(worker.served(), 1, "one job serves the path");
+
+		// The catalog broadcast itself under the cold claim.
+		let cold = kio::clock::timeout(timeout, consumer.request("job/own", None))
+			.await
+			.expect("the path resolves")
+			.unwrap();
+		let source = Source::new(consumer, cold);
+		let mut subscriber = kio::clock::timeout(timeout, source.subscribe_track(None, "video"))
+			.await
+			.expect("the track opens")
+			.expect("the source follows onto the job");
+		assert_eq!(first_frame(&mut subscriber).await, "job1");
+		assert_eq!(worker.served(), 2, "one job serves each path");
+	}
+
 	/// A sibling reference stays on the broadcast it first resolved too.
 	#[tokio::test(start_paused = true)]
 	async fn a_source_keeps_the_sibling_it_resolved() {
