@@ -1,0 +1,2 @@
+# Matches Cargo.toml: [profile.dev.package.zlib-rs] opt-level = 3.
+rustc_flags = ["-Copt-level=3"]

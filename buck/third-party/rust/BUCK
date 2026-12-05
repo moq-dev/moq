@@ -4881,6 +4881,7 @@ cargo.rust_library(
         "rust-allocator",
         "std",
     ],
+    rustc_flags = ["-Copt-level=3"],
     visibility = [],
 )
 
