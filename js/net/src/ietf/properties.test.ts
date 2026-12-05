@@ -148,11 +148,9 @@ test("ingress refuses what no hop may carry", () => {
 	expect(verdict({ unknown: [block([0x0e, 128])] })).toBeUndefined();
 	notSupported(verdict({ unknown: [block([0x0e, 7])] }));
 	notSupported(verdict({ unknown: [block([0x40b70, 90000])] }));
-	// Dynamic groups are never served here, so only a sealed 0 agrees.
-	expect(verdict({ unknown: [block([0x30, 0])] })).toBeUndefined();
-	notSupported(verdict({ unknown: [block([0x30, 1])] }));
-	// Advisory: the hop serves its own order and cache lifetime.
+	// Advisory: the hop serves its own order and cache lifetime, and ignores NEW_GROUP_REQUEST.
 	expect(verdict({ unknown: [block([0x04, 10], [0x22 - 0x04, 1])] })).toBeUndefined();
+	expect(verdict({ unknown: [block([0x30, 1])] })).toBeUndefined();
 	// No more than leaves room for the restated ones.
 	const many = (count: number) =>
 		Array.from({ length: count }, (_, i) => ({ id: 0x40n + 2n * BigInt(i), value: 1n }));

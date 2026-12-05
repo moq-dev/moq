@@ -305,14 +305,14 @@ export function refused(properties: Properties, info: Described): Error | undefi
 }
 
 // Whether a sealed property this package understands holds another value than the `restated` one.
-// MAX_CACHE_DURATION and DEFAULT_PUBLISHER_GROUP_ORDER are advisory, forwarded as sent.
+// MAX_CACHE_DURATION and DEFAULT_PUBLISHER_GROUP_ORDER are advisory, forwarded as sent, and so is
+// DYNAMIC_GROUPS: this package ignores NEW_GROUP_REQUEST on every track, as the draft allows, so a
+// track Rust accepts still plays here. A sealed COMPRESSION was refused before this.
 function contradicts(seal: readonly Property[], restated: Properties): boolean {
 	return seal.some(
 		({ id, value }) =>
 			(id === TIMESCALE && (value === 0n ? undefined : Number(value)) !== restated.timescale) ||
-			(id === DEFAULT_PUBLISHER_PRIORITY && Number(value) !== restated.priority) ||
-			// Neither is ever served here, so only a sealed 0 agrees.
-			((id === DYNAMIC_GROUPS || id === COMPRESSION) && value !== 0n),
+			(id === DEFAULT_PUBLISHER_PRIORITY && Number(value) !== restated.priority),
 	);
 }
 
