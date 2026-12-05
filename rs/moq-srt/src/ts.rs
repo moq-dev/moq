@@ -106,6 +106,14 @@ impl Publisher {
 		})
 	}
 
+	/// Tell the importer the next payload was sent `lag` ago, so the broadcast's wall clock
+	/// starts at the send time. A multi-program import ignores it.
+	pub fn set_lag(&mut self, lag: Duration) {
+		if let Importer::One(republish) = &mut self.importer {
+			republish.set_lag(lag);
+		}
+	}
+
 	/// Feed a chunk of MPEG-TS bytes (one SRT payload) into the importer.
 	///
 	/// `decode` drains `data` fully, buffering any partial trailing packet in
