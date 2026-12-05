@@ -52,6 +52,28 @@ struct GroupRequest {
 	_pending: oneshot::Sender<()>,
 }
 
+/// Withdraws a group request handed to C once its serving task moves on or is dropped, unless C
+/// already answered or freed it. Matched by fill and start, so an ID reused since is left alone.
+struct Withdraw<'a> {
+	id: Id,
+	fill: &'a Arc<moq_net::track::FillGroups>,
+	start: u64,
+}
+
+impl Drop for Withdraw<'_> {
+	fn drop(&mut self) {
+		let mut state = State::lock();
+		let ours = state
+			.publish
+			.group_request
+			.get(self.id)
+			.is_some_and(|request| Arc::ptr_eq(&request.fill, self.fill) && request.start == self.start);
+		if ours {
+			state.publish.group_request.remove(self.id);
+		}
+	}
+}
+
 /// What a request handler serves.
 enum Dynamic {
 	/// Track requests on a broadcast, remembered so media can be published onto them.
@@ -1075,14 +1097,15 @@ impl Publish {
 			let Ok(id) = State::lock().publish.group_request.insert(request) else {
 				return;
 			};
+			// Withdrawn as an unread request is if the handler ends first, dropping this task
+			// before C answers: nothing would watch for its reader leaving any more.
+			let _withdraw = Withdraw { id, fill: &fill, start };
 			callback.call(id);
 			let unwanted = kio::wait(|waiter| fill.poll_unwanted(start, waiter));
 			tokio::select! {
 				_ = answered => {}
 				// Withdrawn, so answering it fails as not found, and the fill moves on.
-				_ = unwanted => {
-					State::lock().publish.group_request.remove(id);
-				}
+				_ = unwanted => {}
 			}
 		}
 	}

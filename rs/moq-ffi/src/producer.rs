@@ -197,6 +197,12 @@ pub(crate) trait Child: Send + Sync {
 	///
 	/// A track that already finished ends at its declared end.
 	fn close(&self);
+
+	/// Whether this only serves a track's fills, which a close cancels before releasing any
+	/// producer: the release could otherwise end its wait with the track's verdict first.
+	fn serves(&self) -> bool {
+		false
+	}
 }
 
 /// What a broadcast holds of its children.
@@ -291,9 +297,11 @@ impl Children {
 		let family = std::mem::replace(&mut *self.family.lock().unwrap(), Family::Closed);
 		if let Family::Open { open, kept, .. } = family {
 			// Outside the lock: a child's own finish keeps into it while holding the child's lock.
-			// Newest first, so a request handler taken from a producer is cancelled before that
-			// producer's release can end its wait with the track's verdict.
-			for child in open.iter().rev().filter_map(std::sync::Weak::upgrade) {
+			let (handlers, producers): (Vec<_>, Vec<_>) = open
+				.iter()
+				.filter_map(std::sync::Weak::upgrade)
+				.partition(|child| child.serves());
+			for child in handlers.into_iter().chain(producers) {
 				child.close();
 			}
 			drop(kept);
@@ -352,6 +360,10 @@ impl Child for MoqTrackRequests {
 	fn close(&self) {
 		let _guard = crate::ffi::enter();
 		self.reads.cancel();
+	}
+
+	fn serves(&self) -> bool {
+		true
 	}
 }
 

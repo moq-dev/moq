@@ -6128,6 +6128,62 @@ fn a_group_request_nobody_reads_is_withdrawn() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// A handler that ends with a group request still unanswered withdraws it, as it would once its
+/// reader left: nothing watches for that reader any more, and the request would hold its fill.
+#[test]
+fn an_ended_handler_withdraws_its_unanswered_group_request() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"track-dynamic-withdrawn");
+	let name = b"data";
+	let info = moq_track_info {
+		priority: 0,
+		max_age_us: 0,
+		max_age_unlimited: true,
+		timescale: 0,
+		timescale_present: false,
+		refresh: 0,
+		refresh_present: false,
+		refresh_interval_us: 0,
+		refresh_interval_present: false,
+		compression: 0,
+	};
+	let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &info) });
+	let group_cb = Callback::new();
+	let dynamic = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), group_cb.ptr) });
+	let mut reader = {
+		let mut state = State::lock();
+		let writer = state.publish.writer(Id::try_from(dynamic).unwrap()).unwrap();
+		let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
+		let reader = producer.subscribe(
+			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
+				start: moq_net::track::Start::Time(7),
+				end: None,
+				..Default::default()
+			}
+			.with_order(moq_net::track::Order::Ascending)]),
+		);
+		let group = writer
+			.create_group(Frame::new(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..]))
+			.unwrap();
+		group.finish().unwrap();
+		reader
+	};
+	let first = id(group_cb.recv_reading(&mut reader));
+
+	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
+	assert_eq!(group_cb.recv_terminal(), 0);
+	let mut start = 0u64;
+	assert!(
+		unsafe { moq_group_request_start(first, &mut start) } < 0,
+		"withdrawn with its handler"
+	);
+
+	drop(reader);
+	assert_eq!(moq_publish_track_finish(track), 0);
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
 /// A C handler knows its groups only by key, so freeing a reader's time start says no group
 /// starts at that time: the reader reads on from it, or from the group held just below it,
 /// rather than failing. That includes a time just past a held group, whose fill asks only the
