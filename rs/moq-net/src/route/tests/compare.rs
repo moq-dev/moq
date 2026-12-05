@@ -21,22 +21,9 @@ pub(super) enum Arm {
 	/// [`relay::Router`]: the rule [`Self::KEPT`] measures, as it ships, its readers
 	/// showing a lost claim unavailable for this long before offline.
 	Relay(Duration),
-	/// A node layer under MoQ ([`super::node_layer`]).
-	Layer(super::node_layer::Layer),
 }
 
 impl Arm {
-	/// The epic's rule as written.
-	pub const PLAIN: Self = Self::Multi(Tune {
-		suspect: Suspect::Never,
-		quiet: false,
-		floor: false,
-		batch: false,
-		agree: false,
-		drain: false,
-		claimed: false,
-		epoch: false,
-	});
 	/// The epic's rule with what the bake-off found worth adding.
 	pub const TUNED: Self = Self::Multi(Tune {
 		suspect: Suspect::Never,
@@ -48,18 +35,7 @@ impl Arm {
 		claimed: false,
 		epoch: false,
 	});
-	/// [`Self::TUNED`], and a node with nothing to announce offers no route to itself.
-	pub const LEAN: Self = Self::Multi(Tune {
-		suspect: Suspect::Never,
-		quiet: false,
-		floor: true,
-		batch: true,
-		agree: false,
-		drain: true,
-		claimed: true,
-		epoch: false,
-	});
-	/// [`Self::LEAN`], with the floor kept per pair of relays: what the bake-off recommended
+	/// [`Self::TUNED`], with no route to a node with nothing to announce and the floor kept per pair of relays: what the bake-off recommended
 	/// while a Node ID carried a Start. The router keys its floors by Relay ID alone.
 	pub const KEPT: Self = Self::Multi(Self::TUNE);
 	/// The prototype's settings under [`Self::KEPT`]: floor, epoch, batch, drain, and claimed.
@@ -77,20 +53,11 @@ impl Arm {
 	/// The production router as it ships.
 	pub const RELAY: Self = Self::Relay(relay::debounce(HOP));
 
-	/// The epic's rule with `tune` changed from how it is written.
-	pub fn with(tune: impl FnOnce(&mut Tune)) -> Self {
-		let mut out = Tune::default();
-		tune(&mut out);
-		Self::Multi(out)
-	}
-
 	pub fn name(self) -> String {
 		let tune = match self {
 			Self::Multi(tune) => tune,
 			Self::Relay(debounce) if debounce.is_zero() => return "relay-undebounced".into(),
 			Self::Relay(_) => return "relay".into(),
-			Self::Layer(super::node_layer::Layer::LinkState) => return "link-state".into(),
-			Self::Layer(super::node_layer::Layer::Flat) => return "flat".into(),
 		};
 		let parts = [
 			(tune.suspect == Suspect::Flagged, "+suspect"),
@@ -110,7 +77,6 @@ impl Arm {
 		match self {
 			Self::Multi(tune) => Box::new(MultiSim::new(tune, nodes)),
 			Self::Relay(debounce) => Box::new(RelaySim::new(nodes, debounce)),
-			Self::Layer(layer) => Box::new(super::node_layer::LayerSim::new(layer, nodes)),
 		}
 	}
 }
@@ -126,8 +92,6 @@ pub(super) struct Held {
 	pub claims: usize,
 	/// What waits on another node: dead hops, doubts, and suspected nodes.
 	pub pending: usize,
-	/// What is kept for good: pairs of nodes with a session known closed.
-	pub lasting: usize,
 }
 
 /// What readers were shown that the publishers never did.
@@ -216,11 +180,6 @@ pub(super) trait Net {
 	/// ended at the publisher: `None` with no route. A chain longer than the network
 	/// loops.
 	fn chase(&self, from: Node, id: Id) -> Option<(Vec<Node>, bool)>;
-	/// The nodes a pull from `from` for publisher `id` takes its data from, in [`Self::chase`]'s
-	/// form: every hop where each relay carries what it forwards.
-	fn pulls(&self, from: Node, id: Id) -> Option<(Vec<Node>, bool)> {
-		self.chase(from, id)
-	}
 	fn showing(&self, node: Node, id: Id, claim: &str) -> Option<bool>;
 	fn sent(&self) -> Sent;
 	fn held(&self) -> Held;
@@ -229,8 +188,6 @@ pub(super) trait Net {
 		0
 	}
 	fn faults(&self) -> Faults;
-	/// Routes, claims, and streams visited.
-	fn work(&self) -> usize;
 }
 
 pub(super) fn tally(kinds: impl Iterator<Item = Kind>) -> (usize, usize, usize) {
@@ -329,7 +286,6 @@ impl Net for MultiSim {
 			offers: kept.routes,
 			claims: kept.items + kept.heard + kept.foreign,
 			pending: kept.pending,
-			lasting: kept.closed,
 		}
 	}
 
@@ -338,10 +294,6 @@ impl Net for MultiSim {
 			false_ends: multi::false_ends(&self.events),
 			revivals: multi::revivals(&self.events),
 		}
-	}
-
-	fn work(&self) -> usize {
-		MultiSim::work(self)
 	}
 }
 

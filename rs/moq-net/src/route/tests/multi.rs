@@ -411,8 +411,6 @@ pub(super) struct Router<N> {
 	ended: BTreeSet<Broadcast>,
 	out: Vec<(N, Msg)>,
 	events: Vec<Event>,
-	/// Routes and claims visited, to compare work.
-	work: usize,
 }
 
 impl<N: Key> Router<N> {
@@ -442,7 +440,6 @@ impl<N: Key> Router<N> {
 			ended: BTreeSet::new(),
 			out: Vec::new(),
 			events: Vec::new(),
-			work: 0,
 		};
 		router.known.insert(me, Known::default());
 		router
@@ -489,10 +486,6 @@ impl<N: Key> Router<N> {
 
 	pub fn events(&mut self) -> Vec<Event> {
 		std::mem::take(&mut self.events)
-	}
-
-	pub fn work(&self) -> usize {
-		self.work
 	}
 
 	pub fn shown(&self, broadcast: &Broadcast) -> Option<bool> {
@@ -600,7 +593,6 @@ impl<N: Key> Router<N> {
 
 	/// `node` is draining: `from` said so, or its own GOAWAY when `None`.
 	fn drains(&mut self, node: Id, from: Option<N>) {
-		self.work += 1;
 		if !self.draining.insert(node) {
 			return;
 		}
@@ -635,7 +627,6 @@ impl<N: Key> Router<N> {
 	}
 
 	fn route(&mut self, from: N, origin: Id, offer: Option<Offer>) {
-		self.work += 1;
 		if origin == self.me {
 			return;
 		}
@@ -716,7 +707,6 @@ impl<N: Key> Router<N> {
 		let Some(heard) = self.heard.get_mut(&origin).and_then(|offers| offers.get_mut(&from)) else {
 			return;
 		};
-		self.work += changes.len();
 		for (broadcast, change) in &changes {
 			match change {
 				Change::Live(claim) => heard.items.insert(broadcast.clone(), claim.clone()),
@@ -749,7 +739,6 @@ impl<N: Key> Router<N> {
 							false => (broadcast.clone(), Change::Lost),
 						}),
 				);
-				self.work += heard.items.len();
 				diff
 			}
 		};
@@ -816,7 +805,6 @@ impl<N: Key> Router<N> {
 		let peer = &self.peers[&from];
 		let (cost, priority, scoped) = (peer.port.cost, peer.port.priority, peer.port.role == Role::Scoped);
 		for (broadcast, change) in changes {
-			self.work += 1;
 			let change = match change {
 				// A claim that already crossed this node came round a ring of grants.
 				Change::Live(claim) if claim.chain.contains(&self.me) => Change::Lost,
@@ -896,7 +884,6 @@ impl<N: Key> Router<N> {
 
 	/// A session closed: this node's own when `from` is `None`.
 	fn closed(&mut self, hop: Hop, far: Id, from: Option<N>) {
-		self.work += 1;
 		// The neighbour's word ends every route it offered through the session.
 		if let Some(from) = from {
 			for heard in self.heard.values_mut().filter_map(|offers| offers.get_mut(&from)) {
@@ -969,7 +956,6 @@ impl<N: Key> Router<N> {
 				nodes.insert(hop.node);
 			}
 		}
-		self.work += hops.len();
 		self.dead.retain(|hop, _| hops.contains(hop));
 		self.suspects.retain(|node, _| nodes.contains(node));
 		self.draining.retain(|node| nodes.contains(node));
@@ -1007,7 +993,6 @@ impl<N: Key> Router<N> {
 	/// Pick the route to `origin` and tell every neighbour what changed.
 	fn reselect(&mut self, origin: Id) {
 		let current = self.best.get(&origin).map(|best| best.via);
-		self.work += self.heard.get(&origin).map_or(0, BTreeMap::len);
 		let pick = (self.candidates(origin).into_iter()).min_by_key(|best| order(best, current));
 		if self.best.get(&origin) == pick.as_ref() {
 			return;
@@ -1022,7 +1007,6 @@ impl<N: Key> Router<N> {
 		if (was != now || moved)
 			&& let Some(known) = self.known.get(&origin)
 		{
-			self.work += known.items.len();
 			self.dirty.extend(known.items.keys().cloned());
 		}
 		self.stale.insert(origin);
@@ -1085,7 +1069,6 @@ impl<N: Key> Router<N> {
 			&& let Some(known) = self.known.get(&origin)
 			&& known.floor > 0
 		{
-			self.work += known.items.len();
 			let changes = (known.items.iter())
 				.map(|(broadcast, claim)| (broadcast.clone(), Change::Live(claim.clone())))
 				.collect();
@@ -1167,7 +1150,6 @@ impl<N: Key> Router<N> {
 	/// Bring what a reader sees, and what scoped neighbours are told, up to date.
 	fn refresh(&mut self) {
 		while let Some(broadcast) = self.dirty.pop_first() {
-			self.work += 1;
 			let known = self.claimants.contains_key(&broadcast);
 			let available = self.closest(&broadcast).is_some();
 			let mut emit = |kind| {
@@ -1325,7 +1307,6 @@ pub(super) struct MultiSim {
 	lives: BTreeMap<Broadcast, u64>,
 	pub stats: Stats,
 	pub events: Vec<Seen>,
-	spent: usize,
 }
 
 impl MultiSim {
@@ -1344,7 +1325,6 @@ impl MultiSim {
 			lives: BTreeMap::new(),
 			stats: Stats::default(),
 			events: Vec::new(),
-			spent: 0,
 		}
 	}
 
@@ -1454,8 +1434,7 @@ impl MultiSim {
 			self.close(node, peer);
 		}
 		self.restarts[node] += 1;
-		if let Spot::Relay(router) = &self.spots[node] {
-			self.spent += router.work();
+		if matches!(self.spots[node], Spot::Relay(_)) {
 			self.spots[node] = Spot::Relay(Box::new(Router::new(hop(node, self.restarts[node]), self.tune)));
 		}
 	}
@@ -1639,14 +1618,6 @@ impl MultiSim {
 			}
 		}
 		Some((hops, false))
-	}
-
-	pub fn work(&self) -> usize {
-		self.spent
-			+ (0..self.spots.len())
-				.filter_map(|node| self.router(node))
-				.map(Router::work)
-				.sum::<usize>()
 	}
 
 	pub fn kept(&self) -> Kept {
