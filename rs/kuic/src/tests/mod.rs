@@ -7114,7 +7114,7 @@ fn application_close_in_initial_is_rejected() {
 	partial.finish(
 		&mut packet,
 		keys.header.local.as_ref(),
-		Some((0, keys.packet.local.as_ref())),
+		Some((crate::path::Id::ZERO, 0, keys.packet.local.as_ref())),
 	);
 
 	let event = client.handle(

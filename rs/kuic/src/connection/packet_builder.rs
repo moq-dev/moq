@@ -8,6 +8,7 @@ use crate::{
 	connection::ConnectionSide,
 	frame::{self, Close, FrameStruct},
 	packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
+	path,
 };
 
 pub(super) struct PacketBuilder {
@@ -264,8 +265,11 @@ impl PacketBuilder {
 		buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
 		let encode_start = self.partial_encode.start;
 		let packet_buf = &mut buffer[encode_start..];
-		self.partial_encode
-			.finish(packet_buf, header_crypto, Some((self.exact_number, packet_crypto)));
+		self.partial_encode.finish(
+			packet_buf,
+			header_crypto,
+			Some((path::Id::ZERO, self.exact_number, packet_crypto)),
+		);
 
 		let len = buffer.len() - encode_start;
 		conn.qlog

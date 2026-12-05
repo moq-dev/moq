@@ -16280,7 +16280,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
@@ -16534,7 +16534,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
@@ -16884,11 +16884,30 @@ rec {
           "std"
         ];
       };
-      "libcrux-hacl-rs" = rec {
+      "libcrux-hacl-rs 0.0.6" = rec {
         crateName = "libcrux-hacl-rs";
         version = "0.0.6";
         edition = "2021";
         sha256 = "02pyzp49lp0b0rwiygfb8jkfci3hr7lg3g7x7487rikzsgm69ki7";
+        libName = "libcrux_hacl_rs";
+        authors = [
+          "Cryspen"
+        ];
+        dependencies = [
+          {
+            name = "libcrux-macros";
+            packageId = "libcrux-macros";
+          }
+        ];
+        features = {
+        };
+        resolvedDefaultFeatures = [ "alloc" ];
+      };
+      "libcrux-hacl-rs 0.0.7" = rec {
+        crateName = "libcrux-hacl-rs";
+        version = "0.0.7";
+        edition = "2021";
+        sha256 = "135w4nn50f1zwc39ilwc9b7mxsy4v62pdjrms3mpj6wbb30qj8bn";
         libName = "libcrux_hacl_rs";
         authors = [
           "Cryspen"
@@ -16926,7 +16945,7 @@ rec {
         ];
 
       };
-      "libcrux-poly1305" = rec {
+      "libcrux-poly1305 0.0.7" = rec {
         crateName = "libcrux-poly1305";
         version = "0.0.7";
         edition = "2021";
@@ -16938,7 +16957,30 @@ rec {
         dependencies = [
           {
             name = "libcrux-hacl-rs";
-            packageId = "libcrux-hacl-rs";
+            packageId = "libcrux-hacl-rs 0.0.6";
+          }
+          {
+            name = "libcrux-macros";
+            packageId = "libcrux-macros";
+          }
+        ];
+        features = {
+        };
+        resolvedDefaultFeatures = [ "expose-hacl" ];
+      };
+      "libcrux-poly1305 0.0.8" = rec {
+        crateName = "libcrux-poly1305";
+        version = "0.0.8";
+        edition = "2021";
+        sha256 = "080cp56465rg4clibmdk7k6wh48rrk432yw8696ayl4bwa5pfpq9";
+        libName = "libcrux_poly1305";
+        authors = [
+          "Cryspen"
+        ];
+        dependencies = [
+          {
+            name = "libcrux-hacl-rs";
+            packageId = "libcrux-hacl-rs 0.0.7";
           }
           {
             name = "libcrux-macros";
@@ -18585,7 +18627,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
@@ -19409,7 +19451,7 @@ rec {
         dependencies = [
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             optional = true;
             usesDefaultFeatures = false;
           }
@@ -19476,7 +19518,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
@@ -19908,7 +19950,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
@@ -21059,7 +21101,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
@@ -21909,7 +21951,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
@@ -23120,7 +23162,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
@@ -42123,7 +42165,7 @@ rec {
         ];
 
       };
-      "rind" = rec {
+      "rind 0.4.0" = rec {
         crateName = "rind";
         version = "0.4.0";
         edition = "2024";
@@ -42185,7 +42227,7 @@ rec {
           }
           {
             name = "libcrux-hacl-rs";
-            packageId = "libcrux-hacl-rs";
+            packageId = "libcrux-hacl-rs 0.0.6";
             target =
               { target, features }:
               (
@@ -42212,7 +42254,7 @@ rec {
           }
           {
             name = "libcrux-poly1305";
-            packageId = "libcrux-poly1305";
+            packageId = "libcrux-poly1305 0.0.7";
             target =
               { target, features }:
               (
@@ -42260,6 +42302,144 @@ rec {
           "zeroize" = [ "dep:zeroize" ];
         };
       };
+      "rind 0.5.0" = rec {
+        crateName = "rind";
+        version = "0.5.0";
+        edition = "2024";
+        sha256 = "103csrr7m5r6zbp8y23w8mla1wgg0pld0z2ivx12sr166xxbi36w";
+        dependencies = [
+          {
+            name = "cfg-if";
+            packageId = "cfg-if";
+          }
+          {
+            name = "curve25519-dalek";
+            packageId = "curve25519-dalek";
+            usesDefaultFeatures = false;
+            target =
+              { target, features }:
+              (
+                (target."rind_portable" or false)
+                || ("big" == target."endian" or null)
+                || (("aarch64" == target."arch" or null) && (!(builtins.elem "neon" targetFeatures)))
+                || (("x86_64" == target."arch" or null) && (!(builtins.elem "sse2" targetFeatures)))
+                || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
+              );
+            features = [
+              "alloc"
+              "precomputed-tables"
+              "zeroize"
+            ];
+          }
+          {
+            name = "fiat-crypto";
+            packageId = "fiat-crypto";
+            usesDefaultFeatures = false;
+            target =
+              { target, features }:
+              (
+                (target."rind_portable" or false)
+                || ("big" == target."endian" or null)
+                || (("aarch64" == target."arch" or null) && (!(builtins.elem "neon" targetFeatures)))
+                || (("x86_64" == target."arch" or null) && (!(builtins.elem "sse2" targetFeatures)))
+                || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
+              );
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+            usesDefaultFeatures = false;
+            target =
+              { target, features }:
+              (
+                ("arm" == target."arch" or null)
+                && ("little" == target."endian" or null)
+                && (!(target."rind_portable" or false))
+                && (("linux" == target."os" or null) || ("android" == target."os" or null))
+              );
+          }
+          {
+            name = "libcrux-hacl-rs";
+            packageId = "libcrux-hacl-rs 0.0.7";
+            target =
+              { target, features }:
+              (
+                (target."rind_portable" or false)
+                || ("big" == target."endian" or null)
+                || (("aarch64" == target."arch" or null) && (!(builtins.elem "neon" targetFeatures)))
+                || (("x86_64" == target."arch" or null) && (!(builtins.elem "sse2" targetFeatures)))
+                || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
+              );
+            features = [ "alloc" ];
+          }
+          {
+            name = "libcrux-macros";
+            packageId = "libcrux-macros";
+            target =
+              { target, features }:
+              (
+                (target."rind_portable" or false)
+                || ("big" == target."endian" or null)
+                || (("aarch64" == target."arch" or null) && (!(builtins.elem "neon" targetFeatures)))
+                || (("x86_64" == target."arch" or null) && (!(builtins.elem "sse2" targetFeatures)))
+                || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
+              );
+          }
+          {
+            name = "libcrux-poly1305";
+            packageId = "libcrux-poly1305 0.0.8";
+            target =
+              { target, features }:
+              (
+                (target."rind_portable" or false)
+                || ("big" == target."endian" or null)
+                || (("aarch64" == target."arch" or null) && (!(builtins.elem "neon" targetFeatures)))
+                || (("x86_64" == target."arch" or null) && (!(builtins.elem "sse2" targetFeatures)))
+                || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
+              );
+            features = [ "expose-hacl" ];
+          }
+        ];
+        devDependencies = [
+          {
+            name = "curve25519-dalek";
+            packageId = "curve25519-dalek";
+            usesDefaultFeatures = false;
+            features = [ "precomputed-tables" ];
+          }
+          {
+            name = "fiat-crypto";
+            packageId = "fiat-crypto";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            target =
+              { target, features }: (!((target."miri" or false) || (builtins.elem "wasm" target."family")));
+            features = [ "sys_rng" ];
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target."unix" or false);
+          }
+        ];
+        features = {
+          "__ctgrind" = [ "dep:crabgrind" ];
+          "default" = [
+            "ml-dsa"
+            "slh-dsa"
+          ];
+          "zeroize" = [ "dep:zeroize" ];
+        };
+        resolvedDefaultFeatures = [ "ml-dsa" ];
+      };
       "rind-dimpl" = rec {
         crateName = "rind-dimpl";
         version = "0.9.4";
@@ -42275,7 +42455,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
@@ -42322,7 +42502,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
         ];
@@ -42351,7 +42531,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
@@ -42395,7 +42575,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
@@ -42429,15 +42609,16 @@ rec {
       };
       "rind-rustls" = rec {
         crateName = "rind-rustls";
-        version = "0.23.4";
+        version = "0.23.5";
         edition = "2024";
-        sha256 = "01x1l67bglw4bhq2y9kxh0d4hl1ym60crid99adpg9i5xg1vay3a";
+        sha256 = "0rjsv62kxcm7rjvpld371ibcwvlmspm80cfx26d3skxd1aa9vc9q";
         libName = "rind_rustls";
         dependencies = [
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.5.0";
             usesDefaultFeatures = false;
+            features = [ "ml-dsa" ];
           }
           {
             name = "rustls";
@@ -42490,7 +42671,7 @@ rec {
           }
           {
             name = "rind";
-            packageId = "rind";
+            packageId = "rind 0.4.0";
             usesDefaultFeatures = false;
           }
           {
