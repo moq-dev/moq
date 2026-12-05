@@ -14,10 +14,6 @@ import { type Delay, type Span, Sync } from "./sync.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
 describe("delay and lookahead", () => {
-	it("refuses the renamed buffer input", () => {
-		expect(() => new Sync({ buffer: 1000 } as never)).toThrow("`buffer` was renamed to `lookahead`");
-	});
-
 	it("holds no lookahead by default", async () => {
 		const sync = new Sync();
 		const track = sync.track({ target: new Signal<Duration | undefined>(Duration.millis(100)) });

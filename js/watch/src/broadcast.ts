@@ -346,9 +346,6 @@ export class Broadcast {
 	#signals: Effect;
 
 	constructor(props?: BroadcastProps) {
-		for (const renamed of ["reload", "announced"]) {
-			if (props && renamed in props) throw new Error(`Watch.Broadcast: \`${renamed}\` was renamed to \`follow\``);
-		}
 		this.#signals = new Effect();
 		this.in = {
 			origin: getter(props?.origin),

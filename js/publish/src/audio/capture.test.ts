@@ -250,16 +250,6 @@ test("feeds every rendition off one decoded source", async () => {
 	await settle();
 });
 
-// The removed `source` prop would otherwise be ignored in plain JS: the encoder would build, the
-// catalog would never appear, and the audio would just be missing.
-test("rejects the removed source prop instead of publishing nothing", async () => {
-	const { Encoder } = await import("./encoder.ts");
-
-	expect(() => new Encoder("audio", { enabled: true, source: new Signal(fakeSource()) } as never)).toThrow(
-		"moved to Audio.Capture",
-	);
-});
-
 // Models a browser that gates audio on a gesture: a context built without user activation starts
 // suspended, renders nothing, and `resume()` never settles until the page has been interacted with.
 function installGatedWebAudio(addModule: () => Promise<void> = () => Promise.resolve()) {
