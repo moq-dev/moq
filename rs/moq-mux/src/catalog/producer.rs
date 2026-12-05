@@ -710,9 +710,8 @@ impl<E: CatalogExt> Producer<E> {
 	/// past the last published catalog's, or the stamp of a change still waiting on the initial
 	/// publish; batch the edits at one frame into one guard. An edit that re-bases the clock by
 	/// writing `sync.clock` is stamped on the clock it adopts, unmoved: a derivative times it on its
-	/// input's timeline, the one it republishes. Don't stamp such an edit with `None`, which reads
-	/// the clock it replaces. So while a change
-	/// waits on the initial publish and nothing has fixed the clock, the guard checks its timestamp
+	/// input's timeline, the one it republishes; `None` stamps it on the adopted clock. So while a
+	/// change waits on the initial publish and nothing has fixed the clock, the guard checks its timestamp
 	/// when it publishes instead, against that change's stamp moved onto the clock the edit leaves. A
 	/// rewind there discards the edit, leaving the catalog and clock as they were: [`Guard::commit`]
 	/// returns it, and a drop logs it with the tracks left open. A guard with no edit publishes
@@ -1722,7 +1721,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.alt_group = if has_multiple_video { Some(1) } else { None };
 		track.max_grp_sap_starting_type = sap_type;
 		track.max_obj_sap_starting_type = sap_type;
-		track.jitter = config.jitter;
+		track.jitter = config.jitter.filter(|jitter| !jitter.is_zero());
 		track.delay = config.delay.filter(|delay| !delay.is_zero());
 		tracks.push(track);
 	}
@@ -1755,7 +1754,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.alt_group = if has_multiple_audio { Some(1) } else { None };
 		track.max_grp_sap_starting_type = Some(1);
 		track.max_obj_sap_starting_type = Some(1);
-		track.jitter = config.jitter;
+		track.jitter = config.jitter.filter(|jitter| !jitter.is_zero());
 		track.delay = config.delay.filter(|delay| !delay.is_zero());
 		tracks.push(track);
 	}
@@ -1776,7 +1775,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 			track.init_data = Some(base64::engine::general_purpose::STANDARD.encode(init).into());
 		}
 		track.render_group = Some(1);
-		track.jitter = config.jitter;
+		track.jitter = config.jitter.filter(|jitter| !jitter.is_zero());
 		track.delay = config.delay.filter(|delay| !delay.is_zero());
 		tracks.push(track);
 	}

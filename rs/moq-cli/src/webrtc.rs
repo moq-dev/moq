@@ -60,7 +60,7 @@ pub struct Listen {
 pub async fn listen_import(target: ImportTarget, listen: Listen) -> anyhow::Result<()> {
 	let publisher = scope_producer(&target.origin, &target.name)?;
 	let server = bind(&listen).await?;
-	serve(server.publish_router(publisher, target.ingest), "WHIP", listen).await
+	serve(server.publish_router(publisher, target.ingest, None), "WHIP", listen).await
 }
 
 /// WHEP server: serve WebRTC plays of `name` from the Origin (export).

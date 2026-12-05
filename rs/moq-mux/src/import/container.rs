@@ -22,6 +22,7 @@ impl<E: crate::catalog::hang::CatalogExt> ContainerImpl<E> {
 		reserved: crate::catalog::Reserved<E>,
 		timebase: crate::catalog::Timebase<E>,
 		format: ContainerFormat,
+		mpegts: Option<crate::container::ts::Access<E>>,
 	) -> Self {
 		use crate::container::{flv, fmp4, mkv, ts};
 		match format {
@@ -29,10 +30,9 @@ impl<E: crate::catalog::hang::CatalogExt> ContainerImpl<E> {
 				Self::Fmp4(Box::new(fmp4::Import::new(broadcast, reserved).with_timebase(timebase)))
 			}
 			ContainerFormat::Mkv => Self::Mkv(Box::new(mkv::Import::new(broadcast, reserved).with_timebase(timebase))),
-			// Generic over any extension, so nothing is recorded in an `mpegts` section; a caller
-			// that wants it builds a `ts::Import` over an extension that carries one.
+			// Records an `mpegts` section only when the init opted in with `with_mpegts`.
 			ContainerFormat::Ts => Self::Ts(Box::new(
-				ts::Import::untyped(broadcast, reserved).with_timebase(timebase),
+				ts::Import::with_access(broadcast, reserved, mpegts.unwrap_or(|_| None)).with_timebase(timebase),
 			)),
 			ContainerFormat::Flv => Self::Flv(Box::new(flv::Import::new(broadcast, reserved).with_timebase(timebase))),
 		}
@@ -92,7 +92,7 @@ impl<E: crate::catalog::hang::CatalogExt> Demuxer<E> {
 		init: &ContainerInit<E>,
 	) -> Result<Self> {
 		let timebase = init.timebase.clone().unwrap_or_else(|| reserved.producer().timebase());
-		let mut inner = ContainerImpl::new(broadcast, reserved, timebase, init.format);
+		let mut inner = ContainerImpl::new(broadcast, reserved, timebase, init.format, init.mpegts);
 		inner.decode(&init.data)?;
 		Ok(Self { inner })
 	}

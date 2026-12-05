@@ -25,17 +25,24 @@ struct RouterState {
 	server: Server,
 	publisher: moq_net::origin::Producer,
 	ingest: moq_mux::Ingest,
+	rate: Option<moq_net::bandwidth::Limit>,
 }
 
 /// Build the WHIP axum router. Only with the `server` feature.
 #[cfg(feature = "server")]
-pub(crate) fn router(server: Server, publisher: moq_net::origin::Producer, ingest: moq_mux::Ingest) -> Router {
+pub(crate) fn router(
+	server: Server,
+	publisher: moq_net::origin::Producer,
+	ingest: moq_mux::Ingest,
+	rate: Option<moq_net::bandwidth::Limit>,
+) -> Router {
 	Router::new()
 		.route("/{*path}", post(handle).delete(delete))
 		.with_state(RouterState {
 			server,
 			publisher,
 			ingest,
+			rate,
 		})
 }
 
@@ -83,6 +90,7 @@ async fn accept_offer(state: &RouterState, path: &str, headers: &HeaderMap, body
 	let broadcast = moq_net::Path::new(path)?;
 	let mut request = Request::new(&state.publisher, broadcast, offer);
 	request.ingest = state.ingest.clone();
+	request.rate = state.rate.clone();
 	accept(&state.server, request).await
 }
 

@@ -64,10 +64,10 @@ Baseline: `origin/release` source (moq-mux 0.10.25). Many PRs dated before the m
   > The broadcast clock is advertised as `sync.clock` rather than a root `clock`.
   > `container::fmp4::Muxer::fragment` takes a third argument, where the content ends, which times the last sample when neither its codec nor a duration marker does; pass `None` to keep the old behavior.
 
-- "JSON snapshot encoder options move to `json::Options`": release had `json::Config::delta_ratio`, never `deltas`; merge with "JSON `delta_ratio` is `deltas`". `Info::refresh` is `track::Refresh` ([#9054](https://github.com/moq-dev/moq/pull/9054)). Replace with:
-  > ### JSON snapshot deltas move to `json::Options`
+- "JSON snapshot encoder options move to `json::Options`": release had `json::Config::delta_ratio`, never `deltas`, and `json::Options` is merged back into `json::Config`; merge with "JSON `delta_ratio` is `deltas`". `Info::refresh` is `track::Refresh` ([#9054](https://github.com/moq-dev/moq/pull/9054)). Replace with:
+  > ### JSON snapshot `delta_ratio` is `deltas`
   >
-  > `json::Config::delta_ratio` and `with_delta_ratio` are replaced by `json::Options::deltas` and `with_deltas` (default `true`), passed as the third argument to `catalog::Producer::json_snapshot`. Pass `json::Options::default()`, or `json::Options::default().with_deltas(false)` where you called `with_delta_ratio(0)`.
+  > `json::Config::delta_ratio` and `with_delta_ratio` are replaced by `json::Config::deltas` and `with_deltas` (default `true`). `catalog::Producer::json_snapshot(track, config)` takes no third argument. Call `json::Config::default().with_deltas(false)` where you called `with_delta_ratio(0)`. A custom catalog entry always publishes with deltas.
   > Snapshot groups roll on joiner demand: create the track with `track::Info::default().with_refresh(track::Refresh::default().with_ratio(n))` and drive `json::Snapshot::refresh` (or `poll_refresh`) beside your updates.
 
 - "`Programs::finish` returns the program broadcasts": the snippet no longer compiles; `finish` consumes the `Programs` and returns `programs::Finished` ([#8395](https://github.com/moq-dev/moq/pull/8395)). Replace with:

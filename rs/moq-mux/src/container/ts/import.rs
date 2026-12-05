@@ -248,13 +248,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Self::with_access(broadcast, reserved, E::mpegts_mut)
 	}
 
-	/// Import into a catalog whose extension carries no `mpegts` section, so undecoded streams are
-	/// ignored rather than carried verbatim.
-	pub(crate) fn untyped(broadcast: moq_net::broadcast::Producer, reserved: crate::catalog::Reserved<E>) -> Self {
-		Self::with_access(broadcast, reserved, |_| None)
-	}
-
-	fn with_access(
+	/// Import recording the `mpegts` section through `mpegts_mut`; one that always returns `None`
+	/// ignores undecoded streams rather than carrying them verbatim.
+	pub(crate) fn with_access(
 		broadcast: moq_net::broadcast::Producer,
 		reserved: crate::catalog::Reserved<E>,
 		mpegts_mut: catalog::Access<E>,
@@ -5365,6 +5361,49 @@ pub(super) mod test {
 			1,
 			"expected one scte35 rendition"
 		);
+	}
+
+	// The generic demuxer records the `mpegts` section only when its init opts in.
+	#[test]
+	fn the_demuxer_records_cues_only_when_asked() {
+		use crate::catalog::hang::Catalog;
+		use crate::container::ts::catalog::Ext;
+		use crate::import::{ContainerFormat, ContainerInit, Demuxer};
+
+		for opted in [false, true] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::new(
+				&mut broadcast,
+				crate::catalog::Config::default().with_catalog(Catalog::<Ext>::default()),
+			)
+			.unwrap();
+			let mut init = ContainerInit::<Ext>::new(ContainerFormat::Ts, bytes::Bytes::new());
+			if opted {
+				init = init.with_mpegts();
+			}
+			let mut demuxer = Demuxer::new(broadcast, catalog.reserve(), &init).unwrap();
+
+			let mut bytes = bytes::BytesMut::new();
+			bytes.extend_from_slice(&synth_pmt(
+				&[
+					(StreamType::Mpeg2Video, PCR_PID),
+					(StreamType::Dts8ChannelLosslessAudio, 0x21),
+				],
+				true,
+			));
+			bytes.extend_from_slice(&pcr_packet(PCR_PID, 24_300_000));
+			bytes.extend_from_slice(&packet(true, 0, 0, &CUE));
+			bytes.extend_from_slice(&pes_packet(PCR_PID, 90_000));
+			bytes.extend_from_slice(&pcr_packet(PCR_PID, 27_000_000));
+			demuxer.decode(&bytes).unwrap();
+			let _finished = demuxer.finish().unwrap();
+
+			assert_eq!(
+				cue_tracks(&catalog.snapshot().ext.mpegts),
+				usize::from(opted),
+				"with_mpegts {opted}"
+			);
+		}
 	}
 
 	// An application extension composing the `mpegts` section counts its verbatim tracks as

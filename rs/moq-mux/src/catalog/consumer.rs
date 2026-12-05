@@ -92,11 +92,13 @@ impl<E: CatalogExt> Subscribing<E> {
 	}
 
 	/// The catalog consumer, once the track subscription is confirmed.
+	///
+	/// Resolves once, like a future: polling again after it returns the consumer panics.
 	pub fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<Result<Consumer<E>, crate::Error>> {
 		let inner = match &mut self.pending {
 			Pending::Hang(consumer) => {
-				ready!(consumer.as_mut().expect("resolves once").poll_info(waiter))?;
-				State::Hang(*consumer.take().expect("resolves once"))
+				ready!(consumer.as_mut().expect("polled after it resolved").poll_info(waiter))?;
+				State::Hang(*consumer.take().expect("polled after it resolved"))
 			}
 			Pending::Msf(subscribing) => State::Msf(super::msf::Consumer::new(ready!(subscribing.poll_ok(waiter))?)),
 			Pending::Failed(err) => return Poll::Ready(Err(err.clone())),
