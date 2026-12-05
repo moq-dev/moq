@@ -107,21 +107,22 @@ schedule: a track that ended early in a long broadcast loses its objects and
 `.info` (`consumer/index.rs`, `info`), so one expired track would make every
 other track unreadable, refresh or not.
 
-Decided 2026-12-05 (maintainer): ✅ `Consumer` skips any track directory
-whose `.info` is gone, as expired, and serves the other tracks (rejected:
-skipping only a directory holding just `end`, which keeps refusing media
-without `.info` as corruption but lets one idle track inside the refresh gap
-fail every track, so it is safe only with a host lifecycle rule that keeps
-`.info` while its track's media is visible; keeping the refusal, which makes a
-lifecycle-expiring archive unreadable once its first early-ended track
-expires). The producer always writes `.info` before any other key of its
-track, so only expiry or manual deletion gets here, and the refresh bounds what
-a track loses to one interval of its tail. A skipped track's `.info` never
-comes back, so `Consumer` remembers each skipped name and does not GET it again
-on later refreshes; a track already served when its `.info` expires keeps
-serving from what it read, as its objects expire through the existing pruned
-path. The producer's resume keeps refusing such a track with
-`Error::NotFound`, since resuming a prefix that old is not a supported case.
+Decided 2026-12-05 (maintainer): ✅ `Consumer` skips any track directory whose
+`.info` is gone, as expired, and serves the other tracks (rejected: skipping
+only a directory holding just `end`, which keeps refusing media without `.info`
+as corruption but lets one idle track inside the refresh gap fail every track,
+so it is safe only with a host lifecycle rule that keeps `.info` while its
+track's media is visible; keeping the refusal, which makes a lifecycle-expiring
+archive unreadable once its first early-ended track expires). The producer
+always writes `.info` before any other key of its track, so only expiry or
+manual deletion gets here, and the refresh bounds what a track loses to one
+interval of its tail. A skipped track's `.info` can come back, since the
+refresh rewrites an idle track's `.info` before its next object, so each
+refresh rechecks every track it is not serving yet, as `refresh` already does;
+a track already served when its `.info` expires keeps serving from what it
+read, as its objects expire through the existing pruned path. The producer's
+resume keeps refusing such a track with `Error::NotFound`, since resuming a
+prefix that old is not a supported case.
 
 ### Tests
 
@@ -137,9 +138,9 @@ On a paused clock in `producer/tests.rs`, using `mock.rs` for PUT counts:
   track is idle, before a clean `end`, and on the first object after resume;
   a resumed `.info` holding an unknown member is rewritten byte-identically.
 - A `Consumer` on a prefix with one track reduced to its `end`, and one track
-  with objects but no `.info`, skips both and serves every other track, at
-  open and on a refresh that first lists them, and does not GET a skipped
-  track's `.info` again on the next refresh.
+  with objects but no `.info`, skips both and serves every other track, at open
+  and on a refresh that first lists them, and serves a skipped track once a
+  later refresh finds its `.info` again.
 - `producer/backends.rs` runs a refreshing recording on the S3 adapter
   (`s3s`) in create-only and `exclusive` mode, so the overwrite is proven on a
   real S3 code path, not only on `InMemory`.
