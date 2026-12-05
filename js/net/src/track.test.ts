@@ -6584,25 +6584,6 @@ test("track: a fresh start judges within the cap and defers to an answering upst
 	}
 });
 
-// A bounded lite-06 join raises the feed start one past the newest group held below the first out
-// that its budget leaves stale, judged against that first group, on a copy whose upstream answers
-// joins too, and leaves it where it is when none below is stale. Mirrors the Rust
-// `a_stale_end_passes_the_newest_stale_group_held`.
-test("track: a stale end passes the newest stale group held", () => {
-	const producer = new TrackProducer("test").accept({ maxAge: null, timescale: Timescale.MILLI });
-	try {
-		for (let key = 0n; key < 1000n; key += 20n) putGroup(producer, key, Number(key));
-		const reader = producer.subscribe();
-		expect(hooks.staleEnd(reader, 0n, 200, 1000n)).toBe(761n);
-		expect(hooks.staleEnd(reader, 0n, 200, 500n)).toBe(261n);
-		expect(hooks.staleEnd(reader, 900n, 200, 1000n)).toBe(900n);
-		hooks.answersJoins(producer);
-		expect(hooks.staleEnd(reader, 0n, 200, 1000n)).toBe(761n);
-	} finally {
-		producer.close();
-	}
-});
-
 // A join already placed, as a route switch asks a new copy for one, settles nothing for a live join
 // beside it still waiting on its upstream's answer: where delivery starts waits on that answer, since
 // a publisher starting before it names no start for the join, for good. Mirrors the Rust

@@ -3482,19 +3482,6 @@ impl TrackState {
 		from
 	}
 
-	/// One past the newest group held in `placed..cap` that `budget` leaves stale, or `placed`
-	/// when none is: a live join under `budget` owes nothing at or below it, while a group still
-	/// in flight above it, which a newer group's stream beat here, may arrive fresh. Unlike
-	/// [`Self::fresh_start`] it reads this copy whether or not its upstream answers joins, since
-	/// it only raises a start the caller already holds.
-	fn stale_end(&self, placed: u64, budget: Duration, cap: u64) -> u64 {
-		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
-		let edge = self.drift_edge(&Servable::ALL.below(Some(cap)));
-		(self.walked(placed..cap.max(placed)).rev())
-			.find(|(key, _)| self.is_stale(**key, &edge, budget))
-			.map_or(placed, |(key, _)| key.saturating_add(1))
-	}
-
 	/// The first drop of `run` this track holds that settles a reader within `budget` reading
 	/// `coverage`, with why: a stale one only as [`settles`] judges it, as the reader's drop
 	/// scan does.
@@ -9942,16 +9929,6 @@ impl Consumer {
 		self.with_state(|state| state.map_or(placed, |state| state.read().fresh_start(placed, budget, cap)))
 	}
 
-	/// One past the newest group held in `placed..cap` that `budget` leaves stale, on the copy
-	/// this handle reads; see [`TrackState::stale_end`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn stale_end(&self, placed: u64, budget: Duration, cap: u64) -> u64 {
-		if let Some(serving) = self.serving() {
-			return serving.stale_end(placed, budget, cap);
-		}
-		self.with_state(|state| state.map_or(placed, |state| state.read().stale_end(placed, budget, cap)))
-	}
-
 	/// The first group the declared end excludes whole, or `None` while the track is open ended.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn final_key(&self) -> Option<u64> {
@@ -15842,21 +15819,6 @@ impl Subscriber {
 				Some(routes) => routes
 					.serving()
 					.map_or(placed, |copy| copy.fresh_start(placed, budget, cap)),
-				None => placed,
-			},
-		}
-	}
-
-	/// One past the newest group held in `placed..cap` that `budget` leaves stale, read on the
-	/// copy this subscriber reads; see [`TrackState::stale_end`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn stale_end(&self, placed: u64, budget: Duration, cap: u64) -> u64 {
-		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().stale_end(placed, budget, cap),
-			Inner::Resume(_, logical) => match logical.state.read().routes.clone() {
-				Some(routes) => routes
-					.serving()
-					.map_or(placed, |copy| copy.stale_end(placed, budget, cap)),
 				None => placed,
 			},
 		}

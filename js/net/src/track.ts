@@ -4399,27 +4399,6 @@ export class Subscriber {
 		return from;
 	}
 
-	// One past the newest group held in `[placed, cap)` that `budget` milliseconds leave stale, or
-	// `placed` when none is: a live join under `budget` owes nothing at or below it, while a group
-	// still in flight above it, which a newer group's stream beat here, may arrive fresh. Unlike
-	// `#freshStart` it reads this copy whether or not its upstream answers joins, since it only
-	// raises a start the caller already holds. Mirrors the Rust `TrackState::stale_end`.
-	#staleEnd(placed: bigint, budget: number, cap: bigint): bigint {
-		if (this.#resume) return this.#resume.staleEnd(placed, budget, cap);
-		if (this.#state.producer === undefined) return placed;
-		const whole = this.#drift(WHOLE, cap);
-		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
-		const timeline = this.#state.timeline;
-		for (let i = timelineIndex(timeline, cap) - 1; i >= 0; i--) {
-			const group = timeline[i];
-			if (group.start < placed) break;
-			// An aborted group cannot start a join.
-			if (hooks.groupFailed(group)) continue;
-			if (this.#staleAt(group.start, drift)) return group.start + 1n;
-		}
-		return placed;
-	}
-
 	// The first drop of `[start, end)` this track holds that settles this reader, with why, which a
 	// start lowered to it owes once untold: a stale one only under the budget and coverage its drop
 	// scan judges by. A front's reader reads a skip it kept or its serving copy's drop, less what
@@ -6302,7 +6281,6 @@ export class Subscriber {
 		};
 		hooks.joinStart = (subscriber, placed, budget, vouch) => subscriber.#joinStart(placed, budget, vouch);
 		hooks.freshStart = (subscriber, placed, budget, cap) => subscriber.#freshStart(placed, budget, cap);
-		hooks.staleEnd = (subscriber, placed, budget, cap) => subscriber.#staleEnd(placed, budget, cap);
 		hooks.nextSettledDrop = (subscriber, start, end) => subscriber.#nextSettledDrop(start, end);
 		hooks.servingStarts = (subscriber, from) => {
 			const resumed = subscriber.#resume?.starts(from);

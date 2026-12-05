@@ -831,8 +831,6 @@ export interface ResumeSource {
 	joinStart(placed: bigint, budget: number, vouch?: boolean): bigint;
 	/** The first group the serving copy holds from `placed` up that `budget` milliseconds leave fresh. */
 	freshStart(placed: bigint, budget: number, cap: bigint | undefined): bigint;
-	/** One past the newest group the serving copy holds in `[placed, cap)` that `budget` milliseconds leave stale. */
-	staleEnd(placed: bigint, budget: number, cap: bigint): bigint;
 	/**
 	 * The first run of `[start, end)` that settles the reader and no copy may still deliver, or
 	 * `"pending"` while the serving route has yet to answer.
@@ -1367,12 +1365,6 @@ export const hooks: {
 	 * assigned by `track.ts`.
 	 */
 	freshStart: (subscriber: Subscriber, placed: bigint, budget: number, cap: bigint | undefined) => bigint;
-	/**
-	 * One past the newest group a subscriber's copy holds in `[placed, cap)` that `budget`
-	 * milliseconds leave stale, or `placed` when none is, whether or not its upstream answers
-	 * joins. Mirrors the Rust `Subscriber::stale_end`; assigned by `track.ts`.
-	 */
-	staleEnd: (subscriber: Subscriber, placed: bigint, budget: number, cap: bigint) => bigint;
 	/**
 	 * The first drop of `[start, end)` a subscriber's track holds that settles it, with why; on a
 	 * front's reader, a skip it kept or its serving copy's drop, less what the reader was handed or
@@ -1989,9 +1981,6 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	freshStart: () => {
-		throw new Error("track.ts not loaded");
-	},
-	staleEnd: () => {
 		throw new Error("track.ts not loaded");
 	},
 	nextSettledDrop: () => {

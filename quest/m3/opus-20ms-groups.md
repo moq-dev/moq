@@ -42,7 +42,10 @@ Measured 2026-12-04 on `main` with lite-07 the default ([moq-dev/moq#10595](http
 | lite-06 players, sparse-join fix ([moq-dev/moq#10635](https://github.com/moq-dev/moq/pull/10635)) | [47458960976](https://github.com/moq-dev/moq/actions/runs/47458960976) | pass (342 / 0) | 242 / pass | 402 / pass | pass (402 / 0) |
 
 The lite-07 rows now pass at 20 ms (native opus too, target p95 212 on bursty), so what is left
-is lite-06 players' mild and step target p95, with no trimming and no drop bursts. Bisect with
+is lite-06 players' mild and step target p95, with no trimming and no drop bursts. That applies
+only to lite-07 publishers reaching lite-06 players through a relay (0.21 clients during a
+rollout); decided 2026-12-04 (maintainer, on [moq-dev/moq#10635](https://github.com/moq-dev/moq/pull/10635)):
+✅ accept those rows there and defer them to this quest (rejected: holding #10635 until they pass). Bisect with
 the players forced to lite-06 (`watch.setAttribute("versions", "moq-lite-06")` in the harness
 page, `--connect-version moq-lite-06` for native):
 the default lite-07 players pass on `main`.
