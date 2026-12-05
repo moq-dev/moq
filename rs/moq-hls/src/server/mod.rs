@@ -940,63 +940,116 @@ mod tests {
 		);
 	}
 
+	/// A worker claiming `live` behind a lite-07 session into a proxying viewer origin, answering
+	/// each request with a job routed with `job`. Each job records the name of each track asked of
+	/// it, and answers its catalog.
+	struct Cold {
+		viewer: moq_net::origin::Producer,
+		jobs: Arc<Mutex<Vec<moq_net::origin::Route>>>,
+		asked: Arc<Mutex<Vec<String>>>,
+		_sessions: (moq_net::Session, moq_net::Session),
+	}
+
+	impl Cold {
+		async fn new(job: fn() -> moq_net::origin::RouteOptions) -> Self {
+			use moq_net::transport::memory;
+
+			let worker = produce_origin();
+			let claim = worker.claim("live", Default::default()).unwrap();
+			let jobs = Arc::new(Mutex::new(Vec::new()));
+			let asked = Arc::new(Mutex::new(Vec::new()));
+			let (served, asking) = (jobs.clone(), asked.clone());
+			tokio::spawn(async move {
+				while let Some(request) = claim.requested().await {
+					let route = request.route(job()).unwrap();
+					let mut requests = route.broadcast().requests();
+					let asking = asking.clone();
+					tokio::spawn(async move {
+						let mut answered = Vec::new();
+						while let Ok(track) = requests.requested_track().await {
+							asking.lock().unwrap().push(track.name().to_string());
+							if track.name() == hang::Catalog::DEFAULT_NAME {
+								answered.push(track.accept(None));
+							}
+						}
+					});
+					route.announce().unwrap();
+					served.lock().unwrap().push(route);
+				}
+			});
+			let mut config = moq_net::origin::Config::default();
+			config.proxy = true;
+			let (viewer, driver) = moq_net::origin::Producer::new(config);
+			tokio::spawn(moq_net::clock::run(driver));
+
+			let version: moq_net::Version = "moq-lite-07".parse().unwrap();
+			let mut config = memory::Config::default();
+			config.protocol = Some(version.alpn().to_string());
+			let (client, server) = memory::pair(config);
+			let publisher = moq_net::Client::new()
+				.with_versions(version.into())
+				.with_publisher(worker.consume());
+			let subscriber = moq_net::Server::new()
+				.with_versions(version.into())
+				.with_subscriber(viewer.clone());
+			// Each driver runs as soon as its handshake resolves: the accept waits on the client's SETUP.
+			let sessions = tokio::join!(
+				async {
+					let (session, driver) = publisher.connect(moq_net::clock::Instant::now(), client).await.unwrap();
+					tokio::spawn(moq_net::clock::run(driver));
+					session
+				},
+				async {
+					let (session, driver) = subscriber.accept(moq_net::clock::Instant::now(), server).await.unwrap();
+					tokio::spawn(moq_net::clock::run(driver));
+					session
+				}
+			);
+			Self {
+				viewer,
+				jobs,
+				asked,
+				_sessions: sessions,
+			}
+		}
+	}
+
 	/// The first request for a cold on-demand path, resolved through a peer's claim across a
 	/// lite-07 session, serves the job the claim starts, not the claim's broadcast the job's own
 	/// route supersedes.
 	#[tokio::test(start_paused = true)]
 	async fn a_cold_claims_first_request_serves_its_job() {
-		use moq_net::transport::memory;
-
-		let worker = produce_origin();
-		let claim = worker.claim("live", Default::default()).unwrap();
-		let jobs = Arc::new(Mutex::new(Vec::new()));
-		let served = jobs.clone();
-		tokio::spawn(async move {
-			while let Some(request) = claim.requested().await {
-				let route = request.route(moq_net::origin::RouteOptions::hidden()).unwrap();
-				let catalog =
-					moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
-				route.announce().unwrap();
-				served.lock().unwrap().push((route, catalog));
-			}
-		});
-		let mut config = moq_net::origin::Config::default();
-		config.proxy = true;
-		let (viewer, driver) = moq_net::origin::Producer::new(config);
-		tokio::spawn(moq_net::clock::run(driver));
-
-		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
-		let mut config = memory::Config::default();
-		config.protocol = Some(version.alpn().to_string());
-		let (client, server) = memory::pair(config);
-		let publisher = moq_net::Client::new()
-			.with_versions(version.into())
-			.with_publisher(worker.consume());
-		let subscriber = moq_net::Server::new()
-			.with_versions(version.into())
-			.with_subscriber(viewer.clone());
-		// Each driver runs as soon as its handshake resolves: the accept waits on the client's SETUP.
-		let _sessions = tokio::join!(
-			async {
-				let (session, driver) = publisher.connect(moq_net::clock::Instant::now(), client).await.unwrap();
-				tokio::spawn(moq_net::clock::run(driver));
-				session
-			},
-			async {
-				let (session, driver) = subscriber.accept(moq_net::clock::Instant::now(), server).await.unwrap();
-				tokio::spawn(moq_net::clock::run(driver));
-				session
-			}
-		);
-
-		let server = Server::new(viewer.consume(), Default::default());
+		let cold = Cold::new(moq_net::origin::RouteOptions::hidden).await;
+		let server = Server::new(cold.viewer.consume(), Default::default());
 		let broadcaster = kio::clock::timeout(Duration::from_secs(5), server.broadcaster("live"))
 			.await
 			.expect("the path resolves")
 			.expect("the job serves");
-		let job = jobs.lock().unwrap()[0].0.identity();
+		let job = cold.jobs.lock().unwrap()[0].identity();
 		assert_eq!(broadcaster.token(), &crate::export::token(&job), "the job is served");
-		assert_eq!(jobs.lock().unwrap().len(), 1, "one job serves the path");
+		assert_eq!(cold.jobs.lock().unwrap().len(), 1, "one job serves the path");
+	}
+
+	/// A named server refuses a cold claim's job published under a session-minted identity before
+	/// asking it for anything, though the claim it resolved through is named.
+	#[tokio::test(start_paused = true)]
+	async fn a_named_server_refuses_a_cold_claims_minted_job_unasked() {
+		let cold = Cold::new(|| {
+			moq_net::origin::RouteOptions::hidden().with_identity(moq_net::fuzz::minted_identity(), 0)
+		})
+		.await;
+		let config = Config {
+			named: true,
+			..Default::default()
+		};
+		let server = Server::new(cold.viewer.consume(), config);
+		let refused = kio::clock::timeout(Duration::from_secs(5), server.current("live", false))
+			.await
+			.expect("the path resolves");
+		assert_eq!(refused.err(), Some(Unserved::Minted));
+		assert_eq!(cold.jobs.lock().unwrap().len(), 1, "the claim started its job");
+		settle().await;
+		assert!(cold.asked.lock().unwrap().is_empty(), "the minted job was asked for a track");
 	}
 
 	/// How long a path stays followed without a request, and a little more.
