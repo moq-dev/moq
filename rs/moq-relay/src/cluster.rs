@@ -1720,13 +1720,15 @@ impl Cluster {
 		// Publish through the same origin cluster peers read from.
 		let stats_paths = stats.reserved()?;
 		let (stats_producer, publisher) = stats.build(origin.clone())?;
-		work.push(Child::new("stats publisher", async move {
-			if let Some(hold) = stats_hold {
-				// A dropped sender releases it as well as a send.
-				let _ = hold.await;
-			}
-			publisher.run().await;
-		}));
+		if let Some(publisher) = publisher {
+			work.push(Child::new("stats publisher", async move {
+				if let Some(hold) = stats_hold {
+					// A dropped sender releases it as well as a send.
+					let _ = hold.await;
+				}
+				publisher.run().await;
+			}));
+		}
 		let stats = stats_producer.registry().clone();
 		let nodes = crate::nodes::Nodes::default();
 		tracing::info!(hop_id = %origin.node(), "cluster initialized");

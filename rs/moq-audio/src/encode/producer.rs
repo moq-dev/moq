@@ -826,13 +826,7 @@ impl Producer {
 		if keyframe {
 			self.grouped = 0;
 		}
-		let mux_frame = MuxFrame {
-			timestamp: stamp.start,
-			decode: None,
-			payload: encoded.payload,
-			keyframe,
-			duration: None,
-		};
+		let mux_frame = MuxFrame::new(stamp.start, encoded.payload).with_keyframe(keyframe);
 		self.track.live()?.write(mux_frame)?;
 		self.published = (stamp.end > stamp.start).then_some(stamp.end);
 		self.grouped += self.encoder.frame_size() as u64;
@@ -852,13 +846,7 @@ impl Producer {
 		track: &mut moq_mux::container::Producer<moq_mux::container::legacy::Wire, hang::catalog::AudioConfig>,
 		terminal: Terminal,
 	) -> Result<(), Error> {
-		track.write(MuxFrame {
-			timestamp: terminal.end,
-			decode: None,
-			payload: Bytes::new(),
-			keyframe: true,
-			duration: None,
-		})?;
+		track.write(MuxFrame::new(terminal.end, Bytes::new()).with_keyframe(true))?;
 
 		// The group ends where the source does, unless the padding the codec needs to finish it
 		// starts past that: a group never ends below a frame of its own.
@@ -868,13 +856,7 @@ impl Producer {
 				.convert(terminal.start.scale().ok_or(moq_net::TimeOverflow)?)?;
 
 			let timestamp = terminal.start.checked_add(offset)?;
-			track.write(MuxFrame {
-				timestamp,
-				decode: None,
-				payload: packet.payload,
-				keyframe: false,
-				duration: None,
-			})?;
+			track.write(MuxFrame::new(timestamp, packet.payload))?;
 			if timestamp > end {
 				end = timestamp;
 			}

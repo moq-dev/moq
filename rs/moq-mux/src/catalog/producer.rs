@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use base64::Engine;
 use hang::catalog::Reference;
 
-use super::hang::{Catalog, CatalogExt, Consumer, Extra};
+use super::hang::{Catalog, CatalogExt, Extra};
+
+/// Reports whether the extension lists a track of its own.
+type ExtTracks<E> = Box<dyn Fn(&mut E) -> bool + Send + Sync>;
 
 /// Everything a catalog producer shares with its clones, under one lock.
 ///
@@ -27,7 +30,7 @@ struct State<E: CatalogExt> {
 
 	/// Reports whether the extension lists a track of its own, registered by an importer that
 	/// records tracks there (see [`Producer::count_ext_tracks`]).
-	ext_tracks: Option<fn(&mut E) -> bool>,
+	ext_tracks: Option<ExtTracks<E>>,
 
 	/// Gates the initial catalog publish until all reservations resolve (see
 	/// [`reserve`](Producer::reserve)).
@@ -87,7 +90,7 @@ impl<E: CatalogExt> State<E> {
 			|| !catalog.text.renditions.is_empty()
 			|| !catalog.json.tracks.is_empty()
 			|| !catalog.binary.tracks.is_empty()
-			|| self.ext_tracks.is_some_and(|lists| lists(&mut catalog.ext))
+			|| self.ext_tracks.as_ref().is_some_and(|lists| lists(&mut catalog.ext))
 			|| self.owned.iter().any(|((ty, _), &listed)| listed && !base.contains(ty))
 	}
 }
@@ -686,7 +689,11 @@ impl<E: CatalogExt> Producer<E> {
 	/// This is [`modify`](Self::modify) opened at `timestamp` and committed for you; take the guard
 	/// to hold the lock across several edits, or to reach a [`Guard`] method like
 	/// [`set_section`](Guard::set_section).
-	pub fn mutate(&mut self, f: impl FnOnce(&mut Catalog<E>), timestamp: moq_net::Timestamp) -> crate::Result<()> {
+	pub fn mutate(
+		&mut self,
+		f: impl FnOnce(&mut Catalog<E>),
+		timestamp: impl Into<Option<moq_net::Timestamp>>,
+	) -> crate::Result<()> {
 		let mut guard = self.modify(timestamp)?;
 		f(&mut guard);
 		guard.commit()
@@ -696,14 +703,15 @@ impl<E: CatalogExt> Producer<E> {
 	///
 	/// A catalog is a timed track like any media track, so the caller says when the change takes
 	/// effect on the producer's [`clock`](Self::clock): the timestamp of the frame it happens at, or
-	/// [`next_timestamp`](Self::next_timestamp) for a change no frame times. Fails with
+	/// `None` for a change no frame times, stamped under the catalog's lock with the clock's reading
+	/// now (or a unit past the last catalog, so two changes in one millisecond both publish), so no
+	/// other publish can slip between choosing the stamp and using it. Fails with
 	/// [`TimestampRewind`](crate::container::TimestampRewind) before any edit unless `timestamp` is
 	/// past the last published catalog's, or the stamp of a change still waiting on the initial
 	/// publish; batch the edits at one frame into one guard. An edit that re-bases the clock by
 	/// writing `sync.clock` is stamped on the clock it adopts, unmoved: a derivative times it on its
-	/// input's timeline, the one it republishes. Don't stamp such an edit with
-	/// [`next_timestamp`](Self::next_timestamp), which reads the clock it replaces. So while a change
-	/// waits on the initial publish and nothing has fixed the clock, the guard checks its timestamp
+	/// input's timeline, the one it republishes; `None` stamps it on the adopted clock. So while a
+	/// change waits on the initial publish and nothing has fixed the clock, the guard checks its timestamp
 	/// when it publishes instead, against that change's stamp moved onto the clock the edit leaves. A
 	/// rewind there discards the edit, leaving the catalog and clock as they were: [`Guard::commit`]
 	/// returns it, and a drop logs it with the tracks left open. A guard with no edit publishes
@@ -727,21 +735,19 @@ impl<E: CatalogExt> Producer<E> {
 	/// the same mapping again is no change. Writes through
 	/// [`Reserved::video`](super::Reserved::video) and the codec producers keep their timestamps
 	/// verbatim, so they mean something only under the mapping they were written for.
-	pub fn modify(&mut self, timestamp: moq_net::Timestamp) -> crate::Result<Guard<'_, E>> {
+	pub fn modify(&mut self, timestamp: impl Into<Option<moq_net::Timestamp>>) -> crate::Result<Guard<'_, E>> {
 		let mut guard = self.edit()?;
-		guard.stamp(timestamp)?;
+		if let Some(timestamp) = timestamp.into() {
+			guard.stamp(timestamp)?;
+		}
 		Ok(guard)
 	}
 
 	/// A timestamp for a change no frame times: the producer's [`clock`](Self::clock) now, or a unit
 	/// past the last catalog when the clock hasn't passed it, so two changes in one millisecond both
-	/// publish. Another thread's publish between this and [`modify`](Self::modify) can still pass it,
-	/// such as an importer's estimate racing a binding's section edit: `modify` then returns
-	/// [`TimestampRewind`](crate::container::TimestampRewind) and the catalog is unchanged. That
-	/// window is accepted over an edit that picks its own timestamp, since every caller states when
-	/// its change takes effect. While the initial publish is buffering on a clock nothing fixed, the
-	/// refusal comes from [`Guard::commit`] instead, as [`modify`](Self::modify) describes.
-	pub fn next_timestamp(&self) -> moq_net::Timestamp {
+	/// publish.
+	#[cfg(test)]
+	pub(crate) fn next_timestamp(&self) -> moq_net::Timestamp {
 		let state = take(&self.current);
 		let now = state.clock.now();
 		let floor = match state.gate {
@@ -753,7 +759,7 @@ impl<E: CatalogExt> Producer<E> {
 	}
 
 	/// The catalog for an edit no caller times, such as a rendition's config or a measured estimate,
-	/// published at [`next_timestamp`](Self::next_timestamp) under the lock.
+	/// published under the lock at the clock's now, or a unit past the last catalog.
 	pub(crate) fn edit(&mut self) -> crate::Result<Guard<'_, E>> {
 		let state = take(&self.current);
 		if let Some(err) = &state.closed {
@@ -946,8 +952,8 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// Count the tracks `lists` finds in the extension toward the initial publish's
 	/// [track requirement](State::lists_track), for an importer that records tracks there.
-	pub(crate) fn count_ext_tracks(&self, lists: fn(&mut E) -> bool) {
-		take(&self.current).ext_tracks = Some(lists);
+	pub(crate) fn count_ext_tracks(&self, lists: impl Fn(&mut E) -> bool + Send + Sync + 'static) {
+		take(&self.current).ext_tracks = Some(Box::new(lists));
 	}
 
 	/// Whether a live producer or published config already claims `name` in `R`'s section.
@@ -1175,9 +1181,8 @@ impl<E: CatalogExt> Producer<E> {
 	/// `config` is a [`json::Config`](crate::json::Config) for the `json` section, or an
 	/// application's own entry embedding a [`JsonConfig`](hang::catalog::JsonConfig) (see
 	/// [`IntoRendition`](super::IntoRendition)). The producer sets its `mode` and fills an absent
-	/// `bitrate` from what it writes. `options`
-	/// configures the encoder and is not written into the catalog entry. With
-	/// [`deltas`](crate::json::Options::deltas), create `track` with a
+	/// `bitrate` from what it writes. With
+	/// [`deltas`](crate::json::Config::deltas), create `track` with a
 	/// [`refresh`](moq_net::track::Info::refresh) ratio and drive
 	/// [`Snapshot::poll_refresh`](crate::json::Snapshot::poll_refresh), so joiners get a fresh group.
 	///
@@ -1189,10 +1194,10 @@ impl<E: CatalogExt> Producer<E> {
 		&self,
 		track: moq_net::track::Producer,
 		config: impl super::IntoRendition<E, hang::catalog::JsonConfig>,
-		options: crate::json::Options,
 	) -> crate::Result<crate::json::Snapshot<T>> {
 		let rendition = self.data_entry(track.name())?;
-		crate::json::Snapshot::new(track, rendition, config.into_rendition(), options)
+		let deltas = config.deltas();
+		crate::json::Snapshot::new(track, rendition, config.into_rendition(), deltas)
 	}
 
 	/// Publish `track` as an append-log JSON track, advertising it in the catalog.
@@ -1220,8 +1225,8 @@ impl<E: CatalogExt> Producer<E> {
 	}
 
 	/// Create a consumer for this catalog, receiving updates as they're published.
-	pub fn consume(&self) -> Result<Consumer<E>, moq_net::Error> {
-		Ok(Consumer::new(self.outputs.hang_track.consume()))
+	pub fn consume(&self) -> Result<super::Consumer<E>, moq_net::Error> {
+		Ok(super::Consumer::hang(self.outputs.hang_track.consume()))
 	}
 
 	/// Abort every catalog track with `err`, preventing further edits.
@@ -1716,7 +1721,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.alt_group = if has_multiple_video { Some(1) } else { None };
 		track.max_grp_sap_starting_type = sap_type;
 		track.max_obj_sap_starting_type = sap_type;
-		track.jitter = config.jitter;
+		track.jitter = config.jitter.filter(|jitter| !jitter.is_zero());
 		track.delay = config.delay.filter(|delay| !delay.is_zero());
 		tracks.push(track);
 	}
@@ -1749,7 +1754,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.alt_group = if has_multiple_audio { Some(1) } else { None };
 		track.max_grp_sap_starting_type = Some(1);
 		track.max_obj_sap_starting_type = Some(1);
-		track.jitter = config.jitter;
+		track.jitter = config.jitter.filter(|jitter| !jitter.is_zero());
 		track.delay = config.delay.filter(|delay| !delay.is_zero());
 		tracks.push(track);
 	}
@@ -1770,7 +1775,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 			track.init_data = Some(base64::engine::general_purpose::STANDARD.encode(init).into());
 		}
 		track.render_group = Some(1);
-		track.jitter = config.jitter;
+		track.jitter = config.jitter.filter(|jitter| !jitter.is_zero());
 		track.delay = config.delay.filter(|delay| !delay.is_zero());
 		tracks.push(track);
 	}
@@ -1793,6 +1798,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 mod test {
 	use std::collections::BTreeMap;
 
+	use super::super::hang::Consumer;
 	use std::str::FromStr;
 	use std::task::Poll;
 
@@ -2234,6 +2240,46 @@ mod test {
 		assert_eq!(last.unwrap(), expected);
 		assert!(expected.audio.renditions.contains_key("audio0"));
 		assert!(expected.video.renditions.contains_key("video0"));
+	}
+
+	/// An untimed edit stamps under the lock, so it never publishes behind a stamped one that went
+	/// first: there is no window between reading a timestamp and taking the lock.
+	#[test]
+	fn an_untimed_edit_never_rewinds_past_a_stamped_one() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let mut plain: Consumer = Consumer::new(catalog.outputs.hang_track.consume());
+
+		let ahead = catalog.next_timestamp().as_micros().unwrap() + 10_000_000;
+		let ahead = moq_net::Timestamp::from_micros(ahead.try_into().unwrap()).unwrap();
+		catalog
+			.mutate(
+				|c| {
+					c.audio
+						.renditions
+						.insert("audio0".to_string(), AudioConfig::new(AudioCodec::Opus, 48_000, 2));
+				},
+				ahead,
+			)
+			.unwrap();
+		catalog
+			.mutate(
+				|c| {
+					c.video.renditions.insert("video0".to_string(), h264_config());
+				},
+				None,
+			)
+			.unwrap();
+
+		// The reader skips to the newest snapshot: the untimed one.
+		let waiter = kio::Waiter::noop();
+		let mut last = None;
+		while let Poll::Ready(Ok(Some(c))) = plain.poll_next(&waiter) {
+			last = Some(c);
+		}
+		let untimed = last.expect("a catalog");
+		assert!(untimed.value.video.renditions.contains_key("video0"));
+		assert!(untimed.at > ahead, "{:?} rewound past {ahead:?}", untimed.at);
 	}
 
 	#[test]
@@ -3458,7 +3504,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.container = Container::Legacy;
 		config
@@ -3722,7 +3768,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		video_config.coded_width = Some(1280);
 		video_config.coded_height = Some(720);
@@ -3784,7 +3830,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		video_config.container = Container::Loc;
 
@@ -3845,7 +3891,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		video_config.description = Some(Bytes::from_static(&[0x01, 0x02, 0x03]));
 		video_config.coded_width = Some(1920);
@@ -3876,7 +3922,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x28,
-			inline: false,
+			in_band: false,
 		});
 		video_config.coded_width = Some(1920);
 		video_config.coded_height = Some(1080);
@@ -3905,7 +3951,7 @@ mod test {
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		video_config.coded_width = Some(1280);
 		video_config.coded_height = Some(720);
@@ -3956,7 +4002,7 @@ mod test {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 93,
 			constraint_flags: [0, 0, 0, 0, 0, 0],
 		});

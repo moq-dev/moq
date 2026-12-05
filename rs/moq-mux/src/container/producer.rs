@@ -499,6 +499,34 @@ where
 		}
 	}
 
+	fn publish_estimate(&mut self) -> crate::Result<()> {
+		let reading = self.estimator.reading();
+		if let Some(member) = self.member.as_mut() {
+			member.report(reading.interval);
+		}
+		if let Some(rendition) = self.rendition.as_mut() {
+			rendition.estimate(reading)?;
+		}
+		Ok(())
+	}
+
+	/// The catalog key owned by this producer.
+	pub fn name(&self) -> &str {
+		self.rendition
+			.as_ref()
+			.map_or(self.inner.name(), |rendition| rendition.name())
+	}
+
+	/// A watch-only handle to this track's subscriber demand.
+	pub fn demand(&self) -> moq_net::track::Demand {
+		self.inner.demand()
+	}
+}
+
+impl<C: Container, R: crate::catalog::Published> Producer<C, R>
+where
+	crate::Error: From<C::Error>,
+{
 	/// Publish or replace this track's catalog config.
 	///
 	/// Unset jitter and delay keep their published floor; explicitly lowering either is refused.
@@ -540,29 +568,6 @@ where
 			Some(pts) => rendition.timestamp(Some(pts)),
 			None => Ok(crate::start::next(&self.inner, rendition.timestamp(None)?)?.1),
 		}
-	}
-
-	fn publish_estimate(&mut self) -> crate::Result<()> {
-		let reading = self.estimator.reading();
-		if let Some(member) = self.member.as_mut() {
-			member.report(reading.interval);
-		}
-		if let Some(rendition) = self.rendition.as_mut() {
-			rendition.estimate(reading)?;
-		}
-		Ok(())
-	}
-
-	/// The catalog key owned by this producer.
-	pub fn name(&self) -> &str {
-		self.rendition
-			.as_ref()
-			.map_or(self.inner.name(), |rendition| rendition.name())
-	}
-
-	/// A watch-only handle to this track's subscriber demand.
-	pub fn demand(&self) -> moq_net::track::Demand {
-		self.inner.demand()
 	}
 }
 

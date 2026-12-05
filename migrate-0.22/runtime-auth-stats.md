@@ -998,7 +998,7 @@ Rust API:
 - New readers: `consume::Consumer::{totals, presence, prefix}` and
   `aggregate::Consumer::{totals, bucket, presence, prefix}`, yielding `TotalsFrame`,
   `PresenceFrame`, `PrefixFrame`, and (for `bucket`) each tier's `Bucket`. Track names:
-  `totals_track()` (a `&'static str`), `presence_track(label)`, `prefix_track(path)`,
+  `TOTALS_TRACK` (a `&'static str`), `presence_track(label)`, `prefix_track(path)`,
   `bucket_track(bucket, &epoch)`, and `parse_bucket_track(name)`.
 - `consume::Consumer::new(broadcast)` takes no config.
 - `parse_node_path(prefix, path)` drops `depth` and returns the node as `Option<Path>`.
@@ -1040,11 +1040,13 @@ instead of panicking. `aggregate::Consumer::new(origin, config)` likewise return
 `moq_stats::Result<Consumer>`, failing with `Error::ZeroGrace` for a zero `grace`.
 
 `produce::Config::prefix` is a `moq_net::Prefix`, and `with_prefix` takes one, so a prefix
-holding `*` is refused when parsed. `produce::Config::node` is an `Option<moq_net::Path>`.
+holding `*` is refused when parsed, and an empty one fails `Producer::new` with
+`Error::EmptyPrefix`. `produce::Config::node` is an `Option<moq_net::Path>`.
+`produce::Config::new(origin)` takes the origin it publishes into; `with_origin` and `Default` are
+removed. Use `Producer::disabled()` for a producer that publishes nothing, such as when stats are off.
 
 ```rust
-let config = moq_stats::produce::Config::new()
-	.with_origin(origin)
+let config = moq_stats::produce::Config::new(origin)
 	.with_prefix(".stats".parse()?);
 let (producer, publisher) = moq_stats::Producer::new(config)?;
 tokio::spawn(publisher.run());
