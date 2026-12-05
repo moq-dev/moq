@@ -111,6 +111,20 @@ def commands(text: str) -> list[str]:
     return found
 
 
+def groups(nightly: str, workflows: dict[str, str]) -> str:
+    """The parts of nightly.sh outside its `case` branches or in a group a workflow runs."""
+    scheduled = set(re.findall(r"\bgh nightly ([\w-]+)", "\n".join(map("\n".join, map(commands, workflows.values())))))
+    kept, labels = [], None
+    for line in nightly.splitlines():
+        if branch := re.fullmatch(r"    ([\w-]+(?: \| [\w-]+)*)\)", line):
+            labels = set(branch[1].split(" | "))
+        elif line.strip() == ";;":
+            labels = None
+        elif labels is None or labels & scheduled:
+            kept.append(line)
+    return "\n".join(kept)
+
+
 def called(texts: list[str], bodies: dict[str, str]) -> set[str]:
     """The recipes the texts name, and every recipe those name in turn."""
     pending, seen = list(texts), set()
@@ -151,7 +165,7 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
     """Every target that breaks the convention as {key: where}, and errors in the inputs."""
     bodies = recipes(root)
     workflows = tracked(root, ".github/workflows/*.yml", ".github/actions/*/action.yml")
-    nightly = (root / NIGHTLY).read_text() if (root / NIGHTLY).is_file() else ""
+    nightly = groups((root / NIGHTLY).read_text() if (root / NIGHTLY).is_file() else "", workflows)
     ci = called([*workflows.values(), nightly], bodies)
     lines = commands(nightly)
     manifests = tracked(root, "Cargo.toml", "*/Cargo.toml")
@@ -219,12 +233,16 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
         if not (loaded or stem or str(path.relative_to("js")) in reached):
             orphans[f"script {name}"] = name
     # A package whose own `bun test` script runs, or a Worker sh/js/workers.sh tests by
-    # its lockfile, discovers every `*.test.ts` under it.
+    # its lockfile once it has a `src/*.test.ts`, discovers every `*.test.ts` under it.
     discovering = [
         str(Path(name).parent)
         for name, text in tracked(root, "*/package.json").items()
         if "bun test" in json.dumps(json.loads(text).get("scripts", {}))
-    ] + [str(Path(name).parent) for name in tracked(root, "*/bun.lock")]
+    ] + [
+        str(Path(name).parent)
+        for name in tracked(root, "*/bun.lock")
+        if tracked(root, str(Path(name).parent / "src/*.test.ts"))
+    ]
     scripts = [
         name
         for name in tracked(root, "*.test.py", "*.test.sh", "*.browser.ts", "*.test.ts", "*.test.js")

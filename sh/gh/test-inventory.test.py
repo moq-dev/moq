@@ -45,7 +45,7 @@ FILES = {
             runs-on: ubuntu-latest
             strategy:
               matrix:
-                recipe: ["gh nightly rust", "rs outer"]
+                recipe: ["gh nightly rust", "gh nightly js", "rs outer"]
             steps:
               - run: just ${{ matrix.recipe }}
           fuzz:
@@ -142,7 +142,7 @@ FILES = {
     "sh/gh/a.test.py": "",
     "js/pkg/package.json": '{"scripts": {"test": "bun test"}}',
     "js/pkg/src/found.test.ts": "",
-    "test/qmux/interop.test.ts": "",
+    "test/peers/explicit.test.ts": "",
     "sh/gh/test-inventory.allow": "ignore rs/media/src/lib.rs::renders /quest/m2/gpu.md\n",
 }
 
@@ -177,7 +177,7 @@ class InventoryTest(unittest.TestCase):
                 "bench media::encode",
                 "bench other::table",
                 "script sh/gh/a.test.py",
-                "script test/qmux/interop.test.ts",
+                "script test/peers/explicit.test.ts",
                 "fuzz header",
                 "script js/net/bench/stray.ts",
                 "script sh/b.test.py",
