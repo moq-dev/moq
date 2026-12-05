@@ -112,6 +112,7 @@ pub(crate) fn audio_codec_from_u32(value: u32) -> Result<moq_audio::encode::Code
 /// `sample_rate` / `channels` = 0 match the input, snapping the rate up to a
 /// libopus-supported value if necessary.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct moq_audio_encoder_output {
 	/// `moq_audio_codec` discriminant.
 	pub codec: u32,

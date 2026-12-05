@@ -70,7 +70,7 @@ Baseline: the `origin/release` source of `rs/libmoq` (0.6.27) against HEAD, plus
 - "`moq_encode_video` takes a `moq_video_encode_options`": add the link and #8964's behavior change. Replace the heading and append a line:
   > ### `moq_encode_video` takes a `moq_video_encode_options` ([#6781](https://github.com/moq-dev/moq/pull/6781))
   >
-  > (existing body, then:) A reservation from `moq_encode_video_reservation` or `moq_encode_audio_reservation` stops reporting a rate once its producer finishes ([#8964](https://github.com/moq-dev/moq/pull/8964)).
+  > (existing body, with its fourth-argument wording replaced by the sixth argument of the `(broadcast, name, name_len, input, output, options)` form from [#10688](https://github.com/moq-dev/moq/pull/10688), passing `NULL, 0` for the codec-derived track name; then:) A reservation from `moq_encode_video_reservation` or `moq_encode_audio_reservation` stops reporting a rate once its producer finishes ([#8964](https://github.com/moq-dev/moq/pull/8964)).
 - "Decoders deliver reads": `end_us` is `end` since [#6946](https://github.com/moq-dev/moq/pull/6946), and the encoded media consumers changed the same way ([#6923](https://github.com/moq-dev/moq/pull/6923)) with no entry. Replace the heading and body with:
   > ### Media consumers and decoders deliver reads ([#6745](https://github.com/moq-dev/moq/pull/6745), [#6923](https://github.com/moq-dev/moq/pull/6923))
   >

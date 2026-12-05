@@ -2177,7 +2177,7 @@ fn track_info_max_age() {
 }
 
 /// Raw frames, datagrams, and JSON values read back exactly the timestamp written: a 90 kHz
-/// tick that microseconds cannot express, a present zero, and a scale-less track's unscaled
+/// tick that microseconds cannot express, a zero tick, and a scale-less track's unscaled
 /// key. The JSON producer comes from moq-net.
 #[test]
 fn timestamps_round_trip_exactly() {

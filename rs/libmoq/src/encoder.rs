@@ -132,9 +132,17 @@ fn video(encoders: &Encoders) -> &NonZeroSlab<Shared<VideoEncoder>> {
 pub unsafe extern "C" fn moq_audio_encoder_create(output: *const moq_audio_encoder_output) -> i32 {
 	ffi::enter(move || {
 		let raw = unsafe { output.as_ref() }.ok_or(Error::InvalidPointer)?;
-		// With no input to match, a zero rate or channel count takes these.
-		let input = moq_audio::encode::Input::new(48_000, moq_audio::Layout::from_channels(2)?);
-		let config = crate::audio::encoder_config(raw, &input)?;
+		// With no input to match, the output's rate and channels stand in for one (48000 and 2
+		// when zero), so the codec snaps and packetizes from them as a producer does from its input.
+		let sample_rate = if raw.sample_rate == 0 { 48_000 } else { raw.sample_rate };
+		let layout = moq_audio::Layout::from_channels(if raw.channels == 0 { 2 } else { raw.channels })?;
+		let input = moq_audio::encode::Input::new(sample_rate, layout);
+		let derived = moq_audio_encoder_output {
+			sample_rate: 0,
+			channels: 0,
+			..*raw
+		};
+		let config = crate::audio::encoder_config(&derived, &input)?;
 
 		let encoder = moq_audio::encode::Encoder::new(&config)?;
 		let format = match encoder.codec() {

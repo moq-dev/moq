@@ -4153,8 +4153,8 @@ pub unsafe extern "C" fn moq_track_request_requests(
 
 /// Accept a track request as a raw track, resolving the waiting subscribers.
 ///
-/// Consumes the request handle. `info` is as in [moq_publish_track]: NULL for the
-/// microsecond default. Returns a non-zero track handle usable with every
+/// Consumes the request handle. `info` is as in [moq_publish_track]: NULL or zeroed is an
+/// untimed track, so set `timescale` for a timed one. Returns a non-zero track handle usable with every
 /// `moq_publish_track_*` function, or a negative code on failure. Once the request's
 /// broadcast closed, the track ends with `UNROUTABLE` and the call fails with
 /// `MOQ_ERROR_NOT_FOUND`.

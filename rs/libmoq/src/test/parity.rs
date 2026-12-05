@@ -289,6 +289,21 @@ fn session_tokens_and_grants() {
 	assert_eq!(moq_origin_close(received), 0);
 }
 
+/// A rate Opus doesn't take snaps up to one it does, as for a producer's input.
+#[test]
+fn audio_encoder_snaps_an_opus_rate() {
+	let output = moq_audio_encoder_output {
+		codec: moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32,
+		sample_rate: 44_100,
+		channels: 1,
+		bitrate: 0,
+		frame_duration_us: 0,
+	};
+	let encoder = id(unsafe { moq_audio_encoder_create(&output) });
+	assert_eq!(moq_audio_encoder_frame_size(encoder), 960, "20 ms at 48 kHz");
+	assert_eq!(moq_audio_encoder_free(encoder), 0);
+}
+
 #[test]
 fn audio_encoder_without_a_broadcast() {
 	let output = moq_audio_encoder_output {
