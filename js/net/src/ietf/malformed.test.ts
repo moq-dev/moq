@@ -143,48 +143,38 @@ for (const [version, alpn] of DRAFTS) {
 	});
 
 	// A GOAWAY on a request stream migrates that request alone.
-	for (const [name, count, code] of [["one GOAWAY", 1, undefined]] as const) {
-		test(`${name} on a namespace subscription ${code === undefined ? "keeps" : "closes"} ${alpn}`, async () => {
-			using clock = manual();
-			const logged = spyOn(console, "error").mockImplementation(() => undefined);
-			const { pair, stream, close } = await serving(version, alpn);
-			try {
-				await stream.writer.u53(SubscribeNamespace.id);
-				await new SubscribeNamespace({ requestId: 0n, namespace: Path.empty() }).encode(stream.writer, version);
-				expect(await stream.reader.u53()).toBe(RequestOk.id);
-				await stream.writer.write(goaways(count, version));
-				expect(await closeCode(pair.client, clock)).toBe(code);
-			} finally {
-				logged.mockRestore();
-				close();
-			}
-		});
+	test(`one GOAWAY on a namespace subscription keeps ${alpn}`, async () => {
+		using clock = manual();
+		const logged = spyOn(console, "error").mockImplementation(() => undefined);
+		const { pair, stream, close } = await serving(version, alpn);
+		try {
+			await stream.writer.u53(SubscribeNamespace.id);
+			await new SubscribeNamespace({ requestId: 0n, namespace: Path.empty() }).encode(stream.writer, version);
+			expect(await stream.reader.u53()).toBe(RequestOk.id);
+			await stream.writer.write(goaways(1, version));
+			expect(await closeCode(pair.client, clock)).toBeUndefined();
+		} finally {
+			logged.mockRestore();
+			close();
+		}
+	});
 
-		test(`${name} on a subscription ${code === undefined ? "keeps" : "closes"} ${alpn}`, async () => {
-			using clock = manual();
-			const logged = spyOn(console, "error").mockImplementation(() => undefined);
-			const { pair, stream, close } = await serving(version, alpn);
-			try {
-				await stream.writer.write(
-					frame(0x03, [
-						0,
-						1,
-						4,
-						...new TextEncoder().encode("room"),
-						5,
-						...new TextEncoder().encode("video"),
-						0,
-					]),
-				);
-				expect(await stream.reader.u53()).toBe(SubscribeOk.id);
-				await stream.writer.write(goaways(count, version));
-				expect(await closeCode(pair.client, clock)).toBe(code);
-			} finally {
-				logged.mockRestore();
-				close();
-			}
-		});
-	}
+	test(`one GOAWAY on a subscription keeps ${alpn}`, async () => {
+		using clock = manual();
+		const logged = spyOn(console, "error").mockImplementation(() => undefined);
+		const { pair, stream, close } = await serving(version, alpn);
+		try {
+			await stream.writer.write(
+				frame(0x03, [0, 1, 4, ...new TextEncoder().encode("room"), 5, ...new TextEncoder().encode("video"), 0]),
+			);
+			expect(await stream.reader.u53()).toBe(SubscribeOk.id);
+			await stream.writer.write(goaways(1, version));
+			expect(await closeCode(pair.client, clock)).toBeUndefined();
+		} finally {
+			logged.mockRestore();
+			close();
+		}
+	});
 
 	test(`an unknown message on a subscription closes ${alpn}`, async () => {
 		using clock = manual();
@@ -220,7 +210,7 @@ for (const [version, alpn] of DRAFTS) {
 		}
 	});
 
-	// The setup stream carries one GOAWAY and nothing else.
+	// The setup stream carries GOAWAYs and nothing else.
 	for (const [name, write, code] of [
 		["one GOAWAY", (w: Writer) => w.write(goaways(1, version, 0)), undefined],
 		["an unknown message", (w: Writer) => w.write(frame(0x7e, [])), SessionCode.ProtocolViolation],

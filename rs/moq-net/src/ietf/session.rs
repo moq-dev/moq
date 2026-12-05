@@ -1677,7 +1677,10 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 
 	fn poll_read(&mut self, waiter: &kio::Waiter) -> Poll<Result<std::convert::Infallible, Error>> {
 		let version = self.version;
+		// A peer may send any number of GOAWAYs, so reading them must not hold the task.
+		let mut budget = kio::coop::Budget::new(32);
 		loop {
+			ready!(budget.poll_yield(waiter));
 			let id = match self.id {
 				Some(id) => id,
 				None => match ready!(self.reader.poll_varint_maybe(waiter))? {
@@ -1699,11 +1702,11 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			self.reader
 				.stats()
 				.control(crate::stats::Message::Goaway, body.0.len() + 2, true);
-			tracing::info!(message = ?msg, "received GOAWAY");
 
-			let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
 			// The first GOAWAY stands: a repeat only hurts the peer's own drain, so it is ignored.
 			if !self.goaway.going_away.is_set() {
+				tracing::info!(message = ?msg, "received GOAWAY");
+				let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
 				self.goaway.record(crate::goaway::Goaway {
 					uri: msg.new_session_uri.into_owned(),
 					timeout,
@@ -3331,7 +3334,7 @@ mod tests {
 	/// The SETUP stream carries GOAWAYs and nothing else: anything more, or a GOAWAY that is
 	/// malformed, closes the session as a PROTOCOL_VIOLATION. GOAWAYs leave it up.
 	#[kio::test]
-	async fn the_setup_stream_carries_at_most_one_goaway() {
+	async fn the_setup_stream_carries_only_goaways() {
 		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 			let request_id = (version == Version::Draft18).then_some(0);
 			let one = goaway(version, request_id);

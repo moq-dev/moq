@@ -67,8 +67,8 @@ Beyond "does not panic":
   IDs only rise, and the frames hold no more bytes than the stream carried. On a clean
   end, where no block length is hidden, every byte is a frame, a header field, or a
   property block.
-- A request-stream message is its type, a two-byte length, and exactly that body; at
-  most one GOAWAY migrates it. Its body decodes as each message its type names exactly
+- A request-stream message is its type, a two-byte length, and exactly that body; any
+  GOAWAY before it is skipped. Its body decodes as each message its type names exactly
   when the control stream's length-prefixed reading accepts it, as the same message, and
   the REQUEST\_UPDATE readers stop where the framing did.
 
