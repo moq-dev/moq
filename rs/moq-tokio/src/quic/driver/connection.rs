@@ -449,6 +449,7 @@ impl Connection {
 	/// the CONNECTION_CLOSE frame.
 	///
 	/// `error_code` and `reason` are not interpreted, and are provided directly to the peer.
+	/// The first close stands: once the endpoint began closing, the peer gets its close instead.
 	///
 	/// `reason` will be truncated to fit in a single packet with overhead; to improve odds that it
 	/// is preserved in full, it should be kept under 1KiB.
@@ -962,6 +963,15 @@ impl State {
 	}
 
 	fn close(&mut self, error_code: VarInt, reason: String) {
+		// The endpoint's close was queued before this one, so it is the first close and its code
+		// and reason stand, though this driver has yet to take it.
+		let (error_code, reason) = match self.conn_events.take_close() {
+			Some(endpoint) => {
+				self.close_seen = true;
+				endpoint
+			}
+			None => (error_code, reason),
+		};
 		// kuic fails pending operations now, with the close's own code and reason.
 		self.inner.close(Instant::now(), error_code, reason);
 	}

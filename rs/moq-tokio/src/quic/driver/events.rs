@@ -12,7 +12,7 @@ use std::{
 	task::{Context, Poll, Waker},
 };
 
-use crate::quic::driver::{ConnectionEvent, mutex::Mutex};
+use crate::quic::driver::{ConnectionEvent, VarInt, mutex::Mutex};
 
 /// What an idle queue keeps: a batch of this many events or fewer never reallocates, and the
 /// queue shrinks back to it, so a connection holds about this many events while it idles.
@@ -133,6 +133,24 @@ impl Receiver {
 	}
 }
 
+impl Receiver {
+	/// Take the endpoint's close if it is queued, leaving every other event in order.
+	pub(crate) fn take_close(&mut self) -> Option<(VarInt, String)> {
+		let mut state = self.shared.lock();
+		let queue = match &mut *state {
+			State::Open { queue, .. } | State::SenderGone { queue } => queue,
+			State::ReceiverGone => unreachable!("the only receiver is alive"),
+		};
+		let index = queue
+			.iter()
+			.position(|event| matches!(event, ConnectionEvent::Close { .. }))?;
+		match queue.remove(index) {
+			Some(ConnectionEvent::Close { error_code, reason }) => Some((error_code, reason)),
+			_ => unreachable!("found above"),
+		}
+	}
+}
+
 impl Drop for Receiver {
 	fn drop(&mut self) {
 		if let Some(mut state) = self.shared.lock_for_drop() {
@@ -148,7 +166,6 @@ mod tests {
 	use futures::task::{ArcWake, waker};
 
 	use super::*;
-	use crate::quic::driver::VarInt;
 
 	#[derive(Default)]
 	struct Wakes(AtomicUsize);
