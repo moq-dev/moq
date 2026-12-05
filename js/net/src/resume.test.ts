@@ -3590,7 +3590,7 @@ for (const [name, before, after] of [
 	});
 }
 
-// Mirrors `a_replacement_aborted_after_its_answer_keeps_the_incumbent` in rs/moq-net/src/model/origin.rs.
+// Mirrors `a_replacement_aborted_without_history_keeps_the_incumbent` in rs/moq-net/src/model/origin.rs.
 test("a replacement that answers and then aborts before its first group leaves the incumbent serving", async () => {
 	const { a, b, swap, active, close } = await setup();
 	const ta = copy(a);
@@ -3818,7 +3818,7 @@ test("a serving copy that declares an end and then aborts short of it keeps the 
 	close();
 });
 
-// Mirrors `a_replacement_aborted_after_its_answer_keeps_the_incumbent` for a reader awaiting only the end.
+// Mirrors `a_replacement_aborted_without_history_keeps_the_incumbent` for a reader awaiting only the end.
 test("waiting for the end of a track whose replacement aborts before its first group follows the incumbent", async () => {
 	const { a, b, swap, active, close } = await setup();
 	const ta = copy(a);
@@ -8731,7 +8731,7 @@ test("a lowered start owes a kept skip whole across route failures", async () =>
 });
 
 // A lowered start walks the many skips a front's reader kept, one lookup each, rather than copying
-// every one left at each step. Mirrors the Rust `a_lowered_start_walks_many_kept_skips`.
+// every one left at each step. Mirrors the Rust `a_lowered_start_walks_kept_skips_among_unsettled_verdicts`.
 test("a lowered start walks many kept skips", async () => {
 	const front = new Front();
 	const a = new BroadcastProducer();
