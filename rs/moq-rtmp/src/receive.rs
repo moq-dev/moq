@@ -244,13 +244,22 @@ mod tests {
 		let (stream, _) = listener.accept().await.unwrap();
 		SockRef::from(&stream).set_recv_buffer_size(32 * 1024).unwrap();
 		let initial = SockRef::from(&stream).recv_buffer_size().unwrap();
+		// `Receive` leaves the receive buffer to the kernel. Elsewhere an explicit `SO_RCVBUF`
+		// stays fixed, so a rewrite shows as a changed size. XNU keeps autotuning even an
+		// explicitly set buffer as data arrives (32 KiB reports about 287 KiB after the first
+		// segment on loopback), so Apple targets have no fixed size to compare against.
+		let untouched = |stream: &TcpStream| {
+			if cfg!(not(target_vendor = "apple")) {
+				assert_eq!(SockRef::from(stream).recv_buffer_size().unwrap(), initial);
+			}
+		};
 		let limit = Limit::default();
 		let mut receive = Receive::new(stream, limit.clone());
 		peer.write_all(b"handshake").await.unwrap();
 		let mut handshake = [0; 9];
 		receive.read_exact(&mut handshake).await.unwrap();
 		assert_eq!(&handshake, b"handshake");
-		assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), initial);
+		untouched(&receive.stream);
 
 		limit.set(Cap::new(Rate::from_bps(8)));
 		peer.write_all(b"media").await.unwrap();
@@ -258,7 +267,7 @@ mod tests {
 		tokio::time::pause();
 		let mut media = [0; 5];
 		assert_eq!(receive.read(&mut media).await.unwrap(), 1);
-		assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), initial);
+		untouched(&receive.stream);
 
 		let mut next = Box::pin(receive.read(&mut media[1..]));
 		assert!(futures::poll!(&mut next).is_pending(), "the burst is spent");
@@ -277,6 +286,6 @@ mod tests {
 		);
 		remainder.await.unwrap();
 		assert_eq!(&media, b"media");
-		assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), initial);
+		untouched(&receive.stream);
 	}
 }
