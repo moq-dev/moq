@@ -908,14 +908,18 @@ impl Producer {
 	/// Mark a break in the published timeline and reset codec state.
 	///
 	/// Call this when capture stops rather than merely gapping between packets: going idle,
-	/// switching source, or anything else that resumes on a new anchor. Buffered samples
-	/// are dropped, and the next frame sets a fresh anchor. See
+	/// switching source, or anything else that resumes on a new anchor. Samples not yet
+	/// encoded into a whole codec frame, in the input buffer or the resampler, are dropped,
+	/// and the next frame sets a fresh anchor. See
 	/// [`Producer::discontinuity`](moq_mux::container::Producer::discontinuity).
 	///
-	/// Unlike [`reanchor`](Self::reanchor), the marker goes out now and closes the
-	/// open group, so subscribers hear the silence as declared from its start: the
-	/// decoder reports it as [`Read::End`](crate::decode::Read::End), and a player
-	/// fills it with comfort noise rather than counting a gap.
+	/// Unlike [`reanchor`](Self::reanchor), the marker closes the open group, so subscribers
+	/// hear the silence as declared from its start: the decoder reports it as
+	/// [`Read::End`](crate::decode::Read::End), and a player fills it with comfort noise
+	/// rather than counting a gap. With no retained history the marker goes out now.
+	/// Frames a capture retains for a later subscriber are kept, not dropped, and the
+	/// marker follows the newest of them: it goes out once that frame is replayed, or at
+	/// the next refresh after that frame expires unpublished.
 	pub fn discontinuity(&mut self) -> Result<(), Error> {
 		// Audio a capture retains for a later subscriber comes before the break, so the marker
 		// follows it out instead of going ahead of it now.
