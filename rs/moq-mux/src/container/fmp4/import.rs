@@ -1937,6 +1937,8 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 						finish_group(group, end, Some(next))?;
 					}
 					Group::Empty => {}
+					// The resolver keeps a track's samples disjoint and in byte order across its
+					// trafs, so its previous fragment completed before this one starts.
 					Group::Open { .. } | Group::Writing { .. } => unreachable!("sealed, and fragments write in order"),
 				}
 				self.estimator.cut(Some(timestamp));
