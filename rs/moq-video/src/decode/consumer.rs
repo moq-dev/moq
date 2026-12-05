@@ -66,7 +66,8 @@ pub enum Start {
 	/// the worse mistake.
 	#[default]
 	Oldest,
-	/// The newest group, skipping whatever is already cached.
+	/// The group covering the live edge less the playout delay, skipping the older cached
+	/// groups.
 	///
 	/// What a live player wants. Without it a rebuilt decoder walks the whole
 	/// backlog at decode speed before reaching live media, which a viewer sees

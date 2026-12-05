@@ -49,7 +49,7 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
 @@ -2419,7 +2421,8 @@ struct SourceServe {
  	path: Path,
  	identity: Option<crate::Identity>,
- 	node: Option<crate::route::NodeId>,
+ 	node: Option<crate::route::NodeName>,
 -	source: crate::model::broadcast::SourceGuard,
 +	// MUTATION: never dropped, so a session that ends keeps every source it minted alive.
 +	source: std::mem::ManuallyDrop<crate::model::broadcast::SourceGuard>,

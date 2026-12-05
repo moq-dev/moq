@@ -8,7 +8,7 @@
 //! the rule still settles, at every node on the rank and mark the fixed order would give
 //! it; these tests check both.
 
-use crate::route::relay::{self, Best, NodeId};
+use crate::route::relay::{self, Best, NodeName};
 
 use super::algebra::Rng;
 use super::multi::Tie;
@@ -149,7 +149,7 @@ fn churn(net: &mut RelaySim, plan: &Net, rng: &mut Rng) {
 }
 
 /// Whether `origin` is one of `router`'s own identities.
-fn is_self(router: &Router, origin: NodeId) -> bool {
+fn is_self(router: &Router, origin: NodeName) -> bool {
 	origin == router.me() || origin == router.me_marked()
 }
 
@@ -192,7 +192,7 @@ fn check(net: &RelaySim, plan: &Net) -> Result<(), String> {
 }
 
 /// The identities a relay announces a claim under, as of now.
-fn announcing(router: &Router) -> Vec<NodeId> {
+fn announcing(router: &Router) -> Vec<NodeName> {
 	[router.me(), router.me_marked()]
 		.into_iter()
 		.filter(|id| router.own_as(*id).0 > 0)
@@ -229,7 +229,7 @@ fn the_next_hop_in_use_settles_on_a_best_rank() {
 			}
 			runs.push(net);
 		}
-		let mut both: Vec<NodeId> = Vec::new();
+		let mut both: Vec<NodeName> = Vec::new();
 		for relay in 0..plan.relays {
 			let [a, b] = [&runs[0], &runs[1]].map(|net| announcing(net.router(relay).expect("a relay")));
 			announced += a.iter().filter(|id| !b.contains(id)).count() + b.iter().filter(|id| !a.contains(id)).count();
