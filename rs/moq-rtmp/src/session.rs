@@ -9,8 +9,8 @@ use std::ops::{Deref, DerefMut};
 
 use kodecs_rtmp::chunk_io::Packet;
 use kodecs_rtmp::sessions::{
-	ClientSessionConfig, ClientSessionError, ClientSessionResult, PublishRequestType, ServerSessionConfig,
-	ServerSessionError, ServerSessionResult,
+	ClientSessionConfig, ClientSessionError, ClientSessionResult, PublishMode, ServerSessionConfig, ServerSessionError,
+	ServerSessionResult,
 };
 #[cfg(test)]
 use kodecs_rtmp::time::RtmpTimestamp;
@@ -77,10 +77,10 @@ pub(crate) struct ClientSession {
 }
 
 impl ClientSession {
-	pub fn new(config: ClientSessionConfig) -> Result<(Self, Vec<ClientSessionResult>), ClientSessionError> {
+	pub fn new(config: ClientSessionConfig) -> Self {
 		let start = kio::clock::Instant::now();
-		let (inner, results) = kodecs_rtmp::sessions::ClientSession::new(config)?;
-		Ok((Self { inner, start }, results))
+		let inner = kodecs_rtmp::sessions::ClientSession::new(config);
+		Self { inner, start }
 	}
 
 	pub fn handle_input(&mut self, bytes: &[u8]) -> Result<Vec<ClientSessionResult>, ClientSessionError> {
@@ -98,7 +98,7 @@ impl ClientSession {
 	pub fn request_publishing(
 		&mut self,
 		stream_key: String,
-		publish_type: PublishRequestType,
+		publish_type: PublishMode,
 	) -> Result<ClientSessionResult, ClientSessionError> {
 		self.inner
 			.request_publishing(stream_key, publish_type, self.start.elapsed())
@@ -145,7 +145,7 @@ mod tests {
 		let (_, stamp) = session.send_ping_request().unwrap();
 		assert_eq!(stamp, RtmpTimestamp::new(12_345));
 
-		let (mut session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+		let mut session = ClientSession::new(ClientSessionConfig::new());
 		kio::clock::sleep(std::time::Duration::from_millis(1_000)).await;
 		let (_, stamp) = session.send_ping_request().unwrap();
 		assert_eq!(stamp, RtmpTimestamp::new(1_000));

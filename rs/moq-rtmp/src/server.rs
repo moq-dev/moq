@@ -1818,7 +1818,7 @@ mod tests {
 		});
 	}
 
-	use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType};
+	use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
 
 	use crate::session::ClientSession;
 
@@ -1837,8 +1837,8 @@ mod tests {
 		let remaining = client_handshake(&mut stream).await;
 		let mut buffer = [0u8; 4096];
 
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
+		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		if !remaining.is_empty() {
 			work.extend(session.handle_input(&remaining).unwrap());
 		}
@@ -1852,10 +1852,10 @@ mod tests {
 					}
 					// Once connected, ask to publish or play; the command is sent
 					// automatically as the createStream round trip completes.
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
 						let result = match mode {
 							ClientMode::Publish => session
-								.request_publishing("cam0".to_string(), PublishRequestType::Live)
+								.request_publishing("cam0".to_string(), PublishMode::Live)
 								.unwrap(),
 							ClientMode::Play => session.request_playback("cam0".to_string()).unwrap(),
 						};
@@ -1895,8 +1895,8 @@ mod tests {
 		vframe.extend_from_slice(&[0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00]);
 
 		let remaining = client_handshake(&mut stream).await;
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
+		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		work.extend(session.handle_input(&remaining).unwrap());
 		work.push_back(session.request_connection("live".to_string()).unwrap());
 		let mut buffer = [0u8; 4096];
@@ -1904,9 +1904,9 @@ mod tests {
 			while let Some(result) = work.pop_front() {
 				match result {
 					ClientSessionResult::OutboundResponse(packet) => stream.write_all(&packet.bytes).await.unwrap(),
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted) => work.push_back(
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work.push_back(
 						session
-							.request_publishing("cam0".to_string(), PublishRequestType::Live)
+							.request_publishing("cam0".to_string(), PublishMode::Live)
 							.unwrap(),
 					),
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestAccepted) => {
@@ -2052,7 +2052,7 @@ mod tests {
 	async fn client_handshake<S: Stream>(stream: &mut S) -> Vec<u8> {
 		let mut handshake = Handshake::new(PeerType::Client);
 		stream
-			.write_all(&handshake.generate_outbound_p0_and_p1().unwrap())
+			.write_all(&handshake.generate_outbound_p0_and_p1())
 			.await
 			.unwrap();
 		let mut buffer = [0u8; 4096];
@@ -2133,7 +2133,7 @@ mod tests {
 		// Handshake.
 		let mut handshake = Handshake::new(PeerType::Client);
 		stream
-			.write_all(&handshake.generate_outbound_p0_and_p1().unwrap())
+			.write_all(&handshake.generate_outbound_p0_and_p1())
 			.await
 			.unwrap();
 		let mut buffer = [0u8; 4096];
@@ -2157,8 +2157,8 @@ mod tests {
 			}
 		};
 
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
+		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		if !remaining.is_empty() {
 			work.extend(session.handle_input(&remaining).unwrap());
 		}
@@ -2171,7 +2171,7 @@ mod tests {
 					ClientSessionResult::OutboundResponse(packet) => {
 						stream.write_all(&packet.bytes).await.unwrap();
 					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
 						work.push_back(session.request_playback("cam0".to_string()).unwrap());
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::VideoDataReceived { data, .. }) => {
@@ -2215,7 +2215,7 @@ mod tests {
 
 		let mut handshake = Handshake::new(PeerType::Client);
 		stream
-			.write_all(&handshake.generate_outbound_p0_and_p1().unwrap())
+			.write_all(&handshake.generate_outbound_p0_and_p1())
 			.await
 			.unwrap();
 		let mut buffer = [0u8; 4096];
@@ -2239,8 +2239,8 @@ mod tests {
 			}
 		};
 
-		let (mut session, initial) = ClientSession::new(ClientSessionConfig::new()).unwrap();
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
+		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		let mut deserializer = kodecs_rtmp::chunk_io::ChunkDeserializer::new();
 		if let Some(code) = raw_status(&mut deserializer, &remaining) {
 			return Some(code);
@@ -2257,7 +2257,7 @@ mod tests {
 					ClientSessionResult::OutboundResponse(packet) => {
 						stream.write_all(&packet.bytes).await.unwrap();
 					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
 						work.push_back(session.request_playback("cam0".to_string()).unwrap());
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::PlaybackRequestAccepted) => {
@@ -3015,7 +3015,7 @@ mod tests {
 		// Client handshake.
 		let mut handshake = Handshake::new(PeerType::Client);
 		stream
-			.write_all(&handshake.generate_outbound_p0_and_p1().unwrap())
+			.write_all(&handshake.generate_outbound_p0_and_p1())
 			.await
 			.unwrap();
 		let mut buffer = [0u8; 4096];

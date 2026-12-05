@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType};
+use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_net::origin;
@@ -261,9 +261,8 @@ impl<S: Stream> Client<S> {
 
 		let mut config = ClientSessionConfig::new();
 		config.tc_url = Some(tc_url);
-		let (mut session, initial) =
-			ClientSession::new(config).map_err(|e| anyhow::anyhow!("rtmp client init: {e:?}"))?;
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
+		let mut session = ClientSession::new(config);
+		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		// Bytes the handshake read past its end are the first RTMP chunks; feed them
 		// so the session stays byte-aligned.
 		if !remaining.is_empty() {
@@ -285,7 +284,7 @@ impl<S: Stream> Client<S> {
 			while let Some(result) = work.pop_front() {
 				match result {
 					ClientSessionResult::OutboundResponse(packet) => stream.write_all(&packet.bytes).await?,
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
 						break 'connect;
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestRejected {
@@ -331,7 +330,7 @@ impl<S: Stream> Client<S> {
 		let path = source.broadcast().info().path.clone();
 		let request = self
 			.session
-			.request_publishing(stream_key.to_string(), PublishRequestType::Live)
+			.request_publishing(stream_key.to_string(), PublishMode::Live)
 			.map_err(|e| anyhow::anyhow!("rtmp request publish: {e:?}"))?;
 		self.work.push_back(request);
 		self.await_event(Direction::Publish).await?;
@@ -644,9 +643,7 @@ fn is_status_failure(code: &str) -> bool {
 /// must be fed to the session or chunk parsing desyncs.
 async fn client_handshake<S: Stream>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
 	let mut handshake = Handshake::new(PeerType::Client);
-	let p0_p1 = handshake
-		.generate_outbound_p0_and_p1()
-		.map_err(|e| anyhow::anyhow!("rtmp handshake p0/p1: {e:?}"))?;
+	let p0_p1 = handshake.generate_outbound_p0_and_p1();
 	stream.write_all(&p0_p1).await?;
 
 	let mut buffer = [0u8; 4096];
@@ -855,7 +852,7 @@ mod tests {
 
 		for direction in [Direction::Publish, Direction::Play] {
 			let (stream, _peer) = tokio::io::duplex(1);
-			let (session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+			let session = ClientSession::new(ClientSessionConfig::new());
 			let mut client = Client {
 				stream,
 				session,
@@ -886,7 +883,7 @@ mod tests {
 	#[tracing_test::traced_test]
 	async fn pull_metadata_drops_warn_once() {
 		let (stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+		let mut session = ClientSession::new(ClientSessionConfig::new());
 		// A custom script message goes through the session's own parser, ahead of
 		// Play.Start, then onMetaData follows the acceptance.
 		let mut work = VecDeque::from(session.handle_input(&crate::metadata::cue_point_packet()).unwrap());
@@ -936,7 +933,7 @@ mod tests {
 	async fn pull_fails_on_error_level_completion() {
 		for (error, clean) in [(false, true), (true, false)] {
 			let (stream, _peer) = tokio::io::duplex(1024);
-			let (session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+			let session = ClientSession::new(ClientSessionConfig::new());
 			let mut client = Client {
 				stream,
 				session,
