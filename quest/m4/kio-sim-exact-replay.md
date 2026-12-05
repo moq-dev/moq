@@ -14,8 +14,7 @@ exactly.
 
 Non-goals: no opt-in machinery (the `getrandom` override, the re-exec) in
 production builds; no rewrite of maps to ordered ones or of `select!` to
-`biased;`. The orders that follow heap addresses, below, do change in every
-build, since no fresh process removes ASLR.
+`biased;`.
 
 ## Plan
 
@@ -34,16 +33,12 @@ and wake; review of this plan found the other two:
   process-wide counter (`loom::std::rand::seed`), so two runs in one process
   never draw alike, even with seeded hash keys. Only a fresh process starts
   the counter at the same place.
-- **Heap addresses.** Some orders follow pointers: kio's task set sorts the
-  wakes it releases by `Arc::as_ptr` (`rs/kio/src/task.rs`), and moq-net's
-  cache keys equal wall-clock deadlines by track address
-  (`rs/moq-net/src/model/cache.rs`). Addresses follow the allocation history
-  and ASLR, so a run inside a sweep and its replay can order these differently.
-  Order them by a stable per-run id (a spawn id or a per-run counter) instead.
 - **Process-wide counters.** Besides tokio's, ids such as moq-net's
   `NEXT_CONSUMER_ID` advance across cases, so a case's state depends on the
-  cases before it in the same process. A fresh process per case removes them
-  all at once.
+  cases before it in the same process. Since
+  [#10624](https://github.com/moq-dev/moq/pull/10624), orders that followed
+  heap addresses (kio's released wakes, moq-net's equal cache deadlines)
+  follow such counters too. A fresh process per case removes them all at once.
 
 That sweep fixed the first two without touching production code: its test binary
 defines glibc's `getrandom` symbol, so a case's thread draws from its case

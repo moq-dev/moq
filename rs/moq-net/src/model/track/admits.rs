@@ -304,7 +304,7 @@ mod tests {
 	/// another front's readers sharing the track read.
 	#[test]
 	fn a_stand_in_admits_until_its_own_reader_counts() {
-		let (ours, theirs) = (Front(1), Front(2));
+		let (ours, theirs) = (Front::new(), Front::new());
 		let only = Admitted {
 			groups: None,
 			floor: 0,
