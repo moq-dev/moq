@@ -173,7 +173,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// demux routes this peer's STUN by ufrag), an inbox to read datagrams from,
 	// and a guard the session task holds for its lifetime (unregisters on exit).
 	let mux = server.mux();
-	let (creds, inbound, registration) = mux.register();
+	let (creds, inbound, registration) = mux.register()?;
 	let mut rtc = session::rtc_config()
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
@@ -193,8 +193,8 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let identity = route.identity();
 
 	let resource_id = sdp::new_resource_id();
-	let socket = crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?;
-	let mut session = session::Session::ingest(rtc, socket, sink)?;
+	let socket = crate::ice::Socket::new(mux.transmit(), mux.candidates().to_vec(), inbound)?;
+	let mut session = session::Session::ingest(rtc, socket, sink);
 	let mut cap = None;
 	if let Some(mut rate) = ingest.rate.take() {
 		cap = rate.get();

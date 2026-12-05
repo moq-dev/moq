@@ -59,7 +59,7 @@ pub(crate) async fn dial(
 	// The URL routinely carries the auth token in its query, or userinfo.
 	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), "whep client connected");
 
-	let mut session = session::Session::ingest(rtc, socket, sink)?;
+	let mut session = session::Session::ingest(rtc, socket, sink);
 	for mid in mids {
 		session.open_media(mid)?;
 	}

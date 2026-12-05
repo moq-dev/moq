@@ -69,7 +69,7 @@ pub(crate) async fn dial(client: &Client, url: Url, source: moq_mux::Source) -> 
 	// The URL routinely carries the auth token in its query, or userinfo.
 	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), "whip client connected");
 
-	let mut session = session::Session::egress(rtc, socket, source)?;
+	let mut session = session::Session::egress(rtc, socket, source);
 	for mid in mids {
 		session.open_media(mid)?;
 	}
