@@ -618,7 +618,6 @@ async function dialRace(
 	// to this server. NOTE that QUIC should be faster because it involves 1/2 fewer RTTs.
 	const headstart =
 		!webtransport || websocketWon.has(server) ? Duration.ZERO : (props.websocket?.delay ?? DEFAULT_WEBSOCKET_DELAY);
-	const maxStreams = BigInt(props.websocket?.maxStreams ?? DEFAULT_MAX_STREAMS);
 	const websocket =
 		props.websocket?.enabled !== false
 			? connectWebSocket(websocketUrl, headstart, cancel, {
@@ -628,11 +627,9 @@ async function dialRace(
 					protocols: offered.alpns,
 					versions: Object.fromEntries(offered.alpns.map((alpn) => [alpn, QMUX[alpn] ?? null])),
 					config: {
-						maxStreams,
-						receiveWindow: BigInt(props.websocket?.receiveWindow ?? DEFAULT_RECEIVE_WINDOW),
-						streamReceiveWindow: BigInt(
-							props.websocket?.streamReceiveWindow ?? DEFAULT_STREAM_RECEIVE_WINDOW,
-						),
+						maxStreams: props.websocket?.maxStreams ?? DEFAULT_MAX_STREAMS,
+						receiveWindow: props.websocket?.receiveWindow ?? DEFAULT_RECEIVE_WINDOW,
+						streamReceiveWindow: props.websocket?.streamReceiveWindow ?? DEFAULT_STREAM_RECEIVE_WINDOW,
 						idleTimeout: props.websocket?.idleTimeout,
 					},
 				})

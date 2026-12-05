@@ -434,6 +434,13 @@ Replace `moq-vaapi = "0.2"` with `kodecs-vaapi = "0.1"` and `moq_vaapi::` with `
 
 `Getter<T>` gains a required `watch(fn)`: it calls `fn` with the current value on a microtask, then on every change. A hand-written `Getter` must add it; `getter()` still accepts a readable by shape.
 
+#### Effect helpers take one shape, without DOM types ([#10695](https://github.com/moq-dev/moq/pull/10695))
+
+- `effect.race(a, b)` takes an array, like the free `race` and `Promise.race`: write `effect.race([a, b])`.
+- `effect.subscribe(signal, fn)` is `effect.watch(signal, fn)`.
+- `Once<T>` refuses a `T` that includes `undefined`, its pending value: use `null` or another sentinel.
+- `effect.event(target, type, listener)` takes any `EventTargetLike` and types the event from the target's `on<type>` handler, else as its generic `Event`; `window`'s `"error"` is an `Event`, not an `ErrorEvent`. Read the target from `event.currentTarget` or a closure instead of `this`, and pass a function, not a `{ handleEvent }` object. `effect.animate`'s callback takes a `number`.
+
 ### Auto-trait changes
 
 None.

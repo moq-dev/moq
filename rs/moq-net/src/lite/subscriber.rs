@@ -4586,128 +4586,50 @@ mod tests {
 	#[kio::test]
 	#[ignore = "release benchmark, run by nightly"]
 	async fn benchmark_feed_fetch_wakes() {
-		struct ScanFetches {
-			held: Vec<(track::GroupFill, track::Consumer)>,
-			/// Armed at the earliest instant the feed's ledger gives up on a held group, so one
-			/// that never arrives still fails.
-			fold: crate::clock::Deadline,
-		}
-
-		impl ScanFetches {
-			fn new(clock: &crate::clock::Deadlines) -> Self {
-				Self {
-					held: Vec::new(),
-					fold: crate::clock::Deadline::new(clock),
-				}
-			}
-
-			/// Settle the held fetches against `sub`, the feed. A group it will not deliver is a
-			/// miss, the same answer as an evicted one: with no feed open, once the feed starts past
-			/// it or ends before it, or once its ledger settles it without the group (dropped, or
-			/// still missing a grace after a later group arrived). A newer group alone settles
-			/// nothing, since QUIC does not order streams. A fetch nobody waits on any more is
-			/// dropped, so a far-future one isn't held forever.
-			fn poll(&mut self, sub: &Sub, now: crate::clock::Instant, waiter: &kio::Waiter) {
-				let Sub::Active(active) = sub else {
-					for (req, _) in self.held.drain(..) {
-						req.reject(Error::Stream(crate::StreamError::NotFound));
-					}
-					self.fold.set(None);
-					return;
-				};
-				let tail = active.tail.read();
-				let mut fold: Option<crate::clock::Instant> = None;
-				for (req, feed) in std::mem::take(&mut self.held) {
-					if req.poll_unwanted(waiter).is_ready() {
-						continue;
-					}
-					let key = req.key();
-					// The ledger before the cache: a group it accounts for by arrival is cached first.
-					let missing = !tail.covers(key..key.saturating_add(1));
-					let folds = tail.folds_at(key);
-					// Every held key is ahead of the measured arrivals, so the
-					// newer-group check is inert. Keep the scanner on the model's global
-					// wake channel rather than giving it the new per-group index.
-					match feed.poll_group(key, waiter) {
-						Poll::Ready(Ok(Some(_))) => drop(req),
-						Poll::Ready(Ok(None)) => req.reject(Error::Stream(crate::StreamError::NotFound)),
-						Poll::Ready(Err(err)) => req.reject(err),
-						Poll::Pending if !missing || folds.is_some_and(|at| at <= now) => {
-							req.reject(Error::Stream(crate::StreamError::NotFound))
-						}
-						Poll::Pending => {
-							fold = fold.into_iter().chain(folds).min();
-							self.held.push((req, feed));
-						}
-					}
-				}
-				drop(tail);
-				self.fold.set(fold);
-				let _ = self.fold.poll(waiter);
-			}
-		}
-
 		const EVENTS: u64 = 128;
-		println!("held,tracks,runs,scan_ns,indexed_ns");
+		println!("held,tracks,runs,indexed_ns");
 		for held in [1, 64, 1024] {
 			for (tracks, runs) in [(1, 1), (8, 1), (32, 1), (1, 64), (1, 1024)] {
-				let mut medians = Vec::new();
-				for indexed in [false, true] {
-					let mut samples = Vec::new();
-					for _ in 0..5 {
-						let start = crate::clock::Instant::now();
-						let clock = crate::clock::Deadlines::new(start);
-						let waiter = kio::Waiter::noop();
-						let mut fixtures = Vec::new();
-						for _ in 0..tracks {
-							// The sim counts ready polls per task poll to catch spinning loops, so
-							// give each track's setup, and the timed loop below, a poll of its own.
-							kio::clock::sim::yield_now().await;
-							let (track, callers, requests) = feed_batch(1_000_000..1_000_000 + held);
-							let tail = kio::Producer::new(Tail::default());
-							let sub = feed_sub(&tail).await;
-							for key in 0..runs {
-								arrive(&track, &tail, key * 2, start);
-							}
-							let mut scan = ScanFetches::new(&clock);
-							let mut fetches = FeedFetches::new(&clock);
-							for req in requests {
-								if indexed {
-									fetches.push(req, &track.consume());
-								} else {
-									scan.held.push((req.group(req.start().group), track.consume()));
-								}
-							}
-							if indexed {
-								fetches.poll(&sub, start, &waiter);
-							} else {
-								scan.poll(&sub, start, &waiter);
-							}
-							fixtures.push((track, callers, tail, sub, scan, fetches));
-						}
-						let (track, _callers, tail, sub, scan, fetches) = &mut fixtures[0];
+				let mut samples = Vec::new();
+				for _ in 0..5 {
+					let start = crate::clock::Instant::now();
+					let clock = crate::clock::Deadlines::new(start);
+					let waiter = kio::Waiter::noop();
+					let mut fixtures = Vec::new();
+					for _ in 0..tracks {
+						// The sim counts ready polls per task poll to catch spinning loops, so
+						// give each track's setup, and the timed loop below, a poll of its own.
 						kio::clock::sim::yield_now().await;
-						#[expect(
-							clippy::disallowed_methods,
-							clippy::disallowed_types,
-							reason = "the scan cost is real elapsed time"
-						)]
-						let began = std::time::Instant::now();
-						for key in runs * 2..runs * 2 + EVENTS {
-							arrive(track, tail, key, start);
-							if indexed {
-								fetches.poll(sub, start, &waiter);
-							} else {
-								scan.poll(sub, start, &waiter);
-							}
+						let (track, callers, requests) = feed_batch(1_000_000..1_000_000 + held);
+						let tail = kio::Producer::new(Tail::default());
+						let sub = feed_sub(&tail).await;
+						for key in 0..runs {
+							arrive(&track, &tail, key * 2, start);
 						}
-						#[expect(clippy::disallowed_methods, reason = "the scan cost is real elapsed time")]
-						samples.push(began.elapsed().as_nanos() / u128::from(EVENTS));
+						let mut fetches = FeedFetches::new(&clock);
+						for req in requests {
+							fetches.push(req, &track.consume());
+						}
+						fetches.poll(&sub, start, &waiter);
+						fixtures.push((track, callers, tail, sub, fetches));
 					}
-					samples.sort_unstable();
-					medians.push(samples[2]);
+					let (track, _callers, tail, sub, fetches) = &mut fixtures[0];
+					kio::clock::sim::yield_now().await;
+					#[expect(
+						clippy::disallowed_methods,
+						clippy::disallowed_types,
+						reason = "the scan cost is real elapsed time"
+					)]
+					let began = std::time::Instant::now();
+					for key in runs * 2..runs * 2 + EVENTS {
+						arrive(track, tail, key, start);
+						fetches.poll(sub, start, &waiter);
+					}
+					#[expect(clippy::disallowed_methods, reason = "the scan cost is real elapsed time")]
+					samples.push(began.elapsed().as_nanos() / u128::from(EVENTS));
 				}
-				println!("{held},{tracks},{runs},{},{}", medians[0], medians[1]);
+				samples.sort_unstable();
+				println!("{held},{tracks},{runs},{}", samples[2]);
 			}
 		}
 	}
@@ -9868,7 +9790,8 @@ mod tests {
 			.create_track("catalog.json", crate::track::Info::timed())
 			.unwrap();
 		let mut sub = Sub::None;
-		let mut establish = std::pin::pin!(serve.establish(&mut producer, &mut sub, Subscription::default()));
+		let mut establish =
+			std::pin::pin!(serve.handle_subscription(&mut producer, &mut sub, Some(Subscription::default()), true));
 
 		// Parked on the first write: the stream is open and nothing has been sent yet.
 		assert!(futures::poll!(establish.as_mut()).is_pending());
@@ -12969,45 +12892,36 @@ mod tests {
 		}
 	}
 
+	/// A duplicate SYNCED, or anything but a start inside the counted initial set (another
+	/// message, or the stream ending), is a protocol violation.
 	#[kio::test]
-	async fn a_duplicate_synced_is_refused() {
-		const VERSION: Version = Version::Lite07;
+	async fn an_initial_set_cut_short_is_refused() {
+		use crate::lite::test_transport::{Close, ScriptedSession};
+		let (lite06, lite07) = (Version::Lite06, Version::Lite07);
 		let synced = |w: &mut crate::coding::Encoder<'_>| {
-			lite::AnnounceBroadcast::Synced { prefix: 0 }
-				.encode(w, VERSION)
-				.unwrap()
+			lite::AnnounceBroadcast::Synced { prefix: 0 }.encode(w, lite07).unwrap()
 		};
-		let script = announce_script(VERSION, &[&announce_ok(VERSION, 0), &synced, &synced]);
-		let (mut prefix, _consumer) = root_prefix(VERSION, crate::lite::test_transport::ScriptedSession::new(script));
-		let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-		assert!(matches!(err, Error::ProtocolViolation));
-	}
-
-	/// Anything but a start inside the counted set cuts it short: a protocol violation.
-	#[kio::test]
-	async fn an_end_inside_the_initial_set_is_refused() {
-		const VERSION: Version = Version::Lite06;
 		let end =
-			|w: &mut crate::coding::Encoder<'_>| lite::AnnounceBroadcast::EndedId { id: 0 }.encode(w, VERSION).unwrap();
-		let script = announce_script(
-			VERSION,
-			&[&announce_ok(VERSION, 2), &announce_start(VERSION, "a"), &end],
-		);
-		let (mut prefix, _consumer) = root_prefix(VERSION, crate::lite::test_transport::ScriptedSession::new(script));
-		let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-		assert!(matches!(err, Error::ProtocolViolation), "{err}");
-	}
-
-	/// The stream ending inside the counted set cuts it short too.
-	#[kio::test]
-	async fn a_fin_inside_the_initial_set_is_refused() {
-		const VERSION: Version = Version::Lite06;
-		let script = announce_script(VERSION, &[&announce_ok(VERSION, 2), &announce_start(VERSION, "a")]);
-		let session = crate::lite::test_transport::ScriptedSession::new(script);
-		session.close(crate::lite::test_transport::Close::Fin);
-		let (mut prefix, _consumer) = root_prefix(VERSION, session);
-		let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-		assert!(matches!(err, Error::ProtocolViolation), "{err}");
+			|w: &mut crate::coding::Encoder<'_>| lite::AnnounceBroadcast::EndedId { id: 0 }.encode(w, lite06).unwrap();
+		let (ok, start) = (announce_ok(lite06, 2), announce_start(lite06, "a"));
+		for (what, version, script, fin) in [
+			(
+				"a duplicate SYNCED",
+				lite07,
+				announce_script(lite07, &[&announce_ok(lite07, 0), &synced, &synced]),
+				false,
+			),
+			("an end", lite06, announce_script(lite06, &[&ok, &start, &end]), false),
+			("a FIN", lite06, announce_script(lite06, &[&ok, &start]), true),
+		] {
+			let session = ScriptedSession::new(script);
+			if fin {
+				session.close(Close::Fin);
+			}
+			let (mut prefix, _consumer) = root_prefix(version, session);
+			let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
+			assert!(matches!(err, Error::ProtocolViolation), "{what}: {err}");
+		}
 	}
 
 	/// Lite03/04 mark no initial set: synced, best effort, once the request is sent.
@@ -14799,45 +14713,7 @@ impl TrackServe {
 		}
 	}
 
-	/// Test shim: drive the upstream SUBSCRIBE open like the old `establish`.
-	#[cfg(test)]
-	async fn establish(
-		&self,
-		producer: &mut track::Producer,
-		sub: &mut Sub,
-		subscription: Subscription,
-	) -> Result<(), Error> {
-		let Request {
-			subscription,
-			ranges,
-			max_age,
-		} = self
-			.wire_request(Some(subscription), None)
-			.expect("a non-empty subscription");
-		let wire = Wire {
-			max_age,
-			subscription: subscription.clone(),
-			demand: Some(subscription),
-			demand_ranges: ranges.clone(),
-			probes: 0,
-			reasked: Default::default(),
-			ranges,
-		};
-		let mut est = Box::new(self.prepare_establish(producer, wire, &Default::default()));
-		let id = est.id;
-		match kio::wait(move |waiter| est.poll(waiter)).await {
-			Ok(active) => {
-				*sub = Sub::Active(active);
-				Ok(())
-			}
-			Err(err) => {
-				self.subscriber.remove_subscribe(id);
-				Err(err)
-			}
-		}
-	}
-
-	/// Test shim: apply one demand change like the old `handle_subscription`,
+	/// Test shim: apply one demand change,
 	/// driving the establish (or the update flush) to completion inline.
 	#[cfg(test)]
 	async fn handle_subscription(
@@ -16079,8 +15955,7 @@ struct ServeLoop {
 enum ServeMode {
 	/// Selecting the next event.
 	Select,
-	/// Driving an upstream SUBSCRIBE open. The demand arms wait meanwhile,
-	/// exactly like the old inline await.
+	/// Driving an upstream SUBSCRIBE open. The demand arms wait meanwhile.
 	Establish(Establish),
 	/// The publisher FINned once the track ended, as before lite-07, but QUIC does not order
 	/// streams: keep the subscription routable until every owed group is accounted for. The

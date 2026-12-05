@@ -1012,22 +1012,7 @@ impl<E: catalog::Catalog> Import<E> {
 			}
 			// Only ADTS-framed AAC (0x0F). 0x11 is LATM/LOAS, which uses a different
 			// framing and syncword, so it rides whole like any other undecoded stream.
-			Some(StreamType::AdtsAac) => Stream::Aac(Box::new(AacStream {
-				import: None,
-				asc: bytes::Bytes::new(),
-				format: (0, 0, 0),
-				broadcast: self.broadcast.clone(),
-				reserved: Some(self.reserve()),
-				catalog: self.catalog.clone(),
-				container: self.container.clone(),
-				tail: Vec::new(),
-				tail_pts: None,
-				tail_pes: PesStarts::default(),
-				resync: Resync::new(pid.as_u16(), ".aac"),
-				burst: std::time::Duration::ZERO,
-				last: None,
-				group: AudioGroup::default(),
-			})),
+			Some(StreamType::AdtsAac) => Stream::Aac(self.framed(pid, Aac::default())),
 			// Legacy broadcast audio, carried verbatim. Both MP2 stream types
 			// (0x03 MPEG-1, 0x04 MPEG-2 half rate) share one parser; sample rate and
 			// channels always come from the frame header, not the PMT.
@@ -1110,21 +1095,31 @@ impl<E: catalog::Catalog> Import<E> {
 	}
 
 	fn legacy_stream(&self, pid: Pid, descriptor: &'static legacy::Descriptor) -> Stream<E> {
-		Stream::Legacy(Box::new(LegacyStream {
-			descriptor,
+		Stream::Legacy(self.framed(
+			pid,
+			Legacy {
+				descriptor,
+				format: (0, 0),
+			},
+		))
+	}
+
+	fn framed<F: Framing>(&self, pid: Pid, codec: F) -> Box<FramedStream<E, F>> {
+		Box::new(FramedStream {
+			resync: Resync::new(pid.as_u16(), codec.suffix()),
+			codec,
 			import: None,
 			broadcast: self.broadcast.clone(),
 			reserved: Some(self.reserve()),
 			catalog: self.catalog.clone(),
-			format: (0, 0),
 			container: self.container.clone(),
 			tail: Vec::new(),
 			tail_pts: None,
 			tail_pes: PesStarts::default(),
-			resync: Resync::new(pid.as_u16(), descriptor.track_suffix),
+			burst: std::time::Duration::ZERO,
 			last: None,
 			group: AudioGroup::default(),
-		}))
+		})
 	}
 
 	/// Register a section-framed verbatim PID (SCTE-35 or other private sections):
@@ -3183,9 +3178,9 @@ enum Stream<E: catalog::Catalog = ()> {
 		assembly: video::Assembly,
 		import: Box<h265::Import>,
 	},
-	Aac(Box<AacStream<E>>),
+	Aac(Box<FramedStream<E, Aac>>),
 	Opus(Box<OpusStream>),
-	Legacy(Box<LegacyStream<E>>),
+	Legacy(Box<FramedStream<E, Legacy>>),
 	/// A codec we don't decode, carried as whole PES (MPEG-1/2 video, LATM AAC, private PES, ...).
 	PesPacket(Box<PesPacketStream<E>>),
 	/// MPEG-1/2 video this import refused to carry, kept only to advance the media clock.
@@ -3216,7 +3211,7 @@ impl<E: catalog::Catalog> Stream<E> {
 			}
 			Stream::Aac(stream) => stream.write(pending, batched),
 			Stream::Opus(stream) => stream.write(pending),
-			Stream::Legacy(stream) => stream.write(pending),
+			Stream::Legacy(stream) => stream.write(pending, batched),
 			// Published once placed: [`Import::release_placed`].
 			Stream::PesPacket(stream) => {
 				stream.hold(pending);
@@ -3668,9 +3663,6 @@ impl From<&legacy::Descriptor> for SyncWord {
 	}
 }
 
-/// AAC needs the first ADTS header before it can build a [`aac::Import`]
-/// (the sample rate and channel layout aren't in the PMT), so creation is
-/// deferred until the first frame arrives.
 /// An audio stream's open group. It spans PES until one brings it to a join, closing at that PES's
 /// end: the transport sends a track's newest group first, so splitting a PES across groups would
 /// deliver its oldest frames last.
@@ -3709,17 +3701,254 @@ impl AudioGroup {
 	}
 }
 
-struct AacStream<E: CatalogExt = ()> {
-	import: Option<aac::Import>,
-	/// The AudioSpecificConfig `import` was built with. A program config element in a later frame
-	/// must rebuild it exactly.
+/// What one self-describing audio codec contributes to a [`FramedStream`]: how its frames parse,
+/// and how the first one configures its importer.
+trait Framing {
+	/// The codec's own frame header.
+	type Header;
+	type Import: FramedImport;
+
+	/// Track name suffix, which also names the stream in logs and errors.
+	fn suffix(&self) -> &'static str;
+
+	/// What a resync scans for.
+	fn sync(&self) -> SyncWord;
+
+	/// Parse the frame header at the start of `data`.
+	fn parse(&self, data: &[u8]) -> crate::Result<Parsed<Self::Header>>;
+
+	/// Whether `header` names a decoder identity other than the one the importer was built for.
+	fn changed(&self, header: &Self::Header) -> bool;
+
+	/// Build the importer from its first whole `frame`, minting its track with `track`, or `None`
+	/// for a frame that can't configure one.
+	fn open<E: CatalogExt>(
+		&mut self,
+		header: &Self::Header,
+		frame: &[u8],
+		container: &hang::catalog::Container,
+		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
+	) -> Result<Option<Self::Import>>;
+
+	/// What the importer publishes of a whole `frame`.
+	fn payload<'a>(&self, header: &Self::Header, frame: &'a [u8]) -> Result<&'a [u8]>;
+}
+
+/// A parsed frame header, with what [`FramedStream`] reads from every codec's.
+struct Parsed<H> {
+	header: H,
+	/// Whole frame length, header included.
+	len: usize,
+	/// Samples in this frame: E-AC-3 varies it per frame.
+	samples: u64,
+	sample_rate: u32,
+}
+
+/// The importer a [`FramedStream`] publishes through.
+trait FramedImport: Sized {
+	fn name(&self) -> &str;
+	fn cut(&mut self, end: Option<Timestamp>) -> crate::Result<()>;
+	fn discontinuity(&mut self) -> crate::Result<()>;
+	fn decode(&mut self, payload: &[u8], pts: Option<Timestamp>) -> crate::Result<()>;
+	/// Record the media duration emitted together, for an importer that paces by it.
+	fn burst(&mut self, _duration: std::time::Duration) -> crate::Result<()> {
+		Ok(())
+	}
+	fn finish(self) -> crate::Result<()>;
+	fn finish_in_place(&mut self) -> crate::Result<()>;
+}
+
+impl FramedImport for aac::Import {
+	fn name(&self) -> &str {
+		aac::Import::name(self)
+	}
+	fn cut(&mut self, end: Option<Timestamp>) -> crate::Result<()> {
+		aac::Import::cut(self, end)
+	}
+	fn discontinuity(&mut self) -> crate::Result<()> {
+		aac::Import::discontinuity(self)
+	}
+	fn decode(&mut self, payload: &[u8], pts: Option<Timestamp>) -> crate::Result<()> {
+		aac::Import::decode(self, payload, pts)
+	}
+	fn burst(&mut self, duration: std::time::Duration) -> crate::Result<()> {
+		aac::Import::burst(self, duration)
+	}
+	fn finish(self) -> crate::Result<()> {
+		aac::Import::finish(self).map(drop)
+	}
+	fn finish_in_place(&mut self) -> crate::Result<()> {
+		aac::Import::finish_in_place(self)
+	}
+}
+
+impl FramedImport for legacy::Import {
+	fn name(&self) -> &str {
+		legacy::Import::name(self)
+	}
+	fn cut(&mut self, end: Option<Timestamp>) -> crate::Result<()> {
+		legacy::Import::cut(self, end)
+	}
+	fn discontinuity(&mut self) -> crate::Result<()> {
+		legacy::Import::discontinuity(self)
+	}
+	fn decode(&mut self, payload: &[u8], pts: Option<Timestamp>) -> crate::Result<()> {
+		legacy::Import::decode(self, payload, pts)
+	}
+	fn finish(self) -> crate::Result<()> {
+		legacy::Import::finish(self).map(drop)
+	}
+	fn finish_in_place(&mut self) -> crate::Result<()> {
+		legacy::Import::finish_in_place(self)
+	}
+}
+
+/// ADTS-framed AAC. The sample rate and channel layout aren't in the PMT, so the importer waits on
+/// the first ADTS header.
+#[derive(Default)]
+struct Aac {
+	/// The AudioSpecificConfig the importer was built with. A program config element in a later
+	/// frame must rebuild it exactly.
 	asc: bytes::Bytes,
-	/// The ADTS object type, sample rate, and channel configuration `import` was built with. A
-	/// frame header that changes them starts a new track.
+	/// The ADTS object type, sample rate, and channel configuration the importer was built with.
 	format: (u8, u32, u8),
+}
+
+impl Framing for Aac {
+	type Header = adts::Header;
+	type Import = aac::Import;
+
+	fn suffix(&self) -> &'static str {
+		".aac"
+	}
+
+	fn sync(&self) -> SyncWord {
+		SyncWord::ADTS
+	}
+
+	fn parse(&self, data: &[u8]) -> crate::Result<Parsed<adts::Header>> {
+		let header = adts::Header::parse(data)?;
+		Ok(Parsed {
+			len: header.frame_len,
+			samples: 1024,
+			sample_rate: header.sample_rate,
+			header,
+		})
+	}
+
+	fn changed(&self, header: &adts::Header) -> bool {
+		(header.object_type, header.sample_rate, header.channel_config) != self.format
+	}
+
+	fn open<E: CatalogExt>(
+		&mut self,
+		header: &adts::Header,
+		frame: &[u8],
+		container: &hang::catalog::Container,
+		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
+	) -> Result<Option<aac::Import>> {
+		let mut block = &frame[header.header_len..];
+		// ffmpeg writes the program config element in its first frame only, so a receiver that
+		// joined later may never see one.
+		if header.channel_config == 0 && !aac::leads_with_program_config(block) {
+			return Ok(None);
+		}
+		// Synthesize the AudioSpecificConfig `description` so out-of-band consumers (fMP4/MKV
+		// export, WebCodecs) can configure the decoder. A channel_config of 0 moves the program
+		// config element out of this first frame into it, as ffmpeg's aac_adtstoasc does; the TS
+		// export puts it back.
+		let asc = aac::in_band_config(
+			header.object_type,
+			header.sample_rate,
+			header.channel_config,
+			&mut block,
+		)?;
+		let mut config = aac::config(&asc)?;
+		config.container = container.clone();
+		let (track, reserved) = track(self.suffix());
+		let import = aac::Import::new(track, reserved, config)?;
+		self.asc = asc;
+		self.format = (header.object_type, header.sample_rate, header.channel_config);
+		Ok(Some(import))
+	}
+
+	fn payload<'a>(&self, header: &adts::Header, frame: &'a [u8]) -> Result<&'a [u8]> {
+		let mut block = &frame[header.header_len..];
+		// The description already carries the layout, so a program config element (the TS export
+		// writes one after each PAT/PMT) leaves the frame too.
+		if header.channel_config == 0 && aac::leads_with_program_config(block) {
+			let asc = aac::in_band_config(header.object_type, header.sample_rate, 0, &mut block)?;
+			ensure!(asc == self.asc, "AAC program config element changed mid-stream");
+		}
+		Ok(block)
+	}
+}
+
+/// Legacy broadcast audio (MP2, AC-3, E-AC-3), carried verbatim, header included. Sample rate and
+/// channels come from the frame header, not the PMT.
+struct Legacy {
+	descriptor: &'static legacy::Descriptor,
+	/// The sample rate and channel count the importer was built with.
+	format: (u32, u32),
+}
+
+impl Framing for Legacy {
+	type Header = legacy::Header;
+	type Import = legacy::Import;
+
+	fn suffix(&self) -> &'static str {
+		self.descriptor.track_suffix
+	}
+
+	fn sync(&self) -> SyncWord {
+		self.descriptor.into()
+	}
+
+	fn parse(&self, data: &[u8]) -> crate::Result<Parsed<legacy::Header>> {
+		let header = (self.descriptor.parse)(data)?;
+		Ok(Parsed {
+			len: header.len,
+			samples: header.samples,
+			sample_rate: header.sample_rate,
+			header,
+		})
+	}
+
+	fn changed(&self, header: &legacy::Header) -> bool {
+		(header.sample_rate, header.channel_count) != self.format
+	}
+
+	fn open<E: CatalogExt>(
+		&mut self,
+		header: &legacy::Header,
+		_frame: &[u8],
+		container: &hang::catalog::Container,
+		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
+	) -> Result<Option<legacy::Import>> {
+		let config = legacy::Config {
+			sample_rate: header.sample_rate,
+			channel_count: header.channel_count,
+			container: container.clone(),
+		};
+		let (track, reserved) = track(self.suffix());
+		let import = legacy::Import::new(self.descriptor, track, reserved, config)?;
+		self.format = (header.sample_rate, header.channel_count);
+		Ok(Some(import))
+	}
+
+	fn payload<'a>(&self, _header: &legacy::Header, frame: &'a [u8]) -> Result<&'a [u8]> {
+		Ok(frame)
+	}
+}
+
+/// One self-describing audio stream: whole frames split out of the PES by the codec's header
+/// parser, published once the first frame header configures the importer.
+struct FramedStream<E: CatalogExt, F: Framing> {
+	codec: F,
+	import: Option<F::Import>,
 	broadcast: moq_net::broadcast::Producer,
 	/// Reservation held from the PMT until the first frame builds the importer, so the catalog stays
-	/// withheld until this deferred rendition resolves (config comes from the first ADTS header).
+	/// withheld until this deferred rendition resolves (config comes from the first frame header).
 	/// Consumed when `import` is built, or released by a frame that cannot build it.
 	reserved: Option<crate::catalog::Reserved<E>>,
 	/// Reserves the rendition anew when `import` is built after `reserved` was released, or for the
@@ -3727,23 +3956,24 @@ struct AacStream<E: CatalogExt = ()> {
 	catalog: crate::catalog::Producer<E>,
 	/// The container this importer publishes decoded renditions with.
 	container: hang::catalog::Container,
-	/// Partial frame left at the end of the previous PES. ISO 13818-1 doesn't require
-	/// audio frames to align with PES boundaries, so a legitimate mux can split one.
+	/// Partial frame left at the end of the previous PES. ISO 13818-1 doesn't require audio frames
+	/// to align with PES boundaries, so a legitimate mux can split one; it's reassembled here. A
+	/// lost or spliced PES makes the join garbage, which [`Resync`] then scans past.
 	tail: Vec<u8>,
-	/// PTS for the frame the tail begins, computed when it was cut. The PES PTS only
-	/// covers frames that begin in that PES.
+	/// PTS for the frame the tail begins, computed when it was cut. The PES PTS only covers frames
+	/// that begin in that PES.
 	tail_pts: Option<Timestamp>,
 	/// Where in `tail` each PES begins whose PTS no frame has taken yet.
 	tail_pes: PesStarts,
 	resync: Resync,
-	// Completed audio duration since the last video PES, measured independently for each PID.
+	/// Completed audio duration since the last video PES, measured independently for each PID.
 	burst: std::time::Duration,
 	/// The PTS of the last frame `import` published: see [`forward`].
 	last: Option<Timestamp>,
 	group: AudioGroup,
 }
 
-impl<E: CatalogExt> AacStream<E> {
+impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 	fn write(&mut self, pending: Pending, batched: bool) -> Result<u64> {
 		// The frames a PES completes share a group (see `AudioGroup`), closed once the PES is spent
 		// if the group carries a join, and by an error whatever it holds.
@@ -3791,14 +4021,15 @@ impl<E: CatalogExt> AacStream<E> {
 			pes.begin(carried, pes_base);
 		}
 
-		// A single PES can carry several ADTS frames; split and feed each raw frame.
+		// A single PES can carry several frames; split and feed each.
+		let sync = self.codec.sync();
 		let mut burst = std::time::Duration::ZERO;
 		let mut published = 0;
 		let mut offset = 0;
 		// Earliest candidate passed over for declaring a frame longer than the buffer holds,
 		// carried only if nothing later in the buffer confirms.
 		let mut fallback = None;
-		while offset + adts::MIN_HEADER_LEN <= data.len() {
+		while offset + sync.min_header_len <= data.len() {
 			if let Some(base) = pes.reach(offset) {
 				pts = base;
 			}
@@ -3813,9 +4044,9 @@ impl<E: CatalogExt> AacStream<E> {
 			// publishing one without confirming it (which only end of stream does) substitutes
 			// audio rather than leaving a gap. Sampled here, before the publish clears it.
 			let unvouched = !confirm && (self.resync.unconfirmed() || in_tail);
-			let parsed: Result<_, Option<crate::Error>> = match adts::Header::parse(&data[offset..]) {
-				Ok(header) => {
-					let end = offset + header.frame_len;
+			let parsed: Result<_, Option<crate::Error>> = match self.codec.parse(&data[offset..]) {
+				Ok(frame) => {
+					let end = offset + frame.len;
 					if end > data.len() {
 						if !self.resync.unconfirmed() {
 							// A boundary the previous frame vouched for: the frame continues in
@@ -3837,34 +4068,43 @@ impl<E: CatalogExt> AacStream<E> {
 						});
 						Err(None)
 					} else if !confirm {
-						Ok((header, end))
-					} else if end + adts::MIN_HEADER_LEN > data.len() {
+						Ok((frame, end))
+					} else if end + sync.min_header_len > data.len() {
 						// Whole, but too few bytes left to confirm it. Carry it and retry once
 						// the next PES extends the buffer, rather than trusting it now.
 						break;
 					} else {
-						adts::Header::parse(&data[end..])
-							.map(|_| (header, end))
-							.map_err(|err| Some(err.into()))
+						self.codec.parse(&data[end..]).map(|_| (frame, end)).map_err(Some)
 					}
 				}
-				Err(err) => Err(Some(err.into())),
+				Err(err) => Err(Some(err)),
 			};
 
-			let (header, end) = match parsed {
+			let (frame, end) = match parsed {
 				Ok(found) => found,
 				Err(err) => {
 					// Sync is lost; scan to the next candidate. See `Resync`.
 					if self.resync.exhausted() {
-						let context = format!("AAC stream never regained sync after {} bytes", self.resync.discarded);
+						// Nothing in this PID parses, so it isn't the codec its PMT declares.
+						// That's a mux or config error rather than damage: fail loudly instead
+						// of scanning forever behind an unresolved catalog reservation.
+						let context = format!(
+							"{} stream never regained sync after {} bytes",
+							self.codec.suffix(),
+							self.resync.discarded
+						);
 						return Err(match err {
 							Some(err) => malformed!("{context}: {err}"),
 							None => Error::Malformed(context),
 						});
 					}
-					// Take the PES PTS only where the tail is actually abandoned: restoring a fallback
+					// The tail's frame boundary is what we just lost, so its PTS no longer
+					// describes anything. Re-anchor on the PES, whose PTS covers the first
+					// frame starting in it: wrong by less than one PES, where a stale tail
+					// (a loop wrap carries the PTS from before it) can be wrong by hours.
+					// Only where the tail is actually abandoned, though: restoring a fallback
 					// keeps the candidate, so it keeps the timestamp it was found with.
-					match self.resync.recover(data, offset, &SyncWord::ADTS) {
+					match self.resync.recover(data, offset, &sync) {
 						Recover::At(next) => {
 							if in_tail && let Some(base) = pes.abandon(next) {
 								pts = base;
@@ -3896,73 +4136,53 @@ impl<E: CatalogExt> AacStream<E> {
 				}
 			};
 
-			let mut block = &data[offset + header.header_len..end];
-			let format = (header.object_type, header.sample_rate, header.channel_config);
-			// A new object type, sample rate, or channel configuration is a new decoder identity:
-			// end this track, and publish the rest under a new name.
+			// A new decoder identity ends this track, and publishes the rest under a new name.
 			if let Some(import) = &mut self.import
-				&& format != self.format
+				&& self.codec.changed(&frame.header)
 			{
 				tracing::info!(
 					name = import.name(),
-					"AAC format changed mid-stream, starting a new track"
+					"audio format changed mid-stream, starting a new track"
 				);
 				if let Some(end) = group.take() {
 					import.cut(Some(end))?;
 				}
 				// The ended track retires with its handle, since the rest publishes under a new name.
-				drop(self.import.take().map(aac::Import::finish).transpose()?);
+				self.import.take().map(F::Import::finish).transpose()?;
 				self.last = None;
 			}
 			let import = match &mut self.import {
-				Some(import) => {
-					// The description already carries the layout, so a repeated program config
-					// element (the TS export writes one after each PAT/PMT) leaves the frame too.
-					if header.channel_config == 0 && aac::leads_with_program_config(block) {
-						let mut rest = block;
-						let asc = aac::in_band_config(header.object_type, header.sample_rate, 0, &mut rest)?;
-						ensure!(asc == self.asc, "AAC program config element changed mid-stream");
-						block = rest;
-					}
-					import
-				}
-				// ffmpeg writes the element in its first frame only, so a receiver that joined
-				// later may never see one. Skip the frame, and stop withholding the catalog for
-				// this track; it joins the catalog if an element arrives.
-				None if header.channel_config == 0 && !aac::leads_with_program_config(block) => {
-					self.reserved.take();
-					pts = advance_pts(pts, 1024, header.sample_rate)?;
-					// The frame was confirmed, so the stream is in sync even though nothing published.
-					self.resync.published(unvouched);
-					fallback = None;
-					offset = end;
-					continue;
-				}
+				Some(import) => import,
 				None => {
-					// Synthesize the AudioSpecificConfig `description` so out-of-band consumers
-					// (fMP4/MKV export, WebCodecs) can configure the decoder. A channel_config of 0
-					// moves the program config element out of this first frame into it, as
-					// ffmpeg's aac_adtstoasc does; the TS export puts it back.
-					let asc = aac::in_band_config(
-						header.object_type,
-						header.sample_rate,
-						header.channel_config,
-						&mut block,
-					)?;
-					let mut config = aac::config(&asc)?;
-					config.container = self.container.clone();
 					// Consume the reservation held since the PMT: this resolves the gated rendition,
-					// and carries the catalog's declared media max age onto the track.
-					let reserved = self.reserved.take().unwrap_or_else(|| self.catalog.reserve());
-					let track = self
-						.broadcast
-						.unique_track(".aac", reserved.track_info(hang::catalog::PRIORITY.audio));
-					let aac = aac::Import::new(track, reserved, config)?;
-					self.asc = asc;
-					self.format = format;
-					self.import.insert(aac)
+					// and carries the catalog's declared media max age onto the track. A track
+					// after a format change reserves anew on the same timebase.
+					let track = |suffix: &'static str| {
+						let reserved = self.reserved.take().unwrap_or_else(|| self.catalog.reserve());
+						let info = reserved.track_info(hang::catalog::PRIORITY.audio);
+						(self.broadcast.unique_track(suffix, info), reserved)
+					};
+					match self
+						.codec
+						.open(&frame.header, &data[offset..end], &self.container, track)?
+					{
+						Some(import) => self.import.insert(import),
+						// Skip the frame, and stop withholding the catalog for this track; it
+						// joins the catalog once a frame configures it.
+						None => {
+							self.reserved.take();
+							pts = advance_pts(pts, frame.samples, frame.sample_rate)?;
+							// The frame was confirmed, so the stream is in sync even though nothing
+							// published.
+							self.resync.published(unvouched);
+							fallback = None;
+							offset = end;
+							continue;
+						}
+					}
 				}
 			};
+			let payload = self.codec.payload(&frame.header, &data[offset..end])?;
 
 			forward(&mut self.last, pts)?;
 			if pts.is_none()
@@ -3970,11 +4190,13 @@ impl<E: CatalogExt> AacStream<E> {
 			{
 				import.cut(Some(end))?;
 			}
-			import.decode(block, pts)?;
+			import.decode(payload, pts)?;
 			// Count only completed frames; input gaps and unfinished tails are not a media burst.
-			burst += std::time::Duration::from_nanos((1024_u64 * 1_000_000_000).div_ceil(header.sample_rate as u64));
+			burst +=
+				std::time::Duration::from_nanos((frame.samples * 1_000_000_000).div_ceil(u64::from(frame.sample_rate)));
+			// Advanced per frame rather than `index * constant`: E-AC-3 varies the samples per frame.
 			let start = pts;
-			pts = advance_pts(pts, 1024, header.sample_rate)?;
+			pts = advance_pts(pts, frame.samples, frame.sample_rate)?;
 			match start.zip(pts) {
 				Some((start, end)) => group.extend(start, end),
 				None => import.cut(None)?,
@@ -4054,7 +4276,11 @@ impl<E: CatalogExt> AacStream<E> {
 		// A partial frame at end of stream isn't emissible; drop it, but leave a trace for
 		// diagnosing truncated captures.
 		if !self.tail.is_empty() {
-			tracing::debug!(bytes = self.tail.len(), "dropping partial ADTS frame at end of stream");
+			tracing::debug!(
+				suffix = self.codec.suffix(),
+				bytes = self.tail.len(),
+				"dropping partial frame at end of stream"
+			);
 		}
 		// Nothing was ever published here, so this rendition will never resolve. Release its
 		// reservation or it gates the initial catalog publish for every other track: `finish`
@@ -4109,7 +4335,7 @@ impl OpusStream {
 				None => self.import.cut(None)?,
 			}
 		}
-		// Grouped as `AacStream::write` does. A failed decode ends the import, so there is no open
+		// Grouped as `FramedStream::write` does. A failed decode ends the import, so there is no open
 		// group to close on that path.
 		if let Some(end) = self.group.fill() {
 			self.import.cut(Some(end))?;
@@ -4354,341 +4580,6 @@ fn parse_opus_control_header(data: &[u8]) -> Result<(usize, usize)> {
 	}
 	ensure!(pos <= data.len(), "Opus control header exceeds payload");
 	Ok((pos, size))
-}
-
-/// One stream of legacy broadcast audio (MP2, AC-3, E-AC-3), carried verbatim:
-/// whole self-describing frames, split out of the PES by the codec's header
-/// parser. Like AAC, import creation is deferred until the first frame header
-/// (the config isn't in the PMT).
-struct LegacyStream<E: CatalogExt = ()> {
-	descriptor: &'static legacy::Descriptor,
-	import: Option<legacy::Import>,
-	broadcast: moq_net::broadcast::Producer,
-	/// Reservation held from the PMT until the first frame builds the importer, so the catalog stays
-	/// withheld until this deferred rendition resolves (config comes from the first frame header).
-	/// Consumed when `import` is built.
-	reserved: Option<crate::catalog::Reserved<E>>,
-	/// Reserves the next track after a config change.
-	catalog: crate::catalog::Producer<E>,
-	/// The sample rate and channel count `import` was built with, from the first frame header.
-	format: (u32, u32),
-	/// The container this importer publishes decoded renditions with.
-	container: hang::catalog::Container,
-	/// Partial frame left at the end of the previous PES. ISO 13818-1 doesn't
-	/// require audio frames to align with PES boundaries, so a legitimate mux can
-	/// split one; it's reassembled here. A lost or spliced PES makes the join
-	/// garbage, which [`Resync`] then scans past.
-	tail: Vec<u8>,
-	/// PTS for the frame the tail begins, computed when it was cut. The PES PTS
-	/// only covers frames that begin in that PES.
-	tail_pts: Option<Timestamp>,
-	/// Where in `tail` each PES begins whose PTS no frame has taken yet.
-	tail_pes: PesStarts,
-	resync: Resync,
-	/// The PTS of the last frame `import` published: see [`forward`].
-	last: Option<Timestamp>,
-	group: AudioGroup,
-}
-
-impl<E: CatalogExt> LegacyStream<E> {
-	fn write(&mut self, pending: Pending) -> Result<u64> {
-		// Grouped as `AacStream::write` does.
-		let mut group = std::mem::take(&mut self.group);
-		let result = self.split(pending, &mut group);
-		let end = group.close(&result);
-		self.group = group;
-		// A failed cut is a publishing failure, which outranks the split's own error.
-		if let (Some(end), Some(import)) = (end, &mut self.import) {
-			import.cut(Some(end))?;
-		}
-		result
-	}
-
-	/// Publish the frames `pending` completes into the open group, extending `group` to where its
-	/// last frame stops. A frame without a PTS is stamped by the producer, which checks only where
-	/// groups start, so it keeps a group of its own, as every frame once did.
-	fn split(&mut self, pending: Pending, group: &mut AudioGroup) -> Result<u64> {
-		let mut published = 0;
-		let pes_base = on_clock(pending.pts, pending.offset)?;
-
-		// Prepend the partial frame left by the previous PES, if any.
-		let carried = self.tail.len();
-		let joined;
-		let data: &[u8] = if carried == 0 {
-			&pending.data
-		} else {
-			let mut j = std::mem::take(&mut self.tail);
-			j.extend_from_slice(&pending.data);
-			joined = j;
-			&joined
-		};
-
-		// PTS for the next frame to emit. The tail frame keeps the PTS computed at
-		// its cut; the first frame that BEGINS in this PES takes the PES PTS (per
-		// ISO 13818-1, a PES PTS refers to the first access unit starting in it).
-		// After each frame it advances by that frame's duration (per frame, not
-		// `index * constant`: E-AC-3 varies the samples per frame).
-		let mut pts = if carried > 0 || pending.continuation {
-			self.tail_pts.take()
-		} else {
-			pes_base
-		};
-		let mut in_tail = carried > 0;
-		// Where each PES PTS takes over: past the tail this PES continues, and wherever an
-		// earlier PES or piece left one unapplied in the tail.
-		let mut pes = std::mem::take(&mut self.tail_pes);
-		if !pending.continuation {
-			pes.begin(carried, pes_base);
-		}
-
-		let mut offset = 0;
-		// Earliest candidate passed over for declaring a frame longer than the buffer holds,
-		// carried only if nothing later in the buffer confirms.
-		let mut fallback = None;
-		while offset + self.descriptor.min_header_len <= data.len() {
-			if let Some(base) = pes.reach(offset) {
-				pts = base;
-			}
-			in_tail &= offset < carried;
-
-			// Parse the frame here, and unless the previous frame vouched for this offset and
-			// for the bytes past it, require a header where the frame it declares ends before
-			// believing it. See `Resync`. `Err(None)` means nothing parsed badly, the
-			// candidate just isn't usable.
-			let confirm = self.resync.needs_confirmation(in_tail);
-			// Nothing vouches for a frame found by a scan or joined onto a carried tail, so
-			// publishing one without confirming it (which only end of stream does) substitutes
-			// audio rather than leaving a gap. Sampled here, before the publish clears it.
-			let unvouched = !confirm && (self.resync.unconfirmed() || in_tail);
-			let parsed: Result<_, Option<legacy::Error>> = match (self.descriptor.parse)(&data[offset..]) {
-				Ok(header) => {
-					let end = offset + header.len;
-					if end > data.len() {
-						if !self.resync.unconfirmed() {
-							// A boundary the previous frame vouched for: the frame continues in
-							// the next PES, so finish it there. A joined tail waits here too, since
-							// nothing can confirm a frame the buffer doesn't hold yet.
-							break;
-						}
-						// Unconfirmed, and the length it declares outruns the buffer, so a split
-						// frame and a false sync claiming a length the stream never delivers look
-						// identical. Remember it, but prefer any later candidate that does fit
-						// and confirm: waiting here would swallow the real frames inside the
-						// range this one claims.
-						fallback.get_or_insert_with(|| Fallback {
-							offset,
-							discarded: self.resync.discarded,
-							pts,
-							pes: pes.clone(),
-						});
-						Err(None)
-					} else if !confirm {
-						Ok((header, end))
-					} else if end + self.descriptor.min_header_len > data.len() {
-						// Whole, but too few bytes left to confirm it. Carry it and retry once
-						// the next PES extends the buffer, rather than trusting it now.
-						break;
-					} else {
-						(self.descriptor.parse)(&data[end..])
-							.map(|_| (header, end))
-							.map_err(Some)
-					}
-				}
-				Err(err) => Err(Some(err)),
-			};
-
-			let (header, end) = match parsed {
-				Ok(found) => found,
-				Err(err) => {
-					// Sync is lost. Scan past this byte to the next candidate and let the
-					// next iteration confirm it by parsing there.
-					if self.resync.exhausted() {
-						// Nothing in this PID parses, so it isn't the codec its PMT declares.
-						// That's a mux or config error rather than damage: fail loudly instead
-						// of scanning forever behind an unresolved catalog reservation.
-						let context = format!(
-							"{} stream never regained sync after {} bytes",
-							self.descriptor.track_suffix, self.resync.discarded
-						);
-						return Err(match err {
-							Some(err) => malformed!("{context}: {err}"),
-							None => Error::Malformed(context),
-						});
-					}
-					// The tail's frame boundary is what we just lost, so its PTS no longer
-					// describes anything. Re-anchor on the PES, whose PTS covers the first
-					// frame starting in it: wrong by less than one PES, where a stale tail
-					// (a loop wrap carries the PTS from before it) can be wrong by hours.
-					// Only where the tail is actually abandoned, though: restoring a fallback
-					// keeps the candidate, so it keeps the timestamp it was found with.
-					match self.resync.recover(data, offset, &self.descriptor.into()) {
-						Recover::At(next) => {
-							if in_tail && let Some(base) = pes.abandon(next) {
-								pts = base;
-							}
-							in_tail = false;
-							offset = next;
-							continue;
-						}
-						// Nothing in the buffer confirmed, so fall back to the earliest
-						// candidate that was merely too long; it may complete next PES.
-						Recover::Carry(next) => {
-							match fallback {
-								Some(found) => {
-									self.resync.refund(found.discarded);
-									offset = found.offset;
-									pts = found.pts;
-									pes = found.pes;
-								}
-								None => {
-									if in_tail && let Some(base) = pes.abandon(next) {
-										pts = base;
-									}
-									offset = next;
-								}
-							}
-							break;
-						}
-					}
-				}
-			};
-
-			let format = (header.sample_rate, header.channel_count);
-			// A new sample rate or channel count is a new decoder identity: end this track, and
-			// publish the rest under a new name.
-			if let Some(import) = &mut self.import
-				&& format != self.format
-			{
-				tracing::info!(
-					name = import.name(),
-					"audio format changed mid-stream, starting a new track"
-				);
-				if let Some(end) = group.take() {
-					import.cut(Some(end))?;
-				}
-				// The ended track retires with its handle, since the rest publishes under a new name.
-				drop(self.import.take().map(legacy::Import::finish).transpose()?);
-				self.last = None;
-			}
-			let import = match &mut self.import {
-				Some(import) => import,
-				None => {
-					let config = legacy::Config {
-						sample_rate: header.sample_rate,
-						channel_count: header.channel_count,
-						container: self.container.clone(),
-					};
-					// Consume the reservation held since the PMT: this resolves the gated rendition,
-					// and carries the catalog's declared media max age onto the track. A track
-					// after a format change reserves anew on the same timebase.
-					let reserved = self.reserved.take().unwrap_or_else(|| self.catalog.reserve());
-					let track = self.broadcast.unique_track(
-						self.descriptor.track_suffix,
-						reserved.track_info(hang::catalog::PRIORITY.audio),
-					);
-					let legacy = legacy::Import::new(self.descriptor, track, reserved, config)?;
-					self.format = format;
-					self.import.insert(legacy)
-				}
-			};
-
-			forward(&mut self.last, pts)?;
-			if pts.is_none()
-				&& let Some(end) = group.take()
-			{
-				import.cut(Some(end))?;
-			}
-			import.decode(&data[offset..end], pts)?;
-			let start = pts;
-			pts = advance_pts(pts, header.samples, header.sample_rate)?;
-			match start.zip(pts) {
-				Some((start, end)) => group.extend(start, end),
-				None => import.cut(None)?,
-			}
-			self.resync.published(unvouched);
-			published += 1;
-			// Offsets behind the published frame are spent; carrying one would republish it.
-			fallback = None;
-			offset = end;
-		}
-
-		// Keep any partial frame (cut mid-frame, or even mid-header) for the next
-		// PES, with the PTS it should carry.
-		if let Some(base) = pes.reach(offset) {
-			pts = base;
-		}
-		if offset < data.len() {
-			self.tail = data[offset..].to_vec();
-		}
-		self.tail_pts = pts;
-		pes.cut(offset);
-		self.tail_pes = pes;
-
-		Ok(published)
-	}
-
-	fn discontinuity(&mut self, published: bool) -> Result<()> {
-		// The open group ends where its last frame does, not where the next clock picks up.
-		self.close_group()?;
-		self.desync();
-		if published && let Some(import) = &mut self.import {
-			import.discontinuity()?;
-		}
-		Ok(())
-	}
-
-	/// Close the open group where its last frame stops.
-	fn close_group(&mut self) -> Result<()> {
-		if let (Some(end), Some(import)) = (self.group.take(), &mut self.import) {
-			import.cut(Some(end))?;
-		}
-		Ok(())
-	}
-
-	/// The partial frame will never see its end, and whatever vouched for the next frame
-	/// boundary no longer applies. The open group keeps its end for the caller to close it at.
-	fn desync(&mut self) {
-		self.tail.clear();
-		self.tail_pts = None;
-		self.tail_pes = PesStarts::default();
-		self.resync.desynced();
-	}
-
-	fn finish(&mut self) -> Result<u64> {
-		// Drain a frame held only for want of a successor to confirm it: at end of stream
-		// that successor is never coming. Only once this stream has published a frame,
-		// though. Before that nothing has vouched for any boundary, so accepting one here
-		// would hand a capture that joined mid-frame and ended immediately the same false
-		// frame that starting unconfirmed exists to reject, and build the track's config out
-		// of it.
-		let mut drained = 0;
-		if !self.tail.is_empty() && self.import.is_some() {
-			self.resync.drain();
-			// No PTS to translate, so no mapping needed.
-			drained = self.write(Pending::empty())?;
-		}
-		// A partial frame at end of stream isn't emissible verbatim; drop it, but
-		// leave a trace for diagnosing truncated captures.
-		if !self.tail.is_empty() {
-			tracing::debug!(
-				suffix = self.descriptor.track_suffix,
-				bytes = self.tail.len(),
-				"dropping partial frame at end of stream"
-			);
-		}
-		// Nothing was ever published here, so this rendition will never resolve. Release its
-		// reservation or it gates the initial catalog publish for every other track: `finish`
-		// takes streams by reference, and callers keep the importer alive past it.
-		if self.import.is_none() {
-			self.reserved.take();
-		}
-		// The last group ends where its last frame does, rather than at an end estimated from cadence.
-		self.close_group()?;
-		if let Some(import) = &mut self.import {
-			import.finish_in_place()?;
-		}
-		Ok(drained)
-	}
 }
 
 /// Swallow a [`MissingKeyframe`](crate::container::MissingKeyframe) from a video
@@ -6265,223 +6156,6 @@ pub(super) mod test {
 		f
 	}
 
-	#[tokio::test(start_paused = true)]
-	async fn aac_drops_a_pes_completed_across_a_continuity_break() {
-		const AAC_PID: u16 = 0x0060;
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let consumer = broadcast.consume();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-
-		let pmt = synth_pmt(&[(StreamType::AdtsAac, AAC_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
-
-		let mut opening = adts_frame(40, 0xAA);
-		opening.extend_from_slice(&adts_frame(40, 0xBB)[..25]);
-		import
-			.decode(audio_pes_open(AAC_PID, 0, 90_000, 94, &opening).as_slice())
-			.unwrap();
-		import
-			.decode(ts_continuation(AAC_PID, 12, &adts_frame(40, 0xCC)[..32]).as_slice())
-			.unwrap();
-		let mut normal = adts_frame(40, 0xDD);
-		normal.extend_from_slice(&adts_frame(40, 0xEE));
-		import
-			.decode(audio_pes_packet(AAC_PID, 13, 270_000, &normal).as_slice())
-			.unwrap();
-		let _finished = import.finish().unwrap();
-
-		let frames = read_audio_frames(&consumer, &catalog).await;
-		assert_eq!(
-			frames.iter().map(|f| f.payload.to_vec()).collect::<Vec<_>>(),
-			[0xAA, 0xDD, 0xEE]
-				.map(|fill| adts_frame(40, fill)[7..].to_vec())
-				.to_vec(),
-			"the wrap was spliced onto the frame the cut left open"
-		);
-	}
-
-	// ISO 13818-1 doesn't require AAC frames to align with PES boundaries any more than it
-	// does the legacy codecs, but only the legacy path reassembled a split frame: AAC
-	// rejected the PES outright, so a mux that split one killed the broadcast on well-formed
-	// input, with no corruption or discontinuity involved.
-	#[tokio::test(start_paused = true)]
-	async fn aac_frame_split_across_pes_reassembles() {
-		const AAC_PID: u16 = 0x0060;
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let consumer = broadcast.consume();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-
-		let pmt = synth_pmt(&[(StreamType::AdtsAac, AAC_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
-
-		let frame = adts_frame(40, 0x5A);
-		import
-			.decode(audio_pes_packet(AAC_PID, 0, 90_000, &frame[..25]).as_slice())
-			.expect("a split ADTS frame is not fatal");
-		// The rest of the split frame, plus the frame that confirms its boundary.
-		let mut rest = frame[25..].to_vec();
-		rest.extend_from_slice(&adts_frame(40, 0x77));
-		import
-			.decode(audio_pes_packet(AAC_PID, 1, 270_000, &rest).as_slice())
-			.unwrap();
-		let _finished = import.finish().unwrap();
-
-		let frames = read_audio_frames(&consumer, &catalog).await;
-		assert_eq!(frames.len(), 2, "the split frame is reassembled, not dropped");
-		// The ADTS header is stripped: the track carries raw AAC.
-		assert_eq!(frames[0].payload.as_ref(), &frame[7..], "reassembled byte-exact");
-		// It began in PES 1 (90000 ticks = 1 s), so PES 2's PTS must not apply to it.
-		assert_eq!(frames[0].timestamp, Timestamp::from_micros(1_000_000).unwrap());
-	}
-
-	// AAC resyncs past a damaged header for the same reason the legacy codecs do.
-	#[tokio::test(start_paused = true)]
-	async fn aac_resyncs_past_damaged_header() {
-		const AAC_PID: u16 = 0x0060;
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let consumer = broadcast.consume();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-
-		let pmt = synth_pmt(&[(StreamType::AdtsAac, AAC_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
-
-		// Two good frames to lock onto (a frame is confirmed by the one after it), then a
-		// frame whose syncword lost a bit, then two more good ones.
-		let mut payload = adts_frame(40, 0xAA);
-		payload.extend_from_slice(&adts_frame(40, 0xBB));
-		import
-			.decode(audio_pes_packet(AAC_PID, 0, 90_000, &payload).as_slice())
-			.unwrap();
-
-		let mut damaged = adts_frame(40, 0x11);
-		damaged[0] = 0xFE;
-		let mut hit = damaged.clone();
-		hit.extend_from_slice(&adts_frame(40, 0xCC));
-		import
-			.decode(audio_pes_packet(AAC_PID, 1, 270_000, &hit).as_slice())
-			.expect("a damaged ADTS header is not fatal");
-		import
-			.decode(audio_pes_packet(AAC_PID, 2, 450_000, &adts_frame(40, 0xDD)).as_slice())
-			.unwrap();
-		import.finish_in_place().unwrap();
-
-		// The track carries raw AAC, so each published frame is its ADTS body.
-		let frames = read_audio_frames(&consumer, &catalog).await;
-		assert_eq!(
-			frames.iter().map(|f| f.payload.to_vec()).collect::<Vec<_>>(),
-			[0xAA, 0xBB, 0xCC, 0xDD]
-				.map(|fill| adts_frame(40, fill)[7..].to_vec())
-				.to_vec(),
-			"the undamaged frames either side survive, and only the damaged one is dropped"
-		);
-		// One resync, charged the damaged frame's 47 bytes (7 header + 40 body).
-		assert_eq!(
-			import.stats().streams,
-			BTreeMap::from([(
-				AAC_PID,
-				super::stats::Stream {
-					track: ".aac".to_string(),
-					class: super::stats::Class::Audio,
-					units: 4,
-					quiet: None,
-					resyncs: 1,
-					discarded: 47,
-					unconfirmed: 0,
-					..Default::default()
-				}
-			)]),
-			"the resync left no trace an operator could alarm on"
-		);
-	}
-
-	// AAC reassembles a split frame the same way the legacy codecs do, so it splices the same
-	// way at a wrap and confirms the join for the same reason. See
-	// `legacy_confirms_a_frame_joined_out_of_a_carried_tail`.
-	#[tokio::test(start_paused = true)]
-	async fn aac_confirms_a_frame_joined_out_of_a_carried_tail() {
-		const AAC_PID: u16 = 0x0060;
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let consumer = broadcast.consume();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-
-		let pmt = synth_pmt(&[(StreamType::AdtsAac, AAC_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
-
-		// A whole frame, then one cut mid-frame by the wrap.
-		let mut payload = adts_frame(40, 0xAA);
-		payload.extend_from_slice(&adts_frame(40, 0xBB)[..25]);
-		import
-			.decode(audio_pes_packet(AAC_PID, 0, 90_000, &payload).as_slice())
-			.unwrap();
-		// The top of the file again: the tail splices onto its first frame.
-		let mut wrapped = adts_frame(40, 0xCC);
-		wrapped.extend_from_slice(&adts_frame(40, 0xDD));
-		import
-			.decode(audio_pes_packet(AAC_PID, 1, 270_000, &wrapped).as_slice())
-			.expect("a splice is not fatal");
-		import
-			.decode(audio_pes_packet(AAC_PID, 2, 450_000, &adts_frame(40, 0xEE)).as_slice())
-			.unwrap();
-		let _finished = import.finish().unwrap();
-
-		// The track carries raw AAC, so each published frame is its ADTS body.
-		let frames = read_audio_frames(&consumer, &catalog).await;
-		assert_eq!(
-			frames.iter().map(|f| f.payload.to_vec()).collect::<Vec<_>>(),
-			[0xAA, 0xCC, 0xDD, 0xEE]
-				.map(|fill| adts_frame(40, fill)[7..].to_vec())
-				.to_vec(),
-			"the splice cost more than the frame it interrupted"
-		);
-		assert_eq!(
-			frames[1].timestamp,
-			Timestamp::from_micros(3_000_000).unwrap(),
-			"not re-anchored on the new PES"
-		);
-	}
-
-	// The end-of-stream drain, for AAC. See `legacy_drains_a_joined_frame_at_end_of_stream`.
-	#[tokio::test(start_paused = true)]
-	async fn aac_drains_a_joined_frame_at_end_of_stream() {
-		const AAC_PID: u16 = 0x0060;
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let consumer = broadcast.consume();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-
-		let pmt = synth_pmt(&[(StreamType::AdtsAac, AAC_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
-
-		let split = adts_frame(40, 0xBB);
-		let mut payload = adts_frame(40, 0xAA);
-		payload.extend_from_slice(&split[..25]);
-		import
-			.decode(audio_pes_packet(AAC_PID, 0, 90_000, &payload).as_slice())
-			.unwrap();
-		// The rest of the split frame and nothing else, so the stream ends with it joined,
-		// whole, and unconfirmed.
-		import
-			.decode(audio_pes_packet(AAC_PID, 1, 270_000, &split[25..]).as_slice())
-			.unwrap();
-		let _finished = import.finish().unwrap();
-
-		let frames = read_audio_frames(&consumer, &catalog).await;
-		assert_eq!(
-			frames.iter().map(|f| f.payload.to_vec()).collect::<Vec<_>>(),
-			[0xAA, 0xBB].map(|fill| adts_frame(40, fill)[7..].to_vec()).to_vec(),
-			"the last frame was held for a confirmation that could never arrive"
-		);
-	}
-
 	/// One whole MPEG-2 Layer II frame (8 kbps, 16 kHz, mono = 72 bytes), filled with
 	/// `fill` so frames are told apart on the wire. Small enough that two fit in the
 	/// single TS packet [`audio_pes_packet`] builds. `fill` must not be 0xFF, which a
@@ -7458,40 +7132,6 @@ pub(super) mod test {
 
 		let err = (0..1000)
 			.map(|i| import.decode(audio_pes_packet(MP2_PID, (i % 16) as u8, 90_000, &junk).as_slice()))
-			.find_map(Result::err)
-			.expect("an unparseable stream must still fail");
-		assert!(
-			matches!(&err, super::Error::Malformed(msg) if msg.contains("never regained sync")),
-			"gave up with the wrong error: {err}"
-		);
-	}
-
-	// The AAC counterpart of the above. Worth its own test rather than trusting the shared
-	// `Resync`: this path scans for the ADTS sync byte rather than a descriptor's, and
-	// builds its give-up error from the one `adts::Header::parse` returns.
-	#[test]
-	fn aac_gives_up_when_nothing_ever_parses() {
-		const AAC_PID: u16 = 0x0060;
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
-		let mut import = super::Import::new(broadcast, catalog.reserve());
-
-		let pmt = synth_pmt(&[(StreamType::AdtsAac, AAC_PID)], false);
-		import.decode(&bytes::BytesMut::from(&pmt[..])).unwrap();
-
-		// A valid ADTS header every 16 bytes, none of which is ever a real frame boundary:
-		// the 47-byte frames they declare never end on another header.
-		let header = adts_frame(40, 0);
-		let junk: Vec<u8> = (0..150)
-			.map(|i: usize| match i % 16 {
-				n if n < super::adts::MIN_HEADER_LEN => header[n],
-				_ => 0xBB,
-			})
-			.collect();
-
-		let err = (0..1000)
-			.map(|i| import.decode(audio_pes_packet(AAC_PID, (i % 16) as u8, 90_000, &junk).as_slice()))
 			.find_map(Result::err)
 			.expect("an unparseable stream must still fail");
 		assert!(

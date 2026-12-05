@@ -61,7 +61,7 @@ pub struct Args {
 
 	/// The relay to dial and how.
 	#[usage(flatten)]
-	client: moq_tokio::connect::Config,
+	client: moq_tokio::connect::Peer,
 
 	/// QUIC transport tuning (`--quic-*`).
 	#[usage(flatten)]
@@ -109,6 +109,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 	moq_tokio::crypto::install_default();
 	let url = args
 		.client
+		.target
 		.url
 		.clone()
 		.ok_or_else(|| anyhow::anyhow!("--connect is required"))?;

@@ -209,7 +209,7 @@ fn partial_frame_gives_way() {
 /// later low group arrives.
 /// The worker speaks moq-lite only.
 #[test]
-#[ignore = "requires Bun; run by just test receive-credit in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
 fn javascript_partial_frame_gives_way() {
 	use std::io::Write;
 

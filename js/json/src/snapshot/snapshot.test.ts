@@ -975,14 +975,11 @@ test("each state reads back with its frame's timestamp", async () => {
 	expect(head?.at?.as(Time.Timescale.MILLI)).toBe(3_000);
 });
 
-// Mirrors the Rust `snapshot::Finished` doctest: the value `finish` returns takes no update, at
-// compile time and at run time.
-test("finishing returns a value that publishes nothing", () => {
+test("a finished producer publishes nothing", () => {
 	const producer = new Producer<Value>({ track: new Track.Producer("test") });
 	producer.update({ a: 1 }, key());
-	const finished = producer.finish();
-	// @ts-expect-error a finished value takes no update
-	expect(() => finished.update({ a: 2 }, key())).toThrow();
+	producer.finish();
+	expect(() => producer.update({ a: 2 }, key())).toThrow();
 });
 
 test("closing a producer ends readers short, and a later finish changes nothing", async () => {

@@ -405,7 +405,7 @@ impl Client {
 			connect.bind = Some(bind);
 		}
 		connect.version = parse_versions(&config.versions)?;
-		connect.tokens = parse_tokens(config.tokens)?;
+		let tokens = parse_tokens(config.tokens)?;
 		connect.timeout = bound(config.timeout, config.timeout_unlimited, "timeout")?;
 		connect.race = config.race.map(Into::into);
 		connect.resolution_delay = config.resolution_delay.map(Into::into);
@@ -435,7 +435,8 @@ impl Client {
 			.map_err(|err| MoqError::Config {
 				reason: format!("{err}"),
 			})?
-			.with_reconnect(!config.once);
+			.with_reconnect(!config.once)
+			.with_credentials(tokens);
 
 		Ok(Self {
 			client,
@@ -862,18 +863,20 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 			revision: state.revision,
 			connects: state.connects,
 			phase: match state.phase {
-				Phase::Connecting { failure: err } => MoqConnectionPhase::Connecting { failure: failure(err) },
+				Phase::Connecting { failure: err, .. } => MoqConnectionPhase::Connecting { failure: failure(err) },
 				Phase::Connected { version, .. } => MoqConnectionPhase::Connected {
 					version: version.to_string(),
 				},
-				Phase::Disconnected { failure: err } => MoqConnectionPhase::Disconnected { failure: failure(err) },
+				Phase::Disconnected { failure: err, .. } => MoqConnectionPhase::Disconnected { failure: failure(err) },
 				Phase::Migrating {
 					version, failure: err, ..
 				} => MoqConnectionPhase::Migrating {
 					version: version.to_string(),
 					failure: failure(err),
 				},
-				Phase::Closed { failure: err } => MoqConnectionPhase::Closed { failure: failure(err) },
+				Phase::Closed { failure: err, .. } => MoqConnectionPhase::Closed { failure: failure(err) },
+				// A phase this binding doesn't know yet reads as nothing serving.
+				_ => MoqConnectionPhase::Disconnected { failure: None },
 			},
 		}
 	}

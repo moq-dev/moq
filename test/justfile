@@ -292,31 +292,12 @@ video:
     # A desktop display makes software Vulkan request unsupported window surfaces.
     cd video && bash ../../sh/local.sh env -u DISPLAY -u WAYLAND_DISPLAY bun test ./renderer.browser.ts
 
-# Optional publisher max age across Rust/JS sessions through a Rust relay.
-max-age:
+# Rust sessions with JavaScript peers: optional publisher max age, datagram tracks, qmux stream
+# limits over WebSocket, relay fills through a JavaScript relay, and receive credit recovery.
+js-peers:
     uv run --no-project python ../sh/js/install.py frozen
-    bash ../sh/local.sh cargo nextest run --locked -p moq-tokio --test integration -E 'test(/^max_age::/)' --run-ignored all
-
-# Datagram tracks between Rust and JavaScript on lite-07, direct and through a Rust relay.
-datagram-tracks:
-    uv run --no-project python ../sh/js/install.py frozen
-    bash ../sh/local.sh cargo nextest run --locked -p moq-tokio --test integration -E 'test(/^datagram_tracks::/)' --run-ignored only
-
-# JavaScript publisher and reader over WebSocket, through a Rust relay, past qmux's default stream limit.
-stream-limits:
-    uv run --no-project python ../sh/js/install.py frozen
-    bash ../sh/local.sh cargo nextest run --locked -p moq-tokio --test integration -E 'test(/^stream_limits::/)' --run-ignored only
-
-# A JavaScript relay between Rust peers FETCHes upstream what its copy misses, below its start and once evicted, and passes the lite-07 range table.
-relay-fill:
-    uv run --no-project python ../sh/js/install.py frozen
-    bash ../sh/local.sh cargo nextest run --locked -p moq-tokio --test integration -E 'test(/^relay_fill::/)' --run-ignored all
-
-# A JavaScript sender exhausts each native receiver's connection credit, which recovers.
-receive-credit:
-    uv run --no-project python ../sh/js/install.py frozen
-    bash ../sh/local.sh cargo nextest run --locked -p moq-tokio --test integration -E 'test(/^receive_credit::javascript_/)' --run-ignored only
-    bash ../sh/local.sh cargo nextest run --locked -p moq-uring --test integration -E 'test(/^receive_credit::javascript_/)' --run-ignored only
+    bash ../sh/local.sh cargo nextest run --locked --no-fail-fast -p moq-tokio -p moq-uring --test integration --run-ignored only \
+        -E 'test(/^(max_age|datagram_tracks|stream_limits|relay_fill)::/) | test(/^receive_credit::javascript_/)'
 
 # Cross-language subscription termination over in-memory transports.
 bare-fin:

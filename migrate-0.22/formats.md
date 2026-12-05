@@ -458,10 +458,10 @@ Keep the `Finished` to read the ended track (`consume()`, `demand()`, and for a 
 
 ### Missing notes
 
-#### Schemas are `zod/mini` types ([#7601](https://github.com/moq-dev/moq/pull/7601))
+#### Schemas are any `{ parse }` validator ([#7601](https://github.com/moq-dev/moq/pull/7601), [#10695](https://github.com/moq-dev/moq/pull/10695))
 
-`@moq/json` no longer peer-depends on `@zod/mini`: a `schema` option is a `ZodMiniType` from `zod/mini`, part of the `zod` peer.
-Build schemas with `import * as z from "zod/mini"`, and drop `@zod/mini` if nothing else uses it.
+`@moq/json` peer-depends on neither `@zod/mini` nor `zod`: a `schema` option is a `Schema<T>`, any object with `parse(value: unknown): T`.
+Zod schemas still fit unchanged; drop `@zod/mini` and `zod` if nothing else of yours uses them.
 
 ### Disposition
 

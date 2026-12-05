@@ -231,12 +231,12 @@ export class Capture {
 			// result, not `context.state`, because `AudioContext.close()` only flips `.state` to "closed"
 			// synchronously on Chrome (Firefox/Safari report "suspended").
 			try {
-				const ok = await effect.race(
+				const ok = await effect.race([
 					CaptureWorklet(hosted.url).then(async (url) => {
 						await context.audioWorklet.addModule(url);
 						return true;
 					}),
-				);
+				]);
 				if (ok) loaded.set(true);
 			} catch (err) {
 				this.#fail(effect);

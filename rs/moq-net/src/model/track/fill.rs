@@ -2104,12 +2104,6 @@ impl GroupFill {
 		self.inner.accept_from(self.key, Some(info), frames)
 	}
 
-	/// Poll until no reader waits on this group, as [`FillGroups::poll_unwanted`].
-	#[cfg(test)]
-	pub(crate) fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.inner.poll_unwanted(self.key, waiter)
-	}
-
 	/// Whether a reader still waits on the fill.
 	#[cfg(test)]
 	pub(crate) fn is_wanted(&self) -> bool {

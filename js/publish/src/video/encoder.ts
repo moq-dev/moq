@@ -399,7 +399,7 @@ export class Encoder {
 				if (!effect.get(demanded)) return;
 
 				let claim: Claim | undefined;
-				effect.subscribe(this.#ceiling, (ceiling) => {
+				effect.watch(this.#ceiling, (ceiling) => {
 					if (ceiling === undefined || claim) return;
 					claim = { reservation: allocator.reserve(track.demand(), ceiling), ceiling };
 					this.#reservation.set(claim);
@@ -454,7 +454,7 @@ export class Encoder {
 		// Keep the budget through a disable, which clears the live config before the black keyframe.
 		let quantizer: { scale: Scale; control: Quantizer } | undefined;
 		let budget = 0;
-		effect.subscribe(this.#live, (live) => {
+		effect.watch(this.#live, (live) => {
 			if (live) budget = live.rate;
 		});
 
@@ -1000,7 +1000,7 @@ export class Encoder {
 				hevc: codec.startsWith("hev1") ? { format: "annexb" } : undefined,
 			};
 
-			const support = await effect.race(VideoEncoder.isConfigSupported(config));
+			const support = await effect.race([VideoEncoder.isConfigSupported(config)]);
 			if (!support) return;
 			if (!support.supported) continue;
 
@@ -1180,7 +1180,7 @@ async function probeEncoder(
 			}
 		}
 
-		await effect.race(encoder.flush());
+		await effect.race([encoder.flush()]);
 		if (effect.abort.aborted) return;
 	} finally {
 		close();
@@ -1214,7 +1214,7 @@ async function probeQuantizer(config: VideoEncoderConfig, effect: Effect): Promi
 	const supported = VideoEncoder.isConfigSupported({ ...config, bitrateMode: "quantizer" }).catch(() => ({
 		supported: false,
 	}));
-	const support = await effect.race(supported);
+	const support = await effect.race([supported]);
 	if (!support) return;
 	if (!support.supported) return {};
 	return probeScale(config, codec, effect);
