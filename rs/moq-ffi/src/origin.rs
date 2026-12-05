@@ -658,9 +658,11 @@ impl MoqBroadcastRequest {
 		let _guard = crate::ffi::enter();
 		self.driver.check()?;
 		broadcast.driver.check()?;
-		self.inner.answer(|request| {
-			request.serve(broadcast.current());
-			self.driver.check()
+		broadcast.with_current(|current| {
+			self.inner.answer(|request| {
+				request.serve(current);
+				self.driver.check()
+			})
 		})
 	}
 

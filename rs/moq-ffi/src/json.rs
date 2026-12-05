@@ -278,13 +278,14 @@ pub struct MoqJsonSnapshotConsumer {
 	reads: Polled<Snapshot>,
 }
 
-/// A snapshot track's reader, once its track answers.
+/// A snapshot track's reader, once its subscription answers.
+#[allow(
+	clippy::large_enum_variant,
+	reason = "one per consumer, opening only until its first read answers"
+)]
 enum Snapshot {
 	/// Opening through the broadcast's binding, which follows a cold on-demand claim onto its job.
-	Opening(
-		moq_mux::binding::Open<moq_mux::binding::Track>,
-		moq_json::snapshot::consumer::Config,
-	),
+	Opening(moq_mux::binding::Open<SnapshotOpener>),
 	Reading(moq_json::snapshot::Consumer<Value>),
 }
 
@@ -293,14 +294,37 @@ impl Snapshot {
 		&mut self,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<&mut moq_json::snapshot::Consumer<Value>, MoqError>> {
-		if let Self::Opening(open, config) = self {
-			let (_, track) = ready!(open.poll_ok(waiter))?;
-			*self = Self::Reading(moq_json::snapshot::Consumer::new(track, config.clone()));
+		if let Self::Opening(open) = self {
+			let (_, consumer) = match ready!(open.poll_ok(waiter)) {
+				Ok(opened) => opened,
+				// The reader's own failure, reported as a direct read reports it.
+				Err(moq_mux::Error::Json(err)) => return Poll::Ready(Err(err.into())),
+				Err(err) => return Poll::Ready(Err(err.into())),
+			};
+			*self = Self::Reading(consumer);
 		}
 		match self {
 			Self::Reading(consumer) => Poll::Ready(Ok(consumer)),
 			Self::Opening(..) => unreachable!("opened above"),
 		}
+	}
+}
+
+/// Opens a snapshot reader on a track at once, answering when the reader's own subscription
+/// resolves, so it subscribes without first waiting for the track's info.
+struct SnapshotOpener(moq_json::snapshot::consumer::Config);
+
+impl moq_mux::binding::Opener for SnapshotOpener {
+	type Pending = Option<moq_json::snapshot::Consumer<Value>>;
+	type Output = moq_json::snapshot::Consumer<Value>;
+
+	fn open(&mut self, _: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> Self::Pending {
+		Some(moq_json::snapshot::Consumer::new(track, self.0.clone()))
+	}
+
+	fn poll(&mut self, pending: &mut Self::Pending, waiter: &kio::Waiter) -> Poll<moq_mux::Result<Self::Output>> {
+		ready!(pending.as_mut().expect("answers once").poll_info(waiter))?;
+		Poll::Ready(Ok(pending.take().expect("answers once")))
 	}
 }
 
@@ -324,7 +348,7 @@ impl MoqJsonSnapshotConsumer {
 		let _guard = crate::ffi::enter();
 		let config = config.map(Into::into).unwrap_or_default();
 		let snapshot = match broadcast.routed_binding()? {
-			Some(binding) => Snapshot::Opening(binding.track(&name).into_inner(), config),
+			Some(binding) => Snapshot::Opening(binding.open(&name, SnapshotOpener(config)).into_inner()),
 			None => Snapshot::Reading(moq_json::snapshot::Consumer::new(broadcast.inner.track(&name)?, config)),
 		};
 		Ok(Arc::new(Self {

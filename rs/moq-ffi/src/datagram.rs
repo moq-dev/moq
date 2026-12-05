@@ -73,10 +73,8 @@ impl MoqBroadcastConsumer {
 	pub fn datagrams(&self, name: String) -> Result<Arc<MoqDatagramConsumer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		self.driver.check()?;
-		Ok(Arc::new(MoqDatagramConsumer::new(
-			self.current().datagrams(&name)?,
-			self.driver.clone(),
-		)))
+		let datagrams = self.with_current(|current| Ok(current.datagrams(&name)?))?;
+		Ok(Arc::new(MoqDatagramConsumer::new(datagrams, self.driver.clone())))
 	}
 }
 

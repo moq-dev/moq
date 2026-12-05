@@ -304,14 +304,20 @@ impl MoqBroadcastConsumer {
 		&self.inner
 	}
 
-	/// The broadcast its reads use now, held for good: the job a cold claim handed off to, once a
-	/// read followed it there. For a synchronous lookup, which cannot wait for the path to be
-	/// asked again, and reads it so the broadcast's end no longer follows another identity.
-	pub(crate) fn current(&self) -> moq_net::broadcast::Consumer {
-		match &self.source {
-			Some(source) => source.settle(),
-			None => self.inner.clone(),
-		}
+	/// Run a synchronous lookup on the broadcast its reads use now (the job a cold claim handed
+	/// off to, once a read followed it there), then hold that broadcast for good once the lookup
+	/// succeeds, so the broadcast's end no longer follows another identity. A failed lookup
+	/// leaves the pin as it was, for a later read to follow the claim.
+	pub(crate) fn with_current<T>(
+		&self,
+		lookup: impl FnOnce(&moq_net::broadcast::Consumer) -> Result<T, MoqError>,
+	) -> Result<T, MoqError> {
+		let Some(source) = &self.source else {
+			return lookup(&self.inner);
+		};
+		let value = lookup(&source.broadcast())?;
+		source.settle();
+		Ok(value)
 	}
 
 	/// Resolve a catalog rendition's `broadcast` reference to the broadcast it names, without
