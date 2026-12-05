@@ -49,4 +49,18 @@ after rust2-ts's designs for addresses as identity
 - ✅ Whether each `unsafe` item is rewritten or waits on rust2-ts is decided per item when
   this quest starts (rejected: deciding now).
 
+Decided 2026-12-04 (maintainer, [moq-dev/moq#10624](https://github.com/moq-dev/moq/pull/10624#issuecomment-7431126884)),
+per item:
+
+- ✅ The group reader's `MaybeUninit` frame batch becomes safe `[Option<Frame>; 8]`
+  slots, which measured faster (rejected: waiting for rust2-ts).
+- ✅ `frame.rs`'s `Segment` stays `unsafe` for rust2-ts to translate as it is (rejected:
+  prototyping a safe version, which adds a copy or a lock to streaming reads).
+- ✅ `hashlink` and the listing's `slab` give way to std-backed `Ordered` and `Slots`,
+  accepting 3 to 16% on listing and announce control paths (rejected: mapping both crates
+  in rust2-ts).
+- ✅ kio's lock-free `log` gets a better safe design, landed only within noise of the
+  current log (rejected: the measured `RwLock` + `Arc` log; mapping `kio::log` in
+  rust2-ts). Open: no safe candidate measured within noise yet; see the PR's `## Waiting`.
+
 Public API: none.
