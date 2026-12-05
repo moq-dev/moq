@@ -66,7 +66,7 @@ A value of 1 means advertisements to the sender MUST be solicited; 0 means unsol
 A receiver MUST treat any non-zero value as 1.
 The two directions are independent.
 
-The option is OPTIONAL, and omitting it is equivalent to 0.
+The option is OPTIONAL, and omitting it permits unsolicited advertisements as 0 does.
 
 
 # Requiring Solicitation {#announce}
@@ -107,7 +107,7 @@ A high, distinctive even value is requested to avoid the low ranges reserved by 
 {:numbered="false"}
 
 - A namespace heard both unsolicited and in answer to SUBSCRIBE_NAMESPACE is one advertisement until both are withdrawn, replacing the advice not to advertise it both ways.
-- Removed Enforcement: a receiver that declared 1 processes an unsolicited PUBLISH_NAMESPACE as usual rather than closing the session. Omitting SOLICIT is equivalent to 0.
+- Removed Enforcement: a receiver that declared 1 processes an unsolicited PUBLISH_NAMESPACE as usual rather than closing the session.
 
 # Acknowledgments
 {:numbered="false"}

@@ -63,8 +63,8 @@ mod tests {
 		assert_eq!(from_setup(&params, VERSION).unwrap(), None);
 	}
 
-	/// An explicit 0 asks for the same treatment an absent option does, but it is not the
-	/// same statement: writing the option proves the peer implements this.
+	/// An explicit 0 permits unsolicited advertisements as an absent option does, but it is
+	/// not the same statement: writing the option proves the peer implements this.
 	#[test]
 	fn zero_is_a_declaration_not_an_absence() {
 		let mut params = super::super::Parameters::default();

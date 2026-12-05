@@ -14370,7 +14370,7 @@ mod serve_tests {
 		}
 	}
 
-	/// How a token subscription's grant ends while its group stream is still open.
+	/// How a FETCH's request token grant ends.
 	#[derive(Clone, Copy, Debug)]
 	enum TokenEnd {
 		/// The grant's deadline passes.

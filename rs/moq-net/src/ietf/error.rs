@@ -34,7 +34,7 @@ const TOO_FAR_BEHIND: u32 = 0x5;
 
 /// The authorization token for the request has expired.
 ///
-/// Sent only on the streams of a request whose own request token's grant lapsed (see
+/// Sent only on the request stream of a FETCH whose own request token's grant lapsed (see
 /// [`token_expired`]), which no [`StreamError`] names: [`to_stream_code`] never returns it,
 /// and [`from_stream_code`] keeps it [`StreamError::Unknown`], so a relay passes an
 /// upstream's expiry on as INTERNAL_ERROR rather than telling its own peer that its token
