@@ -5957,6 +5957,33 @@ test("a widened maxDelay re-offers what it skipped as stale", () => {
 	producer.close();
 });
 
+// A group the track's max age gave up stays given up when the reader widens its budget, even once
+// the edge that aged it is gone: the publisher's bound, not the reader's budget, judged it. Group 0
+// is 1.6s behind the edge past the range, and within the range only 0.9s behind group 1. Mirrors
+// the Rust `a_bounded_range_keeps_a_group_past_max_age_given_up_on_widening`.
+test("a bounded range keeps a group past max age given up on widening", () => {
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(1000) });
+	stampGroup(producer, 0n, 0);
+	stampGroup(producer, 1n, 900);
+	const edge = hooks.createEmpty(producer, 2n);
+	edge.writeFrame({ payload: enc.encode("2500"), timestamp: Timestamp.fromMillis(2500) });
+	const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(100) }, ranges: [{ end: 1n }] }));
+	// Named at the max age, so a peer reading it is settled however wide its budget.
+	expect(hooks.tryRecvGroup(subscriber, true)).toEqual({
+		kind: "drop",
+		start: 0n,
+		end: 1n,
+		reason: "old",
+		maxAge: 1000,
+	});
+	expect(drainGroups(subscriber)).toEqual([1n]);
+
+	edge.abort();
+	subscriber.update(withMax({ delay: { max: Duration.millis(10_000) }, ranges: [{ end: 1n }] }));
+	expect(drainGroups(subscriber)).toEqual([]);
+	producer.close();
+});
+
 // A group skipped as stale under the current budget is not one the reader may still hand out,
 // until the budget widens past the one it was judged under. Mirrors the Rust test.
 test("a stale skip may be taken only once the budget widens", () => {
@@ -6053,18 +6080,17 @@ test("a stale skip at the max age bound may not be taken", async () => {
 		expect(hooks.taking(subscriber)(1n)).toBe(false);
 		expect(hooks.taking(subscriber)(2n)).toBe(false);
 
-		// Another reader keeps group 1 cached while 2 and 3 idle out.
+		// A cache hit keeps group 1 cached while 2 and 3 idle out: past the max age, no read of it,
+		// bounded or not, hands it out.
 		await clock.advanceTo(10_000 + window - 1);
-		const keeper = producer.subscribe(
-			withMax({ order: "ascending", delay: { max: null }, ranges: [{ start: 1n, end: 2n }] }),
-		);
-		expect(keeper.tryRecvGroup()?.start).toBe(1n);
+		const keeper = hooks.cachedGroup(subscriber, 1n);
+		expect(keeper?.start).toBe(1n);
 		await clock.advanceTo(10_000 + window + SWEEP_LAG_MS + 1);
 		await settle();
 		expect(hooks.holdsGroup(subscriber, 1n, true)).toBe(true);
 		expect(hooks.holdsGroup(subscriber, 3n, false)).toBe(false);
 		expect(hooks.taking(subscriber)(1n)).toBe(false);
-		keeper.close();
+		keeper?.close();
 	} finally {
 		producer.close();
 		clock.installed.close();

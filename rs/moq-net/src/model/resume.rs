@@ -3951,8 +3951,10 @@ impl Reader {
 				}
 				self.received_checked = Some(current);
 			}
+			// The live edge is judged once; the rest are the runs that judgement gave up.
+			let mut probe = probe;
 			loop {
-				let polled = match probe {
+				let polled = match std::mem::take(&mut probe) {
 					true => sub.poll_drop(waiter),
 					false => sub.poll_queued_drop(waiter),
 				};
