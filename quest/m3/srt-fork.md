@@ -36,7 +36,7 @@ Decided 2026-11-28 (maintainer, `/quest-import` of
   [#10148](https://github.com/moq-dev/moq/issues/10148)): ✅ keep encryption
   in the fork: the key wrap and per-connection key settings
   (rejected: deleting it, as the trim above first said). That trim assumed
-  `moq-srt` never sets a passphrase; [SRT passphrase](/quest/m3/srt-passphrase.md)
+  `moq-srt` never sets a passphrase; [SRT passphrase](/quest/m1/srt-passphrase.md)
   now encrypts a connection with one its embedder picks per connection.
 - Decided 2026-12-01 (maintainer, /quest-run): ✅ fix the handshake panics
   any caller can reach before this trim, in
@@ -79,5 +79,5 @@ Public API: none, `moq-srt`'s API is unchanged. Wire: none.
 
 ## Related
 
-- [SRT passphrase](/quest/m3/srt-passphrase.md) - the encryption the trim keeps
+- [SRT passphrase](/quest/m1/srt-passphrase.md) - the encryption the trim keeps
 - [SRT link health](/quest/m3/srt-link-health.md) - fills the statistics this fork makes ours

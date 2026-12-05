@@ -22,6 +22,10 @@
 //! `moq_net::stats::Session::wire` before accepting to count them in the relay's stats, and keep
 //! the guard it returns until the accepting future resolves: dropping it ends the registration.
 //!
+//! A connection encrypts with the [`Import::passphrase`] or [`Export::passphrase`] it was
+//! accepted with, which an embedder may pick per connection from its stream id. A caller whose
+//! encryption does not match is refused during the handshake.
+//!
 //! Beyond the listener, [`Client`] is the *dial-out* role: name a remote SRT
 //! listener and either [`Client::publish`] a MoQ broadcast to it (restream MoQ
 //! out to a remote SRT ingest) or [`Client::pull`] a
@@ -38,10 +42,12 @@
 
 mod dial;
 mod error;
+mod passphrase;
 mod server;
 mod ts;
 
 pub use dial::Client;
 pub use error::{Error, Result};
+pub use passphrase::Passphrase;
 pub use server::{Config, Export, Import, Play, Publish, Reject, Request, Server};
 pub use ts::Program;

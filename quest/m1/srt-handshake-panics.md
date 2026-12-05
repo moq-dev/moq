@@ -66,7 +66,7 @@ Guidance:
   the same case (for example `Unsecure` for key material the listener can't
   use, `Congestion` or `Filter` for an extension it doesn't support). Check
   each against libsrt rather than guessing.
-- If [SRT passphrase](/quest/m3/srt-passphrase.md) has landed, `moq-srt`
+- If [SRT passphrase](/quest/m1/srt-passphrase.md) has landed, `moq-srt`
   already keys at the caller's advertised size and refuses an encrypted
   caller that advertises a size but gets no passphrase (`Error::Encrypted`).
   Delete whichever of those guards the fork makes redundant.
@@ -88,4 +88,4 @@ none.
 ## Related
 
 - [SRT fork](/quest/m3/srt-fork.md) - trims the stack this forks
-- [SRT passphrase](/quest/m3/srt-passphrase.md) - its listener guards may become redundant here
+- [SRT passphrase](/quest/m1/srt-passphrase.md) - its listener guards may become redundant here
