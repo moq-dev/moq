@@ -10,10 +10,15 @@ through quests its `Required` names.
 
 ## Plan
 
-Decided 2026-12-05 (maintainer): ✅ [cold claim refusal](/quest/m1/cold-claim-refusal.md)
-moves up from m3 and starts now, since a downstream pin bump waits on it. It
-is the third exception to the 2026-11-28 rule, after liveness knobs and SRT
-handshake panics below.
+Decided 2026-12-05 (maintainer): ✅ cold claim refusal
+([moq-dev/moq#10737](https://github.com/moq-dev/moq/pull/10737)) moves up
+from m3 and starts now, since a downstream pin bump waits on it. It is the
+third exception to the 2026-11-28 rule, after liveness knobs and SRT
+handshake panics below. Decided the same day
+([comment](https://github.com/moq-dev/moq/pull/10737#issuecomment-7442230564)):
+✅ it adds the additive `moq_mux::Binding::poll_track` and moves every
+first-party holder onto it (rejected: an internal-only fix leaving renditions,
+WHEP, and moq-ffi on a warm path; a lite-07 RESOLVE stream).
 
 Decided 2026-12-01 (maintainer, `/quest-import` of
 [moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)): ✅ a new

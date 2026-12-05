@@ -156,7 +156,10 @@ whose wire has no code for it, and one its publisher releases unfinished ends
 **Hold one stream** when the output must not splice two, as an exporter or
 recorder does. Rust and JavaScript `request(path)` and `moq_mux::Source` keep
 the first broadcast they resolve for their whole life, then end when it does.
-Request the path again for the next stream.
+Request the path again for the next stream. `moq_mux::Source` has one
+exception, for [work on demand](#work-on-demand): until a track answers on the
+broadcast it holds, a track failing there requests the path again and moves to
+another identity that took it over, so nothing it read splices.
 
 A catalog can reference renditions in a sibling broadcast. Followers restart
 that rendition on each broadcast of the sibling, and holders pin the first one
@@ -238,7 +241,10 @@ A lazy job's lifecycle, as a viewer of `transcode/alice` sees it through a relay
 
 So a remote reader of a path a lazy job answers should use `follow(path)`: a
 remote `request(path)` resolves through the claim and is reset once the job's
-own route announces, as in step 2. A `request(path)` on the worker's own origin
+own route announces, as in step 2. A holder built on `moq_mux::Source` that
+opens tracks through it, or through `Binding::track`, makes that second request
+itself when its first track fails, as `moq export`, `moq fetch`, and the HLS
+and WebRTC gateways do. A `request(path)` on the worker's own origin
 waits on the claim and resolves onto the job directly.
 
 ### Pools
