@@ -947,6 +947,24 @@ impl<'a> Epochs<'a> {
 	}
 }
 
+/// Whether `entry` is one of the route layer's other ways to a showing of a claim whose
+/// closest way ([`Lane::primary`]) is among `candidates`, which then never yields the path to
+/// it. The route layer keeps that way at least as available and as undrained as every other
+/// way to the showing, but each way changes as its own session applies it, so mid-change
+/// another way can look better and win the path for a moment: a detour to the dearer way
+/// and back, which a reader sees as two moves. Once the closest way leaves the candidates,
+/// as when its session closes, the others rank as usual.
+fn standby<'a>(entry: &RouteEntry, mut candidates: impl Iterator<Item = &'a RouteEntry>) -> bool {
+	entry.node.is_some()
+		&& !entry.lane.primary
+		&& candidates.any(|closest| {
+			closest.node.is_some()
+				&& closest.lane.primary
+				&& closest.lane.lifecycle == entry.lane.lifecycle
+				&& closest.identity == entry.identity
+		})
+}
+
 /// Ordering key for an eligible route entry resolving `path` (see [`Epochs`]), among the
 /// candidates of one claim tier: its [`route_rank`], then how a tie between equally ranked
 /// routes breaks, then the newest announcement. Lower wins. A caller ranks claims by
@@ -1012,7 +1030,8 @@ fn route_rank(entry: &RouteEntry) -> RouteRank {
 		// none: a live identity's other way outranks a dead one held unavailable while a
 		// route change moves its closest way to another session. Below the drain, since the
 		// route layer ranks a draining claim below every other, so its closest way drains
-		// only once every way does.
+		// only once every way does. Within one showing the closest way leads whatever its
+		// flags, while it is a candidate ([`standby`]).
 		!entry.lane.primary,
 		Reverse(entry.link_priority()),
 		anonymous,
@@ -2096,9 +2115,9 @@ impl TableCursor {
 	fn best<'a>(&self, at: &Path, candidates: impl Iterator<Item = &'a RouteEntry> + Clone) -> Option<&'a RouteEntry> {
 		let visible = candidates.filter(|entry| self.visible(entry) && entry.authorizes(at));
 		let epochs = Epochs::of(visible.clone());
-		visible
-			.clone()
-			.filter(|entry| !epochs.superseded(entry))
+		let eligible = visible.filter(|entry| !epochs.superseded(entry));
+		(eligible.clone())
+			.filter(|entry| !standby(entry, eligible.clone()))
 			.min_by_key(|entry| (Reverse(entry.specificity()), !entry.serves(at), route_order(at, entry)))
 	}
 
@@ -6450,8 +6469,9 @@ impl RouteTable {
 		let specificity = candidates.clone().map(|(specific, _)| specific).max()?;
 		let tier = (candidates.filter(|(specific, _)| *specific == specificity)).map(|(_, entry)| entry);
 		let epochs = Epochs::of(tier.clone());
-		tier.filter(|entry| entry.serves(path))
-			.filter(|entry| !epochs.superseded(entry))
+		let eligible = (tier.filter(|entry| entry.serves(path))).filter(|entry| !epochs.superseded(entry));
+		(eligible.clone())
+			.filter(|entry| !standby(entry, eligible.clone()))
 			.min_by_key(|entry| route_order(path, entry))
 	}
 
@@ -6830,7 +6850,8 @@ impl OriginState {
 						.map(|(_, entry)| *entry)
 						.filter(|entry| cursor.visible(entry));
 					let epochs = Epochs::of(visible.clone());
-					let best = visible.clone().find(|entry| !epochs.superseded(entry));
+					let eligible = visible.filter(|entry| !epochs.superseded(entry));
+					let best = eligible.clone().find(|entry| !standby(entry, eligible.clone()));
 					cursor.update(&presented, best, gone);
 				}
 			}
@@ -11880,6 +11901,61 @@ mod tests {
 		let _pending = consumer.request("room/alice", None);
 		let request = queued(&way).await;
 		assert_eq!(request.path().as_str(), "room/alice");
+	}
+
+	/// One claim served through two sessions drains, goes unavailable, and recovers on each
+	/// as its session applies the change, in either order: the closest way keeps the path
+	/// throughout, so a reader sees the flags change at its cost and never a detour to the
+	/// dearer way and back.
+	#[kio::test]
+	async fn a_standby_never_outranks_its_closest_way_mid_change() {
+		let producer = origin(1).produce();
+		let mut announced = producer.consume().routes();
+		let showing = crate::Identity::random();
+		let route = |primary, cost| {
+			RouteInfo::new()
+				.with_identity(showing.clone(), 0)
+				.with_hops(hops(&[10]))
+				.with_node(Some(node_id(10)))
+				.with_lane(Lane {
+					primary,
+					priority: Some(0),
+					lifecycle: 1,
+					..Lane::default()
+				})
+				.with_cost(cost)
+		};
+		let closest = producer.forward("room/alice", route(true, 3)).unwrap();
+		let standby = producer.forward("room/alice", route(false, 12)).unwrap();
+		assert_eq!(announced.expect_next_active("room/alice").await.cost(), Cost::new(3));
+
+		for (draining, available) in [(true, true), (true, false)] {
+			closest
+				.update(route(true, 3).with_draining(draining).with_available(available))
+				.unwrap();
+			let shown = announced.expect_next_active("room/alice").await;
+			assert_eq!(
+				(shown.cost(), shown.draining(), shown.available()),
+				(Cost::new(3), draining, available),
+				"the closest way changes in place"
+			);
+			standby
+				.update(route(false, 12).with_draining(draining).with_available(available))
+				.unwrap();
+			announced.assert_next_wait();
+		}
+
+		// Heard again, the other way may recover first.
+		standby.update(route(false, 12)).unwrap();
+		announced.assert_next_wait();
+		closest.update(route(true, 3)).unwrap();
+		kio::clock::sleep(Config::default().update_hold * 2).await;
+		let shown = announced.expect_next_active("room/alice").await;
+		assert_eq!(
+			(shown.cost(), shown.draining(), shown.available()),
+			(Cost::new(3), false, true)
+		);
+		announced.assert_next_wait();
 	}
 
 	/// A draining route ranks below every other eligible one, even on a preferred link
