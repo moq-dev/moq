@@ -1,13 +1,12 @@
 [page] negotiated protocol: moqt-18
 [page] subscribe_namespace written: requestId=0
-[page] announced: broadcast=smoke-js-web-4167-24969.hang active=true
-[page] announced: broadcast=smoke-rust-4401-21513.hang active=true
-[page] subscribe start: id=2 broadcast=smoke-rust-4401-21513.hang track=catalog.json
+[page] announced: broadcast=smoke-rust-4176-1306.hang active=true
+[page] subscribe start: id=2 broadcast=smoke-rust-4176-1306.hang track=catalog.json
 [page] announced: broadcast=metrics/us-west-2.relay.public active=true
-[page] subscribe written: id=2 broadcast=smoke-rust-4401-21513.hang track=catalog.json
-[page] subscribe ok: id=2 broadcast=smoke-rust-4401-21513.hang track=catalog.json
-[page] received catalog hang smoke-rust-4401-21513.hang {video: Object, audio: Object, archive: Object, clock: Object}
-[page] subscribe start: id=4 broadcast=smoke-rust-4401-21513.hang track=0.avc3
-[page] subscribe written: id=4 broadcast=smoke-rust-4401-21513.hang track=0.avc3
-[page] subscribe ok: id=4 broadcast=smoke-rust-4401-21513.hang track=0.avc3
-decoded 8 frames from smoke-rust-4401-21513.hang (vite)
+[page] subscribe written: id=2 broadcast=smoke-rust-4176-1306.hang track=catalog.json
+[page] subscribe ok: id=2 broadcast=smoke-rust-4176-1306.hang track=catalog.json
+[page] received catalog hang smoke-rust-4176-1306.hang {video: Object, audio: Object, archive: Object, clock: Object}
+[page] subscribe start: id=4 broadcast=smoke-rust-4176-1306.hang track=0.avc3
+[page] subscribe written: id=4 broadcast=smoke-rust-4176-1306.hang track=0.avc3
+[page] subscribe ok: id=4 broadcast=smoke-rust-4176-1306.hang track=0.avc3
+decoded 10 frames from smoke-rust-4176-1306.hang (vite)
