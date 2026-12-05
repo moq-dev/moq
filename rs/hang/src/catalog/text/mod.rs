@@ -127,7 +127,7 @@ pub struct TextConfig {
 	/// [`VideoConfig::jitter`](crate::catalog::VideoConfig::jitter). A cue written in timestamp
 	/// order adds nothing.
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub jitter: Option<std::time::Duration>,
 
 	/// How far this rendition's frames reach the transport behind the broadcast's other
@@ -148,7 +148,7 @@ pub struct TextConfig {
 	/// share an origin. It only ever grows over the life of a stream, and is serialized like
 	/// [`jitter`](Self::jitter).
 	#[serde_as(as = "MillisCeil")]
-	#[serde(default, skip_serializing_if = "crate::catalog::millis::no_delay")]
+	#[serde(default, skip_serializing_if = "crate::catalog::millis::absent")]
 	pub delay: Option<std::time::Duration>,
 }
 

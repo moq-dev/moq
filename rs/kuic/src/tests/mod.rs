@@ -484,13 +484,11 @@ fn stats_include_congestion_controller_bandwidth_estimate() {
 	struct TestController;
 
 	impl Controller for TestController {
-		fn on_sent(&mut self, _sent: congestion::Sent) -> congestion::Packet {
-			Default::default()
-		}
+		fn on_sent(&mut self, _sent: congestion::Sent, _packet: &mut congestion::Packet) {}
 
-		fn on_ack(&mut self, _ack: congestion::Ack<'_>) {}
+		fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
 
-		fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+		fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 		fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -505,11 +503,9 @@ fn stats_include_congestion_controller_bandwidth_estimate() {
 		}
 
 		fn metrics(&self) -> Metrics {
-			Metrics {
-				congestion_window: WINDOW,
-				bandwidth_estimate: Some(BANDWIDTH_ESTIMATE),
-				..Default::default()
-			}
+			let mut metrics = Metrics::new(WINDOW);
+			metrics.bandwidth_estimate = Some(BANDWIDTH_ESTIMATE);
+			metrics
 		}
 
 		fn clone_box(&self) -> Box<dyn Controller> {
@@ -6611,13 +6607,11 @@ type MtuLog = Arc<Mutex<Vec<MtuEvent>>>;
 struct MtuRecorder(MtuLog);
 
 impl Controller for MtuRecorder {
-	fn on_sent(&mut self, _sent: congestion::Sent) -> congestion::Packet {
-		Default::default()
-	}
+	fn on_sent(&mut self, _sent: congestion::Sent, _packet: &mut congestion::Packet) {}
 
-	fn on_ack(&mut self, _ack: congestion::Ack<'_>) {}
+	fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
 
-	fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+	fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 	fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -7271,18 +7265,17 @@ impl PacingOnlyController {
 }
 
 impl Controller for PacingOnlyController {
-	fn on_sent(&mut self, sent: congestion::Sent) -> congestion::Packet {
+	fn on_sent(&mut self, sent: congestion::Sent, _packet: &mut congestion::Packet) {
 		self.pacer.on_sent(sent.now, sent.bytes, Self::RATE);
-		Default::default()
 	}
 
 	fn on_cwnd_limited(&mut self) {
 		self.cwnd_limited_reports.fetch_add(1, Ordering::Relaxed);
 	}
 
-	fn on_ack(&mut self, _ack: congestion::Ack<'_>) {}
+	fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
 
-	fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+	fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 	fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -7297,11 +7290,9 @@ impl Controller for PacingOnlyController {
 	}
 
 	fn metrics(&self) -> Metrics {
-		Metrics {
-			congestion_window: self.window(),
-			pacing_rate: Some(Self::RATE),
-			..Default::default()
-		}
+		let mut metrics = Metrics::new(self.window());
+		metrics.pacing_rate = Some(Self::RATE);
+		metrics
 	}
 
 	fn clone_box(&self) -> Box<dyn Controller> {
@@ -7363,13 +7354,11 @@ struct FixedQuantumController {
 }
 
 impl Controller for FixedQuantumController {
-	fn on_sent(&mut self, _sent: congestion::Sent) -> congestion::Packet {
-		Default::default()
-	}
+	fn on_sent(&mut self, _sent: congestion::Sent, _packet: &mut congestion::Packet) {}
 
-	fn on_ack(&mut self, _ack: congestion::Ack<'_>) {}
+	fn on_ack(&mut self, _ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {}
 
-	fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+	fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 	fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -7530,22 +7519,21 @@ impl PacketRecorder {
 }
 
 impl Controller for PacketRecorder {
-	fn on_sent(&mut self, sent: congestion::Sent) -> congestion::Packet {
+	fn on_sent(&mut self, sent: congestion::Sent, _packet: &mut congestion::Packet) {
 		if let Some(rate) = self.pacing_rate {
 			self.pacer.on_sent(sent.now, sent.bytes, rate);
 		}
 		self.push(PacketEvent::Sent { at: sent.now });
-		Default::default()
 	}
 
-	fn on_ack(&mut self, ack: congestion::Ack<'_>) {
+	fn on_ack(&mut self, ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {
 		for acked in ack.packets {
 			self.push(PacketEvent::Acked { sent: acked.sent });
 		}
 		self.push(PacketEvent::AckDone { now: ack.now });
 	}
 
-	fn on_loss(&mut self, loss: congestion::Loss<'_>) {
+	fn on_loss(&mut self, loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {
 		for lost in loss.packets {
 			self.push(PacketEvent::Lost { sent: lost.sent });
 		}
@@ -7564,7 +7552,7 @@ impl Controller for PacketRecorder {
 		});
 	}
 
-	fn on_app_limited(&mut self, in_flight: u64) {
+	fn on_app_limited(&mut self, in_flight: u64, _delivery: &mut congestion::Delivery) {
 		self.push(PacketEvent::AppLimited { in_flight });
 	}
 
@@ -7579,11 +7567,9 @@ impl Controller for PacketRecorder {
 	}
 
 	fn metrics(&self) -> Metrics {
-		Metrics {
-			congestion_window: self.window,
-			pacing_rate: self.pacing_rate,
-			..Default::default()
-		}
+		let mut metrics = Metrics::new(self.window);
+		metrics.pacing_rate = self.pacing_rate;
+		metrics
 	}
 
 	fn clone_box(&self) -> Box<dyn Controller> {
@@ -8893,12 +8879,11 @@ fn upload(
 #[test]
 fn default_controller_supports_bandwidth_probing() {
 	let factory = transport::Config::default().congestion;
-	let controller = factory.build(congestion::Init {
-		now: Instant::now(),
-		mtu: INITIAL_MTU,
-		rtt: Duration::from_millis(333),
-		seed: 0,
-	});
+	let controller = factory.build(congestion::Init::new(
+		Instant::now(),
+		INITIAL_MTU,
+		Duration::from_millis(333),
+	));
 	assert!(controller.probes());
 	assert!(controller.metrics().pacing_rate.is_some());
 }

@@ -282,10 +282,10 @@ impl std::fmt::Debug for Reset {
 
 /// The QUIC listener settings with defaults applied, produced by [`Config::resolve`].
 ///
-/// Exhaustive on purpose, unlike [`crate::connect::Resolved`]: a QUIC runtime outside
-/// this crate destructures it without `..`, so a setting added here fails to compile
-/// until every runtime honors or refuses it.
+/// Non-exhaustive because it gains a field for every knob [`Config`] gains: a QUIC
+/// runtime outside this crate must honor or refuse each one it reads.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Resolved {
 	/// The QUIC listen address; unset leaves the choice of default to the runtime.
 	pub bind: Option<Bind>,
@@ -1044,6 +1044,7 @@ mod duration_tests {
 /// QUIC-LB settings for a listener, unset until a server ID is supplied.
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct LoadBalancer {
 	/// Server ID to embed in connection IDs for QUIC-LB compatibility.
 	/// If set, connection IDs will be derived semi-deterministically.

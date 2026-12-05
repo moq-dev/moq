@@ -53,6 +53,7 @@ __all__ = [
     "WindowEventPop",
     "WindowEventPush",
     "WindowEventSkip",
+    "WindowEventUnknown",
     "WindowProducer",
 ]
 
@@ -266,7 +267,12 @@ class WindowEventSkip:
     range: range
 
 
-WindowEvent = WindowEventPush | WindowEventPop | WindowEventSkip
+@dataclass(frozen=True)
+class WindowEventUnknown:
+    """An event this version cannot name yet: read past it."""
+
+
+WindowEvent = WindowEventPush | WindowEventPop | WindowEventSkip | WindowEventUnknown
 """One change to a window, as a :class:`WindowConsumer` sees it."""
 
 
@@ -281,6 +287,8 @@ def _window_event(timed: MoqJsonWindowTimed | None) -> Timed | None:
         value = WindowEventPop(range(event.start, event.end))
     elif isinstance(event, MoqJsonWindowEvent.SKIP):
         value = WindowEventSkip(range(event.start, event.end))
+    elif isinstance(event, MoqJsonWindowEvent.UNKNOWN):
+        value = WindowEventUnknown()
     else:
         raise TypeError(f"unknown window event: {event!r}")
     return Timed(value=value, timestamp=Timestamp._from_ffi(timed.timestamp))
@@ -290,9 +298,10 @@ class WindowConsumer(_Stream[Timed]):
     """Async iterator over a JSON window track, yielding each change in order.
 
     Each item is a :class:`Timed` whose ``value`` is a :class:`WindowEventPush`,
-    :class:`WindowEventPop`, or :class:`WindowEventSkip`. Group rolls never surface: a restated
-    record this reader already has yields nothing. A record first learned of from a restatement
-    (after a join, or while behind) carries that frame's timestamp, not its original push time.
+    :class:`WindowEventPop`, :class:`WindowEventSkip`, or :class:`WindowEventUnknown`.
+    Group rolls never surface: a restated record this reader already has yields nothing. A record
+    first learned of from a restatement (after a join, or while behind) carries that frame's
+    timestamp, not its original push time.
     Usable as an async context manager that cancels on exit.
     """
 

@@ -247,7 +247,8 @@ impl Fetcher {
 			// Bound playlist/segment fetches so a stuck request can't wedge `run()`.
 			.timeout(REQUEST_TIMEOUT)
 			.redirect(redirect)
-			.build()?;
+			.build()
+			.map_err(crate::Error::http)?;
 		Ok(Self {
 			client: Some(client),
 			entry,
@@ -292,11 +293,14 @@ impl Fetcher {
 			};
 			return Ok(Body::new(url.clone(), resource.range, source));
 		};
-		let response = Self::request(client, resource).send().await?;
+		let response = Self::request(client, resource)
+			.send()
+			.await
+			.map_err(crate::Error::http)?;
 		if response.status().is_redirection() {
 			return Err(Error::ResourceRefused);
 		}
-		let response = response.error_for_status()?;
+		let response = response.error_for_status().map_err(crate::Error::http)?;
 		if let Some(range) = resource.range {
 			// An origin that ignores `Range` sends the whole resource, which would cost every
 			// earlier byte of the file for each segment.
@@ -378,7 +382,7 @@ impl Body {
 	/// The next chunk of the body, or `None` once it has ended with every byte its range asked for.
 	async fn chunk(&mut self) -> Result<Option<Bytes>> {
 		let chunk = match &mut self.source {
-			Source::Http(response) => response.chunk().await?,
+			Source::Http(response) => response.chunk().await.map_err(crate::Error::http)?,
 			Source::File(file) => {
 				let mut chunk = BytesMut::with_capacity(FILE_CHUNK_BYTES);
 				file.read_buf(&mut chunk).await?;
@@ -1373,6 +1377,7 @@ fn bump_discontinuity(sequence: u64) -> Result<u64> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_mux::catalog::Stream as _;
 	use std::path::{Path, PathBuf};
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2554,13 +2559,12 @@ mod tests {
 	fn write_synth(dir: &Path, muxer: &moq_mux::container::fmp4::Muxer, prefix: &str, stamps: &[u64]) {
 		std::fs::write(dir.join(format!("{prefix}init.mp4")), muxer.init().unwrap().unwrap()).unwrap();
 		for (index, &micros) in stamps.iter().enumerate() {
-			let frame = moq_mux::container::Frame {
-				timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-				decode: None,
-				duration: Some(moq_net::Timestamp::from_micros(20_000).unwrap()),
-				payload: Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
-				keyframe: true,
-			};
+			let frame = moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(micros).unwrap(),
+				Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
+			)
+			.with_keyframe(true)
+			.with_duration(Some(moq_net::Timestamp::from_micros(20_000).unwrap()));
 			let fragment = muxer.fragment(index as u32, &[frame], None).unwrap();
 			std::fs::write(dir.join(format!("{prefix}{index}.m4s")), fragment).unwrap();
 		}

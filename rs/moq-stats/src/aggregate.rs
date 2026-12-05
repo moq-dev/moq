@@ -18,8 +18,8 @@ use moq_net::stats::{Presence, Traffic};
 use moq_net::{Identity, Path, Timestamp, broadcast, origin};
 
 use crate::{
-	Announced, Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, Totals, TotalsFrame, Usage,
-	parse_bucket_track, parse_node_path, prefix_track, presence_track, totals_track,
+	Announced, Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, TOTALS_TRACK, Totals,
+	TotalsFrame, Usage, parse_bucket_track, parse_node_path, prefix_track, presence_track,
 };
 
 /// Configuration for an [`Consumer`]. Construct with [`Config::new`] and chain
@@ -139,7 +139,7 @@ impl Consumer {
 	/// without a handshake.
 	pub fn totals(&self) -> TotalsConsumer {
 		TotalsConsumer {
-			inner: self.merged(totals_track().to_string()),
+			inner: self.merged(TOTALS_TRACK.to_string()),
 		}
 	}
 
@@ -1553,8 +1553,7 @@ mod tests {
 	/// `<bucket>/bucket.<epoch>.json` track on `.stats/node/<node>`).
 	fn node_producer(origin: &origin::Producer, node: &str) -> Producer {
 		crate::produce::spawned(Producer::new(
-			produce::Config::new()
-				.with_origin(origin.clone())
+			produce::Config::new(origin.clone())
 				.with_node(Path::try_from(node.to_string()).unwrap())
 				.with_depth(1),
 		))
@@ -2714,8 +2713,7 @@ mod tests {
 		// add to the old epoch's instead of regressing.
 		let origin = produce_origin();
 		let node = crate::produce::spawned(Producer::new(
-			produce::Config::new()
-				.with_origin(origin.clone())
+			produce::Config::new(origin.clone())
 				.with_node(Path::from_static("a"))
 				.with_depth(1)
 				.with_linger(Duration::ZERO),
@@ -2785,7 +2783,7 @@ mod tests {
 				.expect("create broadcast");
 			let track = source
 				.broadcast()
-				.create_track(totals_track(), timed())
+				.create_track(TOTALS_TRACK, timed())
 				.expect("create track");
 			let config = moq_json::snapshot::Config::default().with_deltas(false);
 			Self {

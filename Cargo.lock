@@ -3745,13 +3745,12 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.1.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0c4db2e42bd2a834247403ca335e167a7332fd81ec06ee17cffd192cb7edfbd"
+checksum = "41706b37d68caad3089cbe775f17a701d1a23f90e3d9ee9b4eccbc208ed7b09f"
 dependencies = [
  "byteorder",
  "bytes",
- "kio",
  "rand 0.10.4",
  "rind 0.4.0",
  "thiserror 2.0.21",
@@ -4003,7 +4002,6 @@ dependencies = [
  "kio",
  "moq-audio",
  "moq-json",
- "moq-loc",
  "moq-mux",
  "moq-net",
  "moq-tokio",
@@ -4644,24 +4642,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-loc"
-version = "0.2.19"
-dependencies = [
- "bytes",
- "moq-net",
- "thiserror 2.0.21",
- "workspace-hack",
-]
-
-[[package]]
-name = "moq-loc-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-loc",
-]
-
-[[package]]
 name = "moq-msf"
 version = "0.5.1"
 dependencies = [
@@ -4692,7 +4672,6 @@ dependencies = [
  "libc",
  "memchr",
  "moq-json",
- "moq-loc",
  "moq-msf",
  "moq-mux",
  "moq-net",
