@@ -37,7 +37,7 @@ in sync at the latency you ask for.
 | `stretch` | How far audio may trail the clock before it skips onto it: a duration like `"200ms"` (the default), or `"0"` to turn the time stretch off; see [catching up](#catching-up). |
 | `captions` | The caption track to show. |
 | `visible` | Only download video while the element is on screen (or near it). |
-| `backend` | How the canvas is drawn; see [@moq/video](/lib/js/video). `auto` (default), `webgpu`, or `2d`. |
+| `backend` | How the canvas is drawn; see [WebGPU or Canvas2D](#webgpu-or-canvas2d). `auto` (default), `webgpu`, or `2d`. |
 | `follow` | Follow the broadcast's announcements (default on): wait for one before subscribing, so a player can mount before the stream exists, and move to each restart. Off requests the name once. |
 | `catalog-format` | `hang`, `msf`, or `manual`; detected from the name by default. |
 | `echo` | The viewer's name for [feedback](/concept/stats#media-reports), one path segment not starting with `.`. Once the catalog solicits feedback, the player publishes `<echo path>/<name>.echo`. Absent publishes none. |
@@ -82,6 +82,28 @@ ends while a covering prefix still serves the name, it moves to the prefix. A
 name outside the origin's scope is an `error`. A restarted publisher at the same name is followed at
 once, with a fresh catalog, and video, audio, and the clock start over on its
 timeline instead of waiting for it to catch up to the old one.
+
+## WebGPU or Canvas2D
+
+The `backend` attribute picks the graphics API that draws the canvas:
+
+- `auto` (default): WebGPU where it can render a `VideoFrame`, else Canvas2D.
+  WebGPU imports each frame without a copy where the browser allows, in the
+  frame's own colour space (sRGB or Display P3), and draws faster, most of all
+  on Firefox and Safari. WebGPU is still missing on Firefox for Linux, Intel
+  Mac, and Android, and on Linux Chrome with many GPUs, so the console logs
+  which one was picked and why.
+- `webgpu`: WebGPU only. Where it is missing, nothing draws and `out.error` is
+  a `NotSupportedError`.
+- `2d`: Canvas2D only.
+
+The choice is made once per canvas, before drawing, since a canvas keeps the
+first kind of context it hands out. A lost GPU device is replaced. If no GPU
+comes back, drawing stops and `out.error` is an `InvalidStateError`: the
+element swaps its `<canvas>` child for a fresh copy, and `auto` picks again.
+
+The Rust twin is [`moq-video`](/lib/rs/moq-video), whose `render` module draws
+on the GPU with wgpu.
 
 ## Feedback
 

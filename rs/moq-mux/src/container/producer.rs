@@ -2458,7 +2458,7 @@ mod tests {
 		while let Some(mut group) = consumer.next_group().await.unwrap() {
 			let mut frames = Vec::new();
 			while let Some(frame) = group.read_frame().await.unwrap() {
-				let decoded = moq_loc::decode(frame.payload).unwrap();
+				let decoded = crate::container::loc::decode(frame.payload).unwrap();
 				frames.push((decoded.timestamp, decoded.payload.len()));
 			}
 			groups.push(frames);

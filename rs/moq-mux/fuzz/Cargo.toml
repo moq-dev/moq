@@ -76,6 +76,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "loc"
+path = "fuzz_targets/loc.rs"
+test = false
+doc = false
+bench = false
+
 [dependencies]
 libfuzzer-sys = "0.4"
 moq-mux = { workspace = true, features = ["fuzz"] }

@@ -66,7 +66,7 @@ pub enum Error {
 
 	/// Error parsing or building LOC frames.
 	#[error("loc: {0}")]
-	Loc(#[from] moq_loc::Error),
+	Loc(#[from] crate::container::loc::Error),
 
 	/// Error parsing an Annex B NAL stream.
 	#[error("annexb: {0}")]

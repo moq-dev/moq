@@ -1,7 +1,7 @@
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import * as Util from "@moq/hang/util";
+import * as Browser from "@moq/browser";
 import type * as Moq from "@moq/net";
 import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
@@ -556,7 +556,7 @@ export class Decoder {
 
 		// The context is built at page load (see #runWorklet), before any user gesture, so it
 		// must be started from a real interaction.
-		Util.Gesture.unlock(effect, context);
+		Browser.Gesture.unlock(effect, context);
 
 		// NOTE: You should disconnect/reconnect the worklet to save power when disabled.
 	}
@@ -693,7 +693,7 @@ export class Decoder {
 		{ config, failure, path, key, ordered }: Attempt,
 	): void {
 		const preSkip =
-			config.codec === "opus" && config.description ? Util.Opus.preSkip(Util.Hex.toBytes(config.description)) : 0;
+			config.codec === "opus" && config.description ? Catalog.Opus.preSkip(Catalog.Hex.toBytes(config.description)) : 0;
 		this.#terminal.clear(
 			preSkip,
 			Duration.millis(config.warmup ?? 0)
@@ -713,7 +713,7 @@ export class Decoder {
 		const { consumer, read } = this.#consume(effect, sub, format, { config, path, ordered });
 
 		spawnFatal(effect, failure, async () => {
-			const loaded = await Util.Libav.polyfill(hosted.url);
+			const loaded = await Browser.Libav.polyfill(hosted.url);
 			if (!loaded) return; // cancelled
 
 			// Where the PCM written so far ends, in microseconds.
@@ -733,7 +733,7 @@ export class Decoder {
 
 			const description = decoderDescription(
 				config.codec,
-				config.description ? Util.Hex.toBytes(config.description) : undefined,
+				config.description ? Catalog.Hex.toBytes(config.description) : undefined,
 			);
 			const decoderConfig: AudioDecoderConfig = {
 				codec: config.codec,
@@ -790,8 +790,8 @@ export class Decoder {
 
 		const initSegment = base64ToBytes(config.container.init);
 		const init = Cmaf.decodeInitSegment(initSegment);
-		const opusDescription = config.description ? Util.Hex.toBytes(config.description) : init.description;
-		const preSkip = config.codec === "opus" && opusDescription ? Util.Opus.preSkip(opusDescription) : 0;
+		const opusDescription = config.description ? Catalog.Hex.toBytes(config.description) : init.description;
+		const preSkip = config.codec === "opus" && opusDescription ? Catalog.Opus.preSkip(opusDescription) : 0;
 		this.#terminal.clear(
 			preSkip,
 			Duration.millis(config.warmup ?? 0)
@@ -801,13 +801,13 @@ export class Decoder {
 		// The init segment never yields Opus's dOps, which is not the OpusHead WebCodecs takes.
 		const description = decoderDescription(
 			config.codec,
-			config.description ? Util.Hex.toBytes(config.description) : init.description,
+			config.description ? Catalog.Hex.toBytes(config.description) : init.description,
 		);
 
 		const { consumer, read } = this.#consume(effect, sub, new Cmaf.Format(init), { config, path, ordered });
 
 		spawnFatal(effect, failure, async () => {
-			const loaded = await Util.Libav.polyfill(hosted.url);
+			const loaded = await Browser.Libav.polyfill(hosted.url);
 			if (!loaded) return; // cancelled
 
 			// Where the PCM written so far ends, in microseconds.

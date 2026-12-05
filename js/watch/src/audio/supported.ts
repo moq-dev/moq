@@ -1,5 +1,5 @@
 import * as Catalog from "@moq/hang/catalog";
-import * as Util from "@moq/hang/util";
+import * as Browser from "@moq/browser";
 import { hosted } from "../assets.ts";
 import { base64ToBytes } from "../base64.ts";
 import { decoderDescription } from "./config.ts";
@@ -16,14 +16,14 @@ export async function supported(config: Catalog.AudioConfig): Promise<boolean> {
 	// Opus only runs at its native rates, so a catalog advertising anything else is wrong and Safari
 	// refuses to decode it. Warn rather than reject: Chrome and Firefox ignore the configured rate and
 	// play these streams fine, so rejecting would silence them for a publisher they handle today.
-	if (config.codec === "opus" && !Util.Opus.supportsRate(config.sampleRate)) {
+	if (config.codec === "opus" && !Catalog.Opus.supportsRate(config.sampleRate)) {
 		console.warn(`audio: opus advertised at ${config.sampleRate}Hz, which some browsers cannot decode`);
 	}
 
 	// For Opus this is the OpusHead; the init segment never yields Opus's dOps in its place.
 	let description: Uint8Array | undefined;
 	if (config.description) {
-		description = Util.Hex.toBytes(config.description);
+		description = Catalog.Hex.toBytes(config.description);
 	} else if (config.container.kind === "cmaf") {
 		try {
 			const Cmaf = await import("@moq/hang/cmaf");
@@ -39,7 +39,7 @@ export async function supported(config: Catalog.AudioConfig): Promise<boolean> {
 	}
 	// Install the WebCodecs polyfill before probing, since playback would decode through it where
 	// AudioDecoder is missing (Node, Bun, older browsers). Loads nothing where WebCodecs audio is native.
-	await Util.Libav.polyfill(hosted.url);
+	await Browser.Libav.polyfill(hosted.url);
 	const res = await AudioDecoder.isConfigSupported({
 		...config,
 		description: decoderDescription(config.codec, description),

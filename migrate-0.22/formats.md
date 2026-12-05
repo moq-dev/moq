@@ -542,7 +542,9 @@ Readers no longer inflate, so move a track's publisher and readers together.
 - Covered by the Missing notes above: 677d0953b2 (folded into `@moq/flate` on `main`, then deleted by [#7046](https://github.com/moq-dev/moq/pull/7046))
 - No note needed: [#4032](https://github.com/moq-dev/moq/pull/4032) (version bump)
 
-## rs/moq-loc (moq-loc 0.2.33 -> 0.22)
+## rs/moq-loc (moq-loc 0.2.33, retired into moq-mux)
+
+[#10683](https://github.com/moq-dev/moq/pull/10683) folds the crate into `moq-mux` as `moq_mux::container::loc` and never publishes it at `0.22`, so the cut writes these notes into `rs/moq-mux`'s guide instead, with `moq_loc::` read as `moq_mux::container::loc::` and the `Frame { .. }` literal as `Frame::new(timestamp, payload)`, since `Frame` is `#[non_exhaustive]`; [#10683](https://github.com/moq-dev/moq/pull/10683)'s Impact section has the note.
 
 ### Missing notes
 
@@ -564,7 +566,9 @@ let bytes = moq_loc::encode(&moq_loc::Frame { timestamp, timescale: None, payloa
 - Covered by the Missing notes above: #9924
 - No note needed: #4437 (internal varint codec swap; `Error` and `decode` unchanged), #4032 (version bump only)
 
-## js/loc (@moq/loc 0.2.4 -> 0.22)
+## js/loc (@moq/loc 0.2.4, retired into @moq/hang)
+
+[#10683](https://github.com/moq-dev/moq/pull/10683) folds the package into `@moq/hang/container` as `Loc` (`Frame`, `encode`, and `decode` beside `Format`) and never publishes it at `0.22`, so the cut writes these notes into `js/hang`'s guide instead, with `@moq/loc` read as `Container.Loc`; [#10683](https://github.com/moq-dev/moq/pull/10683)'s Impact section has the note.
 
 ### Corrections to `## Unreleased`
 

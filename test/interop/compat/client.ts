@@ -3,7 +3,6 @@ import { parseArgs } from "node:util";
 import * as Auth from "@moq/auth";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import { Hex, Libav } from "@moq/hang/util";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { install } from "@moq/web-transport";
@@ -23,6 +22,16 @@ const duration = (ms: number): unknown => (Clock ? Clock.Duration.millis(ms) : m
 const micros = (timestamp: unknown): number =>
 	typeof timestamp === "number" ? timestamp : Math.floor((timestamp as { asMicros(): number }).asMicros());
 type TimestampMicros = Parameters<typeof Moq.Time.Timestamp.fromMicros>[0];
+
+// The released packages hex-decode and load the libav polyfill through `@moq/hang/util`, which the
+// checkout split into `Catalog.Hex` and its private @moq/browser; load whichever exists. The
+// specifier is a variable so the checkout's type-check skips the subpath it no longer has.
+type Util = { Hex: { toBytes(hex: string): Uint8Array }; Libav: { polyfill(): Promise<boolean> } };
+const HANG_UTIL = "@moq/hang/util";
+const { Hex, Libav }: Util =
+	"Hex" in Catalog
+		? { Hex: Catalog.Hex, Libav: (await import("@moq/browser")).Libav }
+		: ((await import(HANG_UTIL)) as Util);
 
 // The error namespace was `Error` before the checkout renamed it `Errors`; read whichever exists.
 const Errors = ((Moq as { Errors?: typeof Moq.Errors }).Errors ??

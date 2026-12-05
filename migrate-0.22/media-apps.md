@@ -710,9 +710,9 @@ None.
   - Updated callers of `@moq/net`, `@moq/hang`, `@moq/json`, `@moq/clock`, or `@moq/pattern` changes, with no `@moq/watch` API change: #9924, #9848, #9800, #9719, #9553, #9720, #9409, #9316, #9265, #9251, #9150, #9151, #9054, #9027, #8955, #8938, #8960, #8638, #8434, #8375, #8366, #8292, #8266, #8063, #7806, #7678, #7736, #7729, #7753, #7681, #7476, #7597, #7489, #7311, #7266, #7077, #7173, #6648, #6753, #6752, #6751, #6750, #6827, #6795, #6496, #6054, #6222, #5678, #5466, #5288, #5314, #5099, #5087, #5070, #4826, #4968, #4916, #4384, #4261, #4032.
   - Unchanged public behavior from internal or tooling work: #8671 (bundle size), #8078 (test timer guard), #6906 and #6477 (API report tooling).
 
-## js/video (@moq/video unpublished -> 0.22.0)
+## js/video (@moq/video, private)
 
-First publish; no `MIGRATE.md` note. `Video.Backend` and `Video.Canvas` reach `@moq/watch` users as new re-exports (additive).
+Never published: [#10683](https://github.com/moq-dev/moq/pull/10683) makes it a private package that `@moq/watch` and `@moq/publish` bundle, so no `MIGRATE.md` note. `Video.Backend` and `Video.Canvas` reach `@moq/watch` users as new re-exports (additive).
 
 ### Corrections to `## Unreleased`
 
