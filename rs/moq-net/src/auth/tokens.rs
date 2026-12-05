@@ -5,7 +5,7 @@ use std::task::Poll;
 use bytes::Bytes;
 use url::Url;
 
-use super::{Answer, Handle, State};
+use super::{Answer, Handle, Phase, State};
 use crate::{Error, Result};
 
 /// A credential to present when dialing, such as a JWT.
@@ -254,8 +254,7 @@ impl Configured {
 			.then_some(connection)
 	}
 
-	/// The peer's verdict on the connection credential, `None` while it has none or no
-	/// session is live.
+	/// The answer to the connection credential, even if the session closed after a refusal.
 	fn credential(&self, state: &State) -> Option<Result<()>> {
 		let (link, id) = match self.session.as_ref()? {
 			Connected::Slot { link, id } => (link, id),
@@ -272,19 +271,19 @@ impl Configured {
 				};
 			}
 		};
-		let link = state.links.get(link)?;
-		if let Some(err) = &link.closed {
-			// Cut off unanswered, like a session that closed before accepting it.
-			return link.cut.contains(id).then(|| Err(err.clone()));
-		}
-		let slot = link.slots.get(id)?;
-		match slot.phase.ended() {
+		let slot = state.links.get(link)?.slots.get(id)?;
+		match &slot.phase {
 			// The moq-transport SETUP that carried it accepted it before the peer declined AUTH.
-			Some(Error::Unsupported) => Some(Ok(())),
-			Some(err) => Some(Err(err.clone())),
-			None if slot.phase.answered() => Some(Ok(())),
-			// Unanswered, or waiting out a refusal that may pass.
-			None => None,
+			Phase::Ended(Error::Unsupported) => Some(Ok(())),
+			// If the connection closed while still waiting, the close answers that wait.
+			Phase::Ended(err)
+			| Phase::Disconnected {
+				error: err,
+				answered: false,
+			} => Some(Err(err.clone())),
+			Phase::Disconnected { answered: true, .. } => None,
+			phase if phase.answered() => Some(Ok(())),
+			_ => None,
 		}
 	}
 
@@ -898,14 +897,23 @@ mod tests {
 	/// A refusal that closes the session before the reconnect loop binds it still answers.
 	#[test]
 	fn a_credential_refused_before_the_session_is_bound_is_no_grant() {
-		let set = Tokens::new(tokens(&["connection"]));
-		let presented = set.preview(&"moqt://relay.example.com/".parse().unwrap());
-		set.commit(&presented);
-		let link = Link::attach(&set.handle, false, false).unwrap();
-		link.await_acceptance();
-		link.close(Error::Session(SessionError::Unauthorized));
-		set.connect(link.id(), None);
-		refused(&set, SessionError::Unauthorized);
+		for auth in [false, true] {
+			let set = Tokens::new(tokens(&["connection"]));
+			let presented = set.preview(&"moqt://relay.example.com/".parse().unwrap());
+			set.commit(&presented);
+			let link = Link::attach(&set.handle, auth, false).unwrap();
+			link.await_acceptance();
+			let credential = auth.then(|| link.present(Bytes::new(), true).unwrap());
+			let session = Session { link, credential };
+			if auth {
+				session.refuse(session.credential(), SessionError::Unauthorized);
+				session.link.close(Error::Transport("lost".into()));
+			} else {
+				session.link.close(Error::Session(SessionError::Unauthorized));
+			}
+			set.connect(session.link.id(), session.credential.as_ref());
+			refused(&set, SessionError::Unauthorized);
+		}
 	}
 
 	/// The connection credential revoked after its grant refuses a later set that keeps it.

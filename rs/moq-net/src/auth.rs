@@ -199,8 +199,6 @@ struct Attached {
 	requests: bool,
 	/// Set once the session ends.
 	closed: Option<Error>,
-	/// The tokens still unanswered when the session ended, whose answer is that end.
-	cut: Vec<u64>,
 	/// The session's GOAWAY: once either side sends one, the session is draining.
 	goaway: Option<std::sync::Arc<crate::goaway::Handle>>,
 	/// Every token this session presented that has not been withdrawn.
@@ -270,6 +268,8 @@ enum Phase {
 	Finished,
 	/// Over on this session, and why.
 	Ended(Error),
+	/// The session closed before the token ended on its own stream.
+	Disconnected { error: Error, answered: bool },
 }
 
 impl Phase {
@@ -292,14 +292,17 @@ impl Phase {
 	/// Why the token ended here, once it has.
 	fn ended(&self) -> Option<&Error> {
 		match self {
-			Self::Ended(err) => Some(err),
+			Self::Ended(err) | Self::Disconnected { error: err, .. } => Some(err),
 			_ => None,
 		}
 	}
 
 	/// Still wanted and not over: neither withdrawn nor ended.
 	fn live(&self) -> bool {
-		!matches!(self, Self::Withdrawn { .. } | Self::Ended(_))
+		!matches!(
+			self,
+			Self::Withdrawn { .. } | Self::Ended(_) | Self::Disconnected { .. }
+		)
 	}
 }
 
@@ -321,7 +324,6 @@ impl Attached {
 			supported,
 			requests,
 			closed: None,
-			cut: Vec::new(),
 			goaway: None,
 			slots: BTreeMap::new(),
 			opening: VecDeque::new(),
@@ -376,7 +378,7 @@ impl Attached {
 			return;
 		};
 		match slot.phase {
-			Phase::Ended(_) => return,
+			Phase::Ended(_) | Phase::Disconnected { .. } => return,
 			// Nothing will read a withdrawn slot again, and its driver finds it gone.
 			Phase::Withdrawn { .. } => {
 				self.slots.remove(&id);
@@ -400,7 +402,7 @@ impl Attached {
 			},
 			Phase::Withdrawn { .. } => return,
 			// Already over, or no stream whose close would end it: nothing left to close.
-			Phase::Queued { .. } | Phase::Requests | Phase::Ended(_) => {
+			Phase::Queued { .. } | Phase::Requests | Phase::Ended(_) | Phase::Disconnected { .. } => {
 				self.opening.retain(|opening| *opening != id);
 				self.slots.remove(&id);
 				self.recompute();
@@ -1333,7 +1335,7 @@ impl Link {
 				&& slot.phase.live()
 				&& (bound || verdict(&slot.phase, &err));
 			match slot.phase {
-				Phase::Ended(_) => {}
+				Phase::Ended(_) | Phase::Disconnected { .. } => {}
 				// The handle is gone and the token is over: nothing will read the slot again.
 				Phase::Withdrawn { .. } => {
 					link.slots.remove(&id);
@@ -1548,15 +1550,12 @@ impl Link {
 			let link = attached(&mut state.links, link);
 			link.closed = Some(err.clone());
 			link.opening.clear();
-			link.cut = link
-				.slots
-				.iter()
-				.filter(|(_, slot)| !slot.phase.answered())
-				.map(|(id, _)| *id)
-				.collect();
 			for slot in link.slots.values_mut() {
 				if !matches!(slot.phase, Phase::Ended(_)) {
-					slot.phase = Phase::Ended(err.clone());
+					slot.phase = Phase::Disconnected {
+						error: err.clone(),
+						answered: slot.phase.answered(),
+					};
 				}
 			}
 			link.recompute();
