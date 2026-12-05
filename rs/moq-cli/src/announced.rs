@@ -71,7 +71,7 @@ async fn follow(
 		.with_context(|| format!("failed to scope to `{prefix}`"))?;
 
 	// Subscribe-only: this session reads and never publishes.
-	let client = net.client(&moq)?.with_subscriber(origin.clone()).with_reconnect(false);
+	let client = net.client(moq)?.with_subscriber(origin.clone()).with_reconnect(false);
 	let connection = client.connect(url).await.context("failed to connect")?;
 
 	let mut announced = origin.consume().announced();

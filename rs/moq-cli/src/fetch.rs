@@ -88,7 +88,7 @@ async fn fetch(
 		.with_context(|| format!("failed to scope to `{broadcast}`"))?;
 
 	// Subscribe-only: this session reads and never publishes.
-	let client = net.client(&moq)?.with_subscriber(origin.clone()).with_reconnect(false);
+	let client = net.client(moq)?.with_subscriber(origin.clone()).with_reconnect(false);
 
 	let connection = client.connect(url);
 	let result = fetch_from(

@@ -224,8 +224,10 @@ mod tests {
 		assert_eq!(Client::default().resolve().unwrap().live_edges, Some(256 << 20));
 		assert_eq!(Peer::default().resolve().unwrap().live_edges, None);
 
-		let mut client = Client::default();
-		client.live_edges = Size::NONE;
+		let mut client = Client {
+			live_edges: Size::NONE,
+			..Default::default()
+		};
 		assert_eq!(client.resolve().unwrap().live_edges, None);
 		client.live_edges = Size::from(1024);
 		assert_eq!(client.resolve().unwrap().live_edges, Some(1024));
@@ -236,8 +238,10 @@ mod tests {
 			"{err}"
 		);
 
-		let mut peer = Peer::default();
-		peer.live_edges = "0".parse().unwrap();
+		let peer = Peer {
+			live_edges: "0".parse().unwrap(),
+			..Default::default()
+		};
 		assert!(peer.resolve().is_err());
 	}
 
