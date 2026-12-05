@@ -10248,7 +10248,10 @@ async fn a_follower_awaits_a_replacement_catalog_past_the_follow() {
 		)
 		.unwrap();
 	let unanswered = second.broadcast().requests();
-	assert!(waits(&mut follower, follow * 3).await, "awaiting the replacement's catalog past the follow");
+	assert!(
+		waits(&mut follower, follow * 3).await,
+		"awaiting the replacement's catalog past the follow"
+	);
 
 	drop((second, unanswered));
 	let end = kio::clock::timeout(Duration::from_secs(1), follower.next())
@@ -10280,7 +10283,10 @@ async fn a_follower_awaits_a_return_catalog_until_it_fails() {
 		.broadcast()
 		.create_track(hang::Catalog::DEFAULT_NAME, None)
 		.unwrap();
-	assert!(waits(&mut follower, follow * 3).await, "awaiting the return's catalog past the follow");
+	assert!(
+		waits(&mut follower, follow * 3).await,
+		"awaiting the return's catalog past the follow"
+	);
 
 	silent.abort(moq_net::Error::Unroutable).unwrap();
 	let end = kio::clock::timeout(Duration::from_secs(1), follower.next())
@@ -10311,7 +10317,10 @@ async fn a_follower_keeps_following_when_a_return_goes_before_it_resolves() {
 		)
 		.unwrap();
 	let unanswered = second.broadcast().requests();
-	assert!(waits(&mut follower, Duration::from_secs(1)).await, "resolving the return");
+	assert!(
+		waits(&mut follower, Duration::from_secs(1)).await,
+		"resolving the return"
+	);
 	drop((second, unanswered));
 
 	let end = kio::clock::timeout(follow * 3, follower.next())
@@ -10353,12 +10362,18 @@ async fn a_follower_keeps_following_through_a_refused_return() {
 
 	// Replaced, but the replacement refuses its catalog request.
 	let refusing = publish_refusing(&origin, &moq_net::Identity::random());
-	assert!(waits(&mut follower, Duration::from_secs(2)).await, "the refusal keeps it following");
+	assert!(
+		waits(&mut follower, Duration::from_secs(2)).await,
+		"the refusal keeps it following"
+	);
 	refusing.abort();
 
 	let mut second = publish_bare(&origin, Some(&moq_net::Identity::random()));
 	std::ops::DerefMut::deref_mut(&mut second.1.modify(second.1.next_timestamp()).unwrap());
-	assert!(waits(&mut follower, Duration::from_secs(1)).await, "following the next replacement");
+	assert!(
+		waits(&mut follower, Duration::from_secs(1)).await,
+		"following the next replacement"
+	);
 	assert!(follower.export().cataloged(), "the replacement served its catalog");
 	finish(second);
 	let end = follower.next().await;
@@ -10410,11 +10425,17 @@ async fn a_follower_stitches_onto_the_next_replacement_when_one_goes_before_it_r
 	// Replaced, but the replacement's catalog request is never answered before it goes.
 	let second = origin.route("live", route()).unwrap();
 	let unanswered = second.broadcast().requests();
-	assert!(waits(&mut follower, Duration::from_secs(1)).await, "resolving the replacement");
+	assert!(
+		waits(&mut follower, Duration::from_secs(1)).await,
+		"resolving the replacement"
+	);
 	drop((second, unanswered));
 	let mut third = publish_bare(&origin, Some(&moq_net::Identity::random()));
 	std::ops::DerefMut::deref_mut(&mut third.1.modify(third.1.next_timestamp()).unwrap());
-	assert!(waits(&mut follower, Duration::from_secs(1)).await, "following the next replacement");
+	assert!(
+		waits(&mut follower, Duration::from_secs(1)).await,
+		"following the next replacement"
+	);
 	assert!(follower.export().cataloged(), "the replacement served its catalog");
 
 	// Once the first identity is gone too, the third one's end ends the export.
@@ -10442,7 +10463,10 @@ async fn a_follower_keeps_a_return_awaiting_its_catalog_when_a_stitch_goes() {
 
 	// Back, with a catalog yet to deliver its first snapshot.
 	let second = publish_bare(&origin, Some(&identity));
-	assert!(waits(&mut follower, Duration::from_secs(1)).await, "awaiting the return's catalog");
+	assert!(
+		waits(&mut follower, Duration::from_secs(1)).await,
+		"awaiting the return's catalog"
+	);
 
 	// Replaced, but the replacement's catalog request is never answered before it goes.
 	let third = origin
@@ -10452,7 +10476,10 @@ async fn a_follower_keeps_a_return_awaiting_its_catalog_when_a_stitch_goes() {
 		)
 		.unwrap();
 	let unanswered = third.broadcast().requests();
-	assert!(waits(&mut follower, Duration::from_secs(1)).await, "resolving the replacement");
+	assert!(
+		waits(&mut follower, Duration::from_secs(1)).await,
+		"resolving the replacement"
+	);
 	drop((third, unanswered));
 
 	finish(second);
@@ -10579,7 +10606,10 @@ async fn a_follower_follows_a_return_after_a_lost_route() {
 	drop(broadcast);
 	let (broadcast, mut catalog) = publish_bare(&origin, Some(&identity));
 	let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
-	assert!(waits(&mut follower, Duration::from_secs(3)).await, "carried on into the return");
+	assert!(
+		waits(&mut follower, Duration::from_secs(3)).await,
+		"carried on into the return"
+	);
 	assert!(follower.export().cataloged(), "the return served its catalog");
 
 	let _finished = track.finish().unwrap();
@@ -10658,9 +10688,15 @@ async fn a_follower_takes_its_own_identity_winning_back_for_no_replacement() {
 
 	// A cheaper route takes the path for a while, then goes.
 	let cheaper = origin.route("pool/job", route(1)).unwrap();
-	assert!(waits(&mut follower, Duration::from_secs(1)).await, "still on its own identity");
+	assert!(
+		waits(&mut follower, Duration::from_secs(1)).await,
+		"still on its own identity"
+	);
 	drop(cheaper);
-	assert!(waits(&mut follower, Duration::from_secs(1)).await, "its own identity wins back");
+	assert!(
+		waits(&mut follower, Duration::from_secs(1)).await,
+		"its own identity wins back"
+	);
 
 	catalog.finish().unwrap();
 	let end = kio::clock::timeout(Duration::from_secs(10), follower.next())
@@ -10900,11 +10936,17 @@ async fn a_midstream_stitch_awaits_the_replacement_catalog() {
 		let mut follower = follower(&origin).await.with_stitch(true).with_follow(follow);
 		let identity = moq_net::Identity::random();
 		let (_second, mut catalog) = publish_bare(&origin, Some(&identity));
-		assert!(waits(&mut follower, Duration::from_secs(60)).await, "awaiting the replacement's catalog, follow={follow:?}");
+		assert!(
+			waits(&mut follower, Duration::from_secs(60)).await,
+			"awaiting the replacement's catalog, follow={follow:?}"
+		);
 		assert!(!follower.export().cataloged(), "follow={follow:?}");
 
 		std::ops::DerefMut::deref_mut(&mut catalog.modify(catalog.next_timestamp()).unwrap());
-		assert!(waits(&mut follower, Duration::from_secs(1)).await, "nothing to mux, follow={follow:?}");
+		assert!(
+			waits(&mut follower, Duration::from_secs(1)).await,
+			"nothing to mux, follow={follow:?}"
+		);
 		assert!(
 			follower.export().cataloged(),
 			"the late snapshot switches, follow={follow:?}"
@@ -10947,19 +10989,28 @@ async fn a_cancelled_replacement_after_the_follow_can_follow_again() {
 			.unwrap()
 			.with_stitch(true)
 			.with_follow(follow);
-		assert!(waits(&mut follower, Duration::from_secs(1)).await, "the original catalog stays open");
+		assert!(
+			waits(&mut follower, Duration::from_secs(1)).await,
+			"the original catalog stays open"
+		);
 		assert!(old_catalog.subscription().is_some());
 
 		let (second, mut catalog) = publish_live::<()>(&origin, route());
 		let audio = aac_rendition(&mut second.broadcast().clone(), &mut catalog, "a.aac");
-		assert!(waits(&mut follower, Duration::from_secs(1)).await, "the replacement has no media to commit");
+		assert!(
+			waits(&mut follower, Duration::from_secs(1)).await,
+			"the replacement has no media to commit"
+		);
 		assert!(follower.export().cataloged(), "the replacement served its snapshot");
 		assert!(
 			old_catalog.subscription().is_some(),
 			"the follow still retains the old catalog"
 		);
 		tokio::time::advance(follow).await;
-		assert!(waits(&mut follower, Duration::from_secs(1)).await, "still awaiting replacement media after the follow");
+		assert!(
+			waits(&mut follower, Duration::from_secs(1)).await,
+			"still awaiting replacement media after the follow"
+		);
 		// Observe the origin driver releasing the routed subscription before cancelling B.
 		kio::clock::timeout(Duration::from_secs(1), async {
 			while old_catalog.subscription().is_some() {
@@ -10972,7 +11023,10 @@ async fn a_cancelled_replacement_after_the_follow_can_follow_again() {
 		audio.abort(moq_net::Error::Unroutable);
 		catalog.abort(moq_net::Error::Unroutable);
 		drop(second);
-		assert!(waits(&mut follower, Duration::from_secs(1)).await, "following after the replacement left");
+		assert!(
+			waits(&mut follower, Duration::from_secs(1)).await,
+			"following after the replacement left"
+		);
 
 		let identity = moq_net::Identity::random();
 		let (_third, mut catalog) = publish_bare(&origin, Some(&identity));
@@ -11029,7 +11083,10 @@ async fn a_nested_stitch_keeps_awaiting_the_pending_replacement() {
 	// Switched onto a replacement whose catalog has no snapshot yet.
 	let identity = moq_net::Identity::random();
 	let (_second, mut catalog) = publish_bare(&origin, Some(&identity));
-	assert!(waits(&mut follower, Duration::from_secs(2)).await, "awaiting the replacement's catalog");
+	assert!(
+		waits(&mut follower, Duration::from_secs(2)).await,
+		"awaiting the replacement's catalog"
+	);
 
 	// Replaced again, but that one's catalog request is never answered before it goes.
 	let third = origin
@@ -11039,9 +11096,15 @@ async fn a_nested_stitch_keeps_awaiting_the_pending_replacement() {
 		)
 		.unwrap();
 	let unanswered = third.broadcast().requests();
-	assert!(waits(&mut follower, Duration::from_secs(1)).await, "resolving the next replacement");
+	assert!(
+		waits(&mut follower, Duration::from_secs(1)).await,
+		"resolving the next replacement"
+	);
 	drop((third, unanswered));
-	assert!(waits(&mut follower, Duration::from_secs(30)).await, "awaiting the second replacement's catalog again");
+	assert!(
+		waits(&mut follower, Duration::from_secs(30)).await,
+		"awaiting the second replacement's catalog again"
+	);
 
 	std::ops::DerefMut::deref_mut(&mut catalog.modify(catalog.next_timestamp()).unwrap());
 	assert!(waits(&mut follower, Duration::from_secs(1)).await, "nothing to mux");
@@ -11064,7 +11127,10 @@ async fn a_midstream_stitch_catalog_closed_without_a_snapshot_fails() {
 		.with_follow(Duration::from_secs(10));
 
 	let (_second, mut catalog) = publish_bare(&origin, Some(&moq_net::Identity::random()));
-	assert!(waits(&mut follower, Duration::from_secs(1)).await, "awaiting the replacement's catalog");
+	assert!(
+		waits(&mut follower, Duration::from_secs(1)).await,
+		"awaiting the replacement's catalog"
+	);
 
 	catalog.finish().unwrap();
 	drop(catalog);

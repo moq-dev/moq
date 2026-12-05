@@ -5497,9 +5497,7 @@ pub(super) mod test {
 		let track = consumer
 			.track(&name)
 			.unwrap()
-			.subscribe(
-				crate::container::test_util::live(RECORDING_MAX_AGE),
-			)
+			.subscribe(crate::container::test_util::live(RECORDING_MAX_AGE))
 			.await
 			.unwrap();
 		let mut reader = Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
@@ -6181,9 +6179,7 @@ pub(super) mod test {
 		let track = consumer
 			.track(&name)
 			.unwrap()
-			.subscribe(
-				crate::container::test_util::live(RECORDING_MAX_AGE),
-			)
+			.subscribe(crate::container::test_util::live(RECORDING_MAX_AGE))
 			.await
 			.unwrap();
 		let mut reader =
@@ -7350,9 +7346,7 @@ pub(super) mod test {
 		let track = consumer
 			.track(hang::catalog::Catalog::DEFAULT_NAME)
 			.unwrap()
-			.subscribe(
-				crate::container::test_util::live(RECORDING_MAX_AGE),
-			)
+			.subscribe(crate::container::test_util::live(RECORDING_MAX_AGE))
 			.await
 			.unwrap();
 		let mut reader =
@@ -7693,9 +7687,7 @@ pub(super) mod test {
 		let track = consumer
 			.track(&name)
 			.unwrap()
-			.subscribe(
-				crate::container::test_util::live(RECORDING_MAX_AGE),
-			)
+			.subscribe(crate::container::test_util::live(RECORDING_MAX_AGE))
 			.await
 			.unwrap();
 		let mut reader = Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
@@ -11359,9 +11351,7 @@ pub(super) mod test {
 			let track = consumer
 				.track(&name)
 				.unwrap()
-				.subscribe(
-					crate::container::test_util::live(RECORDING_MAX_AGE),
-				)
+				.subscribe(crate::container::test_util::live(RECORDING_MAX_AGE))
 				.await
 				.unwrap();
 			let mut reader = crate::container::Consumer::new(

@@ -130,9 +130,7 @@ async fn import_emits_frames() {
 	let track = consumer
 		.track(&video_name)
 		.unwrap()
-		.subscribe(
-			crate::container::test_util::live(Duration::from_secs(1)),
-		)
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
 	let mut decoder =
@@ -592,9 +590,7 @@ async fn config_churn_keeps_flat_state() {
 	let replaced = consumer
 		.track(&replaced)
 		.unwrap()
-		.subscribe(
-			crate::container::test_util::live(Duration::from_secs(1)),
-		)
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
 
@@ -608,9 +604,7 @@ async fn config_churn_keeps_flat_state() {
 	let live = consumer
 		.track(snap.video.renditions.keys().next().unwrap())
 		.unwrap()
-		.subscribe(
-			crate::container::test_util::live(Duration::from_secs(1)),
-		)
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
 	drop(importer);
@@ -654,9 +648,7 @@ async fn import_enhanced_av1() {
 	let track = consumer
 		.track(name)
 		.unwrap()
-		.subscribe(
-			crate::container::test_util::live(Duration::from_secs(1)),
-		)
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
 	let mut decoder =
@@ -788,9 +780,7 @@ async fn import_reports_negative_pts_and_can_resume() {
 	let track = consumer
 		.track(name)
 		.unwrap()
-		.subscribe(
-			crate::container::test_util::live(Duration::from_secs(1)),
-		)
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
 	let mut decoder =
@@ -828,9 +818,7 @@ async fn import_enhanced_hvc1_applies_composition_time() {
 	let track = consumer
 		.track(name)
 		.unwrap()
-		.subscribe(
-			crate::container::test_util::live(Duration::from_secs(1)),
-		)
+		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
 	let mut decoder =
@@ -1174,9 +1162,7 @@ async fn a_changed_sequence_header_waits_for_its_keyframe() {
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let mut importer = Import::new(broadcast, catalog.reserve());
-	let replay = || {
-		crate::container::test_util::live(Duration::from_secs(3600))
-	};
+	let replay = || crate::container::test_util::live(Duration::from_secs(3600));
 	importer.decode(&headers).unwrap();
 	importer.decode(&keyframe).unwrap();
 	importer.decode(&video(2, &delta, 33, 0)).unwrap();

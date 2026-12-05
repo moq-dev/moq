@@ -374,7 +374,12 @@ pub(super) fn assert_same_packets(a: &[Frame], b: &[Frame], from: Timestamp) {
 			"frame at {:?} rendered to a different size",
 			a.timestamp
 		);
-		assert_eq!(a.payload.len() % 188, 0, "frame at {:?} is not packet-aligned", a.timestamp);
+		assert_eq!(
+			a.payload.len() % 188,
+			0,
+			"frame at {:?} is not packet-aligned",
+			a.timestamp
+		);
 		for (packet, (x, y)) in a.payload.chunks(188).zip(b.payload.chunks(188)).enumerate() {
 			// Only the low nibble of byte 3 is the counter. Compared a packet at a time, then
 			// byte by byte only to name the offset that differs.
@@ -418,7 +423,14 @@ pub(super) fn clock_field(prefix: u8, ticks: u64) -> [u8; 5] {
 /// A PES with an optional header: `marker` is its first flags byte ('10' then scrambling,
 /// priority, alignment, copyright, original), `flags` its second, `fields` the optional
 /// fields those flags name, then `stuffing` bytes of 0xFF.
-pub(super) fn pes_with(stream_id: u8, marker: u8, flags: u8, fields: &[u8], stuffing: usize, payload: &[u8]) -> Vec<u8> {
+pub(super) fn pes_with(
+	stream_id: u8,
+	marker: u8,
+	flags: u8,
+	fields: &[u8],
+	stuffing: usize,
+	payload: &[u8],
+) -> Vec<u8> {
 	let header = fields.len() + stuffing;
 	let mut pes = vec![0, 0, 1, stream_id];
 	pes.extend_from_slice(&((3 + header + payload.len()) as u16).to_be_bytes());

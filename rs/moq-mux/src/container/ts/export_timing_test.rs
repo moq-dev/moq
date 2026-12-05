@@ -1218,7 +1218,10 @@ async fn on_a_scaled_clock(scale: f64, ticks: u64) -> (Duration, u64, Stats) {
 async fn a_drifting_source_clock_keeps_the_delay() {
 	for ppm in [-30.0, 30.0] {
 		let (spread, dropped, stats) = on_a_scaled_clock(1.0 + ppm * 1e-6, DRIFT_TICKS).await;
-		assert_eq!(dropped, 0, "{ppm} ppm: frames went late as the source drifted from the anchor");
+		assert_eq!(
+			dropped, 0,
+			"{ppm} ppm: frames went late as the source drifted from the anchor"
+		);
 		assert!(spread <= DRIFT_SLACK, "{ppm} ppm: the delay walked by {spread:?}");
 		let drift = stats.release.drift.expect("a measurement");
 		assert!((drift - ppm).abs() < 0.5, "{ppm} ppm: measured {drift} ppm");
@@ -1350,11 +1353,22 @@ async fn a_slow_sink_sheds_and_keeps_its_lag() {
 /// Two legs of one broadcast on `scale` with `lag`: one there from the start and reading after
 /// every frame, the other joining mid-group and reading every 100 ms. Both see the same `stall`.
 /// Returns them with the slot time 2 s after the second joined, from which they must agree.
-async fn pair(scale: f64, lag: i64, ticks: u64, stall: impl Fn(u64) -> bool + Copy) -> (Vec<Frame>, Vec<Frame>, Timestamp) {
+async fn pair(
+	scale: f64,
+	lag: i64,
+	ticks: u64,
+	stall: impl Fn(u64) -> bool + Copy,
+) -> (Vec<Frame>, Vec<Frame>, Timestamp) {
 	pair_at(MUX_RATE, scale, lag, ticks, stall).await
 }
 
-async fn pair_at(rate: u64, scale: f64, lag: i64, ticks: u64, stall: impl Fn(u64) -> bool + Copy) -> (Vec<Frame>, Vec<Frame>, Timestamp) {
+async fn pair_at(
+	rate: u64,
+	scale: f64,
+	lag: i64,
+	ticks: u64,
+	stall: impl Fn(u64) -> bool + Copy,
+) -> (Vec<Frame>, Vec<Frame>, Timestamp) {
 	let mut live = Live::new(scale, lag).await;
 	live.rate = rate;
 	let mut a = live.join(Duration::ZERO).await;
@@ -1362,9 +1376,20 @@ async fn pair_at(rate: u64, scale: f64, lag: i64, ticks: u64, stall: impl Fn(u64
 	let mut b = live.join(Duration::from_millis(100)).await;
 	live.run(ticks, &mut [&mut a, &mut b], stall);
 	live.finish(&mut [&mut a, &mut b]);
-	let joined = b.out.first().expect("the joiner rendered").1.timestamp.as_micros().unwrap() as u64;
+	let joined = b
+		.out
+		.first()
+		.expect("the joiner rendered")
+		.1
+		.timestamp
+		.as_micros()
+		.unwrap() as u64;
 	let frames = |leg: Leg| leg.out.into_iter().map(|(_, frame)| frame).collect();
-	(frames(a), frames(b), Timestamp::from_micros(joined + 2_000_000).unwrap())
+	(
+		frames(a),
+		frames(b),
+		Timestamp::from_micros(joined + 2_000_000).unwrap(),
+	)
 }
 
 #[tokio::test(start_paused = true)]

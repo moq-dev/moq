@@ -2234,7 +2234,10 @@ mod tests {
 		producer.write(frame(66_000, false)).unwrap();
 		assert!(producer.write(frame(33_000, false)).is_err());
 		let _finished = producer.finish().unwrap();
-		assert_eq!(collect_payloads(consumer, Wire::legacy(Kind::Video)).await[0].last(), Some(&(132_000, 0)));
+		assert_eq!(
+			collect_payloads(consumer, Wire::legacy(Kind::Video)).await[0].last(),
+			Some(&(132_000, 0))
+		);
 	}
 
 	/// Reorder delay is the one input the writes can't reveal, since frames carry no decode time.
@@ -2440,7 +2443,11 @@ mod tests {
 					Kind::Video => vec![vec![(0, 2), (10_000, 2), (15_000, 0)], vec![(20_000, 2), (30_000, 0)]],
 					_ => vec![vec![(0, 2), (10_000, 2)], vec![(20_000, 2)]],
 				};
-				assert_eq!(collect_payloads(consumer, wire(kind)).await, expected, "loc {loc} {kind:?}");
+				assert_eq!(
+					collect_payloads(consumer, wire(kind)).await,
+					expected,
+					"loc {loc} {kind:?}"
+				);
 			}
 		}
 	}
@@ -2690,7 +2697,10 @@ mod tests {
 		producer.write(frame(20_000, false)).unwrap();
 		producer.write(frame(40_000, false)).unwrap();
 		let _finished = producer.finish().unwrap();
-		assert_eq!(collect_payloads(consumer, Wire::legacy(Kind::Video)).await[0].last(), Some(&(60_000, 0)));
+		assert_eq!(
+			collect_payloads(consumer, Wire::legacy(Kind::Video)).await[0].last(),
+			Some(&(60_000, 0))
+		);
 	}
 
 	#[tokio::test]
@@ -2723,7 +2733,10 @@ mod tests {
 			producer.write(frame(timestamp, index == 0)).unwrap();
 		}
 		let _finished = producer.finish().unwrap();
-		assert_eq!(collect_payloads(consumer, Wire::legacy(Kind::Video)).await[0].last(), Some(&(131_000, 0)));
+		assert_eq!(
+			collect_payloads(consumer, Wire::legacy(Kind::Video)).await[0].last(),
+			Some(&(131_000, 0))
+		);
 	}
 
 	#[tokio::test]
@@ -2736,7 +2749,10 @@ mod tests {
 		producer.write(first).unwrap();
 		producer.write(frame(40_000, false)).unwrap();
 		let _finished = producer.finish().unwrap();
-		assert_eq!(collect_payloads(consumer, Wire::legacy(Kind::Video)).await[0].last(), Some(&(80_000, 0)));
+		assert_eq!(
+			collect_payloads(consumer, Wire::legacy(Kind::Video)).await[0].last(),
+			Some(&(80_000, 0))
+		);
 	}
 
 	#[tokio::test(start_paused = true)]

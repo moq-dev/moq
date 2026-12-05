@@ -799,13 +799,7 @@ fn suppress(ts: &[u8], pid: u16, from: std::time::Duration, to: std::time::Durat
 /// not one continuity error the fixture didn't already have.
 fn assert_legal(ts: &[u8], stimulus: &[u8]) {
 	assert_eq!(ts.len(), stimulus.len(), "the mux rate moved");
-	let clocks = |ts: &[u8]| {
-		ts.as_chunks::<188>()
-			.0
-			.iter()
-			.filter_map(pcr)
-			.collect::<Vec<_>>()
-	};
+	let clocks = |ts: &[u8]| ts.as_chunks::<188>().0.iter().filter_map(pcr).collect::<Vec<_>>();
 	assert_eq!(clocks(ts), clocks(stimulus), "a PCR went missing");
 	let errors = |ts: &[u8]| {
 		let mut last = std::collections::HashMap::new();
