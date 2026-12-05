@@ -28,7 +28,7 @@ impl Client {
 		// unless the host already chose a provider.
 		moq_crypto::provider::install_default();
 		Ok(Self {
-			http: reqwest::Client::builder().build()?,
+			http: reqwest::Client::builder().build().map_err(crate::Error::http)?,
 		})
 	}
 

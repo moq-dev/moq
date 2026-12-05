@@ -38,7 +38,8 @@ pub struct Capture {
 	/// Encode only while a subscriber wants the track, retaining raw audio up to its `max_age`
 	/// meanwhile.
 	///
-	/// Off by default: the track encodes for the whole publish. On, capture stays open, and a
+	/// Off by default: the track encodes for the whole publish. On, capture stays open (unlike
+	/// `moq_video`'s `on_demand`, which closes the camera between viewers), and a
 	/// subscriber encodes the retained past before continuing live, so it reaches the same history
 	/// for less work while nobody listens. Tracks with an unlimited `max_age` keep 30 seconds, the
 	/// default media max age.

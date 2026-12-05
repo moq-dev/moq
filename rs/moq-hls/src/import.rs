@@ -247,7 +247,8 @@ impl Fetcher {
 			// Bound playlist/segment fetches so a stuck request can't wedge `run()`.
 			.timeout(REQUEST_TIMEOUT)
 			.redirect(redirect)
-			.build()?;
+			.build()
+			.map_err(crate::Error::http)?;
 		Ok(Self {
 			client: Some(client),
 			entry,
@@ -292,11 +293,14 @@ impl Fetcher {
 			};
 			return Ok(Body::new(url.clone(), resource.range, source));
 		};
-		let response = Self::request(client, resource).send().await?;
+		let response = Self::request(client, resource)
+			.send()
+			.await
+			.map_err(crate::Error::http)?;
 		if response.status().is_redirection() {
 			return Err(Error::ResourceRefused);
 		}
-		let response = response.error_for_status()?;
+		let response = response.error_for_status().map_err(crate::Error::http)?;
 		if let Some(range) = resource.range {
 			// An origin that ignores `Range` sends the whole resource, which would cost every
 			// earlier byte of the file for each segment.
@@ -378,7 +382,7 @@ impl Body {
 	/// The next chunk of the body, or `None` once it has ended with every byte its range asked for.
 	async fn chunk(&mut self) -> Result<Option<Bytes>> {
 		let chunk = match &mut self.source {
-			Source::Http(response) => response.chunk().await?,
+			Source::Http(response) => response.chunk().await.map_err(crate::Error::http)?,
 			Source::File(file) => {
 				let mut chunk = BytesMut::with_capacity(FILE_CHUNK_BYTES);
 				file.read_buf(&mut chunk).await?;

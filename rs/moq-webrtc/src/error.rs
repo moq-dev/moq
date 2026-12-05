@@ -80,8 +80,9 @@ impl From<std::io::Error> for Error {
 	}
 }
 
-impl From<reqwest::Error> for Error {
-	fn from(err: reqwest::Error) -> Self {
+impl Error {
+	/// An HTTP failure, kept opaque so the HTTP client stays out of this crate's API.
+	pub(crate) fn http(err: reqwest::Error) -> Self {
 		// reqwest prints the full URL in its error, and a dialed URL routinely
 		// carries the auth token in its query, or userinfo.
 		Self::Http(std::sync::Arc::new(err.without_url()))

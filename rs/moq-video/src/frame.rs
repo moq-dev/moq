@@ -707,8 +707,8 @@ impl Surface {
 	///
 	/// Free for `Surface::PixelBuffer` (a retain, staying on the GPU);
 	/// a CPU frame is uploaded into a fresh buffer, so this always yields something
-	/// drawable rather than making you write the upload. Wrap it in a
-	/// `CVMetalTextureCache` to render it.
+	/// drawable rather than making you write the upload. Wrap its
+	/// [`buffer`](apple::PixelBuffer::buffer) in a `CVMetalTextureCache` to render it.
 	///
 	/// Check `CVPixelBufferGetPixelFormatType` before sampling: a hardware decode
 	/// gives NV12 (bi-planar), an uploaded CPU frame planar I420.
@@ -716,12 +716,14 @@ impl Surface {
 	/// A decoded buffer comes from the decoder's pool, so holding many frames holds
 	/// pool slots and eventually stalls decoding. Draw and drop.
 	#[cfg(apple)]
-	pub fn into_pixel_buffer(
-		self,
-	) -> Result<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>, Error> {
+	pub fn into_pixel_buffer(self) -> Result<apple::PixelBuffer, Error> {
 		match self {
-			Surface::PixelBuffer(pixels) => Ok(pixels.buffer),
-			Surface::I420(i420) => apple::upload_i420(&i420),
+			Surface::PixelBuffer(pixels) => Ok(pixels),
+			Surface::I420(i420) => {
+				let mut pixels = apple::PixelBuffer::new(apple::upload_i420(&i420)?, i420.width, i420.height);
+				pixels.color = i420.color;
+				Ok(pixels)
+			}
 		}
 	}
 
@@ -3458,8 +3460,8 @@ mod tests {
 		let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::I420(i420));
 
 		let buffer = frame.surface.into_pixel_buffer().expect("upload a CPU frame");
-		assert_eq!(CVPixelBufferGetWidth(&buffer), 64);
-		assert_eq!(CVPixelBufferGetHeight(&buffer), 32);
+		assert_eq!(CVPixelBufferGetWidth(&buffer.buffer), 64);
+		assert_eq!(CVPixelBufferGetHeight(&buffer.buffer), 32);
 	}
 
 	/// A gradient I420 frame with structure in every plane, so resize bugs

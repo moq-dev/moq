@@ -250,8 +250,9 @@ pub(crate) fn redact(url: &url::Url) -> url::Url {
 	url
 }
 
-impl From<reqwest::Error> for Error {
-	fn from(err: reqwest::Error) -> Self {
+impl Error {
+	/// An HTTP failure, kept opaque so the HTTP client stays out of this crate's API.
+	pub(crate) fn http(err: reqwest::Error) -> Self {
 		// reqwest prints the full URL in its error, and a playlist or segment URL
 		// routinely carries a signed token in its query.
 		Error::Http(std::sync::Arc::new(err.without_url()))
@@ -296,10 +297,11 @@ mod tests {
 
 		// reqwest reads rustls's process default, as the importer installs it.
 		moq_crypto::provider::install_default();
-		let err: Error = reqwest::get(format!("http://user:pass@{address}/media.m3u8?jwt=secret"))
-			.await
-			.expect_err("dial a closed port")
-			.into();
+		let err = Error::http(
+			reqwest::get(format!("http://user:pass@{address}/media.m3u8?jwt=secret"))
+				.await
+				.expect_err("dial a closed port"),
+		);
 
 		let printed = format!("{err} {err:?}");
 		for secret in ["jwt", "secret", "user:pass"] {
