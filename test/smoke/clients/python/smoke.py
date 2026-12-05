@@ -20,9 +20,8 @@ READ_CHUNK = 64 * 1024
 
 async def publish(url: str, broadcast: str) -> None:
     async with moq.Client(url, tls_verify=False) as client:
-        # create_broadcast registers the broadcast and hands back its producer
-        # (the old client.publish(broadcast, producer) split was removed in the
-        # ergonomic moq-rs API). publish_video_stream feeds a raw Annex-B pipe to
+        # create_broadcast registers the broadcast and hands back its producer.
+        # publish_video_stream feeds a raw Annex-B pipe to
         # the streaming importer, which infers frame boundaries.
         producer = client.create_broadcast(broadcast)
         media = producer.publish_video_stream(moq.VideoFormat.AVC3)

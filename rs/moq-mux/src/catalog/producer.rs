@@ -2699,6 +2699,38 @@ mod test {
 		);
 	}
 
+	#[kio::test]
+	async fn text_identity_edits_are_refused_without_changing_the_catalog() {
+		use hang::catalog::{Container, TextConfig, TextFormat};
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let track = broadcast
+			.create_track("captions", catalog.track_info(hang::catalog::PRIORITY.text))
+			.unwrap();
+		let original = TextConfig::new(TextFormat::Vtt);
+		let mut text = catalog
+			.text(
+				track,
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
+				original.clone(),
+			)
+			.unwrap();
+
+		let format = TextConfig::new(TextFormat::Utf8);
+		let mut container = original.clone();
+		container.container = Container::Loc;
+		for changed in [format, container] {
+			assert!(text.set(changed.clone()).is_err(), "accepted {changed:?}");
+			assert_eq!(catalog.snapshot().text.renditions["captions"], original);
+		}
+
+		let mut metadata = original;
+		metadata.label = Some("English".to_string());
+		text.set(metadata.clone()).unwrap();
+		assert_eq!(catalog.snapshot().text.renditions["captions"], metadata);
+	}
+
 	/// A publisher that declares `sync.interval` itself keeps it.
 	#[test]
 	fn a_seeded_interval_stands() {

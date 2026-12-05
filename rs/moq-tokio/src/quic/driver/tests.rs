@@ -3199,6 +3199,32 @@ async fn closed_waits_for_the_close_to_be_sent() {
 	));
 }
 
+/// An endpoint's close is the first close of each of its connections, so a connection closed
+/// after it, before its driver ran to take the endpoint's, still sends the endpoint's reason.
+#[tokio::test]
+async fn an_endpoint_close_wins_over_a_later_connection_close() {
+	let _guard = subscribe();
+	let factory = EndpointFactory::new();
+	let client = factory.endpoint();
+	let server = factory.endpoint();
+	let (conn, peer) = tokio::try_join!(client.dial(server.local_addr(), "localhost").unwrap(), async {
+		server.accept().await.unwrap().accept().unwrap().await
+	})
+	.unwrap();
+
+	// Neither driver runs between these: the test's runtime has one thread.
+	let closing = client.close(3u32.into(), "endpoint");
+	conn.close(7u32.into(), "connection");
+	closing.await;
+
+	match wait_closed(&peer).await {
+		crate::quic::driver::connection::Error::ApplicationClosed(close) => {
+			assert_eq!((close.error_code, close.reason.as_str()), (3u32.into(), "endpoint"));
+		}
+		other => panic!("the peer saw {other:?}, not the endpoint's close"),
+	}
+}
+
 /// Observing a reset frees nothing: the bytes before it stay readable, and the stream keeps its
 /// slot until a read reaches the reset, or the reader stops or drops it.
 #[tokio::test]

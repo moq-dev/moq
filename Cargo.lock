@@ -4273,6 +4273,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "moq-archive-fuzz"
+version = "0.0.0"
+dependencies = [
+ "libfuzzer-sys",
+ "moq-archive",
+]
+
+[[package]]
 name = "moq-audio"
 version = "0.1.10"
 dependencies = [
@@ -4624,6 +4632,14 @@ dependencies = [
  "moq-net",
  "thiserror 2.0.21",
  "workspace-hack",
+]
+
+[[package]]
+name = "moq-loc-fuzz"
+version = "0.0.0"
+dependencies = [
+ "libfuzzer-sys",
+ "moq-loc",
 ]
 
 [[package]]

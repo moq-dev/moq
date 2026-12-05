@@ -44,11 +44,10 @@ versions `moq-audio` and `moq-rtmp` require are on crates.io before publishing t
 Also before publishing, claim `@moq/obs` ([moq-dev/moq#8721](https://github.com/moq-dev/moq/pull/8721)) as a
 `0.0.0` placeholder: npm has no entry for it (checked 2026-12-01), so `release-js.yml`'s
 trusted publish would fail. Then create `@moq/obs`'s first trusted publisher, and recreate those
-of `@moq/clock`, `@moq/libav`, `@moq/stats`, and `@moq/video`, which were claimed as `0.0.0`
-placeholders on 2026-11-24. npm expires a trusted publisher that no OIDC
+of `@moq/clock` and `@moq/libav` (which were claimed as `0.0.0` placeholders on 2026-11-24; `@moq/stats` and `@moq/video` were also claimed on 2026-11-24, but [js-packages-and-loc](/quest/m2/api-cut/js-packages-and-loc.md) marks both private before `0.22.0`, so they are no longer published). npm expires a trusted publisher that no OIDC
 exchange has validated about 48 hours after it is created, and only the
 package's Settings page shows it as Expired. Revoke each existing one (`npm trust list`,
-`npm trust revoke --id`; `@moq/obs` has none yet) and, for all five, run `npm trust github @moq/<name> --file
+`npm trust revoke --id`; `@moq/obs` has none yet) and, for the remaining published ones (`@moq/obs`, `@moq/clock`, `@moq/libav`), run `npm trust github @moq/<name> --file
 release-js.yml --repository moq-dev/moq --environment npm --allow-publish
 --allow-stage-publish`, then publish within 48 hours.
 Before publishing, confirm moq-dev/web-transport's release config no longer

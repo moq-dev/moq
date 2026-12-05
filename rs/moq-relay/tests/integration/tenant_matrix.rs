@@ -22,14 +22,10 @@ use moq_auth::{Event, Grant, Prefixes, Request};
 use moq_relay::Relay;
 use moq_tokio::quic::driver;
 
-use crate::refusals::{client, config};
+use crate::refusals::config;
+use crate::{client, timed};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
 
 /// Publish and subscribe everything under `root`, for an hour, without a re-check
 /// of its own: a test pushes one through `/sessions/revalidate` when it wants it.

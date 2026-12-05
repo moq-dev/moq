@@ -25,7 +25,7 @@ export class RequestOk {
 
 	static async #decode(r: Reader, version: IetfVersion): Promise<RequestOk> {
 		const parameters = await Parameters.decode(r, version, "request-ok");
-		await Properties.decode(r, version);
+		await Properties.decode(r);
 		return new RequestOk({ parameters });
 	}
 
