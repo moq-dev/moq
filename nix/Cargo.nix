@@ -21976,11 +21976,6 @@ rec {
             ];
           }
           {
-            name = "kongest";
-            packageId = "kongest";
-            features = [ "lab" ];
-          }
-          {
             name = "moq-shaper";
             packageId = "moq-shaper";
           }

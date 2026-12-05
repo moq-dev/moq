@@ -72,8 +72,7 @@ spike assumed no consumer; teleoperation uplinks are one):
   `doc/lib/*` gain the new variant; no new page.
 - SCReAMv2 landed as `kongest::scream::Scream`
   ([moq-dev/moq#7547](https://github.com/moq-dev/moq/pull/7547)). kuic's
-  `tests::scream` measures it on the sim beside BBR3, and moq-tokio's
-  `scream` integration tests over the real presets. Its estimate is a window
+  `tests::scream` measures it on the sim beside BBR3. Its estimate is a window
   over the RTT rather than a delivery rate: under application-limited media,
   each keyframe's burst raises it past the path's capacity, which matters
   for re-enabling a rung. Its frame p95 on the sim rose under #7606's
