@@ -963,9 +963,9 @@ impl State {
 	}
 
 	fn close(&mut self, error_code: VarInt, reason: String) {
-		// The endpoint's close was queued before this one, so it is the first close and its code
-		// and reason stand, though this driver has yet to take it.
-		let (error_code, reason) = match self.conn_events.take_close() {
+		// The endpoint's close was sent before this one, so it is the first close and its code
+		// and reason stand, though this driver may have yet to take it.
+		let (error_code, reason) = match self.conn_events.close() {
 			Some(endpoint) => {
 				self.close_seen = true;
 				endpoint
