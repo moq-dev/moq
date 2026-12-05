@@ -117,6 +117,10 @@ pub enum FrameDrops {
 	/// [`Encoder::encode`] yields an access unit. The cap becomes the target the
 	/// quantizer aims at, and the stream runs over it while a scene needs more
 	/// than the cap at the coarsest quantizer [`Config::qp`] allows.
+	///
+	/// Takes precedence over [`Qp::max`]: VideoToolbox may drop frames to keep
+	/// under a quantizer ceiling, so it leaves the ceiling unset and says so in
+	/// [`Applied::controls`].
 	Never,
 }
 
@@ -370,6 +374,8 @@ pub struct Config {
 	/// scene needs more than the cap at the coarsest quantizer [`Config::qp`]
 	/// allows. A backend that cannot rule drops out opens anyway, reports
 	/// [`FrameDrops::Allowed`] in [`Applied::frame_drops`], and logs a warning.
+	/// VideoToolbox rules drops out by leaving any [`Qp::max`] unset, since it
+	/// may drop frames to keep under one.
 	pub frame_drops: FrameDrops,
 	/// The quantizers the rate control may pick between. The default keeps each
 	/// backend's own floor and no ceiling; see [`Qp`].
