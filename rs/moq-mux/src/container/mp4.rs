@@ -39,7 +39,7 @@ use crate::container::fmp4::{self, Chunk, Error};
 const RESERVED: u64 = 16;
 
 /// The reserved box as a recording writes it, an empty `free` box.
-const FREE: [u8; RESERVED as usize] = [0, 0, 0, RESERVED as u8, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0];
+pub(crate) const FREE: [u8; RESERVED as usize] = [0, 0, 0, RESERVED as u8, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// What a `chpl` box's one-byte counts allow: chapters in the list, and bytes in a title.
 const CHPL_LIMIT: usize = 255;
@@ -338,6 +338,8 @@ pub fn repair<F: Read + Seek>(file: &mut F, chapters: &[Chapter]) -> Result<Opti
 	let Some(ftyp) = Atom::read(file, 0, eof)?.filter(|atom| atom.kind == *b"ftyp") else {
 		return Err(Error::Unrepairable("it does not start with an ftyp box").into());
 	};
+	// The finish keeps it, so one a player can't read would leave a file that never plays.
+	ftyp.decode::<_, mp4_atom::Ftyp>(file)?;
 	// Read as bytes, not a box: a finish cut short can leave it half `free` and half `mdat`.
 	let reserved = ftyp.end;
 	let Some(slot) = read_at(file, reserved, RESERVED, eof)? else {

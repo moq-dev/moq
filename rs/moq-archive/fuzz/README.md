@@ -33,6 +33,9 @@ Beyond "does not panic":
 - A key segment that parses as an object key or a track directory is the one that key or
   track encodes to, so no two segments name the same thing.
 
+`refused/archive/` holds inputs out of the format's range, IDs past `ID_MAX` in an object or
+`end` marker, which `fuzz::tests::refused` checks the target turns down.
+
 ## When something fails
 
 Fix the bug, then commit the input under `regressions/archive/`, which

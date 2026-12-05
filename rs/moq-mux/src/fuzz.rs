@@ -302,7 +302,7 @@ fn crashed_recording() -> Vec<u8> {
 	let (ftyp, rest) = bbb.split_at(28);
 	[
 		ftyp,
-		&[0, 0, 0, 16, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0],
+		&crate::container::mp4::FREE[..],
 		rest,
 	]
 	.concat()

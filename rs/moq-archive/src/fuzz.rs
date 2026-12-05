@@ -197,6 +197,23 @@ mod tests {
 		}
 	}
 
+	/// The inputs under `fuzz/refused/` are out of the format's range (IDs past `ID_MAX`), so
+	/// a decoder that starts taking one fails here rather than round-tripping it unnoticed.
+	#[test]
+	fn refused() {
+		let root =
+			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+				.join("fuzz/refused");
+		for (name, target) in TARGETS {
+			let entries = std::fs::read_dir(root.join(name)).expect("could not read the refused directory");
+			for entry in entries {
+				let path = entry.expect("could not read the refused directory").path();
+				let data = std::fs::read(&path).expect("could not read a refused input");
+				assert!(!target(&data), "{} accepted", path.display());
+			}
+		}
+	}
+
 	/// Replay the inputs committed under `fuzz/regressions/`, so a bug the fuzzer found stays
 	/// fixed on the stable toolchain, in the suite CI already runs.
 	#[test]
