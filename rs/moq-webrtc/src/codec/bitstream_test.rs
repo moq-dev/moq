@@ -219,13 +219,7 @@ async fn egress_opus_reads_the_rendition_container() {
 	);
 	let payload = Bytes::from_static(&[0xfc, 0xff, 0xfe]);
 	writer
-		.write(moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(20_000).unwrap(),
-			decode: None,
-			duration: None,
-			payload: payload.clone(),
-			keyframe: true,
-		})
+		.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(20_000).unwrap(), payload.clone()).with_keyframe(true))
 		.expect("write");
 
 	let mut config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
@@ -318,13 +312,7 @@ async fn egress_h264_avc1_counts_the_payload_as_read() {
 		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 	);
 	writer
-		.write(moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::ZERO,
-			decode: None,
-			duration: None,
-			payload: Bytes::from(stored.clone()),
-			keyframe: true,
-		})
+		.write(moq_mux::container::Frame::new(moq_net::Timestamp::ZERO, Bytes::from(stored.clone())).with_keyframe(true))
 		.expect("write");
 
 	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {

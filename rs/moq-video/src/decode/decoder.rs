@@ -785,13 +785,7 @@ mod tests {
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::from_micros(0).unwrap(),
-				decode: None,
-				duration: Some(Timestamp::from_micros(33_333).unwrap()),
-				payload: hevc_keyframe(),
-				keyframe: true,
-			})
+			.write(moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), hevc_keyframe()).with_keyframe(true).with_duration(Some(Timestamp::from_micros(33_333).unwrap())))
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 

@@ -5027,7 +5027,7 @@ async fn an_sdt_revision_dropping_the_service_retires_it() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);
@@ -5080,7 +5080,7 @@ async fn a_corrupt_sdt_keeps_the_last_good_snapshot() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);
@@ -5126,7 +5126,7 @@ async fn a_partial_sdt_revision_keeps_the_last_good_snapshot() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);
@@ -5177,7 +5177,7 @@ async fn a_selection_filters_eit_schedule() {
 		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
 	)
 	.unwrap();
-	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone());
+	let mut capture = crate::container::ts::si::Capture::new(broadcast, catalog.clone(), crate::container::ts::Catalog::mpegts_mut);
 	capture.select(1);
 	// One PCR interval, so the program clock places SI.
 	capture.pcr(0, 0);

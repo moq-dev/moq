@@ -1,6 +1,6 @@
 use bytes::Bytes;
 
-use super::{AudioFormat, ContainerFormat, VideoFormat};
+use super::{AudioFormat, ContainerFormat, StreamFormat, VideoFormat};
 use crate::catalog::VideoHint;
 
 /// What an audio importer needs to start: a format, its init bytes, and an optional label.
@@ -42,14 +42,17 @@ impl AudioInit {
 
 /// What a video importer needs to start: a format, optional init bytes, a label, and hints.
 ///
-/// `format` selects the codec parser (`"h264"`, `"h265"`, `"vp8"`, ...). `data` may be empty for a
-/// format that resolves in band; a [`hint`](Self::hint) can pin fields the stream never reveals
-/// (bitrate) or publish the catalog before the first keyframe. See [`VideoHint`].
+/// `format` selects the codec parser (`"h264"`, `"h265"`, `"vp8"`, ...): a [`VideoFormat`] for
+/// [`Track::video`](super::Track::video), or a [`StreamFormat`] for
+/// [`TrackStream::video`](super::TrackStream::video), which can split only a self-delimiting
+/// stream. `data` may be empty for a format that resolves in band; a [`hint`](Self::hint) can pin
+/// fields the stream never reveals (bitrate) or publish the catalog before the first keyframe. See
+/// [`VideoHint`].
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-pub struct VideoInit {
+pub struct VideoInit<F = VideoFormat> {
 	/// The video format, e.g. `"h264"` or `"vp8"`.
-	pub format: VideoFormat,
+	pub format: F,
 	/// Codec init bytes (an avcC, an hvcC, ...). May be empty for a format that resolves in band.
 	pub data: Bytes,
 	/// Human-readable rendition name for a track picker.
@@ -63,9 +66,9 @@ pub struct VideoInit {
 	pub priority: i8,
 }
 
-impl VideoInit {
+impl<F> VideoInit<F> {
 	/// An init with just a format and its codec init bytes (which may be empty).
-	pub fn new(format: VideoFormat, data: impl Into<Bytes>) -> Self {
+	pub fn new(format: F, data: impl Into<Bytes>) -> Self {
 		Self {
 			format,
 			data: data.into(),
@@ -73,6 +76,29 @@ impl VideoInit {
 			hint: VideoHint::default(),
 			priority: hang::catalog::PRIORITY.video,
 		}
+	}
+}
+
+impl TryFrom<VideoInit> for VideoInit<StreamFormat> {
+	type Error = crate::Error;
+
+	/// Narrow to a byte-stream init, failing with
+	/// [`NotSelfDescribing`](crate::Error::NotSelfDescribing) for a format a stream can't split.
+	fn try_from(init: VideoInit) -> Result<Self, Self::Error> {
+		let VideoInit {
+			format,
+			data,
+			label,
+			hint,
+			priority,
+		} = init;
+		Ok(Self {
+			format: format.try_into()?,
+			data,
+			label,
+			hint,
+			priority,
+		})
 	}
 }
 

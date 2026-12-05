@@ -2493,13 +2493,7 @@ mod tests {
 	#[test]
 	fn an_unrepresentable_timestamp_is_refused() {
 		gst::init().unwrap();
-		let frame = moq_mux::container::Frame {
-			timestamp: Timestamp::from_scale(1 << 60, 1).unwrap(),
-			decode: None,
-			payload: bytes::Bytes::new(),
-			keyframe: true,
-			duration: None,
-		};
+		let frame = moq_mux::container::Frame::new(Timestamp::from_scale(1 << 60, 1).unwrap(), bytes::Bytes::new()).with_keyframe(true);
 		assert!(super::build_buffer(frame, super::TrackKind::Video).is_err());
 	}
 }
@@ -2768,16 +2762,10 @@ mod session_tests {
 						let other = 1 - first;
 						let mut write = |index: usize, seconds: u64| {
 							tracks[index]
-								.write(moq_mux::container::Frame {
-									decode: None,
-									timestamp: moq_net::Timestamp::from_scale(seconds * scales[index], scales[index])
-										.unwrap(),
-									payload: bytes::Bytes::from_static(&[0xf8]),
-									keyframe: true,
-									duration: Some(
+								.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_scale(seconds * scales[index], scales[index])
+										.unwrap(), bytes::Bytes::from_static(&[0xf8])).with_keyframe(true).with_duration(Some(
 										moq_net::Timestamp::from_scale(scales[index] / 50, scales[index]).unwrap(),
-									),
-								})
+									)))
 								.unwrap();
 							rx.recv_timeout(Duration::from_secs(10))
 								.expect("reader did not deliver frame")
@@ -3318,13 +3306,7 @@ mod session_tests {
 		);
 		let mut write = |i: u64| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
-					decode: None,
-					payload: bytes::Bytes::from(vec![i as u8; 64]),
-					keyframe: i == 0,
-					duration: None,
-				})
+				.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(i * 33_000).unwrap(), bytes::Bytes::from(vec![i as u8; 64])).with_keyframe(i == 0))
 				.unwrap();
 		};
 
@@ -3464,13 +3446,7 @@ mod session_tests {
 		);
 		let mut write = |i: u64| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
-					decode: None,
-					payload: bytes::Bytes::from(vec![i as u8; 64]),
-					keyframe: i == 0 || i == HEAD,
-					duration: None,
-				})
+				.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(i * 33_000).unwrap(), bytes::Bytes::from(vec![i as u8; 64])).with_keyframe(i == 0 || i == HEAD))
 				.unwrap();
 		};
 		let wait_for = |n: u64| {
@@ -3608,13 +3584,7 @@ mod session_tests {
 		);
 		for i in 0..FRAMES {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
-					decode: None,
-					payload: bytes::Bytes::from(vec![i as u8; 64]),
-					keyframe: i == 0,
-					duration: None,
-				})
+				.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(i * 33_000).unwrap(), bytes::Bytes::from(vec![i as u8; 64])).with_keyframe(i == 0))
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -3664,13 +3634,7 @@ mod session_tests {
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
 		let container = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
-		let keyframe = moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
-			decode: None,
-			payload: bytes::Bytes::from(vec![0; 64]),
-			keyframe: true,
-			duration: None,
-		};
+		let keyframe = moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::from(vec![0; 64])).with_keyframe(true);
 		let mut producer =
 			moq_mux::container::Producer::new(broadcast.create_track("video", info.clone()).unwrap(), container());
 		producer.write(keyframe.clone()).unwrap();
@@ -3960,13 +3924,7 @@ mod session_tests {
 		/// The keyframe [`Self::write`] writes for `tag`.
 		fn frame(&self, tag: u8) -> moq_mux::container::Frame {
 			let elapsed = (self.clock.time() - self.start).useconds();
-			moq_mux::container::Frame {
-				timestamp: moq_net::Timestamp::from_micros(elapsed).unwrap(),
-				decode: None,
-				payload: bytes::Bytes::from(vec![tag; 64]),
-				keyframe: true,
-				duration: None,
-			}
+			moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(elapsed).unwrap(), bytes::Bytes::from(vec![tag; 64])).with_keyframe(true)
 		}
 
 		/// Move the timestamps of later frames `by` ahead.

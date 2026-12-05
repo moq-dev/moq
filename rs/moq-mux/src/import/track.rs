@@ -10,11 +10,11 @@ use crate::catalog::VideoHint;
 use crate::catalog::hang::CatalogExt;
 use crate::container::Frame;
 
-use super::{AudioFormat, AudioInit, VideoFormat, VideoInit};
+use super::{AudioFormat, AudioInit, StreamFormat, VideoFormat, VideoInit};
 
 /// The caller's video fields, defaulting the codec from the format when the codec carries no extra
 /// parameters (VP8), so a hint with a codec can publish before the first frame.
-fn video_hint(init: &VideoInit, default_codec: Option<hang::catalog::VideoCodec>) -> VideoHint {
+fn video_hint<F>(init: &VideoInit<F>, default_codec: Option<hang::catalog::VideoCodec>) -> VideoHint {
 	let mut hint = init.hint.clone();
 	hint.label = init.label.clone();
 	if hint.codec.is_none() {
@@ -707,27 +707,23 @@ impl TrackStream {
 	pub fn video<E: CatalogExt>(
 		request: moq_net::track::Request,
 		reserved: crate::catalog::Reserved<E>,
-		init: VideoInit,
+		init: VideoInit<StreamFormat>,
 	) -> Result<Self> {
 		let track = request.accept(track_info(&reserved, init.priority, &init.hint.container)?);
 		let hint = video_hint(&init, None);
-		// Only the self-delimiting codecs can be recovered from a raw byte stream.
 		let kind = match init.format {
-			VideoFormat::H264 => TrackStreamKind::H264 {
+			StreamFormat::H264 => TrackStreamKind::H264 {
 				split: crate::codec::h264::Split::new(),
 				import: crate::codec::h264::Import::new(track, reserved, hint)?,
 			},
-			VideoFormat::H265 => TrackStreamKind::H265 {
+			StreamFormat::H265 => TrackStreamKind::H265 {
 				split: crate::codec::h265::Split::new(),
 				import: crate::codec::h265::Import::new(track, reserved, hint)?,
 			},
-			VideoFormat::Av01 => TrackStreamKind::Av01 {
+			StreamFormat::Av01 => TrackStreamKind::Av01 {
 				split: crate::codec::av1::Split::new(),
 				import: crate::codec::av1::Import::new(track, reserved, hint)?,
 			},
-			// The rest need length prefixes or an out-of-band config record, so a raw byte stream
-			// carries no boundaries to split on.
-			format => return Err(crate::Error::NotSelfDescribing(format.to_string())),
 		};
 
 		let mut stream = Self {
@@ -1839,7 +1835,7 @@ mod tests {
 		let mut stream = TrackStream::video(
 			broadcast.reserve_track("video").unwrap(),
 			catalog.reserve(),
-			VideoInit::new(VideoFormat::H264, h264_init()),
+			VideoInit::new(StreamFormat::H264, h264_init()),
 		)
 		.unwrap();
 		let mut track = consumer.track("video").unwrap().subscribe(None).await.unwrap();
@@ -2056,14 +2052,14 @@ mod tests {
 
 		let (_, av1_keyframe) = av1_init_and_keyframe();
 		let cases = [
-			(VideoFormat::H264, [h264_init(), annexb(&[H264_IDR])].concat(), H264_IDR),
+			(StreamFormat::H264, [h264_init(), annexb(&[H264_IDR])].concat(), H264_IDR),
 			(
-				VideoFormat::H265,
+				StreamFormat::H265,
 				annexb(&[h265::fixtures::VPS, h265::fixtures::SPS, h265::fixtures::PPS, H265_IDR]),
 				H265_IDR,
 			),
 			(
-				VideoFormat::Av01,
+				StreamFormat::Av01,
 				av1_keyframe.clone(),
 				&av1_keyframe[av1_keyframe.len() - 3..],
 			),
@@ -2102,7 +2098,7 @@ mod tests {
 		let mut import = TrackStream::video(
 			request,
 			catalog.reserve(),
-			VideoInit::new(VideoFormat::H264, Vec::new()),
+			VideoInit::new(StreamFormat::H264, Vec::new()),
 		)
 		.unwrap();
 		// Every group is written before anything reads, which the default
@@ -2172,7 +2168,7 @@ mod tests {
 		let mut import = TrackStream::video(
 			request,
 			catalog.reserve(),
-			VideoInit::new(VideoFormat::Av01, Vec::new()),
+			VideoInit::new(StreamFormat::Av01, Vec::new()),
 		)
 		.unwrap();
 

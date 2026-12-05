@@ -802,13 +802,7 @@ mod tests {
 	}
 
 	fn payload_frame(micros: u64, keyframe: bool, payload: &'static [u8]) -> moq_mux::container::Frame {
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			payload: bytes::Bytes::from_static(payload),
-			keyframe,
-			duration: None,
-		}
+		moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), bytes::Bytes::from_static(payload)).with_keyframe(keyframe)
 	}
 
 	/// A VP8 key frame whose 320x240 geometry is only known inline.
@@ -816,13 +810,7 @@ mod tests {
 
 	fn vp8_frame(micros: u64, keyframe: bool) -> moq_mux::container::Frame {
 		let payload = if keyframe { KEYFRAME } else { &[0x31, 0x00, 0x00][..] };
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			payload: bytes::Bytes::copy_from_slice(payload),
-			keyframe,
-			duration: None,
-		}
+		moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), bytes::Bytes::copy_from_slice(payload)).with_keyframe(keyframe)
 	}
 
 	fn video_config() -> hang::catalog::VideoConfig {
@@ -2252,13 +2240,7 @@ mod tests {
 		// The new run's keyframes are 640x480 under the same catalog.
 		for micros in [6_000_000, 8_000_000, 10_000_000] {
 			media
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-					decode: None,
-					payload: bytes::Bytes::from_static(&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01]),
-					keyframe: true,
-					duration: None,
-				})
+				.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), bytes::Bytes::from_static(&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01])).with_keyframe(true))
 				.unwrap();
 		}
 		let _ = kio::clock::timeout(Duration::from_secs(5), rendition.playable()).await;

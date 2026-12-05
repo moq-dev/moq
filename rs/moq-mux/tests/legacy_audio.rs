@@ -97,13 +97,7 @@ async fn one_packet_opus_groups_read_on_without_a_gap() {
 			let start = moq_net::Timestamp::from_micros(n * 20_000).unwrap();
 			let end = moq_net::Timestamp::from_micros((n + 1) * 20_000).unwrap();
 			producer
-				.write(Frame {
-					timestamp: start,
-					decode: None,
-					payload: Bytes::from_static(&PACKET),
-					keyframe: true,
-					duration: None,
-				})
+				.write(Frame::new(start, Bytes::from_static(&PACKET)).with_keyframe(true))
 				.unwrap();
 			producer.cut(Some(end)).unwrap();
 			let read = kio::clock::timeout(TIMEOUT, reader.read())
@@ -156,13 +150,7 @@ async fn a_dropped_run_waits_for_the_next_groups_first_packet() {
 			let start = n * 20_000;
 			let early = kio::clock::timeout(Duration::from_millis(50), reader.read()).await;
 			assert!(early.is_err(), "{version}: read {early:?} before packet {n} landed");
-			let packet = Frame {
-				timestamp: moq_net::Timestamp::from_micros(start).unwrap(),
-				decode: None,
-				payload: Bytes::from_static(&PACKET),
-				keyframe: true,
-				duration: None,
-			};
+			let packet = Frame::new(moq_net::Timestamp::from_micros(start).unwrap(), Bytes::from_static(&PACKET)).with_keyframe(true);
 			// The packet appends its group, declaring every start since the previous one skipped.
 			let mut group = None;
 			container
@@ -217,13 +205,7 @@ async fn an_old_publishers_marker_group_reads_as_an_end() {
 		for (start, payload) in [(0, &PACKET[..]), (20_000, &[][..]), (1_000_000, &PACKET[..])] {
 			let timestamp = moq_net::Timestamp::from_micros(start).unwrap();
 			let mut group = None;
-			let frame = Frame {
-				timestamp,
-				decode: None,
-				payload: Bytes::copy_from_slice(payload),
-				keyframe: true,
-				duration: None,
-			};
+			let frame = Frame::new(timestamp, Bytes::copy_from_slice(payload)).with_keyframe(true);
 			container
 				.write(&mut moq_mux::container::Writer::new(&track, &mut group), &[frame])
 				.unwrap();

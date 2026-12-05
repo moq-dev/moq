@@ -685,13 +685,7 @@ mod tests {
 		} else {
 			&[0x31, 0x00, 0x00][..]
 		};
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			payload: Bytes::copy_from_slice(payload),
-			keyframe,
-			duration: None,
-		}
+		moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), Bytes::copy_from_slice(payload)).with_keyframe(keyframe)
 	}
 
 	const TIMEOUT: Duration = Duration::from_secs(10);

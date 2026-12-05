@@ -106,7 +106,7 @@ mod video;
 ///
 /// PTS values follow the program's timestamp history across their 33-bit wrap,
 /// including the PCR history before a data-only program gains media.
-pub struct Import<E: catalog::Catalog = ()> {
+pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: crate::catalog::Producer<E>,
 	container: hang::catalog::Container,
@@ -192,6 +192,8 @@ pub struct Import<E: catalog::Catalog = ()> {
 	/// are not PES, so they are reassembled as sections rather than PES-parsed. Keyed by
 	/// PID. SCTE-35 is detected via the PMT 'CUEI' registration descriptor.
 	sections: HashMap<u16, SectionStream<E>>,
+	/// Reaches the catalog extension's `mpegts` section, if it carries one.
+	mpegts: catalog::Access<E>,
 	/// Whether the catalog can carry the `mpegts` section, sampled once at construction.
 	/// A base `Catalog<()>` can't, so its undecoded PIDs route to `Stream::Ignored`.
 	supports_mpegts: bool,
@@ -236,9 +238,27 @@ pub struct Import<E: catalog::Catalog = ()> {
 	input: crate::container::Input,
 }
 
-impl<E: catalog::Catalog> Import<E> {
-	/// Import a byte stream into the broadcast using its reserved catalog producer.
-	pub fn new(broadcast: moq_net::broadcast::Producer, reserved: crate::catalog::Reserved<E>) -> Self {
+impl<E: crate::catalog::hang::CatalogExt> Import<E> {
+	/// Import a byte stream into the broadcast using its reserved catalog producer, recording
+	/// MPEG-TS details in the extension's `mpegts` section when it carries one.
+	pub fn new(broadcast: moq_net::broadcast::Producer, reserved: crate::catalog::Reserved<E>) -> Self
+	where
+		E: catalog::Catalog,
+	{
+		Self::with_access(broadcast, reserved, E::mpegts_mut)
+	}
+
+	/// Import into a catalog whose extension carries no `mpegts` section, so undecoded streams are
+	/// ignored rather than carried verbatim.
+	pub(crate) fn untyped(broadcast: moq_net::broadcast::Producer, reserved: crate::catalog::Reserved<E>) -> Self {
+		Self::with_access(broadcast, reserved, |_| None)
+	}
+
+	fn with_access(
+		broadcast: moq_net::broadcast::Producer,
+		reserved: crate::catalog::Reserved<E>,
+		mpegts_mut: catalog::Access<E>,
+	) -> Self {
 		let container = hang::catalog::Container::default();
 		// A long-lived producer handle for catalog edits (mpegts sections, later PMTs); the passed
 		// reservation gates the initial publish and is dropped once the first PES anchors.
@@ -246,7 +266,7 @@ impl<E: catalog::Catalog> Import<E> {
 		// Sample the real catalog once at construction, not E::default(): an extension
 		// may carry the section by value, and a snapshot clones under the mutex (no publish).
 		let mut snapshot = catalog.snapshot();
-		let mpegts = snapshot.ext.mpegts_mut();
+		let mpegts = mpegts_mut(&mut snapshot.ext);
 		let supports_mpegts = mpegts.is_some();
 		// A rate the catalog already records measured this multiplex, so the catalog needn't wait.
 		let measured = mpegts.as_deref().and_then(|mpegts| mpegts.mux_rate);
@@ -255,9 +275,9 @@ impl<E: catalog::Catalog> Import<E> {
 			.map(|mpegts| std::mem::take(&mut mpegts.program_descriptors))
 			.unwrap_or_default();
 		if supports_mpegts {
-			catalog.count_ext_tracks(|ext: &mut E| ext.mpegts_mut().is_some_and(|mpegts| mpegts.has_track()));
+			catalog.count_ext_tracks(move |ext: &mut E| mpegts_mut(ext).is_some_and(|mpegts| mpegts.has_track()));
 		}
-		let si = super::si::Capture::new(broadcast.clone(), catalog.clone());
+		let si = super::si::Capture::new(broadcast.clone(), catalog.clone(), mpegts_mut);
 		let timebase = catalog.timebase();
 		Self {
 			broadcast,
@@ -293,6 +313,7 @@ impl<E: catalog::Catalog> Import<E> {
 			published: false,
 			initialized: false,
 			sections: HashMap::new(),
+			mpegts: mpegts_mut,
 			supports_mpegts,
 			es_descriptors: HashMap::new(),
 			recorded_media: HashMap::new(),
@@ -813,7 +834,7 @@ impl<E: catalog::Catalog> Import<E> {
 		// Record the program-level descriptors as the PMT revises them; export re-emits them
 		// verbatim, including the original CUEI.
 		if self.supports_mpegts && self.program_info != pmt.program_info {
-			if let Some(mpegts) = self.catalog.edit()?.ext.mpegts_mut() {
+			if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
 				mpegts.program_descriptors = pmt.program_info.clone();
 			}
 			self.program_info = pmt.program_info.clone();
@@ -1079,6 +1100,7 @@ impl<E: catalog::Catalog> Import<E> {
 			_ => Stream::PesPacket(Box::new(PesPacketStream::new(
 				self.broadcast.clone(),
 				self.catalog.clone(),
+				self.mpegts,
 				pid.as_u16(),
 				stream_type,
 				descriptors.to_vec(),
@@ -1163,6 +1185,7 @@ impl<E: catalog::Catalog> Import<E> {
 		let mut stream = SectionStream::new(
 			self.broadcast.clone(),
 			self.catalog.clone(),
+			self.mpegts,
 			pid.as_u16(),
 			stream_type,
 			descriptors,
@@ -1244,7 +1267,7 @@ impl<E: catalog::Catalog> Import<E> {
 			// A verbatim entry leaves with its stream; a decoded track's is recorded here.
 			if let Some(name) = self.recorded_media.remove(&pid)
 				&& stream.media_track_name().is_some()
-				&& let Some(mpegts) = self.catalog.edit()?.ext.mpegts_mut()
+				&& let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext)
 			{
 				mpegts.tracks.remove(&name);
 			}
@@ -1684,7 +1707,7 @@ impl<E: catalog::Catalog> Import<E> {
 	/// only when a window sets a new high, ever more rarely.
 	fn record_mux_rate(&mut self) -> Result<()> {
 		let rate = self.mux_rate.published();
-		if let Some(mpegts) = self.catalog.edit()?.ext.mpegts_mut() {
+		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
 			mpegts.mux_rate = rate;
 		}
 		Ok(())
@@ -1704,7 +1727,7 @@ impl<E: catalog::Catalog> Import<E> {
 			return Ok(());
 		}
 		let descriptors = self.es_descriptors.get(&pid.as_u16()).cloned().unwrap_or_default();
-		if let Some(mpegts) = self.catalog.edit()?.ext.mpegts_mut() {
+		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
 			// A format change moved the PID to a new track, whose entry replaces the ended one's.
 			if let Some(previous) = self.recorded_media.get(&pid) {
 				mpegts.tracks.remove(previous);
@@ -1772,7 +1795,7 @@ impl<E: catalog::Catalog> Import<E> {
 		if !self.supports_mpegts {
 			return Ok(());
 		}
-		if let Some(mpegts) = self.catalog.edit()?.ext.mpegts_mut() {
+		if let Some(mpegts) = (self.mpegts)(&mut self.catalog.edit()?.ext) {
 			let program = mpegts.program.get_or_insert_with(Default::default);
 			program.transport_stream_id = transport_stream_id;
 			program.program_number = entry.program_number;
@@ -1956,7 +1979,7 @@ impl<E: catalog::Catalog> Import<E> {
 		}
 		let si = std::mem::replace(
 			&mut self.si,
-			super::si::Capture::new(self.broadcast.clone(), self.catalog.clone()),
+			super::si::Capture::new(self.broadcast.clone(), self.catalog.clone(), self.mpegts),
 		);
 		si.abort(err);
 		self.initial_reservation = None;
@@ -1974,11 +1997,11 @@ impl<E: catalog::Catalog> Import<E> {
 /// # }
 /// ```
 #[must_use = "dropping it releases the tracks and their catalog renditions"]
-pub struct Finished<E: catalog::Catalog = ()> {
+pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
 	import: Import<E>,
 }
 
-impl<E: catalog::Catalog> Finished<E> {
+impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
 	/// What every elementary stream delivered; see [`Import::stats`].
 	pub fn stats(&self) -> stats::Snapshot {
 		self.import.stats()
@@ -1991,7 +2014,7 @@ impl<E: catalog::Catalog> Finished<E> {
 	}
 }
 
-impl<E: catalog::Catalog> Drop for Import<E> {
+impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 	/// End the input unless it already ended.
 	fn drop(&mut self) {
 		if matches!(self.input, crate::container::Input::Open)
@@ -2190,9 +2213,10 @@ impl Pending {
 
 /// Create a track for an undecoded stream and record `entry`, its carriage record, under its
 /// name in the `mpegts` catalog section. Shared by the section and whole-PES paths.
-fn register_verbatim<E: catalog::Catalog>(
+fn register_verbatim<E: crate::catalog::hang::CatalogExt>(
 	broadcast: &mut moq_net::broadcast::Producer,
 	catalog: &mut crate::catalog::Producer<E>,
+	mpegts_mut: catalog::Access<E>,
 	entry: catalog::Track,
 ) -> Result<crate::container::Producer<crate::catalog::hang::Wire>> {
 	// Verbatim payloads ride the legacy container, which normalizes the per-frame
@@ -2213,7 +2237,7 @@ fn register_verbatim<E: catalog::Catalog>(
 	let media = catalog.media_raw(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data))?;
 
 	let mut guard = catalog.edit()?;
-	let Some(mpegts) = guard.ext.mpegts_mut() else {
+	let Some(mpegts) = mpegts_mut(&mut guard.ext) else {
 		// supports_mpegts was true when sampled at construction; None here means the
 		// catalog dropped the section since.
 		bail!("catalog extension no longer carries an mpegts section");
@@ -2225,25 +2249,30 @@ fn register_verbatim<E: catalog::Catalog>(
 }
 
 /// Remove a verbatim track's entry from the `mpegts` catalog section on drop.
-fn unregister_verbatim<E: catalog::Catalog>(catalog: &mut crate::catalog::Producer<E>, name: &str) {
+fn unregister_verbatim<E: crate::catalog::hang::CatalogExt>(
+	catalog: &mut crate::catalog::Producer<E>,
+	mpegts_mut: catalog::Access<E>,
+	name: &str,
+) {
 	// A closed catalog has nothing left to unregister from.
 	let Ok(mut catalog) = catalog.edit() else {
 		return;
 	};
-	if let Some(mpegts) = catalog.ext.mpegts_mut() {
+	if let Some(mpegts) = mpegts_mut(&mut catalog.ext) {
 		mpegts.tracks.remove(name);
 	}
 }
 
 /// Owns a verbatim track's `mpegts` catalog entry, removing it however the stream ends.
-struct VerbatimEntry<E: catalog::Catalog> {
+struct VerbatimEntry<E: crate::catalog::hang::CatalogExt> {
 	catalog: crate::catalog::Producer<E>,
+	mpegts: catalog::Access<E>,
 	name: String,
 }
 
-impl<E: catalog::Catalog> Drop for VerbatimEntry<E> {
+impl<E: crate::catalog::hang::CatalogExt> Drop for VerbatimEntry<E> {
 	fn drop(&mut self) {
-		unregister_verbatim(&mut self.catalog, &self.name);
+		unregister_verbatim(&mut self.catalog, self.mpegts, &self.name);
 	}
 }
 
@@ -2254,7 +2283,7 @@ impl<E: catalog::Catalog> Drop for VerbatimEntry<E> {
 /// intercepted before the mpeg2ts reader (which would PES-parse it and abort).
 /// The byte-level reassembly lives in [`SectionReassembler`]; this type owns the
 /// track and catalog entry and places each section on the PCR clock.
-struct SectionStream<E: catalog::Catalog> {
+struct SectionStream<E: crate::catalog::hang::CatalogExt> {
 	track: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// Clears this track's catalog entry on drop.
 	_entry: VerbatimEntry<E>,
@@ -2264,10 +2293,11 @@ struct SectionStream<E: catalog::Catalog> {
 	staging: Arc<Staging>,
 }
 
-impl<E: catalog::Catalog> SectionStream<E> {
+impl<E: crate::catalog::hang::CatalogExt> SectionStream<E> {
 	fn new(
 		mut broadcast: moq_net::broadcast::Producer,
 		mut catalog: crate::catalog::Producer<E>,
+		mpegts: catalog::Access<E>,
 		pid: u16,
 		stream_type: u8,
 		descriptors: Vec<catalog::Descriptor>,
@@ -2278,10 +2308,11 @@ impl<E: catalog::Catalog> SectionStream<E> {
 			verbatim: Some(catalog::Verbatim::new(stream_type, catalog::Framing::Section)),
 			pes_packet: None,
 		};
-		let track = register_verbatim(&mut broadcast, &mut catalog, entry)?;
+		let track = register_verbatim(&mut broadcast, &mut catalog, mpegts, entry)?;
 		let entry = VerbatimEntry {
 			name: track.name().to_string(),
 			catalog,
+			mpegts,
 		};
 		Ok(Self {
 			track,
@@ -2436,7 +2467,7 @@ fn adjust_splice(section: &mut [u8], offset: Offset) {
 /// they depend on pictures a subscriber never gets. A video PES ending in part of a start code
 /// waits for the next PES on the stream, or for the stream to end, to tell whether a sequence
 /// header begins in it.
-struct PesPacketStream<E: catalog::Catalog> {
+struct PesPacketStream<E: crate::catalog::hang::CatalogExt> {
 	track: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// Clears this track's catalog entry on drop.
 	_entry: VerbatimEntry<E>,
@@ -2484,10 +2515,11 @@ impl Held {
 	}
 }
 
-impl<E: catalog::Catalog> PesPacketStream<E> {
+impl<E: crate::catalog::hang::CatalogExt> PesPacketStream<E> {
 	fn new(
 		mut broadcast: moq_net::broadcast::Producer,
 		mut catalog: crate::catalog::Producer<E>,
+		mpegts: catalog::Access<E>,
 		pid: u16,
 		stream_type: u8,
 		descriptors: Vec<catalog::Descriptor>,
@@ -2498,10 +2530,11 @@ impl<E: catalog::Catalog> PesPacketStream<E> {
 			verbatim: None,
 			pes_packet: Some(catalog::PesPacket::new(stream_type)),
 		};
-		let track = register_verbatim(&mut broadcast, &mut catalog, entry)?;
+		let track = register_verbatim(&mut broadcast, &mut catalog, mpegts, entry)?;
 		let entry = VerbatimEntry {
 			name: track.name().to_string(),
 			catalog,
+			mpegts,
 		};
 		Ok(Self {
 			track,
@@ -3201,7 +3234,7 @@ fn straddled_header(before: &[u8], after: &[u8]) -> bool {
 }
 
 /// One elementary stream's codec importer.
-enum Stream<E: catalog::Catalog = ()> {
+enum Stream<E: crate::catalog::hang::CatalogExt = ()> {
 	H264 {
 		split: h264::Split,
 		assembly: video::Assembly,
@@ -3223,7 +3256,7 @@ enum Stream<E: catalog::Catalog = ()> {
 	Ignored,
 }
 
-impl<E: catalog::Catalog> Stream<E> {
+impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 	/// Route one reassembled PES, returning how many access units it published.
 	fn write(&mut self, pending: Pending, batched: bool) -> Result<u64> {
 		match self {

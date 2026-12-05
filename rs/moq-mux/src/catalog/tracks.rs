@@ -17,7 +17,7 @@ use super::hang::{Catalog, CatalogExt};
 /// ```
 /// # use std::collections::BTreeMap;
 /// # use hang::catalog::{JsonConfig, Mode};
-/// # use moq_mux::catalog::{Estimate, RenditionConfig};
+/// # use moq_mux::catalog::{Estimate, Published, RenditionConfig};
 /// # use moq_mux::catalog::hang::Catalog;
 /// # use serde::{Deserialize, Serialize};
 /// #[derive(Serialize, Deserialize, Clone, Default)]
@@ -37,6 +37,8 @@ use super::hang::{Catalog, CatalogExt};
 ///         &mut self.config
 ///     }
 /// }
+///
+/// impl Published for Mavlink {}
 ///
 /// impl RenditionConfig<Ext> for Mavlink {
 ///     fn insert(self, catalog: &mut Catalog<Ext>, name: &str) {
@@ -88,7 +90,7 @@ use super::hang::{Catalog, CatalogExt};
 ///
 /// [`Reserved::track`] and [`Producer::track`](super::Producer::track) enroll the track in the
 /// broadcast timeline, measure it, and keep its estimate current automatically.
-pub trait RenditionConfig<E: CatalogExt>: Clone + Send + 'static {
+pub trait RenditionConfig<E: CatalogExt>: Published {
 	/// Whether container or data-track writes should update this config's estimate fields.
 	fn detects() -> bool {
 		false
@@ -111,6 +113,20 @@ pub trait RenditionConfig<E: CatalogExt>: Clone + Send + 'static {
 	/// Replace the config's [`Estimate`] fields. Defaults to discarding them.
 	fn set_estimate(&mut self, _estimate: Estimate) {}
 }
+
+/// A config type a catalog rendition publishes: the half of [`RenditionConfig`] that doesn't name
+/// the catalog extension.
+///
+/// It gates the [`container::Producer`](crate::container::Producer) methods that edit a published
+/// rendition, so a producer built without one (`Producer<C, ()>`) has none of them. Implement it
+/// (no methods) beside [`RenditionConfig`].
+pub trait Published: Clone + Send + 'static {}
+
+impl Published for hang::catalog::JsonConfig {}
+impl Published for hang::catalog::BinaryConfig {}
+impl Published for hang::catalog::VideoConfig {}
+impl Published for hang::catalog::AudioConfig {}
+impl Published for hang::catalog::TextConfig {}
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::JsonConfig {
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
@@ -1477,6 +1493,7 @@ mod tests {
 			bitrate: Option<u64>,
 		}
 
+		impl super::Published for Telemetry {}
 		impl RenditionConfig<TelemetryExt> for Telemetry {
 			fn detects() -> bool {
 				true
@@ -1523,6 +1540,7 @@ mod tests {
 			wrote: bool,
 		}
 
+		impl super::Published for Exploding {}
 		impl RenditionConfig<TelemetryExt> for Exploding {
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				if self.wrote {
@@ -1569,6 +1587,7 @@ mod tests {
 		#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 		struct Stubborn;
 
+		impl super::Published for Stubborn {}
 		impl RenditionConfig<TelemetryExt> for Stubborn {
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				catalog.ext.stubborn.insert(name.to_string(), self);
@@ -1626,6 +1645,7 @@ mod tests {
 		#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 		struct Solo;
 
+		impl super::Published for Solo {}
 		impl RenditionConfig<TelemetryExt> for Solo {
 			fn insert(self, catalog: &mut Catalog<TelemetryExt>, name: &str) {
 				catalog.ext.solo.insert(name.to_string(), self);

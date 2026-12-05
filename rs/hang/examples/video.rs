@@ -99,36 +99,18 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	);
 
 	// Not real frames of course. The first frame is a keyframe and starts the first group.
-	let frame = moq_mux::container::Frame {
-		timestamp: moq_net::Timestamp::from_secs(1).unwrap(),
-		decode: None,
-		payload: Bytes::from_static(b"keyframe NAL data"),
-		keyframe: true,
-		duration: None,
-	};
+	let frame = moq_mux::container::Frame::new(moq_net::Timestamp::from_secs(1).unwrap(), Bytes::from_static(b"keyframe NAL data")).with_keyframe(true);
 	producer.write(frame)?;
 
 	kio::clock::sleep(tokio::time::Duration::from_secs(1)).await;
 
-	let frame = moq_mux::container::Frame {
-		timestamp: moq_net::Timestamp::from_secs(2).unwrap(),
-		decode: None,
-		payload: Bytes::from_static(b"delta NAL data"),
-		keyframe: false,
-		duration: None,
-	};
+	let frame = moq_mux::container::Frame::new(moq_net::Timestamp::from_secs(2).unwrap(), Bytes::from_static(b"delta NAL data"));
 	producer.write(frame)?;
 
 	kio::clock::sleep(tokio::time::Duration::from_secs(1)).await;
 
 	// Marking this frame as a keyframe closes the current group and starts a new one.
-	let frame = moq_mux::container::Frame {
-		timestamp: moq_net::Timestamp::from_secs(3).unwrap(),
-		decode: None,
-		payload: Bytes::from_static(b"keyframe NAL data"),
-		keyframe: true,
-		duration: None,
-	};
+	let frame = moq_mux::container::Frame::new(moq_net::Timestamp::from_secs(3).unwrap(), Bytes::from_static(b"keyframe NAL data")).with_keyframe(true);
 	producer.write(frame)?;
 
 	// Sleep before exiting and closing the broadcast.

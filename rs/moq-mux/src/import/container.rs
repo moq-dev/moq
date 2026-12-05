@@ -8,7 +8,7 @@ use super::{ContainerFormat, ContainerInit};
 use crate::Result;
 
 /// The concrete container importers [`Demuxer`] dispatches to.
-enum ContainerImpl<E: crate::container::ts::Catalog = ()> {
+enum ContainerImpl<E: crate::catalog::hang::CatalogExt = ()> {
 	// Boxed because it's a large struct and clippy complains about the size.
 	Fmp4(Box<crate::container::fmp4::Import<E>>),
 	Mkv(Box<crate::container::mkv::Import<E>>),
@@ -16,7 +16,7 @@ enum ContainerImpl<E: crate::container::ts::Catalog = ()> {
 	Flv(Box<crate::container::flv::Import<E>>),
 }
 
-impl<E: crate::container::ts::Catalog> ContainerImpl<E> {
+impl<E: crate::catalog::hang::CatalogExt> ContainerImpl<E> {
 	fn new(
 		broadcast: moq_net::broadcast::Producer,
 		reserved: crate::catalog::Reserved<E>,
@@ -29,7 +29,9 @@ impl<E: crate::container::ts::Catalog> ContainerImpl<E> {
 				Self::Fmp4(Box::new(fmp4::Import::new(broadcast, reserved).with_timebase(timebase)))
 			}
 			ContainerFormat::Mkv => Self::Mkv(Box::new(mkv::Import::new(broadcast, reserved).with_timebase(timebase))),
-			ContainerFormat::Ts => Self::Ts(Box::new(ts::Import::new(broadcast, reserved).with_timebase(timebase))),
+			// Generic over any extension, so nothing is recorded in an `mpegts` section; a caller
+			// that wants it builds a `ts::Import` over an extension that carries one.
+			ContainerFormat::Ts => Self::Ts(Box::new(ts::Import::untyped(broadcast, reserved).with_timebase(timebase))),
 			ContainerFormat::Flv => Self::Flv(Box::new(flv::Import::new(broadcast, reserved).with_timebase(timebase))),
 		}
 	}
@@ -72,11 +74,11 @@ impl<E: crate::container::ts::Catalog> ContainerImpl<E> {
 }
 
 /// A container importer, fed chunks split anywhere. May publish more than one track.
-pub struct Demuxer<E: crate::container::ts::Catalog = ()> {
+pub struct Demuxer<E: crate::catalog::hang::CatalogExt = ()> {
 	inner: ContainerImpl<E>,
 }
 
-impl<E: crate::container::ts::Catalog> Demuxer<E> {
+impl<E: crate::catalog::hang::CatalogExt> Demuxer<E> {
 	/// Create a new container importer, decoding [`ContainerInit::data`] as the initial chunk.
 	///
 	/// The data may be empty, leaving every byte to [`Self::decode`]. It shifts through
@@ -127,7 +129,7 @@ impl<E: crate::container::ts::Catalog> Demuxer<E> {
 }
 
 /// The finished importers [`Finished`] dispatches to.
-enum FinishedImpl<E: crate::container::ts::Catalog = ()> {
+enum FinishedImpl<E: crate::catalog::hang::CatalogExt = ()> {
 	// Boxed like the importers they finished.
 	Fmp4(Box<crate::container::fmp4::Finished<E>>),
 	Mkv(Box<crate::container::mkv::Finished<E>>),
@@ -147,11 +149,11 @@ enum FinishedImpl<E: crate::container::ts::Catalog = ()> {
 /// # }
 /// ```
 #[must_use = "dropping it retires the tracks and their catalog renditions"]
-pub struct Finished<E: crate::container::ts::Catalog = ()> {
+pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
 	inner: FinishedImpl<E>,
 }
 
-impl<E: crate::container::ts::Catalog> Finished<E> {
+impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
 	/// The tracks that failed on their own instead of ending cleanly, by name; see
 	/// [`fmp4::Finished::failed`](crate::container::fmp4::Finished::failed).
 	pub fn failed(&self) -> &[String] {

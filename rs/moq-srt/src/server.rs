@@ -957,13 +957,7 @@ mod tests {
 
 	/// One muxer frame of `payload` bytes at `micros` of media time.
 	fn frame(micros: u64, payload: &[u8]) -> Frame {
-		Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			duration: None,
-			payload: Bytes::copy_from_slice(payload),
-			keyframe: false,
-		}
+		Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), Bytes::copy_from_slice(payload))
 	}
 
 	/// A reordered (B-frame) timestamp arrives on the same generation, so it must be
@@ -1145,13 +1139,7 @@ mod tests {
 		fn write(producer: &mut Producer<MuxContainer>, count: u64, offset: u64) {
 			for i in 0..count {
 				producer
-					.write(Frame {
-						timestamp: Timestamp::from_micros(offset + i * 100_000).unwrap(),
-						decode: None,
-						duration: None,
-						payload: Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
-						keyframe: i % 10 == 0,
-					})
+					.write(Frame::new(Timestamp::from_micros(offset + i * 100_000).unwrap(), Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8))).with_keyframe(i % 10 == 0))
 					.unwrap();
 				if i % 10 == 9 {
 					producer.cut(None).unwrap();
@@ -1271,13 +1259,7 @@ mod tests {
 		fn write(&mut self, count: u64, offset: u64) {
 			for i in 0..count {
 				self.audio
-					.write(Frame {
-						timestamp: moq_net::Timestamp::from_micros(offset + i * 100_000).unwrap(),
-						decode: None,
-						duration: None,
-						payload: bytes::Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
-						keyframe: i % 10 == 0,
-					})
+					.write(Frame::new(moq_net::Timestamp::from_micros(offset + i * 100_000).unwrap(), bytes::Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8))).with_keyframe(i % 10 == 0))
 					.unwrap();
 				if i % 10 == 9 {
 					self.audio.cut(None).unwrap();

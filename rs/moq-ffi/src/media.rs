@@ -1247,7 +1247,10 @@ impl MoqMediaTrackStreamProducer {
 		init: MoqVideoInit,
 	) -> Result<Arc<MoqMediaTrackStreamProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let init = init.resolve()?;
+		let init: moq_mux::import::VideoInit<moq_mux::import::StreamFormat> =
+			init.resolve()?.try_into().map_err(|err| MoqError::Codec {
+				reason: format!("init failed: {err}"),
+			})?;
 		broadcast.with_state(|state| {
 			let priority = init.priority;
 			target.import(&state.broadcast, init.format.track_suffix(), |request| {
@@ -2206,13 +2209,7 @@ mod timebase_tests {
 		source
 			.fragment(
 				0,
-				&[moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_scale(seconds, 1).unwrap(),
-					decode: None,
-					payload: bytes::Bytes::from(vec![tag]),
-					keyframe: true,
-					duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
-				}],
+				&[moq_mux::container::Frame::new(moq_net::Timestamp::from_scale(seconds, 1).unwrap(), bytes::Bytes::from(vec![tag])).with_keyframe(true).with_duration(Some(moq_net::Timestamp::from_millis(20).unwrap()))],
 				None,
 			)
 			.unwrap()

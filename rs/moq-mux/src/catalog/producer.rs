@@ -27,7 +27,7 @@ struct State<E: CatalogExt> {
 
 	/// Reports whether the extension lists a track of its own, registered by an importer that
 	/// records tracks there (see [`Producer::count_ext_tracks`]).
-	ext_tracks: Option<fn(&mut E) -> bool>,
+	ext_tracks: Option<Box<dyn Fn(&mut E) -> bool + Send + Sync>>,
 
 	/// Gates the initial catalog publish until all reservations resolve (see
 	/// [`reserve`](Producer::reserve)).
@@ -87,7 +87,7 @@ impl<E: CatalogExt> State<E> {
 			|| !catalog.text.renditions.is_empty()
 			|| !catalog.json.tracks.is_empty()
 			|| !catalog.binary.tracks.is_empty()
-			|| self.ext_tracks.is_some_and(|lists| lists(&mut catalog.ext))
+			|| self.ext_tracks.as_ref().is_some_and(|lists| lists(&mut catalog.ext))
 			|| self.owned.iter().any(|((ty, _), &listed)| listed && !base.contains(ty))
 	}
 }
@@ -946,8 +946,8 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// Count the tracks `lists` finds in the extension toward the initial publish's
 	/// [track requirement](State::lists_track), for an importer that records tracks there.
-	pub(crate) fn count_ext_tracks(&self, lists: fn(&mut E) -> bool) {
-		take(&self.current).ext_tracks = Some(lists);
+	pub(crate) fn count_ext_tracks(&self, lists: impl Fn(&mut E) -> bool + Send + Sync + 'static) {
+		take(&self.current).ext_tracks = Some(Box::new(lists));
 	}
 
 	/// Whether a live producer or published config already claims `name` in `R`'s section.

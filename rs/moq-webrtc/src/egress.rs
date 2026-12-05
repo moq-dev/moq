@@ -879,13 +879,7 @@ mod tests {
 	}
 
 	fn frame(millis: u64, payload: &'static [u8], keyframe: bool) -> moq_mux::container::Frame {
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_millis(millis).unwrap(),
-			decode: None,
-			payload: Bytes::from_static(payload),
-			keyframe,
-			duration: None,
-		}
+		moq_mux::container::Frame::new(moq_net::Timestamp::from_millis(millis).unwrap(), Bytes::from_static(payload)).with_keyframe(keyframe)
 	}
 
 	/// The payload of the next write, required without another frame arriving, counted as

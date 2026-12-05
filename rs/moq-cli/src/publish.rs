@@ -1669,13 +1669,7 @@ pub(crate) mod tests {
 		// 1.446 s; stamp the ancillary streams just after it so they clear the keyframe
 		// alignment (anything before the first keyframe is dropped on tune-in).
 		section_producer
-			.write(Frame {
-				timestamp: Timestamp::from_millis(1450).unwrap(),
-				decode: None,
-				duration: None,
-				payload: bytes::Bytes::from_static(CUE),
-				keyframe: true,
-			})
+			.write(Frame::new(Timestamp::from_millis(1450).unwrap(), bytes::Bytes::from_static(CUE)).with_keyframe(true))
 			.unwrap();
 		section_producer.cut(None).unwrap();
 		let _finished = section_producer.finish().unwrap();
@@ -1695,13 +1689,7 @@ pub(crate) mod tests {
 			.insert(pes.name().to_string(), pes_track);
 		let mut pes_producer = Producer::new(pes, Wire::legacy(moq_mux::container::Kind::Data));
 		pes_producer
-			.write(Frame {
-				timestamp: Timestamp::from_millis(1450).unwrap(),
-				decode: None,
-				duration: None,
-				payload: bytes::Bytes::from_static(PES),
-				keyframe: true,
-			})
+			.write(Frame::new(Timestamp::from_millis(1450).unwrap(), bytes::Bytes::from_static(PES)).with_keyframe(true))
 			.unwrap();
 		pes_producer.cut(None).unwrap();
 		let _finished = pes_producer.finish().unwrap();

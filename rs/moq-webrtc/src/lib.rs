@@ -605,7 +605,7 @@ mod tests {
 				async move {
 					let mut request =
 						server::whip::Request::new(&origin, moq_net::Path::from_static("ingested"), &offer);
-					request.ingest.rate = Some(rate);
+					request.rate = Some(rate);
 					let response = server::whip::accept(&server, request).await.unwrap();
 					let answer = response.answer.clone();
 					sessions.send(tokio::spawn(response.run())).await.unwrap();

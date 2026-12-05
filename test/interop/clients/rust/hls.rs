@@ -46,13 +46,7 @@ fn write<R: Clone + Send + 'static>(
 			producer.discontinuity()?;
 		}
 		for (ms, keyframe) in part {
-			producer.write(Frame {
-				decode: None,
-				timestamp: moq_net::Timestamp::from_millis(ms)?,
-				payload: bytes::Bytes::from_static(&[1]),
-				keyframe,
-				duration: None,
-			})?;
+			producer.write(Frame::new(moq_net::Timestamp::from_millis(ms)?, bytes::Bytes::from_static(&[1])).with_keyframe(keyframe))?;
 		}
 	}
 	Ok(producer.finish()?)

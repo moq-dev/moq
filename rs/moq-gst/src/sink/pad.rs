@@ -204,13 +204,7 @@ impl Text {
 			cue
 		);
 
-		self.producer.write(moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(start_micros)?,
-			decode: None,
-			duration: None,
-			payload: Bytes::from(payload.into_bytes()),
-			keyframe: true,
-		})?;
+		self.producer.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(start_micros)?, Bytes::from(payload.into_bytes())).with_keyframe(true))?;
 		// One cue per group, so a late joiner tunes in on the current caption.
 		self.producer.cut(None)?;
 		Ok(())
