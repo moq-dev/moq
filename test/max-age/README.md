@@ -1,7 +1,7 @@
 # Publisher max age interop
 
-`just test js-peers` runs real WebSocket/QMux sessions through a Rust origin relay.
-Rust-to-Rust, Rust-to-JavaScript, and JavaScript-to-Rust check unlimited (an explicit
+Real WebSocket/QMux sessions run through a Rust origin relay. Rust-to-Rust (normal Rust CI)
+and Rust-to-JavaScript and JavaScript-to-Rust (`just test js-peers`) check unlimited (an explicit
 `None`/`null`, sent as an omitted wire value), zero, and 30-second publisher max ages on lite-07, IETF draft 18, and IETF draft 22. The relay
 has a one-second local cache ceiling; the max age survives lite-07 unchanged and is
 dropped across IETF, whose `MAX_CACHE_DURATION` would also expire the newest group.

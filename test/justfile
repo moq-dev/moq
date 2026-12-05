@@ -296,7 +296,7 @@ video:
 # limits over WebSocket, relay fills through a JavaScript relay, and receive credit recovery.
 js-peers:
     uv run --no-project python ../sh/js/install.py frozen
-    bash ../sh/local.sh cargo nextest run --locked -p moq-tokio -p moq-uring --test integration --run-ignored only \
+    bash ../sh/local.sh cargo nextest run --locked --no-fail-fast -p moq-tokio -p moq-uring --test integration --run-ignored only \
         -E 'test(/^(max_age|datagram_tracks|stream_limits|relay_fill)::/) | test(/^receive_credit::javascript_/)'
 
 # Cross-language subscription termination over in-memory transports.
