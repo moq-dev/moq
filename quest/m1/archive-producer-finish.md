@@ -24,9 +24,8 @@ what `moq export archive` does on a shutdown signal.
 
 Decided 2026-12-05 (maintainer): ✅ one quest covering both capabilities, in
 m1, as additive work before the `0.22.0` cut (rejected: two quests; m3, where
-m1's 2026-11-28 rule would otherwise put unclaimed additive work). This is a
-third exception to that rule, after liveness knobs and
-[SRT handshake panics](/quest/m1/srt-handshake-panics.md).
+m1's 2026-11-28 rule would otherwise put unclaimed additive work). The
+[questline](/quest/README.md) lists it among that rule's exceptions.
 
 ### Finish on request
 
@@ -39,8 +38,12 @@ ever a clean `End::Finish(At)`, and `.end` follows every track's `end`):
 2. Flush: each recorder closes its building object and performs its owed
    writes (`Track::close` then `Track::write` in `producer/track.rs`), exactly
    as a source end does.
-3. Mark: each track's `end` is `End::Finish` at its `next`, the exclusive
-   position just past its last stored frame or declared group end. A stop
+3. Mark: each track's `end` is `End::Finish` at the exclusive position just
+   past its last stored frame or stored group-end record, the position resume
+   reads back with `Object::next()`. It is not the recorder's `next` cursor,
+   which moves past a group that ended (aborted, or past max age) without
+   storing its end, so finishing now and finishing after a restart would
+   otherwise disagree. A stop
    mid-group gives a mid-group end such as `{"finish":{"group":5,"frame":3}}`,
    which `track::Producer::finish_at` already replays as group 5 capped at
    frames 0 to 2. A track with `.info` and no object ends at `{0, 0}`.
@@ -51,8 +54,9 @@ ever a clean `End::Finish(At)`, and `.end` follows every track's `end`):
 
 A finish racing the source's end writes each marker once (the producer
 already writes markers in one place, after every recorder returned). A finish
-requested before `run()` lists anything still loads the prefix and marks what
-it holds. A finished prefix is sealed: a later producer on it records nothing,
+requested before `run()` lists anything, or while TRACKS is refused with not
+found, still loads the prefix and marks every track it holds; an empty prefix
+gets nothing, since a reader refuses one anyway. A finished prefix is sealed: a later producer on it records nothing,
 as for any `.end`. Dropping the future still stops without markers.
 
 The API shape is open, under `## Waiting`.
@@ -65,18 +69,31 @@ The proposed option, `Config::info_refresh: Option<Duration>` (off by default,
 name open to the implementer): a recorder about to store an object rewrites
 its track's `.info` first when its last `.info` write is older than the
 interval, on `kio::clock` time. A resumed track's `.info` age is unknown, so
-its first object rewrites it. A track writing its `end` (source end or finish)
-rewrites `.info` first if it stored an object since the last rewrite, so a
-cleanly ended archive's `.info` expires no earlier than its objects; a crashed
-run's `.info` expires at most the interval before its newest object. An idle
-track writes nothing, since it has no newer object to outlive. The rewrite
-PUTs the exact bytes already stored (kept from the create, or from the GET on
-resume and on a create that found the object), so members a newer writer
-added survive; the existing "a resumed `.info` is never rewritten" comment in
+its first object rewrites it. A recorder about to return its end to `run()`
+(source end or finish) rewrites `.info` first if it stored an object since the
+last rewrite, so a cleanly ended archive's `.info` expires no earlier than its
+objects. While recording, and after a crash, a track's `.info` can expire up
+to one interval before its newest object: a track that goes idle just before
+its next rewrite keeps that gap until the run ends. An idle track writes
+nothing otherwise. The rewrite PUTs the exact bytes already stored (kept from
+the create, or from the GET on resume and on a create that found the object),
+so it keeps every member those bytes hold; `.info` never changes for a track,
+so a concurrent writer replacing it is outside the format. The existing "a resumed `.info` is never rewritten" comment in
 `Track::properties` changes to say why a byte-identical rewrite is safe.
 Document the option and the bound in the crate docs and in
 `doc/concept/archives.md`'s retention paragraph. The trigger and the write
 mode are open, under `## Waiting`.
+
+### Reading an expiring archive
+
+Under lifecycle expiry, a track's whole directory expires on its own
+schedule: a track that ended early in a long broadcast loses its objects and
+`.info` while its `end`, written when the broadcast ended, stays. Today
+`Consumer::open` and its refreshes fail the whole archive on a track without
+`.info` (`consumer/index.rs`, `info`), so one expired track would make every
+other track unreadable, refresh or not. How a reader treats such a track is
+open, under `## Waiting`; the producer's resume keeps refusing it either way,
+since resuming a prefix that old is not a supported case.
 
 ### Tests
 
@@ -91,12 +108,16 @@ On a paused clock in `producer/tests.rs`, using `mock.rs` for PUT counts:
 - `.info` is rewritten once per interval while objects flow, not while the
   track is idle, before a clean `end`, and on the first object after resume;
   a resumed `.info` holding an unknown member is rewritten byte-identically.
+- A `Consumer` on a prefix with one track reduced to its `end`, and one track
+  with objects but no `.info`, behaves as the reader decision below picks
+  while serving every other track.
 - `producer/backends.rs` runs a refreshing recording on the S3 adapter
   (`s3s`) in create-only and `exclusive` mode, so the overwrite is proven on a
   real S3 code path, not only on `InMemory`.
 
 Public API: additive (a finish handle or signal, and one `Config` field with
-its `with_` setter). Stored format: none. Wire: none.
+its `with_` setter); the reader decision may change what `Consumer` refuses.
+Stored format: none. Wire: none.
 
 ## Waiting
 
@@ -105,7 +126,7 @@ its `with_` setter). Stored format: none. Wire: none.
   - A finish signal on the builder - `Producer::finish_on(self, signal: impl Future<Output = ()> + Send + 'static) -> Self`, like axum's graceful shutdown; additive and composes with a cancellation token, but a sync caller needs a channel to make a future
   - Change `run` to take the signal - `run(self, finish: impl Future<Output = ()>)`; one entry point, but breaks every `run()` caller after the cut, so it would move to m2 and gate `0.22.0`
 - Maintainer: What triggers a track's `.info` rewrite under `Config::info_refresh`? A lifecycle rule expires each object by its own upload time, so `.info` must be rewritten at least as recently as the track's newest objects, minus whatever gap the host accepts.
-  - On object writes, when due (Recommended) - before storing an object, rewrite `.info` if its last write is older than the interval, and once more before a clean `end`; no timer, nothing written while a track is idle, and a crashed run's `.info` expires at most the interval before its newest object
+  - On object writes, when due (Recommended) - before storing an object, rewrite `.info` if its last write is older than the interval, and once more before a clean `end`; no timer and nothing written while a track is idle, but a track idle since just before its next rewrite (or a crashed run) can have `.info` expire up to one interval before its newest object, which the reader decision below must tolerate
   - A wall-clock timer per track - rewrites every interval even while idle; same bound, but adds a timer loop and PUTs for tracks with nothing newer to outlive
   - On every object write - `.info` never expires before any object, but doubles the PUT count
   - No producer option - the host re-PUTs `.info` itself on its own schedule; needs a listing of tracks and a timer loop in every host, and races the producer's own create
@@ -113,6 +134,11 @@ its `with_` setter). Stored format: none. Wire: none.
   - Plain overwrite of the stored bytes (Recommended) - the rewrite is byte-identical to what is stored, so the create-only guard has nothing left to protect; works on every store, both modes
   - Require `exclusive` - refuse `info_refresh` without it at `run()`; simplest to reason about, but forces S3 and GCS hosts to give up conflict detection to use lifecycle expiry
   - Conditional overwrite (`If-Match` on the stored ETag, `PutMode::Update`) - also detects a concurrent replacement, but store support varies and it adds the ETag bookkeeping to resume
+
+- Maintainer: How does `moq_archive::Consumer` treat a track directory whose `.info` is gone? Under lifecycle expiry an early-ended track's `.info` and objects expire while its `end` stays, and under the recommended refresh trigger an idle track's `.info` can expire up to one interval before its newest object. Today either fails the whole archive.
+  - Skip any track without `.info` (Recommended) - treat it as expired and serve the rest; the producer always writes `.info` first, so only expiry or manual deletion gets here, and the refresh bounds what a track loses to one interval of its tail
+  - Skip only a directory holding just `end` - keeps refusing media without `.info` as corruption, but then one idle track inside the refresh gap fails every track, so it needs the every-object refresh trigger to be safe
+  - Keep refusing - simplest, but a lifecycle-expiring archive becomes unreadable once its first early-ended track expires, which defeats the refresh
 
 ## Closes
 
