@@ -96,7 +96,7 @@ test("each encoder refuses what its decoder refuses and keeps encoding", () => {
 	for (const [name, value] of refused) {
 		const stream = new Stream.Encoder<unknown>();
 		expect(() => stream.encode(value), name).toThrow(TypeError);
-		expect(new Stream.Decoder<unknown>().decode(stream.encode(1).payload)).toBe(1);
+		expect(new Stream.Decoder<unknown>().decode(stream.encode(1))).toBe(1);
 
 		const snapshot = new Snapshot.Encoder<unknown>();
 		const first = snapshot.update({ n: 0 });
@@ -115,7 +115,7 @@ test("each encoder refuses what its decoder refuses and keeps encoding", () => {
 
 test("the deepest record each encoder accepts decodes", () => {
 	const stream = nest(127);
-	expect(new Stream.Decoder<unknown>().decode(new Stream.Encoder<unknown>().encode(stream).payload)).toEqual(stream);
+	expect(new Stream.Decoder<unknown>().decode(new Stream.Encoder<unknown>().encode(stream))).toEqual(stream);
 
 	const snapshot = new Snapshot.Decoder<unknown>();
 	const encoder = new Snapshot.Encoder<unknown>();
@@ -143,9 +143,7 @@ test("the deepest record each encoder accepts decodes", () => {
 	new Window.Decoder<unknown>().group().decode(restated.payload);
 
 	for (const value of accepted.map(([, value]) => value)) {
-		expect(new Stream.Decoder<unknown>().decode(new Stream.Encoder<unknown>().encode(value).payload)).toEqual(
-			value,
-		);
+		expect(new Stream.Decoder<unknown>().decode(new Stream.Encoder<unknown>().encode(value))).toEqual(value);
 	}
 });
 

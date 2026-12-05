@@ -257,7 +257,7 @@ pub enum Error {
 	/// Another publisher identity replaced a followed broadcast, and stitching was off.
 	#[error("another publisher identity replaced broadcast `{0}`; enable stitch to follow it as a program switch")]
 	Replaced(String),
-	/// A published rendition changed fields that require a new decoder configuration.
+	/// A published rendition changed fields that determine its track identity.
 	#[error("rendition `{0}` changed identity; publish it under a new track name")]
 	IdentityChanged(String),
 

@@ -419,8 +419,10 @@ replaced by `tls`, which carries ALPNs, roots, verification, and the client cert
 
 `quic::Connection::send_datagram` returns `quic::datagram::Error { TooLarge, Unsupported,
 Connection }`, and `quic::send::Error` has no datagram variants. A lost connection is
-`datagram::Error::Connection` with its reason. `quic::web::Session::send_datagram` reports it
-as `web::Error::Datagram`.
+`datagram::Error::Connection` with its reason. `quic::web::Session::send_datagram` reports a
+session or application close as the close itself, `web::Error::Closed` (or `web::Error::Http3`
+for an HTTP/3 code naming no WebTransport code), and any other connection loss as
+`web::Error::Datagram`.
 
 #### Smaller removals ([#8247](https://github.com/moq-dev/moq/pull/8247), [#5843](https://github.com/moq-dev/moq/pull/5843))
 
@@ -629,8 +631,10 @@ socket statistics or supply your own `SocketStats`.
   > `Duration` in `idleTimeout`, or `null` to disable it: `{ idleTimeout: Duration.secs(30) }`.
   > New `handshakeTimeout` (a `Duration`, default 10 s, or `null` to wait indefinitely) bounds
   > how long `ready` waits for the peer's transport parameters. Durations must be positive;
-  > zero is refused. Set `maxDatagramFrameSize` to a positive bigint or `null` to disable it,
-  > replacing zero. Removed or unknown config keys throw `Unsupported QMux config setting`, and
+  > zero is refused. Sizes and counts (`maxStreams`, `receiveWindow`, `streamReceiveWindow`,
+  > `maxRecordSize`, `maxDatagramFrameSize`) are safe-integer numbers, not bigints: write
+  > `65536`, not `65536n`. Set `maxDatagramFrameSize` to a positive number or `null` to disable
+  > it, replacing zero. Removed or unknown config keys throw `Unsupported QMux config setting`, and
   > malformed values are refused before transport setup; an optional field set to `undefined`
   > uses its default.
 
@@ -883,13 +887,11 @@ None.
 
 - `Key.generate(alg)` no longer assigns a random `kid`. Pass one (`Key.generate(alg, kid)`)
   where a key set selects by `kid`.
-- `moq-auth generate` writes base64url (`--base64` is removed), and `--out` defaults to
-  stdout. `--public` on an HS key errors. Every reader auto-detects base64url keys.
-- `moq-auth sign` writes an `exp` an hour out by default: `--ttl` changes the lifetime,
-  `--expires` pins it, and `--unbounded` writes none.
-- `moq-auth verify` prints the token payload (`exp`, `iat`, ...), not the parsed claims.
-- `--publish` and `--subscribe` take prefixes and refuse wildcards: write `foo/**` as `foo`
-  and `**` as `""`.
+- The `moq-auth` bin and its `commander` dependency are removed ([#10695](https://github.com/moq-dev/moq/pull/10695)):
+  use `moq auth generate`, `sign`, and `verify` from the `moq` CLI. They write base64url keys
+  (every reader auto-detects them), sign an `exp` an hour out by default, and take prefixes
+  without wildcards: write `foo/**` as `foo` and `**` as `""`. `moq auth verify` checks no
+  connection path: call `Claims.authorize(await Key.verify(key, token), path)` for that.
 
 The package depends on `zod` (`zod/mini`) and `@moq/net` instead of `@zod/mini` and
 `@moq/pattern`.

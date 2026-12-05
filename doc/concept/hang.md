@@ -200,10 +200,9 @@ The `container.kind` on each rendition says how frames are framed:
 | `cts` | varint composition offset (track timescale) + codec payload | Reordered video on a decode-ordered track. Decode only for now. |
 
 `raw` and `cts` take the time from each frame's transport timestamp, so they
-need a timed track whose every hop carries per-frame timestamps. moq-lite does;
-a moq-transport hop gives every object its group's time until
-[moq-timestamp](/draft/moq-timestamp) object timestamps land, so use `legacy`
-or `loc` for viewers behind one. Publishers refuse `cts` until they can write it. A consumer skips
+need a timed track whose every hop carries per-frame timestamps: moq-lite-07,
+and moq-transport between endpoints that speak [moq-timestamp](/draft/moq-timestamp)
+Object IDs (`ID_TIMESCALE`). moq-lite before 07 drops them. Publishers refuse `cts` until they can write it. A consumer skips
 renditions with a kind it doesn't recognize and carries them through when
 republishing the catalog.
 

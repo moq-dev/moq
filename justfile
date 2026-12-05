@@ -135,10 +135,6 @@ api-diff *args:
 ci-select $BASE="":
     sh/dispatch.sh ci "$BASE" --query
 
-# Report the native platform suites before installing their toolchains.
-ci-select-platform $BASE="":
-    sh/dispatch.sh ci-platform "$BASE" --query
-
 # Check every supported source file; exclusions live in biome.jsonc.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
@@ -161,12 +157,6 @@ oss-scanner *args:
 # Set every eligible package to one minor at a release cut; omit to check.
 version TARGET="":
     python3 sh/version.py {{ if TARGET == "" { "" } else { quote(TARGET) } }}
-
-# Build the packages.
-build:
-    just js build
-    just rs build
-    just py build
 
 # Delete this checkout's build artifacts and caches; `all` includes agent worktrees.
 clean SCOPE="here":

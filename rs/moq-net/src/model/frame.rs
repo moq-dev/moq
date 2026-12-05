@@ -2162,6 +2162,9 @@ mod tests {
 	#[test]
 	fn a_delivery_attaching_mid_write_publishes_one_payload() {
 		const SIZE: usize = SEGMENT + 4093;
+		// Keep both deliveries crossing the segment boundary without interpreting
+		// thousands of small appends on every scheduler seed.
+		let (creator_chunk, fork_chunk, attach_after) = if cfg!(miri) { (4093, 8191, 2) } else { (97, 1021, 64) };
 		// Repeating one period spares Miri a fill it would step through byte by byte,
 		// half this test's time there.
 		let mut payload = (0..251).collect::<Vec<u8>>().repeat(SIZE.div_ceil(251));
@@ -2172,16 +2175,16 @@ mod tests {
 			let attached = std::sync::Barrier::new(2);
 			std::thread::scope(|scope| {
 				scope.spawn(|| {
-					for chunk in payload.chunks(97) {
+					for chunk in payload.chunks(creator_chunk) {
 						a.append(chunk).unwrap();
-						if a.written(Ordering::Relaxed) == 97 * 64 {
+						if a.written(Ordering::Relaxed) == creator_chunk * attach_after {
 							attached.wait();
 						}
 					}
 				});
 				attached.wait();
 				let b = a.fork();
-				for chunk in payload.chunks(1021) {
+				for chunk in payload.chunks(fork_chunk) {
 					b.append(chunk).unwrap();
 				}
 				assert_eq!(b.written(Ordering::Acquire), SIZE);

@@ -11,25 +11,14 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, worker};
 
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
-use moq_uring::{Config, Error, Worker, quic, udp};
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring workers test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
+use moq_uring::{Config, Worker, quic, udp};
 
 const ALPN: &str = "moq-uring-workers";
 const WORKERS: u16 = 2;
@@ -70,7 +59,7 @@ impl Stop {
 #[test]
 fn a_steered_group_serves_a_shared_port() {
 	// Gate on the kernel before spawning anything.
-	let Some(client_worker) = worker() else { return };
+	let Some(client_worker) = worker("workers") else { return };
 	let certs = support::certs().expect("certificates");
 
 	// Bind the group up front, in index order: that order is the identity the
