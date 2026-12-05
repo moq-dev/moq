@@ -169,6 +169,7 @@ test("the replaced invisible attribute suspends the element", async () => {
 		expect(() => {
 			(el as unknown as { invisible: boolean }).invisible = true;
 		}).toThrow("visible");
+		expect(el.visible).toBe("never");
 	} finally {
 		el.close();
 	}
