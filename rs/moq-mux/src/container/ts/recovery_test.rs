@@ -1768,7 +1768,7 @@ async fn hevc_trims_only_orphaned_rasl() {
 /// HEVC RADL pictures reference only their own IDR, so after a skip or a cut they go out with it.
 #[tokio::test(start_paused = true)]
 async fn hevc_keeps_radl_after_a_hole() {
-	// Some x265 builds (4.3+107) retype each IDR for `radl` but encode no RADL pictures. The merge
+	// Some x265 builds retype each IDR for `radl` but encode no RADL pictures. The merge
 	// gate sets CI_STRICT, so there the precondition fails instead.
 	if let Err(reason) = encodes_radl(&Profile::Radl.clip().ts) {
 		assert!(std::env::var_os("CI_STRICT").is_none(), "{reason}");
