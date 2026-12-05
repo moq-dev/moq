@@ -16,10 +16,10 @@ main into release.
 
 Decided 2026-12-04 (maintainer, on
 [moq-dev/moq#10607](https://github.com/moq-dev/moq/pull/10607)): ✅
-`hls-group-end-timing` no longer gates the 0.22 cut and moves to m3; it lands in
-`0.22.0` if in time, else `0.22.x`. That PR finishes its exporter and `moq-net`
-parts; the importer's GROUP_END split out to
-[fmp4-passthrough-group-end](/quest/m3/fmp4-passthrough-group-end.md).
+[hls-group-end-timing](/quest/m3/hls-group-end-timing.md) no longer gates the
+0.22 cut and moves to m3; it lands in `0.22.0` if in time, else `0.22.x`. That
+PR finishes its exporter and `moq-net` parts, leaving the quest the fMP4
+passthrough importer's GROUP_END.
 
 Decided 2026-12-04 (maintainer, during `/quest-plan` review of [moq-dev/moq#10630](https://github.com/moq-dev/moq/pull/10630)): ✅ added [ietf-timestamp-ids-all-drafts](/quest/m2/ietf-timestamp-ids-all-drafts.md) to `m2` (gating `0.22.0`, explicitly dropping `moq-net-v0.3.24` legacy-`0x08` rolling-upgrade interop because nobody uses the legacy `0x08` TIMESCALE shim), deleting the temporary `timestamp_object_ids()` / `hasTimestampObjectIds()` and legacy `0x08` dense-ordinal shim across Rust and JS so `0.22.0` ships uniform `moq-timestamp-03` (`ID_TIMESCALE` `0x40B70`, sparse timestamp Object IDs, `TIMESTAMP_TIE` `0x40B72`) across drafts 18, 20, 22, and 23, `0.22.0 -> 0.22.1` patch rollouts stay wire-compatible, and [ietf-range-fetch](/quest/m3/ietf-range-fetch.md) needs no cross-draft Object ID translation (rejected: shipping a wire break in `0.22.1`; deferring to `0.23.0` with cross-draft Object ID translation; negotiating a temporary `0x08` fallback).
 

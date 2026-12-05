@@ -20,7 +20,8 @@ start" and matching `moq-mux`'s general producer.
 
 Decided 2026-12-04 (maintainer, `/quest-advice` on #10607): ✅ split this out of #10607, whose
 importer attempt took nine review rounds without settling (rejected: continuing to patch it in
-that PR). Build it on this design:
+that PR). #10607 finished the rest of this quest (one last-sample rule for HLS fragments and
+manifests, and bounded-range max-age parity), moving it from `m2` to `m3`. Build it on this design:
 
 - One lifecycle enum for the published group: `Empty`, `Writing`, `Open`, and `Closed { end }`.
   Keep the planned fields in a separate `Plan` struct, so planning the next fragment can never

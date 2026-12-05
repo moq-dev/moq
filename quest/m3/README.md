@@ -46,10 +46,10 @@ from `m4` for `moq-transcode` rungs.
 
 Amended 2026-12-04 (maintainer, on
 [moq-dev/moq#10607](https://github.com/moq-dev/moq/pull/10607)):
-`hls-group-end-timing` moved here from `m2`, no longer gating the 0.22 cut; it
-lands in `0.22.0` if in time, else `0.22.x`. That PR finishes its exporter and
-`moq-net` parts; the fMP4 passthrough importer's GROUP_END split out to
-[fmp4-passthrough-group-end](/quest/m3/fmp4-passthrough-group-end.md).
+[hls-group-end-timing](/quest/m3/hls-group-end-timing.md) moved here from `m2`,
+no longer gating the 0.22 cut; it lands in `0.22.0` if in time, else `0.22.x`.
+That PR finishes its exporter and `moq-net` parts, leaving the quest the fMP4
+passthrough importer's GROUP_END.
 
 Decided 2026-11-05 (maintainer, milestone re-cut): the old m2 ("later work")
 split in half by priority into m3 and m4. A quest joined m3 when a named
