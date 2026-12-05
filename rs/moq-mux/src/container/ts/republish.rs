@@ -176,6 +176,12 @@ impl Republish {
 		self.identity.route.identity()
 	}
 
+	/// Tell the current identity's importer the bytes it decodes next were sent `lag` ago; see
+	/// [`Import::set_lag`].
+	pub fn set_lag(&mut self, lag: std::time::Duration) {
+		self.identity.import.set_lag(lag);
+	}
+
 	/// Demux a chunk of the multiplex into the current identity, announcing it once its catalog
 	/// goes out. A trailing partial packet is retained for the next call.
 	///

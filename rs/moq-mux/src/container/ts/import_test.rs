@@ -719,10 +719,18 @@ struct Imported {
 
 /// Import `data` on a catalog with the default clock.
 async fn import_stream(data: &[u8]) -> Imported {
+	import_stream_sent(data, None).await
+}
+
+/// Import `data` on a catalog with the default clock, told it was sent `lag` ago when given.
+async fn import_stream_sent(data: &[u8], lag: Option<std::time::Duration>) -> Imported {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
+	if let Some(lag) = lag {
+		import.set_lag(lag);
+	}
 
 	let before = kio::clock::wall();
 	import.decode(data).unwrap();
@@ -762,6 +770,27 @@ async fn import_publishes_stream_pts_on_an_arrival_clock() {
 	assert!(
 		*shifted.arrival.start() - skew <= wall && wall <= *shifted.arrival.end(),
 		"the stream is live on arrival"
+	);
+}
+
+/// A transport that held the stream (SRT's receive latency) says when it was sent, and the catalog
+/// clock maps the first frame to that send time instead of its later arrival.
+#[tokio::test]
+async fn import_places_the_clock_at_the_send_time() {
+	let data: &[u8] = include_bytes!("test_data/bbb_cbr.ts");
+	let lag = std::time::Duration::from_secs(60);
+	let sent = import_stream_sent(data, Some(lag)).await;
+
+	let earliest = sent.published.values().map(|t| t[0]).min().unwrap();
+	let wall = sent
+		.clock
+		.wall_clock(moq_net::Timestamp::from_micros(earliest as u64).unwrap())
+		.unwrap();
+	// As in the arrival test, frames muxed ahead of the first PES may precede it.
+	let skew = std::time::Duration::from_secs(2);
+	assert!(
+		*sent.arrival.start() - lag - skew <= wall && wall <= *sent.arrival.end() - lag,
+		"the stream is placed at its send time, {lag:?} before arrival"
 	);
 }
 
