@@ -985,9 +985,7 @@ impl SubscribeTracks {
 							// The peer ended the listing, which only a cancel of ours should do.
 							None if *established => return Poll::Ready(Err(Error::Closed)),
 							None => {
-								return Poll::Ready(Err(
-									messages.failed(Error::Session(SessionError::ProtocolViolation))
-								));
+								return Poll::Ready(Err(messages.failed(Error::ProtocolViolation)));
 							}
 							Some(framed) => framed,
 						};
@@ -1501,7 +1499,7 @@ impl Watch {
 					_ => break Err(upstream.messages.failed(Error::UnexpectedMessage)),
 				},
 				// PUBLISH_DONE must come before the FIN (draft-22 section 6.4.2.2).
-				Step::Message(Ok(None)) => break Err(Error::Session(SessionError::ProtocolViolation)),
+				Step::Message(Ok(None)) => break Err(Error::ProtocolViolation),
 				Step::Message(Err(err)) => break Err(err),
 			}
 		};

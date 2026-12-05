@@ -222,10 +222,7 @@ async fn an_answered_edit_drops_the_claims_of_a_removed_prefix() {
 	pump(&mut routed, &subscriber);
 	assert!(served(&routed).is_empty());
 	let again = routed.receive(Wire::End { id: 0, lost: false });
-	assert!(
-		matches!(again, Err(Error::Session(crate::SessionError::ProtocolViolation))),
-		"{again:?}"
-	);
+	assert!(matches!(again, Err(Error::ProtocolViolation)), "{again:?}");
 }
 
 /// What the peer sends counts against the session's announce cap, one slot per live
@@ -509,20 +506,14 @@ async fn a_batch_ends_only_at_its_floor() {
 		routed.receive(route(PEER)).unwrap();
 		routed.receive(start("live/a")).unwrap();
 		let inside = routed.receive(msg);
-		assert!(
-			matches!(inside, Err(Error::Session(crate::SessionError::ProtocolViolation))),
-			"{what}: {inside:?}"
-		);
+		assert!(matches!(inside, Err(Error::ProtocolViolation)), "{what}: {inside:?}");
 	}
 
 	let mut routed = routing(&subscriber);
 	routed.receive(route(PEER)).unwrap();
 	routed.receive(start("live/a")).unwrap();
 	let unknown = routed.receive(Wire::Floor { id: 5, revision: 1 });
-	assert!(
-		matches!(unknown, Err(Error::Session(crate::SessionError::ProtocolViolation))),
-		"{unknown:?}"
-	);
+	assert!(matches!(unknown, Err(Error::ProtocolViolation)), "{unknown:?}");
 }
 
 /// A ROUTE naming a node the stream already has a route to replaces that route under
@@ -572,10 +563,7 @@ async fn a_route_end_retires_its_claims() {
 		("the route", Wire::RouteEnd { id: 0 }),
 	] {
 		let again = routed.receive(msg);
-		assert!(
-			matches!(again, Err(Error::Session(crate::SessionError::ProtocolViolation))),
-			"{what}: {again:?}"
-		);
+		assert!(matches!(again, Err(Error::ProtocolViolation)), "{what}: {again:?}");
 	}
 }
 
@@ -761,10 +749,7 @@ async fn an_unresolved_claim_outlives_another_prefixs_removal() {
 	pump(&mut routed, &subscriber);
 	assert!(routed.claims.is_empty());
 	let ended = routed.receive(Wire::End { id: 2, lost: false });
-	assert!(
-		matches!(ended, Err(Error::Session(crate::SessionError::ProtocolViolation))),
-		"{ended:?}"
-	);
+	assert!(matches!(ended, Err(Error::ProtocolViolation)), "{ended:?}");
 }
 
 /// The node shows a peer's claim to the sessions it reaches before the session serving it
@@ -895,10 +880,7 @@ async fn a_routing_neighbours_withdrawals_and_errors_count() {
 	};
 	offer.path = vec![Hop { node: far, session: 0 }].into();
 	let err = routed.receive(Wire::Route { offer });
-	assert!(
-		matches!(err, Err(Error::Session(crate::SessionError::ProtocolViolation))),
-		"{err:?}"
-	);
+	assert!(matches!(err, Err(Error::ProtocolViolation)), "{err:?}");
 	// The session's route stream counts the close, by the kind the route layer gave.
 	assert_eq!(routed.closed(), crate::stats::RouteClose::Malformed);
 }
@@ -909,10 +891,7 @@ async fn a_route_from_a_non_routing_peer_closes_for_its_role() {
 	let (subscriber, _consumer) = subscriber();
 	let mut routed = asking(&subscriber, &Permit::default());
 	let err = routed.receive(route(PEER));
-	assert!(
-		matches!(err, Err(Error::Session(crate::SessionError::ProtocolViolation))),
-		"{err:?}"
-	);
+	assert!(matches!(err, Err(Error::ProtocolViolation)), "{err:?}");
 	assert_eq!(routed.closed(), crate::stats::RouteClose::Role);
 	// Noted once: an error the route layer gives no kind counts as malformed.
 	assert_eq!(routed.closed(), crate::stats::RouteClose::Malformed);

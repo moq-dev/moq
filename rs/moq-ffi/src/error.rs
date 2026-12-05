@@ -507,7 +507,7 @@ impl From<moq_net::Error> for MoqError {
 			| moq_net::Error::Stream(moq_net::StreamError::Session(_)) => Self::Closed,
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized) => Self::Unauthorized,
 			moq_net::Error::Expired => Self::Expired,
-			moq_net::Error::Stream(moq_net::StreamError::NotSupported) => Self::Unsupported,
+			moq_net::Error::Stream(moq_net::StreamError::NotSupported) | moq_net::Error::Version => Self::Unsupported,
 			// The session's own close code, which this side sends when the drain runs out.
 			moq_net::Error::Session(moq_net::SessionError::GoawayTimeout) => Self::Protocol {
 				details: MoqProtocolError::from_session(&moq_net::SessionError::GoawayTimeout),
@@ -938,6 +938,9 @@ mod tests {
 		let mut errors = vec![
 			Error::Transport("reset".into()),
 			Error::IdleTimeout,
+			Error::Version,
+			Error::ProtocolViolation,
+			Error::TooManyRequests,
 			Error::UnexpectedStream,
 			Error::Duplicate,
 			Error::Skipped,

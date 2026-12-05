@@ -6034,10 +6034,7 @@ mod session_tests {
 		let mut publisher = Publisher::new(&relay.origin, Default::default(), video_rendition());
 		let (pipeline, sink) = pipeline(&relay.url);
 		rendered(&sink, &mut publisher, 1);
-		relay
-			.close
-			.send(moq_net::Error::Session(moq_net::SessionError::ProtocolViolation))
-			.unwrap();
+		relay.close.send(moq_net::Error::ProtocolViolation).unwrap();
 		rendered(&sink, &mut publisher, 2);
 		assert_played_cleanly(pipeline);
 		relay.stop();

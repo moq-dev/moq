@@ -511,7 +511,7 @@ impl Control {
 					tracing::info!(uri_len = uri.len(), "received goaway");
 
 					if !self.shared.client && !uri.is_empty() {
-						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					let goaway = crate::goaway::Goaway {
 						uri: uri.clone(),
@@ -587,7 +587,7 @@ impl AuthServe {
 		if let Some(serving) = &self.serving {
 			serving.end(err.clone());
 		}
-		if matches!(err, Error::Session(SessionError::ProtocolViolation)) {
+		if matches!(err, Error::ProtocolViolation) {
 			self.shared.auth.close(err.clone());
 			return Poll::Ready(Err(err));
 		}
@@ -641,7 +641,7 @@ impl AuthServe {
 			if let Poll::Ready(res) = stream.reader.poll_read_chunk(waiter, 1).map(|res| {
 				res.and_then(|chunk| match chunk {
 					None => Ok(()),
-					Some(_) => Err(Error::Session(SessionError::ProtocolViolation)),
+					Some(_) => Err(Error::ProtocolViolation),
 				})
 			}) {
 				match res {
@@ -3557,10 +3557,7 @@ mod announce_test {
 		first.request(false, Vec::new(), vec![(path("a"), false)]).unwrap();
 		for more in [false, true] {
 			let refused = first.request(more, Vec::new(), vec![(path("z"), false)]);
-			assert!(
-				matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
-				"{refused:?}"
-			);
+			assert!(matches!(refused, Err(Error::ProtocolViolation)), "{refused:?}");
 		}
 		let oks = |answers: &[lite::AnnounceBroadcast]| {
 			let oks = answers.iter().filter(|msg| **msg == lite::AnnounceBroadcast::Ok);
@@ -3580,10 +3577,7 @@ mod announce_test {
 		] {
 			let add: Vec<_> = add.into_iter().map(|path| (path, false)).collect();
 			let refused = first.request(false, remove.clone(), add.clone());
-			assert!(
-				matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
-				"{remove:?} {add:?}"
-			);
+			assert!(matches!(refused, Err(Error::ProtocolViolation)), "{remove:?} {add:?}");
 		}
 
 		// A set past one message.
@@ -3591,10 +3585,7 @@ mod announce_test {
 		let long = "p".repeat(crate::Path::MAX_BYTES - 8);
 		let add: Vec<_> = (0..80).map(|i| (path(&format!("{i:02}/{long}")), false)).collect();
 		let refused = wide.request(false, Vec::new(), add.clone());
-		assert!(
-			matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
-			"{refused:?}"
-		);
+		assert!(matches!(refused, Err(Error::ProtocolViolation)), "{refused:?}");
 
 		// An edit in parts takes effect, and is answered, only at its last.
 		let mut parts = answer();
@@ -3607,26 +3598,17 @@ mod announce_test {
 		// Its parts remove only what the set held before it, so not a prefix one adds.
 		parts.request(true, vec![0], vec![(path("c"), false)]).unwrap();
 		let refused = parts.request(false, vec![2], Vec::new());
-		assert!(
-			matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
-			"{refused:?}"
-		);
+		assert!(matches!(refused, Err(Error::ProtocolViolation)), "{refused:?}");
 
 		// Parts fail as soon as their Adds alone pass the limit, or they remove more
 		// prefixes than the set holds, before the last arrives.
 		let mut wide = answer();
 		wide.request(true, Vec::new(), add[..10].to_vec()).unwrap();
 		let refused = wide.request(true, Vec::new(), add[10..].to_vec());
-		assert!(
-			matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
-			"{refused:?}"
-		);
+		assert!(matches!(refused, Err(Error::ProtocolViolation)), "{refused:?}");
 		let mut few = answer();
 		let refused = few.request(true, vec![0, 1], Vec::new());
-		assert!(
-			matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
-			"{refused:?}"
-		);
+		assert!(matches!(refused, Err(Error::ProtocolViolation)), "{refused:?}");
 	}
 
 	/// A lite-07 prefix wider than the grant is answered region by region: a claim above a

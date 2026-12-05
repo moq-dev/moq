@@ -633,10 +633,7 @@ impl Handshaking {
 								ALPN_20 => ietf::Version::Draft20,
 								_ => ietf::Version::Draft18,
 							};
-							server
-								.versions
-								.select(Version::ietf(version))
-								.ok_or(Error::Session(SessionError::Version))?;
+							server.versions.select(Version::ietf(version)).ok_or(Error::Version)?;
 							AcceptStep::Ietf {
 								runtime,
 								session,
@@ -658,10 +655,7 @@ impl Handshaking {
 						Some(ALPN_LITE) | None => AcceptStep::Negotiate {
 							runtime,
 							session,
-							supported: server
-								.versions
-								.filter(&NEGOTIATED.into())
-								.ok_or(Error::Session(SessionError::Version))?,
+							supported: server.versions.filter(&NEGOTIATED.into()).ok_or(Error::Version)?,
 							stream: None,
 						},
 						Some(p) => return Poll::Ready(Err(Error::UnknownAlpn(p.to_string()))),
@@ -792,10 +786,7 @@ impl Handshaking {
 		session: Transport,
 		version: lite::Version,
 	) -> Result<AcceptStep, Error> {
-		server
-			.versions
-			.select(Version::lite(version))
-			.ok_or(Error::Session(SessionError::Version))?;
+		server.versions.select(Version::lite(version)).ok_or(Error::Version)?;
 		Ok(AcceptStep::Lite {
 			runtime,
 			session,
@@ -2148,7 +2139,7 @@ mod tests {
 					.handshake(kio::clock::now(), session)
 					.await;
 				assert!(
-					matches!(result, Err(Error::Session(SessionError::ProtocolViolation))),
+					matches!(result, Err(Error::ProtocolViolation)),
 					"{alpn}: URI address accepted a SETUP path"
 				);
 				assert_eq!(observed.close_code(), Some(3));

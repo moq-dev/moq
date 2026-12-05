@@ -240,7 +240,7 @@ impl RouteStream {
 			let stream = (answering.connect(subscriber.peer_setup.tag(), port))
 				.map_err(|err| {
 					stats.route_closed(err.close());
-					Error::Session(SessionError::ProtocolViolation)
+					Error::ProtocolViolation
 				})?
 				.with_clock(subscriber.runtime.clone())
 				.with_stats(stats.clone());
@@ -437,7 +437,7 @@ impl Running {
 			// The peer opens one stream for the session.
 			if self.reader.replace(reader).is_some() {
 				subscriber.origin.stats().route_closed(RouteClose::Malformed);
-				return Err(Error::Session(SessionError::ProtocolViolation));
+				return Err(Error::ProtocolViolation);
 			}
 		}
 		if self.reader.is_none() || self.finished {
@@ -480,7 +480,7 @@ impl Running {
 				// Nothing comes between the ANNOUNCE_REQUESTs of one edit.
 				Poll::Ready(Ok(Some(_))) if self.answer.continuing() => {
 					stats.route_closed(RouteClose::Malformed);
-					return Err(Error::Session(SessionError::ProtocolViolation));
+					return Err(Error::ProtocolViolation);
 				}
 				Poll::Ready(Ok(Some(announce))) => {
 					if let Err(err) = self.routed.receive(announce) {
@@ -504,7 +504,7 @@ impl Running {
 					}
 					tracing::debug!(%err, "the peer's Announce Stream broke");
 					stats.route_closed(RouteClose::Malformed);
-					return Err(Error::Session(SessionError::ProtocolViolation));
+					return Err(Error::ProtocolViolation);
 				}
 				Poll::Pending => return Ok(read),
 			}

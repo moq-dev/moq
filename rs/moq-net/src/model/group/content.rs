@@ -95,7 +95,7 @@ impl Content {
 				// release removes its weak record through `forget_frame`.
 				drop(state);
 				if !matches {
-					return Err(Error::Session(crate::SessionError::ProtocolViolation));
+					return Err(Error::ProtocolViolation);
 				}
 				let payload = match input {
 					Input::Whole(payload) => Some(payload),
@@ -128,7 +128,7 @@ impl Content {
 		};
 		if !shared.identify(self.clone(), key) {
 			drop(state);
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		shared.bill_content(transferred.unwrap_or_else(|| charge.extra()));
 		insert(

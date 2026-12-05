@@ -330,13 +330,7 @@ async fn a_listing_past_the_announces_cap_is_reset() {
 		}
 	};
 	assert!(added < CAP, "listed {added} tracks under a cap of {CAP}");
-	assert_eq!(
-		end,
-		format!(
-			"error: {}",
-			moq_net::Error::Session(moq_net::SessionError::TooManyRequests)
-		)
-	);
+	assert_eq!(end, format!("error: {}", moq_net::Error::TooManyRequests));
 
 	assert!(
 		kio::clock::timeout(Duration::from_millis(100), pair.server.closed())

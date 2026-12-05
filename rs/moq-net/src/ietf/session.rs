@@ -711,7 +711,7 @@ impl SetupAccept {
 					let (setup, size) = ready!(reader.poll_decode_sized::<setup::Setup>(waiter))?;
 					let options = decode_peer_setup(&setup.parameters, self.version, false)?;
 					if session.address() == crate::transport::Address::Uri && options.path.is_some() {
-						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					let SetupStep::Decode(stream) = std::mem::replace(&mut self.step, SetupStep::Yield) else {
 						unreachable!("matched above");
@@ -929,7 +929,7 @@ impl SendSetup {
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {
-						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					if *untriggered {
 						return Poll::Pending;
@@ -975,7 +975,7 @@ impl SendSetup {
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {
-						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					return Poll::Pending;
 				}
@@ -1206,7 +1206,7 @@ impl UniServe {
 					// declared identity mid-session, silently re-attributing every route
 					// already built from the first.
 					if ty == UniType::Setup && self.uni.seen_setup.swap(true, std::sync::atomic::Ordering::Relaxed) {
-						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 
 					let UniStep::Peek(mut reader) = std::mem::replace(&mut self.step, UniStep::Done) else {
@@ -1630,7 +1630,7 @@ fn poll_header(
 	// session-scoped violation, which [`died_before_header`] does not take for a reset.
 	let body = match ready!(stream.reader.poll_decode::<ietf::Body>(waiter)) {
 		Err(Error::Decode(DecodeError::Short)) => {
-			return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+			return Poll::Ready(Err(Error::ProtocolViolation));
 		}
 		body => body?,
 	};
@@ -1652,7 +1652,7 @@ pub(super) fn control_stream_error(err: Error) -> Error {
 	if is_protocol_violation(&err) || matches!(err, Error::Session(_) | Error::Encode(_) | Error::IdleTimeout) {
 		err
 	} else {
-		Error::Session(SessionError::ProtocolViolation)
+		Error::ProtocolViolation
 	}
 }
 
@@ -1696,7 +1696,7 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 				Some(id) => id,
 				None => match ready!(self.reader.poll_varint_maybe(waiter))? {
 					Some(id) => *self.id.insert(id),
-					None => return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation))),
+					None => return Poll::Ready(Err(Error::ProtocolViolation)),
 				},
 			};
 			// The type arrived, so a body cut short by FIN is malformed, not the stream dying.
@@ -1721,7 +1721,7 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			// client, odd for a server. The field is required here, on the control stream.
 			match msg.request_id {
 				None if version == Version::Draft18 => {
-					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+					return Poll::Ready(Err(Error::ProtocolViolation));
 				}
 				Some(request_id) if request_id.0 % 2 != u64::from(!self.client) => {
 					return Poll::Ready(Err(DecodeError::Session(
@@ -1736,7 +1736,7 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			// Caught before the GOAWAY surfaces: the application acting on it can close the
 			// session first, without our code.
 			if let Poll::Ready(Ok(true)) = self.reader.poll_has_more(&kio::Waiter::noop()) {
-				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+				return Poll::Ready(Err(Error::ProtocolViolation));
 			}
 
 			let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));

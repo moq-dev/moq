@@ -357,6 +357,22 @@ pub enum Error {
 	#[error("authorization token expired")]
 	Expired,
 
+	/// This side found the peer breaking a protocol rule. Distinct from a session closed with
+	/// [`SessionError::ProtocolViolation`]: the session may serve on, so it is never retried.
+	#[error("protocol violation")]
+	ProtocolViolation,
+
+	/// This side found the peer past its `crate::session::Limits`, such as too many
+	/// announcements. Distinct from a session closed with [`SessionError::TooManyRequests`].
+	#[error("too many requests")]
+	TooManyRequests,
+
+	/// Version negotiation failed, or the negotiated version lacks a requested feature
+	/// (e.g. a FETCH against a version without fetch support). Distinct from a session closed
+	/// with [`SessionError::Version`].
+	#[error("unsupported versions")]
+	Version,
+
 	/// A valid message arrived in a state where it is not allowed.
 	#[error("unexpected message")]
 	UnexpectedMessage,
@@ -573,9 +589,11 @@ impl From<&Error> for SessionError {
 			// Any other stream-scoped code has no meaning in this registry; don't forward the number.
 			Error::Stream(_) => Self::Internal,
 			Error::Expired => Self::Expired,
-			Error::UnknownAlpn(_) => Self::Version,
+			Error::Version | Error::UnknownAlpn(_) => Self::Version,
+			Error::TooManyRequests => Self::TooManyRequests,
 			Error::Timeout => Self::Timeout,
-			Error::UnexpectedMessage
+			Error::ProtocolViolation
+			| Error::UnexpectedMessage
 			| Error::UnexpectedStream
 			| Error::Duplicate
 			| Error::Skipped
@@ -628,9 +646,13 @@ impl From<&Error> for StreamError {
 			// A stream refused on its own is not a session failure, so it does not claim
 			// SESSION_CLOSED; there is no stream-scoped PROTOCOL_VIOLATION to send instead.
 			Error::UnexpectedStream => Self::Internal,
-			Error::UnknownAlpn(_) | Error::Duplicate | Error::Skipped | Error::UnexpectedMessage => {
-				Self::Session(SessionError::from(err))
-			}
+			Error::Version
+			| Error::UnknownAlpn(_)
+			| Error::TooManyRequests
+			| Error::Duplicate
+			| Error::Skipped
+			| Error::ProtocolViolation
+			| Error::UnexpectedMessage => Self::Session(SessionError::from(err)),
 			// No stream code says so: a fault on our own side.
 			Error::InvalidRange | Error::Encode(_) => Self::Internal,
 			// A producer dropped without an end is a bug here, so it is never given a meaning.
@@ -869,7 +891,7 @@ mod tests {
 			Error::Stream(StreamError::GoingAway),
 			Error::Session(SessionError::Unauthorized),
 			Error::Session(SessionError::Unknown(0x4)),
-			// A violation this side found closes the session, so it reads as one closing.
+			// A session the peer closed for a violation: the next one may pass.
 			Error::Session(SessionError::ProtocolViolation),
 			Error::Stream(StreamError::Session(SessionError::Cancel)),
 			Error::Stream(StreamError::ControlTimeout),
@@ -880,6 +902,8 @@ mod tests {
 		for err in [
 			Error::Lagged,
 			Error::Expired,
+			// A violation this side found is a verdict on the peer, not a closed session.
+			Error::ProtocolViolation,
 			Error::Stream(StreamError::WrongSize),
 			Error::Remote(0x7),
 			Error::Stream(StreamError::NotFound),

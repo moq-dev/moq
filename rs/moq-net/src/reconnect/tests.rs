@@ -1178,7 +1178,7 @@ async fn a_handoff_restart_redials_once_until_the_session_closes() {
 #[kio::test]
 async fn a_session_closed_for_any_reason_reconnects() {
 	for reason in [
-		Error::Session(crate::SessionError::ProtocolViolation),
+		Error::ProtocolViolation,
 		Error::Stream(crate::StreamError::Unauthorized),
 		Error::Expired,
 	] {

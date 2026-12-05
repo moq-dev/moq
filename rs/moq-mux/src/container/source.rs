@@ -1280,10 +1280,7 @@ mod tests {
 					Some((group, track))
 				}
 				"violation" => {
-					track
-						.clone()
-						.abort(moq_net::Error::Session(moq_net::SessionError::ProtocolViolation))
-						.unwrap();
+					track.clone().abort(moq_net::Error::ProtocolViolation).unwrap();
 					Some((group, track))
 				}
 				_ => {

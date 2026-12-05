@@ -2514,7 +2514,7 @@ impl WaitResume {
 				if let Err(overflow) = renewal.queue(update, publisher.version) {
 					let err = match overflow {
 						request_update::Overflow::Session => request_update::too_many(&mut publisher.session.clone()),
-						request_update::Overflow::Request => Error::Session(crate::SessionError::ProtocolViolation),
+						request_update::Overflow::Request => Error::ProtocolViolation,
 					};
 					return failed(err);
 				}
@@ -4156,7 +4156,7 @@ impl Publisher {
 								super::error::to_session_code(&crate::SessionError::ProtocolViolation),
 								"ACTIVE_COUNT on a PUBLISH_NAMESPACE answer",
 							);
-							return Err(Error::Session(crate::SessionError::ProtocolViolation));
+							return Err(Error::ProtocolViolation);
 						}
 						tracing::debug!(message = ?msg, "publish_namespace ok");
 						request.accepted = true;
@@ -10052,7 +10052,7 @@ mod serve_tests {
 		woken.suffixes.lock().unwrap().push(suffix);
 		assert!(matches!(
 			Publisher::poll_answer(&mut requests, &mut inflight, &woken, runtime.now(), waiter),
-			Poll::Ready((_, Err(Error::Session(crate::SessionError::ProtocolViolation))))
+			Poll::Ready((_, Err(Error::ProtocolViolation)))
 		));
 		assert_eq!(session.log.closes()[0].0, 0x03);
 	}
@@ -20654,10 +20654,7 @@ mod tests {
 		let res = kio::clock::timeout(Duration::from_secs(5), publisher.run_publish_namespaces())
 			.await
 			.expect("the violation ends the loop");
-		assert!(
-			matches!(res, Err(Error::Session(crate::SessionError::ProtocolViolation))),
-			"{res:?}"
-		);
+		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
 		// Closed at the source, since the solicited path's request task only logs errors.
 		let code = crate::SessionError::ProtocolViolation.to_code();
 		assert!(log.closes().iter().any(|(c, _)| *c == code), "{:?}", log.closes());
@@ -21316,10 +21313,7 @@ mod tests {
 		let res = kio::clock::timeout(Duration::from_secs(5), run)
 			.await
 			.expect("the violation ends the loop");
-		assert!(
-			matches!(res, Err(Error::Session(crate::SessionError::ProtocolViolation))),
-			"{res:?}"
-		);
+		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
 		// Closed at the source, since the solicited path's request task only logs errors.
 		let code = crate::SessionError::ProtocolViolation.to_code();
 		assert!(log.closes().iter().any(|(c, _)| *c == code), "{:?}", log.closes());

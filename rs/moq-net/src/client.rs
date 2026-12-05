@@ -432,10 +432,7 @@ impl Client {
 					_ => ietf::Version::Draft18,
 				};
 
-				let v = self
-					.versions
-					.select(Version::ietf(draft))
-					.ok_or(Error::Session(crate::SessionError::Version))?;
+				let v = self.versions.select(Version::ietf(draft)).ok_or(Error::Version)?;
 
 				// SETUP is exchanged by the connection driver.
 				// We advertise the request path in our SETUP for URL-less transports.
@@ -493,9 +490,7 @@ impl Client {
 					ALPN_LITE_06 => lite::Version::Lite06,
 					_ => lite::Version::Lite05,
 				};
-				self.versions
-					.select(Version::lite(version))
-					.ok_or(Error::Session(crate::SessionError::Version))?;
+				self.versions.select(Version::lite(version)).ok_or(Error::Version)?;
 				return self
 					.start_lite(runtime, session, version, peer_node)
 					.map(|started| Connect::Started(Box::new(started)));
@@ -503,7 +498,7 @@ impl Client {
 			Some(ALPN_LITE_04) => {
 				self.versions
 					.select(Version::lite(lite::Version::Lite04))
-					.ok_or(Error::Session(crate::SessionError::Version))?;
+					.ok_or(Error::Version)?;
 				return self
 					.start_lite(runtime, session, lite::Version::Lite04, peer_node)
 					.map(|started| Connect::Started(Box::new(started)));
@@ -511,16 +506,13 @@ impl Client {
 			Some(ALPN_LITE_03) => {
 				self.versions
 					.select(Version::lite(lite::Version::Lite03))
-					.ok_or(Error::Session(crate::SessionError::Version))?;
+					.ok_or(Error::Version)?;
 				return self
 					.start_lite(runtime, session, lite::Version::Lite03, peer_node)
 					.map(|started| Connect::Started(Box::new(started)));
 			}
 			// No ALPN, or `moql`: negotiate moq-lite in a bidi SETUP.
-			Some(ALPN_LITE) | None => self
-				.versions
-				.filter(&NEGOTIATED.into())
-				.ok_or(Error::Session(crate::SessionError::Version))?,
+			Some(ALPN_LITE) | None => self.versions.filter(&NEGOTIATED.into()).ok_or(Error::Version)?,
 			Some(p) => return Err(Error::UnknownAlpn(p.to_string())),
 		};
 
@@ -695,9 +687,9 @@ impl Connect {
 						.iter()
 						.find(|v| coding::Version::from(**v) == server.version)
 						.copied()
-						.ok_or(Error::Session(crate::SessionError::Version))?;
+						.ok_or(Error::Version)?;
 					let Version(crate::Draft::Lite(version)) = version else {
-						return Poll::Ready(Err(Error::Session(crate::SessionError::Version)));
+						return Poll::Ready(Err(Error::Version));
 					};
 					let Self::Exchange { negotiation, stream } = std::mem::replace(self, Self::Done) else {
 						unreachable!("matched above");

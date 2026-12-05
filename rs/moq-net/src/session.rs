@@ -1382,7 +1382,7 @@ impl Slots {
 			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
 				(live < self.max).then_some(live + 1)
 			})
-			.map_err(|_| Error::Session(SessionError::TooManyRequests))?
+			.map_err(|_| Error::TooManyRequests)?
 			+ 1;
 		Ok(self.held(held))
 	}

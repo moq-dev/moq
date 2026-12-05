@@ -60,7 +60,7 @@ pub(crate) fn decode_state(state: u64, frame_start: u64) -> Result<Option<group:
 		return Ok(None);
 	}
 	if state & RELAYED == 0 || state & !(RELAYED | FIRST_OBJECT | EXTENSIONS | END_OF_GROUP) != 0 {
-		return Err(Error::Session(crate::SessionError::ProtocolViolation));
+		return Err(Error::ProtocolViolation);
 	}
 	Ok(Some(group::Wire {
 		sparse: false,
@@ -96,10 +96,7 @@ pub(crate) fn decode_object(prior: Option<u64>, code: u64) -> Result<(u64, bool)
 		None => Some(delta),
 		Some(prior) => prior.checked_add(1).and_then(|next| next.checked_add(delta)),
 	};
-	Ok((
-		id.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?,
-		code & 1 != 0,
-	))
+	Ok((id.ok_or(Error::ProtocolViolation)?, code & 1 != 0))
 }
 
 /// Track Properties delta-encoded as the publisher's draft encodes them, as moq-transport

@@ -346,7 +346,7 @@ impl Routed {
 			.inspect_err(|err| tracing::warn!(%err, peer = ?routing, "the route layer refused the session"))
 			.map_err(|err| {
 				subscriber.origin.stats().route_closed(err.close());
-				Error::Session(crate::SessionError::ProtocolViolation)
+				Error::ProtocolViolation
 			})?
 			.with_clock(subscriber.runtime.clone())
 			.with_stats(subscriber.origin.stats().clone());
@@ -545,10 +545,7 @@ impl Routed {
 	/// every claim within a prefix it removed, and every route when it leaves a routing
 	/// neighbour asked for nothing.
 	fn ok(&mut self) -> Result<(), Error> {
-		let editing = self
-			.edits
-			.pop_front()
-			.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
+		let editing = self.edits.pop_front().ok_or(Error::ProtocolViolation)?;
 		let mut removed = Vec::new();
 		for id in &editing.remove {
 			if let Some(asked) = self.asked.remove(id) {
@@ -602,7 +599,7 @@ impl Routed {
 			Wire::Start { .. } | Wire::Change { .. } | Wire::End { .. } | Wire::Floor { .. }
 		);
 		if !claim && !self.pending.is_empty() {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		// Only two nodes that both declared a Node ID exchange routes.
 		let route = matches!(
@@ -611,13 +608,13 @@ impl Routed {
 		);
 		if route && !self.routing {
 			self.cause = Some(RouteClose::Role);
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		match announce {
 			Wire::Ok => self.ok()?,
 			Wire::Synced { prefix } => {
 				let asked = (self.asked.get_mut(&prefix)).filter(|asked| asked.live && !asked.synced);
-				let asked = asked.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
+				let asked = asked.ok_or(Error::ProtocolViolation)?;
 				asked.synced = true;
 				let path = asked.path.clone();
 				self.stream
@@ -625,7 +622,7 @@ impl Routed {
 					.map_err(|err| refused(err, &mut self.cause))?;
 			}
 			Wire::Route { offer } => {
-				let origin = offer.path.first().ok_or(Error::Session(crate::SessionError::ProtocolViolation))?.node;
+				let origin = offer.path.first().ok_or(Error::ProtocolViolation)?.node;
 				if !self.named.contains_key(&origin) {
 					self.held.push(
 						self.slots
@@ -643,7 +640,7 @@ impl Routed {
 					.map_err(|err| refused(err, &mut self.cause))?;
 			}
 			Wire::RouteEnd { id } => {
-				let (origin, claims) = self.routes.remove(&id).ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
+				let (origin, claims) = self.routes.remove(&id).ok_or(Error::ProtocolViolation)?;
 				self.named.remove(&origin);
 				self.held.pop();
 				// The route's end retires every claim under it.
@@ -701,14 +698,14 @@ impl Routed {
 				self.changed(id, true)?;
 			}
 			Wire::Change { id, claim } => {
-				let wire = self.claims.get(&id).ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
+				let wire = self.claims.get(&id).ok_or(Error::ProtocolViolation)?;
 				self.above(wire.relative.as_ref(), &claim)?;
 				self.claims.get_mut(&id).expect("checked above").claim = claim;
 				self.changed(id, false)?;
 			}
 			Wire::End { id, lost } => {
 				self.decoder.end(id)?;
-				let wire = self.claims.remove(&id).ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
+				let wire = self.claims.remove(&id).ok_or(Error::ProtocolViolation)?;
 				self.held.pop();
 				let change = match lost {
 					true => Change::Lost,
@@ -723,7 +720,7 @@ impl Routed {
 						claims.remove(&id);
 					}
 					// Every forwarding node holds every path another does.
-					let broadcast = broadcast.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
+					let broadcast = broadcast.ok_or(Error::ProtocolViolation)?;
 					self.pending.end(id, broadcast, change, wire.origin.is_some());
 				} else if !wire.filed.is_empty() {
 					let changes = (wire.filed.into_iter())
@@ -743,7 +740,7 @@ impl Routed {
 			| Wire::Update { .. }
 			// Decoding refuses an unknown lite-07 type; only lite-06 skips one.
 			| Wire::Skipped => {
-				return Err(Error::Session(crate::SessionError::ProtocolViolation));
+				return Err(Error::ProtocolViolation);
 			}
 		}
 		Ok(())
@@ -754,7 +751,7 @@ impl Routed {
 	fn above(&self, relative: Option<&Path>, claim: &Claim) -> Result<(), Error> {
 		match relative.is_none_or(|path| claim.item.above <= path.parts().count() as u64) {
 			true => Ok(()),
-			false => Err(Error::Session(crate::SessionError::ProtocolViolation)),
+			false => Err(Error::ProtocolViolation),
 		}
 	}
 
@@ -766,7 +763,7 @@ impl Routed {
 		let change = Change::Live(wire.claim.clone());
 		if self.routing {
 			// Every forwarding node holds every path another does.
-			let broadcast = broadcast.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
+			let broadcast = broadcast.ok_or(Error::ProtocolViolation)?;
 			self.pending.live(id, broadcast, change);
 			return Ok(());
 		}
@@ -792,10 +789,7 @@ impl Routed {
 	/// ANNOUNCE_FLOOR: the claim changes since the last one are those of the node the
 	/// route with Route ID `id` leads to, complete as of its `revision`.
 	fn floor(&mut self, id: u64, revision: route::Rev) -> Result<(), Error> {
-		let (origin, claims) = self
-			.routes
-			.get_mut(&id)
-			.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
+		let (origin, claims) = self.routes.get_mut(&id).ok_or(Error::ProtocolViolation)?;
 		let origin = *origin;
 		let mut changes = Vec::new();
 		for pending in self.pending.take() {
@@ -803,7 +797,7 @@ impl Routed {
 			if let Some(wire) = self.claims.get_mut(&pending.id) {
 				// A claim stays under the route it started under.
 				if wire.origin.is_some_and(|was| was != origin) {
-					return Err(Error::Session(crate::SessionError::ProtocolViolation));
+					return Err(Error::ProtocolViolation);
 				}
 				wire.origin = Some(origin);
 				claims.insert(pending.id);
@@ -1058,7 +1052,7 @@ impl Drop for Routed {
 /// `cause` it notes.
 fn refused(err: route::Error, cause: &mut Option<RouteClose>) -> Error {
 	*cause = Some(err.close());
-	Error::Session(crate::SessionError::ProtocolViolation)
+	Error::ProtocolViolation
 }
 
 /// Where the node files the peer's claim at the absolute `path`, as the origin files a

@@ -151,7 +151,7 @@ pub(super) fn is_protocol_violation(err: &Error) -> bool {
 		Error::Decode(_)
 			| Error::BoundsExceeded(_)
 			| Error::Stream(crate::StreamError::WrongSize)
-			| Error::Session(SessionError::ProtocolViolation)
+			| Error::ProtocolViolation
 			| Error::UnexpectedMessage
 			| Error::UnexpectedStream
 	)
@@ -581,7 +581,7 @@ impl RangeWriter {
 				key,
 				"a group fetch's group is out of order or past FETCH_OK's End Location"
 			);
-			return Err(Error::Session(SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		self.finish()?;
 		let fill = &self.fetch.fill;
@@ -1595,8 +1595,8 @@ impl Subscriber {
 					let Some(framed) = ready!(Self::poll_namespace_message(request, live, waiter))? else {
 						return Poll::Ready(Ok(namespaces::Ended::Local));
 					};
-					let super::request_stream::Framed(type_id, body) = framed
-						.ok_or_else(|| request.messages.failed(Error::Session(SessionError::ProtocolViolation)))?;
+					let super::request_stream::Framed(type_id, body) =
+						framed.ok_or_else(|| request.messages.failed(Error::ProtocolViolation))?;
 					let mut data = body.decoder(self.version);
 
 					let count = match type_id {
@@ -1617,7 +1617,7 @@ impl Subscriber {
 					// count the negotiation did not promise, or a missing one it did, is the peer
 					// breaking the extension. Without it, the answer is the best boundary there is.
 					if declared.active_count != count.is_some() {
-						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					let initial = count.unwrap_or(0);
 					if initial == 0 {
@@ -1738,7 +1738,7 @@ impl Subscriber {
 					None => return Poll::Ready(Ok(namespaces::Ended::Local)),
 					// A stream ending inside the counted set cut it short.
 					Some(None) if *initial > 0 => {
-						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					Some(None) => return Poll::Ready(Ok(namespaces::Ended::Peer)),
 				};
@@ -1804,7 +1804,7 @@ impl Subscriber {
 				}
 				// Only NAMESPACE may come before the counted set is in.
 				ietf::NamespaceDone::ID if *initial > 0 => {
-					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+					return Poll::Ready(Err(Error::ProtocolViolation));
 				}
 				ietf::NamespaceDone::ID => {
 					let msg = ietf::NamespaceDone::decode_msg(&mut data, self.version)?;
@@ -2486,7 +2486,7 @@ impl ServePublishNamespace {
 
 		if this.unsolicited_is_a_violation(declared) {
 			tracing::warn!(%path, "unsolicited publish_namespace from a peer that implements MoQ Solicit");
-			return Err(Error::Session(SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 
 		// A path that already contains our own Hop ID looped back. Reject it rather
@@ -2853,7 +2853,7 @@ impl PublishNamespaceUpdates {
 				Some(current) => Some(msg.apply(current)),
 				None if carries_cluster => {
 					tracing::warn!(%path, "cluster parameters on a session that negotiated none");
-					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+					return Poll::Ready(Err(Error::ProtocolViolation));
 				}
 				None => None,
 			};
@@ -6257,8 +6257,8 @@ fn end_track(track: &mut track::Producer, end: track::Position, properties: bool
 	// received copy holds readers at a hole for the grace.
 	if let Err(err) = track.finish_at(end) {
 		tracing::warn!(%err, ?end, "invalid END_OF_TRACK");
-		let _ = track.clone().abort(Error::Session(SessionError::ProtocolViolation));
-		return Err(Error::Session(SessionError::ProtocolViolation));
+		let _ = track.clone().abort(Error::ProtocolViolation);
+		return Err(Error::ProtocolViolation);
 	}
 	Ok(())
 }
@@ -6424,8 +6424,8 @@ impl RecvGroup {
 			// can repair.
 			Err(Error::Closed) => {
 				tracing::warn!(group = group.group_id, "group past the declared end of track");
-				let _ = track.abort(Error::Session(SessionError::ProtocolViolation));
-				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+				let _ = track.abort(Error::ProtocolViolation);
+				return Poll::Ready(Err(Error::ProtocolViolation));
 			}
 			Err(Error::Stream(crate::StreamError::MalformedTrack)) => {
 				tracing::warn!(group = group.group_id, "malformed track");
@@ -6446,10 +6446,7 @@ impl RecvGroup {
 							frame: existing.timed_frame(object).unwrap_or(existing.frame_count() as u64),
 						},
 						_ => track::Position {
-							group: group
-								.group_id
-								.checked_add(1)
-								.ok_or(Error::Session(SessionError::ProtocolViolation))?,
+							group: group.group_id.checked_add(1).ok_or(Error::ProtocolViolation)?,
 							frame: 0,
 						},
 					}
@@ -7171,7 +7168,7 @@ impl RunFill {
 					// Past an End of Group only an object that names another group can follow.
 					if std::mem::take(&mut self.ended) && object.group.is_none() {
 						tracing::warn!("a fill object continues a group past its End of Group");
-						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					self.first = false;
 					self.step = FillStep::Yield(object);
@@ -7190,17 +7187,13 @@ impl RunFill {
 				FillStep::Skip(skip, id) => {
 					ready!(skip.poll(waiter, stream))?;
 					let (_, next) = self.skipped.as_mut().expect("skipping a group");
-					*next = id
-						.checked_add(1)
-						.ok_or(Error::Session(SessionError::ProtocolViolation))?;
+					*next = id.checked_add(1).ok_or(Error::ProtocolViolation)?;
 					self.step = FillStep::Header;
 				}
 				FillStep::Payload(recv, id) => {
 					let (_, next, producer) = self.head.as_mut().expect("the head was created above");
 					ready!(recv.poll(waiter, stream, producer))?;
-					*next = id
-						.checked_add(1)
-						.ok_or(Error::Session(SessionError::ProtocolViolation))?;
+					*next = id.checked_add(1).ok_or(Error::ProtocolViolation)?;
 					self.step = FillStep::Header;
 				}
 			}
@@ -7220,7 +7213,7 @@ impl RunFill {
 		if let (Some(prior), Some(group)) = (self.prior_group, group)
 			&& group < prior
 		{
-			return Err(Error::Session(SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		if let Some(key) = group {
 			self.prior_group = Some(key);
@@ -7251,12 +7244,12 @@ impl RunFill {
 				.checked_sub(1)
 				.and_then(|prior| prior.checked_add(delta))
 				.and_then(|id| id.checked_add(ietf::FetchObject::object_delta_bias(self.version)))
-				.ok_or(Error::Session(SessionError::ProtocolViolation))?,
+				.ok_or(Error::ProtocolViolation)?,
 			(false, None) => expected,
-			_ => return Err(Error::Session(SessionError::ProtocolViolation)),
+			_ => return Err(Error::ProtocolViolation),
 		};
 		if id < expected {
-			return Err(Error::Session(SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		if !self.timing.is_some() && id > expected && decoded.gap.is_none_or(|gap| gap < id - expected) {
 			return Err(Error::Stream(crate::StreamError::NotSupported));
@@ -7274,7 +7267,7 @@ impl RunFill {
 				producer.finish()?;
 			}
 			self.skipped = None;
-			let key = group.ok_or(Error::Session(SessionError::ProtocolViolation))?;
+			let key = group.ok_or(Error::ProtocolViolation)?;
 			if !open_fill_group(track, &mut self.head, key)? {
 				// Widening a range can fill groups the copy already owns. Drain their
 				// objects without replacing their producer or cutting the rest of the fill.
@@ -7945,9 +7938,9 @@ impl FetchRun {
 	fn bad_answer(&self, req: FetchRequest, bad: AnswerEnd) -> FetchRunStep {
 		let run = self.run.clone();
 		match bad {
-			AnswerEnd::Overflow => self.refuse(req, run, Error::Session(SessionError::ProtocolViolation)),
+			AnswerEnd::Overflow => self.refuse(req, run, Error::ProtocolViolation),
 			AnswerEnd::Outside(end) => {
-				let err = Error::Session(SessionError::ProtocolViolation);
+				let err = Error::ProtocolViolation;
 				tracing::warn!(groups = ?run, ?end, "FETCH_OK's End Location is outside the requested range");
 				self.this.session.clone().close(
 					super::error::to_session_code(&SessionError::from(&err)),
@@ -7977,7 +7970,7 @@ impl FetchRun {
 		// The publisher knows where the track ends, which a range FETCH downstream needs.
 		if ok.end_of_track {
 			let Some(final_key) = end.group.checked_add(u64::from(whole_last || end.object > 0)) else {
-				return self.refuse(req, run, Error::Session(SessionError::ProtocolViolation));
+				return self.refuse(req, run, Error::ProtocolViolation);
 			};
 			self.fill.finish_track_at(final_key);
 		}
@@ -8235,12 +8228,10 @@ impl GroupFetchObjects {
 				}
 				let (key, id) = (*key, *id);
 				self.payload = None;
-				self.next = id
-					.checked_add(1)
-					.ok_or(Error::Session(SessionError::ProtocolViolation))?;
+				self.next = id.checked_add(1).ok_or(Error::ProtocolViolation)?;
 				if writer.bound(key).is_some_and(|end| self.next > end) {
 					tracing::warn!(key, "a group fetch continued past FETCH_OK's End Location");
-					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+					return Poll::Ready(Err(Error::ProtocolViolation));
 				}
 			}
 
@@ -8251,9 +8242,7 @@ impl GroupFetchObjects {
 					// The publisher knows where the track ends, which a range FETCH downstream
 					// needs. Draft-23 says so here rather than in FETCH_OK.
 					if track && let Some(key) = self.prior_group {
-						let final_key = key
-							.checked_add(1)
-							.ok_or(Error::Session(SessionError::ProtocolViolation))?;
+						let final_key = key.checked_add(1).ok_or(Error::ProtocolViolation)?;
 						writer.fetch.fill.finish_track_at(final_key);
 					}
 					// The group is whole now, so a stream that stalls or resets after this keeps it.
@@ -8268,7 +8257,7 @@ impl GroupFetchObjects {
 			// another group can follow (draft-23 section 11.4.2.2).
 			if std::mem::take(&mut self.ended) && object.group.is_none() {
 				tracing::warn!("a fetch object continues a group past its End of Group");
-				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+				return Poll::Ready(Err(Error::ProtocolViolation));
 			}
 			if !object.subgroup_ok && !object.datagram {
 				tracing::warn!("subgroup ID is not supported, dropping group fetch");
@@ -8280,14 +8269,12 @@ impl GroupFetchObjects {
 				self.prior_group = Some(group);
 			}
 			// The first object always names its group, so a later one leaving it out stays in it.
-			let key = group
-				.or(writer.key())
-				.ok_or(Error::Session(SessionError::ProtocolViolation))?;
+			let key = group.or(writer.key()).ok_or(Error::ProtocolViolation)?;
 			if writer.key() != Some(key) {
 				self.next = writer.open(key, object.datagram)?;
 			} else if object.datagram {
 				// A datagram group has one object, so it never shares one with a stream.
-				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+				return Poll::Ready(Err(Error::ProtocolViolation));
 			}
 
 			let next = self.next;
@@ -8297,12 +8284,12 @@ impl GroupFetchObjects {
 					.checked_sub(1)
 					.and_then(|prior| prior.checked_add(delta))
 					.and_then(|id| id.checked_add(ietf::FetchObject::object_delta_bias(self.version)))
-					.ok_or(Error::Session(SessionError::ProtocolViolation))?,
+					.ok_or(Error::ProtocolViolation)?,
 				(false, None) => next,
-				_ => return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation))),
+				_ => return Poll::Ready(Err(Error::ProtocolViolation)),
 			};
 			if id < next {
-				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+				return Poll::Ready(Err(Error::ProtocolViolation));
 			}
 			let raw = bytes::Bytes::from(object.properties.unwrap_or_default());
 			let decoded = super::object::read(&raw, self.version)?;
@@ -8367,8 +8354,7 @@ impl SkipPayload {
 				self.passing = true;
 			}
 			let max = usize::try_from(left).unwrap_or(usize::MAX);
-			let chunk =
-				ready!(stream.poll_read_chunk(waiter, max))?.ok_or(Error::Session(SessionError::ProtocolViolation))?;
+			let chunk = ready!(stream.poll_read_chunk(waiter, max))?.ok_or(Error::ProtocolViolation)?;
 			self.passing = false;
 			left -= chunk.len() as u64;
 			self.left = Some(left);
@@ -8489,7 +8475,7 @@ fn poll_fetch_object<R: crate::transport::poll::RecvStream>(
 			Some(ietf::FetchObject::EndOfGroup { track }) => {
 				if first {
 					tracing::warn!("a fetch stream starts with an End of Group");
-					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+					return Poll::Ready(Err(Error::ProtocolViolation));
 				}
 				Some(Fetched::End { track })
 			}
@@ -8506,7 +8492,7 @@ fn poll_fetch_object<R: crate::transport::poll::RecvStream>(
 					|| matches!(subgroup, ietf::FetchSubgroup::Prior | ietf::FetchSubgroup::PriorPlusOne);
 				if first && inherits {
 					tracing::warn!("the first fetch object refers to a prior object");
-					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+					return Poll::Ready(Err(Error::ProtocolViolation));
 				}
 				Some(Fetched::Object(FetchedObject {
 					group,
@@ -8938,7 +8924,7 @@ mod tests {
 		if clean {
 			assert_eq!(result.unwrap().stream_count, 0);
 		} else {
-			assert!(matches!(result, Err(Error::Session(SessionError::ProtocolViolation))));
+			assert!(matches!(result, Err(Error::ProtocolViolation)));
 		}
 	}
 
@@ -9414,7 +9400,7 @@ mod tests {
 			settle().await;
 		}
 		assert!(
-			matches!(result, Some(Err(Error::Session(SessionError::TooManyRequests)))),
+			matches!(result, Some(Err(Error::TooManyRequests))),
 			"the second namespace held at once fit a budget of one: {result:?}",
 		);
 	}
@@ -9477,7 +9463,7 @@ mod tests {
 				)
 				.await;
 			assert!(
-				matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
+				matches!(res, Err(Error::ProtocolViolation)),
 				"negotiated {negotiated}, count {count:?}: {res:?}"
 			);
 		}
@@ -9621,10 +9607,7 @@ mod tests {
 			let res = subscriber
 				.run_subscribe_namespace(stream, crate::Path::from_static(""), snapshot, live)
 				.await;
-			assert!(
-				matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
-				"{entries:?}: {res:?}"
-			);
+			assert!(matches!(res, Err(Error::ProtocolViolation)), "{entries:?}: {res:?}");
 		}
 	}
 
@@ -11585,7 +11568,7 @@ mod tests {
 			.unwrap();
 		assert!(matches!(
 			subscriber.start_announce(b.clone(), over, Admit::Session(None)),
-			Err(Error::Session(SessionError::TooManyRequests))
+			Err(Error::TooManyRequests)
 		));
 		assert_eq!(
 			log.closes(),
@@ -17053,13 +17036,10 @@ mod stitch_tests {
 		let mut stream = h.stream().await;
 
 		let res = h.subscriber.clone().recv_group(&mut stream).await;
-		assert!(
-			matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
-			"{res:?}"
-		);
+		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
 		assert!(matches!(
 			h.track.closed().now_or_never(),
-			Some(Err(Error::Session(SessionError::ProtocolViolation)))
+			Some(Err(Error::ProtocolViolation))
 		));
 	}
 
@@ -18022,7 +18002,7 @@ mod stitch_tests {
 				let mut run = GroupFetchRun::new(version, buf.to_vec()).await;
 				let res = run.recv_objects().await;
 				assert!(
-					matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
+					matches!(res, Err(Error::ProtocolViolation)),
 					"{version} {header:?}: {res:?}"
 				);
 			}
@@ -18453,17 +18433,11 @@ mod stitch_tests {
 		let continued = [first, group_end(false), second].concat();
 		let mut run = GroupFetchRun::new(Version::Draft23, continued).await;
 		let res = run.recv_objects().await;
-		assert!(
-			matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
-			"{res:?}"
-		);
+		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
 
 		let mut run = GroupFetchRun::new(Version::Draft23, group_end(false)).await;
 		let res = run.recv_objects().await;
-		assert!(
-			matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
-			"{res:?}"
-		);
+		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
 
 		let ended = [group_fetch_objects(KEY, 0, &[b"a"]), group_end(false)].concat();
 		let mut run = GroupFetchRun::new(VERSION, ended).await;
@@ -20265,11 +20239,8 @@ mod joining_fetch_tests {
 					.await;
 
 				assert_eq!(consumer.final_key(), None, "{version}: rejected end changed the track");
-				assert!(matches!(
-					fetch.await,
-					Err(Error::Session(SessionError::ProtocolViolation))
-				));
-				let violation = SessionError::from(&Error::Session(SessionError::ProtocolViolation)).to_code();
+				assert!(matches!(fetch.await, Err(Error::ProtocolViolation)));
+				let violation = SessionError::from(&Error::ProtocolViolation).to_code();
 				assert!(
 					session.log.closes().iter().any(|(code, _)| *code == violation),
 					"{:?}",

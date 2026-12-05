@@ -56,7 +56,7 @@ pub(crate) fn protocol_error(err: Error) -> Error {
 		| Error::BoundsExceeded(_)
 		| Error::Stream(crate::StreamError::WrongSize)
 		| Error::UnexpectedMessage
-		| Error::UnexpectedStream => Error::Session(SessionError::ProtocolViolation),
+		| Error::UnexpectedStream => Error::ProtocolViolation,
 		err => err,
 	}
 }
@@ -1272,7 +1272,7 @@ impl Link {
 				_ => return None,
 			};
 			// A protocol violation ends the session anyway.
-			if verdict(&slot.phase, err) || matches!(err, Error::Session(SessionError::ProtocolViolation)) {
+			if verdict(&slot.phase, err) || matches!(err, Error::ProtocolViolation) {
 				return None;
 			}
 			if bound && !matches!(slot.phase, Phase::Refused { .. }) {

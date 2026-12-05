@@ -657,10 +657,8 @@ impl TrackEntry {
 				) =>
 			{
 				tracing::warn!(group = hdr.key, "group past the declared end of track");
-				let _ = producer
-					.clone()
-					.abort(Error::Session(crate::SessionError::ProtocolViolation));
-				return Err(Error::Session(crate::SessionError::ProtocolViolation));
+				let _ = producer.clone().abort(Error::ProtocolViolation);
+				return Err(Error::ProtocolViolation);
 			}
 			// A whole copy the cache already holds refuses this one. Its span, as any copy that
 			// finished it says, holds no other start, which this subscription accounts for as the
@@ -779,10 +777,7 @@ impl Subscriber {
 				let suffix = match self.version.has_announce_id() {
 					// Every `active` assigns the next ordinal, even ones we drop locally.
 					// Only lite-07 refuses a forwarded path, and it never reaches here.
-					true => run
-						.decoder
-						.start(Some(suffix))?
-						.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?,
+					true => run.decoder.start(Some(suffix))?.ok_or(Error::ProtocolViolation)?,
 					// Nothing references an announcement here, so there are no bases.
 					false => suffix.rest,
 				};
@@ -794,7 +789,7 @@ impl Subscriber {
 					// lite-05 only: a duplicate ANNOUNCE for an already-announced path is an update;
 					// atomically replace its metadata. Lite06+ updates by announce id, and older
 					// versions never defined updates, so both fall through to start_announce, which
-					// rejects the duplicate (Error::Session(SessionError::ProtocolViolation)).
+					// rejects the duplicate (Error::ProtocolViolation).
 					self.update_announce(
 						path,
 						hops,
@@ -824,11 +819,7 @@ impl Subscriber {
 			lite::AnnounceBroadcast::EndedId { id } => {
 				// Resolve and retire the id; an unknown or already-retired id is a
 				// protocol violation.
-				let path = prefix.join(
-					&run.decoder
-						.end(id)?
-						.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?,
-				)?;
+				let path = prefix.join(&run.decoder.end(id)?.ok_or(Error::ProtocolViolation)?)?;
 				tracing::debug!(broadcast = %self.log_path(&path), "unannounced");
 				run.announced.withdraw(&path);
 			}
@@ -858,7 +849,7 @@ impl Subscriber {
 			| lite::AnnounceBroadcast::RouteEnd { .. }
 			| lite::AnnounceBroadcast::Dead { .. }
 			| lite::AnnounceBroadcast::Drain { .. }
-			| lite::AnnounceBroadcast::Floor { .. } => return Err(Error::Session(crate::SessionError::ProtocolViolation)),
+			| lite::AnnounceBroadcast::Floor { .. } => return Err(Error::ProtocolViolation),
 		}
 		Ok(())
 	}
@@ -891,7 +882,7 @@ impl Subscriber {
 		// One current advertisement per prefix per stream. Test what the peer
 		// advertised, not only what we accepted locally.
 		if announced.contains(&path) {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 
 		// The peer holds this prefix now. Everything below either accepts the announcement,
@@ -1461,7 +1452,7 @@ impl kio::Task for UniServe {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		if let Err(err) = ready!(self.poll_serve(waiter)) {
 			tracing::debug!(%err, "error running uni stream");
-			if matches!(err, Error::Session(crate::SessionError::ProtocolViolation)) {
+			if matches!(err, Error::ProtocolViolation) {
 				self.subscriber
 					.session
 					.clone()
@@ -1541,7 +1532,7 @@ impl UniServe {
 						Err(err) => {
 							tracing::debug!(%err, "failed to read peer setup");
 							self.abort(&err);
-							return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
+							return Poll::Ready(Err(Error::ProtocolViolation));
 						}
 					}
 				}
@@ -1976,7 +1967,7 @@ impl FrameIngest {
 				let lite::ietf::Decoded { properties, gap } = lite::ietf::decode_properties(&block, self.framing)?;
 				let plain = id == group.frame_count() as u64 && properties.is_empty();
 				if !plain && !records.relayed {
-					return Err(Error::Session(crate::SessionError::ProtocolViolation));
+					return Err(Error::ProtocolViolation);
 				}
 				// Only a frame we accept names the keys below its group.
 				group.mark_gap(id, gap)?;
@@ -2066,7 +2057,7 @@ impl FrameIngest {
 					let (id, end) = (*id, *end);
 					let records = self.records.as_mut().expect("the Group State came first");
 					if (end && !records.relayed) || (!block.is_empty() && !records.extensions) {
-						return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					if end {
 						let decoded = lite::ietf::decode_end(&block, self.framing)?;
@@ -2083,7 +2074,7 @@ impl FrameIngest {
 				}
 				IngestPhase::Ended => {
 					if ready!(reader.poll_has_more(waiter))? {
-						return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					return Poll::Ready(Ok(None));
 				}
@@ -2095,7 +2086,7 @@ impl FrameIngest {
 					// precedes every FRAME, and the group's end is the stream's.
 					let Some(size) = length.checked_sub(1) else {
 						if self.records.is_some() {
-							return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
+							return Poll::Ready(Err(Error::ProtocolViolation));
 						}
 						self.phase = IngestPhase::GroupEnd;
 						continue;
@@ -2794,7 +2785,7 @@ impl AnnouncePrefix {
 								lite::AnnounceBroadcast::Active { .. } => run.initial -= 1,
 								// An unknown type is no change, so it neither counts nor cuts.
 								lite::AnnounceBroadcast::Skipped => {}
-								_ => return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation))),
+								_ => return Poll::Ready(Err(Error::ProtocolViolation)),
 							}
 						}
 						self.subscriber.handle_announce(&self.prefix, announce, run)?;
@@ -2804,7 +2795,7 @@ impl AnnouncePrefix {
 						}
 					}
 					Poll::Ready(Ok(None)) if run.initial > 0 => {
-						return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					Poll::Ready(Ok(None)) => {
 						// The publisher FINed: it has nothing (more) to announce for this
@@ -2977,7 +2968,7 @@ impl TracksRecv {
 				Listing::Added(name, info) => {
 					let listed = self.listed.of(info.kind());
 					if listed.contains_key(&name) {
-						return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					let slot = source.subscriber.announces.acquire()?;
 					match info {
@@ -2987,18 +2978,18 @@ impl TracksRecv {
 					listed.insert(name, slot);
 				}
 				Listing::Removed(kind, name) => {
-					let name = name.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
+					let name = name.ok_or(Error::ProtocolViolation)?;
 					self.listed.of(kind).remove(&name);
 					source.lister.remove(kind, name)?;
 				}
 				Listing::Finished(kind, name) => {
-					let name = name.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
+					let name = name.ok_or(Error::ProtocolViolation)?;
 					self.listed.of(kind).remove(&name);
 					source.lister.finish(kind, name)?;
 				}
 				Listing::Synced => {
 					if std::mem::replace(&mut self.synced, true) {
-						return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
+						return Poll::Ready(Err(Error::ProtocolViolation));
 					}
 					// Synced when the peer is, so a track listed after it is new upstream too.
 					source.lister.synced();
@@ -3425,7 +3416,7 @@ impl DatagramServe {
 					let ended = match ready_or(stream.reader.poll_decode_maybe::<lite::DatagramsInfo>(waiter)) {
 						Some(Ok(None)) => Some(Ok(())),
 						Some(Ok(Some(_))) => {
-							return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
+							return Poll::Ready(Err(Error::ProtocolViolation));
 						}
 						Some(Err(err)) => Some(Err(err)),
 						None => None,
@@ -5638,13 +5629,10 @@ mod tests {
 					);
 				}
 				_ => {
-					assert!(
-						matches!(res, Err(Error::Session(crate::SessionError::ProtocolViolation))),
-						"{version:?}: {res:?}"
-					);
+					assert!(matches!(res, Err(Error::ProtocolViolation)), "{version:?}: {res:?}");
 					assert!(matches!(
 						track.closed().now_or_never(),
-						Some(Err(Error::Session(crate::SessionError::ProtocolViolation)))
+						Some(Err(Error::ProtocolViolation))
 					));
 				}
 			}
@@ -6605,10 +6593,7 @@ mod tests {
 			};
 			match version {
 				Version::Lite05 => assert!(matches!(end, Ok(None)), "{version:?}: {end:?}"),
-				_ => assert!(
-					matches!(end, Err(Error::Session(crate::SessionError::ProtocolViolation))),
-					"{version:?}: {end:?}"
-				),
+				_ => assert!(matches!(end, Err(Error::ProtocolViolation)), "{version:?}: {end:?}"),
 			}
 		}
 	}
@@ -6851,10 +6836,7 @@ mod tests {
 		assert!(reader.largest_finished(largest));
 		assert_eq!(reader.largest().await, Some(largest));
 		assert_eq!(reader.largest().await, None, "the stream ends with the aborted track");
-		assert!(matches!(
-			reader.recv_group().await,
-			Err(Error::Session(crate::SessionError::ProtocolViolation))
-		));
+		assert!(matches!(reader.recv_group().await, Err(Error::ProtocolViolation)));
 	}
 
 	/// Every lite-07 SUBSCRIBE_START says where the track is, so one answering a range after
@@ -8448,10 +8430,7 @@ mod tests {
 		if clean {
 			assert!(reader.recv_group().await.unwrap().is_none());
 		} else {
-			assert!(matches!(
-				reader.recv_group().await,
-				Err(Error::Session(crate::SessionError::ProtocolViolation))
-			));
+			assert!(matches!(reader.recv_group().await, Err(Error::ProtocolViolation)));
 		}
 	}
 
@@ -10278,11 +10257,7 @@ mod tests {
 				// abort after the dynamic-request poll returned Pending.
 				serving.dynamic = other.requests();
 			}
-			serving
-				.serving
-				.clone()
-				.abort(Error::Session(crate::SessionError::ProtocolViolation))
-				.unwrap();
+			serving.serving.clone().abort(Error::ProtocolViolation).unwrap();
 			assert!(matches!(
 				serving.poll(&h.serve, &kio::Waiter::noop()),
 				Poll::Ready(ServeEnd::GiveBack(Error::Session(
@@ -11403,7 +11378,7 @@ mod tests {
 					Some(assigned),
 					&mut announced,
 				),
-				Err(Error::Session(crate::SessionError::ProtocolViolation))
+				Err(Error::ProtocolViolation)
 			),
 			"the double announce must be reported, not silently dropped",
 		);
@@ -11741,7 +11716,7 @@ mod tests {
 					None,
 					&mut announced
 				),
-				Err(Error::Session(crate::SessionError::ProtocolViolation))
+				Err(Error::ProtocolViolation)
 			),
 			"a declined announce still holds its path, so a second start for it is a violation",
 		);
@@ -11801,7 +11776,7 @@ mod tests {
 				&mut announced,
 			)
 			.expect_err("a second start for the peer-owned path must be rejected");
-		assert!(matches!(err, Error::Session(crate::SessionError::ProtocolViolation)));
+		assert!(matches!(err, Error::ProtocolViolation));
 	}
 
 	/// An announce whose chain already names the sender came back through the sender.
@@ -12189,10 +12164,7 @@ mod tests {
 		let (mut routes, _consumer) = root_prefix(VERSION, session);
 		let result = routes.poll(&kio::Waiter::noop());
 		assert!(
-			matches!(
-				result,
-				Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)))
-			),
+			matches!(result, Poll::Ready(Err(Error::ProtocolViolation))),
 			"{result:?}"
 		);
 		assert_eq!(log.closes()[0].0, crate::SessionError::ProtocolViolation.to_code());
@@ -12420,10 +12392,7 @@ mod tests {
 		let _ = (subscriber.announce_streams).try_push(route_stream::Reader::new(second, VERSION));
 		let result = routes.poll(&waiter);
 		assert!(
-			matches!(
-				result,
-				Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)))
-			),
+			matches!(result, Poll::Ready(Err(Error::ProtocolViolation))),
 			"a second stream: {result:?}"
 		);
 		assert_eq!(
@@ -12437,10 +12406,7 @@ mod tests {
 		session.close(Close::ResetStream(7));
 		let result = routes.poll(&waiter);
 		assert!(
-			matches!(
-				result,
-				Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)))
-			),
+			matches!(result, Poll::Ready(Err(Error::ProtocolViolation))),
 			"a reset stream: {result:?}"
 		);
 
@@ -12493,10 +12459,7 @@ mod tests {
 		let (mut routes, _consumer) = root_prefix(VERSION, crate::lite::test_transport::ScriptedSession::new(script));
 		let result = routes.poll(&kio::Waiter::noop());
 		assert!(
-			matches!(
-				result,
-				Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)))
-			),
+			matches!(result, Poll::Ready(Err(Error::ProtocolViolation))),
 			"{result:?}"
 		);
 	}
@@ -12674,10 +12637,7 @@ mod tests {
 			let (mut prefix, _consumer) = root_prefix(version, session);
 			let result = prefix.poll(&kio::Waiter::noop());
 			assert!(
-				matches!(
-					result,
-					Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)))
-				),
+				matches!(result, Poll::Ready(Err(Error::ProtocolViolation))),
 				"{version:?}: {result:?}"
 			);
 			assert_eq!(log.closes()[0].0, crate::SessionError::ProtocolViolation.to_code());
@@ -12804,10 +12764,7 @@ mod tests {
 		let (registry, stats) = counted();
 		let (mut prefix, _consumer) = root_prefix_counted(Version::Lite07, session, stats);
 		let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-		assert!(
-			matches!(err, Error::Session(crate::SessionError::ProtocolViolation)),
-			"{err}"
-		);
+		assert!(matches!(err, Error::ProtocolViolation), "{err}");
 		let closed: Vec<_> = (registry.snapshot().sessions().into_iter())
 			.map(|(_, presence)| presence.routes.closed)
 			.collect();
@@ -12838,10 +12795,7 @@ mod tests {
 			crate::lite::test_transport::ScriptedSession::new(script),
 		);
 		let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-		assert!(
-			matches!(err, Error::Session(crate::SessionError::ProtocolViolation)),
-			"{err}"
-		);
+		assert!(matches!(err, Error::ProtocolViolation), "{err}");
 	}
 
 	/// The bound counts the segments of the path as the peer names it, beneath the session's
@@ -12862,10 +12816,7 @@ mod tests {
 			match closes {
 				true => {
 					let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-					assert!(
-						matches!(err, Error::Session(crate::SessionError::ProtocolViolation)),
-						"above {above}: {err}"
-					);
+					assert!(matches!(err, Error::ProtocolViolation), "above {above}: {err}");
 				}
 				false => assert!(prefix.poll(&kio::Waiter::noop()).is_pending(), "above {above}"),
 			}
@@ -12901,10 +12852,7 @@ mod tests {
 				crate::lite::test_transport::ScriptedSession::new(script),
 			);
 			let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-			assert!(
-				matches!(err, Error::Session(crate::SessionError::ProtocolViolation)),
-				"{what}: {err}"
-			);
+			assert!(matches!(err, Error::ProtocolViolation), "{what}: {err}");
 		}
 	}
 
@@ -12939,10 +12887,7 @@ mod tests {
 				crate::lite::test_transport::ScriptedSession::new(script),
 			);
 			let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-			assert!(
-				matches!(err, Error::Session(crate::SessionError::ProtocolViolation)),
-				"{what}: {err}"
-			);
+			assert!(matches!(err, Error::ProtocolViolation), "{what}: {err}");
 		}
 	}
 
@@ -12974,10 +12919,7 @@ mod tests {
 			}
 			let (mut prefix, _consumer) = root_prefix(version, session);
 			let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-			assert!(
-				matches!(err, Error::Session(crate::SessionError::ProtocolViolation)),
-				"{what}: {err}"
-			);
+			assert!(matches!(err, Error::ProtocolViolation), "{what}: {err}");
 		}
 	}
 
@@ -14937,7 +14879,7 @@ impl Establish {
 			stream.reader.poll_decode::<lite::SubscribeResponse>(waiter)
 		})?;
 		if !matches!(resp, lite::SubscribeResponse::Ok(_)) {
-			return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
+			return Poll::Ready(Err(Error::ProtocolViolation));
 		}
 		Poll::Ready(Ok(self.activate(stream, true)))
 	}
@@ -15786,7 +15728,7 @@ impl TrackServeRun {
 							Recv::Malformed(_) => {
 								let _ = lite::error::control(
 									&mut self.serve.subscriber.session.clone(),
-									Error::Session(crate::SessionError::ProtocolViolation),
+									Error::ProtocolViolation,
 								);
 								*reader = None;
 								break;
@@ -16454,7 +16396,7 @@ impl ServeLoop {
 			|| (start.largest == lite::Edge::Unknown && range.is_some_and(|range| range.follows_live()))
 		{
 			tracing::warn!(track = %serve.name, id, "unexpected subscribe start");
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		// One retired since is owed nothing.
 		if range.is_none() {
@@ -16545,7 +16487,7 @@ impl ServeLoop {
 			lite::SubscribeResponse::End(end) => {
 				if active.end.is_some() {
 					tracing::warn!(track = %serve.name, group = end.group, "duplicate subscribe finish");
-					return Err(Error::Session(crate::SessionError::ProtocolViolation));
+					return Err(Error::ProtocolViolation);
 				}
 				// Lower groups may still be on the wire, behind a higher
 				// one, so the end holds readers at a hole until it fills or
@@ -16560,7 +16502,7 @@ impl ServeLoop {
 					&& let Err(err) = self.serving.finish_at(Position::group(end.group))
 				{
 					tracing::warn!(track = %serve.name, group = end.group, %err, "subscribe end below a received group");
-					return Err(Error::Session(crate::SessionError::ProtocolViolation));
+					return Err(Error::ProtocolViolation);
 				}
 				active.end = Some(end.clone());
 				// Lite-07 keeps the stream open past it, so its tail starts now rather
@@ -17768,11 +17710,8 @@ impl kio::Task for SubFillRun {
 						Recv::Message(lite::SubscribeResponse::Ok(_)) => {}
 						Recv::Message(msg) => {
 							tracing::warn!(?msg, "unexpected subscribe fill response");
-							lite::error::control(
-								&mut self.serve.subscriber.session.clone(),
-								Error::Session(crate::SessionError::ProtocolViolation),
-							);
-							self.finish_err(Error::Session(crate::SessionError::ProtocolViolation));
+							lite::error::control(&mut self.serve.subscriber.session.clone(), Error::ProtocolViolation);
+							self.finish_err(Error::ProtocolViolation);
 							return Poll::Ready(());
 						}
 						Recv::Ended => {
@@ -17798,11 +17737,8 @@ impl kio::Task for SubFillRun {
 						}
 						Recv::Malformed(err) => {
 							tracing::warn!(%err, "malformed subscribe fill response");
-							lite::error::control(
-								&mut self.serve.subscriber.session.clone(),
-								Error::Session(crate::SessionError::ProtocolViolation),
-							);
-							self.finish_err(Error::Session(crate::SessionError::ProtocolViolation));
+							lite::error::control(&mut self.serve.subscriber.session.clone(), Error::ProtocolViolation);
+							self.finish_err(Error::ProtocolViolation);
 							return Poll::Ready(());
 						}
 						Recv::Reset(err) => {

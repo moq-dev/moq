@@ -1141,11 +1141,11 @@ pub fn decode_announces(data: &[u8], compress: bool) -> Vec<Announced> {
 		let announced = match msg {
 			lite::AnnounceBroadcast::Active { suffix, hops, .. } => decoder
 				.start(Some(suffix))
-				.and_then(|suffix| suffix.ok_or(crate::Error::Session(crate::SessionError::ProtocolViolation)))
+				.and_then(|suffix| suffix.ok_or(crate::Error::ProtocolViolation))
 				.map(|suffix| Announced::Start(suffix, hops.into_ids())),
 			lite::AnnounceBroadcast::Start { suffix, claim, .. } => decoder
 				.start(Some(suffix))
-				.and_then(|suffix| suffix.ok_or(crate::Error::Session(crate::SessionError::ProtocolViolation)))
+				.and_then(|suffix| suffix.ok_or(crate::Error::ProtocolViolation))
 				.map(|suffix| Announced::Start(suffix, claim.chain)),
 			lite::AnnounceBroadcast::Change { id, claim } => {
 				decoder.get(id).map(|_| Announced::Update(id, claim.chain))

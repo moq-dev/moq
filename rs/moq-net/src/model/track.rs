@@ -5028,7 +5028,7 @@ impl TrackState {
 		// a fill's are not. A group created there is refused by `declare` already.
 		let own = |run: &ops::Range<u64>| self.produced.overlaps(&(run.start.max(fin)..run.end));
 		if (self.drops.overlapping(&(fin..u64::MAX))).any(|(run, hole)| *hole != Hole::Skip && own(run)) {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		Ok(())
 	}
@@ -5040,7 +5040,7 @@ impl TrackState {
 		if let Some(max) = self.max_key
 			&& fin <= max
 		{
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		if end.frame != 0
 			&& let Some(slot) = self.lookup.get(&end.group)
@@ -7003,7 +7003,7 @@ impl Producer {
 			}
 			outcome => {
 				state.outcome = outcome;
-				Err(Error::Session(crate::SessionError::ProtocolViolation))
+				Err(Error::ProtocolViolation)
 			}
 		}
 	}
@@ -27018,10 +27018,7 @@ mod test {
 		producer.finish_at(Position { group: 5, frame: 5 }).unwrap();
 		assert_eq!(producer.finished(), Some(Position { group: 5, frame: 5 }));
 		for moved in [Position { group: 5, frame: 4 }, Position::group(6), Position::group(5)] {
-			assert!(matches!(
-				producer.finish_at(moved),
-				Err(Error::Session(crate::SessionError::ProtocolViolation))
-			));
+			assert!(matches!(producer.finish_at(moved), Err(Error::ProtocolViolation)));
 		}
 	}
 
@@ -27038,7 +27035,7 @@ mod test {
 		}
 		assert!(matches!(
 			producer.finish_at(Position { group: 5, frame: 5 }),
-			Err(Error::Session(crate::SessionError::ProtocolViolation))
+			Err(Error::ProtocolViolation)
 		));
 		assert_eq!(producer.finished(), None, "a refused end declares nothing");
 		producer.finish_at(Position { group: 5, frame: 6 }).unwrap();
@@ -27707,10 +27704,7 @@ mod test {
 		producer.finish_at(Position::group(3)).unwrap();
 		assert!(arrival.recv_group().now_or_never().is_none(), "held at the hole");
 		assert!(
-			matches!(
-				producer.finish_at(Position::group(2)),
-				Err(Error::Session(crate::SessionError::ProtocolViolation))
-			),
+			matches!(producer.finish_at(Position::group(2)), Err(Error::ProtocolViolation)),
 			"a second end is refused"
 		);
 		assert_eq!(producer.finished(), Some(Position::group(3)), "the first end stands");
@@ -29167,7 +29161,7 @@ mod test {
 			assert!(
 				matches!(
 					producer.clone().finish_at(Position::group(end)),
-					Err(Error::Session(crate::SessionError::ProtocolViolation))
+					Err(Error::ProtocolViolation)
 				),
 				"an end at {end} sits at or below the drop"
 			);
@@ -31682,7 +31676,7 @@ mod test {
 
 		assert!(matches!(
 			producer.finish_at(Position { group: 0, frame: 2 }),
-			Err(Error::Session(crate::SessionError::ProtocolViolation))
+			Err(Error::ProtocolViolation)
 		));
 		assert_eq!(producer.finished(), None);
 		live.write_frame(Frame::new(live.key_time(), b"delta".as_slice()))

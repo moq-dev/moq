@@ -1137,14 +1137,14 @@ impl FrameBuf {
 			.ok_or(Error::Stream(crate::StreamError::WrongSize))?;
 		let published = self.shared_written(Ordering::Acquire);
 		if start > published {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		let overlap = end.min(published);
 		let mut at = start;
 		while at < overlap {
 			let prior = self.slice(at, overlap);
 			if prior.as_ref() != &chunk.as_ref()[at - start..at - start + prior.len()] {
-				return Err(Error::Session(crate::SessionError::ProtocolViolation));
+				return Err(Error::ProtocolViolation);
 			}
 			at += prior.len();
 		}
@@ -1747,7 +1747,7 @@ impl Consumer {
 			}
 			// Same name, same content: a different size is the routes disagreeing.
 			if frame.info.size != self.info.size || frame.inflated != self.inflated {
-				return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
+				return Poll::Ready(Err(Error::ProtocolViolation));
 			}
 			if let (Some(replacement), Resume::Route(routed)) = (&route, &mut self.resume) {
 				routed.recover.adopt(replacement);
@@ -2030,10 +2030,7 @@ mod tests {
 		let allocated = a.allocated();
 		let mut conflict = payload[SEGMENT - 2..].to_vec();
 		conflict[3] ^= 1;
-		assert!(matches!(
-			b.append(&conflict),
-			Err(Error::Session(crate::SessionError::ProtocolViolation))
-		));
+		assert!(matches!(b.append(&conflict), Err(Error::ProtocolViolation)));
 		assert_eq!(b.written(Ordering::Acquire), SEGMENT - 2);
 		assert_eq!(a.shared_written(Ordering::Acquire), SEGMENT + 4);
 		assert_eq!(a.allocated(), allocated);
@@ -2158,10 +2155,7 @@ mod tests {
 			"the attached creator still holds its reservation"
 		);
 		a.append(b"efgh").unwrap();
-		assert!(matches!(
-			b.append(b"abcdefgx"),
-			Err(Error::Session(crate::SessionError::ProtocolViolation))
-		));
+		assert!(matches!(b.append(b"abcdefgx"), Err(Error::ProtocolViolation)));
 		a.release(active.unwrap());
 		drop(budget.reserve(8).expect("the last producer returned it"));
 	}

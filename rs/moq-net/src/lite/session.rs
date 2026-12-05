@@ -113,7 +113,7 @@ impl SetupAccept {
 				continue;
 			}
 			if setup.is_some() {
-				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+				return Poll::Ready(Err(Error::ProtocolViolation));
 			}
 			ready!(reader.poll_decode::<DataType>(waiter))?;
 			reader.set_priority(crate::priority::RECV_CONTROL);
@@ -133,7 +133,7 @@ impl SetupAccept {
 			},
 		};
 		if session.address() == crate::transport::Address::Uri && setup.path.is_some() {
-			return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+			return Poll::Ready(Err(Error::ProtocolViolation));
 		}
 		// A stream need not have delivered even its type yet. Keep it intact for the
 		// session instead of letting it block SETUP or dropping it at the handoff.
@@ -690,7 +690,7 @@ impl kio::Task for PresentToken {
 				}
 				err => tracing::warn!(%err, "auth token ended"),
 			}
-			if let Error::Session(SessionError::ProtocolViolation) = err {
+			if let Error::ProtocolViolation = err {
 				self.violation.lock().get_or_insert(err.clone());
 			}
 			self.handle.ended(self.id, err);
@@ -752,7 +752,7 @@ impl PresentToken {
 							// The expiry is the peer's number: one past the local clock's range
 							// is malformed, not a reason to panic.
 							let expires = match ok.expires.map(|expires| now.checked_add(expires)) {
-								Some(None) => return Poll::Ready(Error::Session(SessionError::ProtocolViolation)),
+								Some(None) => return Poll::Ready(Error::ProtocolViolation),
 								expires => expires.flatten(),
 							};
 							*answered = true;
@@ -771,7 +771,7 @@ impl PresentToken {
 						super::AuthReply::Error(refused) => {
 							// Session codes are u32 everywhere else, so a wider one is malformed.
 							let Ok(code) = u32::try_from(refused.code) else {
-								return Poll::Ready(Error::Session(SessionError::ProtocolViolation));
+								return Poll::Ready(Error::ProtocolViolation);
 							};
 							let err = match crate::SessionError::from_code(code) {
 								crate::SessionError::Unsupported => Error::Stream(crate::StreamError::NotSupported),
@@ -1035,10 +1035,7 @@ mod tests {
 		)
 		.await
 		.expect("the session outlived a malformed AUTH_ERROR");
-		assert!(
-			matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
-			"{res:?}"
-		);
+		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
 		assert_eq!(log.closes()[0].0, SessionError::ProtocolViolation.to_code());
 	}
 
@@ -1269,10 +1266,7 @@ mod tests {
 		)
 		.await
 		.expect("the session outlived a malformed AUTH reply");
-		assert!(
-			matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
-			"{res:?}"
-		);
+		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
 		assert_eq!(log.closes()[0].0, SessionError::ProtocolViolation.to_code());
 	}
 
@@ -1301,7 +1295,7 @@ mod tests {
 			crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_unis(vec![vec![1], vec![1]]);
 		assert!(matches!(
 			accept_setup(&crate::driver::Transport::new(session.clone()), Version::Lite05).now_or_never(),
-			Some(Err(Error::Session(SessionError::ProtocolViolation)))
+			Some(Err(Error::ProtocolViolation))
 		));
 	}
 
@@ -1536,7 +1530,7 @@ mod tests {
 					client
 						.goaway
 						.send(crate::goaway::Goaway::redirect("https://other.example/")),
-					Err(Error::Session(SessionError::ProtocolViolation))
+					Err(Error::ProtocolViolation)
 				),
 				"{version}"
 			);

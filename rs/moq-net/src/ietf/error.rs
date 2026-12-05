@@ -253,6 +253,7 @@ pub(crate) mod request {
 				return TIMEOUT;
 			}
 			Error::Stream(StreamError::NotSupported)
+			| Error::Version
 			| Error::Decode(DecodeError::MultipleAuthTokens)
 			| Error::Session(SessionError::Version | SessionError::Unsupported) => {
 				return NOT_SUPPORTED;
@@ -580,7 +581,7 @@ pub(crate) mod request {
 			for err in [
 				Error::Duplicate,
 				Error::Stream(StreamError::Cancel),
-				Error::Session(SessionError::ProtocolViolation),
+				Error::ProtocolViolation,
 				Error::Closed,
 			] {
 				for kind in KINDS {

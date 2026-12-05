@@ -268,7 +268,7 @@ impl Answer {
 		}
 		// One edit at a time, so a peer that never reads its answers leaves one here.
 		if self.request.is_some() {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		// A grant change the peer may have read before this edit is answered before it.
 		self.refresh()?;
@@ -286,7 +286,7 @@ impl Answer {
 		// Adds alone already pass the set's limit, or they remove more than the set holds.
 		// Each part costs only what it carries, however many came before it.
 		if parts.remove.len() > self.prefixes.len() || !parts.size.fits() {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		if more {
 			self.parts = Some(parts);
@@ -298,9 +298,7 @@ impl Answer {
 			.collect();
 		let mut edit = relay::Edit::default();
 		for id in &remove {
-			let (_, path) = left
-				.remove(id)
-				.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
+			let (_, path) = left.remove(id).ok_or(Error::ProtocolViolation)?;
 			// A range lookup, so removing every prefix costs the reads they hold, not each
 			// prefix times every read.
 			let reads = path.map(|path| route::within_set(&self.reads, path));
@@ -311,7 +309,7 @@ impl Answer {
 		let mut next = self.next_prefix;
 		for (relative, hidden) in add {
 			if !set.insert(relative.clone()) {
-				return Err(Error::Session(crate::SessionError::ProtocolViolation));
+				return Err(Error::ProtocolViolation);
 			}
 			let path = self.origin.root().join(&relative).ok();
 			let reads = (path.as_ref())
@@ -336,7 +334,7 @@ impl Answer {
 				.any(|above| set.contains(&above))
 		};
 		if set.iter().any(nested) || !lite::request_fits(set.iter(), Version::Lite07) {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		// The node refuses a routing peer that asks for part of the tree.
 		self.ask(edit, Marker::Request)?;
@@ -350,7 +348,7 @@ impl Answer {
 		let (remove, add) = (edit.remove.clone(), edit.add.clone());
 		self.main.recv(Msg::Ask(edit)).map_err(|err| {
 			self.cause = Some(err.close());
-			Error::Session(crate::SessionError::ProtocolViolation)
+			Error::ProtocolViolation
 		})?;
 		for read in &remove {
 			self.reads.remove(read);
@@ -674,17 +672,12 @@ impl Answer {
 		let mounted = self.origin.mounted(&read);
 		let count = mounted.len();
 		for mount in mounted {
-			let stream = self
-				.main
-				.mount()
-				.map_err(|_| Error::Session(crate::SessionError::ProtocolViolation))?;
+			let stream = self.main.mount().map_err(|_| Error::ProtocolViolation)?;
 			let edit = relay::Edit {
 				remove: Vec::new(),
 				add: vec![mount.interest.clone()],
 			};
-			stream
-				.recv(Msg::Ask(edit))
-				.map_err(|_| Error::Session(crate::SessionError::ProtocolViolation))?;
+			stream.recv(Msg::Ask(edit)).map_err(|_| Error::ProtocolViolation)?;
 			let source = self.next_source;
 			self.next_source += 1;
 			let mount = Mount {

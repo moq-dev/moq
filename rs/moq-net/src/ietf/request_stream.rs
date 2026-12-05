@@ -123,7 +123,7 @@ impl GoAways {
 	/// session, closes the session.
 	pub fn receive(&mut self, redirect: bool) -> Result<(), Error> {
 		if std::mem::replace(&mut self.seen, true) || (redirect && !self.client) {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		Ok(())
 	}
@@ -191,7 +191,7 @@ impl Messages {
 	) -> Poll<Result<Framed, Error>> {
 		match ready!(self.poll_next(reader, waiter))? {
 			Some(framed) => Poll::Ready(Ok(framed)),
-			None => Poll::Ready(Err(self.failed(Error::Session(crate::SessionError::ProtocolViolation)))),
+			None => Poll::Ready(Err(self.failed(Error::ProtocolViolation))),
 		}
 	}
 
@@ -513,7 +513,7 @@ mod tests {
 			assert_eq!(messages.message(&mut stream.reader).await.unwrap().0, 0x07);
 			assert!(matches!(
 				messages.message(&mut stream.reader).await,
-				Err(Error::Session(crate::SessionError::ProtocolViolation))
+				Err(Error::ProtocolViolation)
 			));
 			assert_eq!(session.log.closes()[0].0, 0x03, "{version}");
 		}
@@ -577,7 +577,7 @@ mod tests {
 					fin_cancels(version),
 					waiter,
 				))),
-				Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)))
+				Poll::Ready(Err(Error::ProtocolViolation))
 			));
 			assert_eq!(session.log.closes()[0].0, 0x03);
 		}

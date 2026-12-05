@@ -269,7 +269,7 @@ impl Protocol {
 	/// replaced, with no way to tell.
 	pub fn record(&self, goaway: Goaway) -> Result<()> {
 		if !self.going_away.set() {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		if let Ok(mut state) = self.received.write() {
 			*state = Some(goaway);
@@ -369,13 +369,13 @@ impl Handle {
 	/// Send this session's GOAWAY; see `crate::Session::goaway`.
 	pub fn send(&self, goaway: Goaway) -> Result<()> {
 		if !self.redirect && !goaway.uri.is_empty() {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		// Both wires cap the URI, so sending a longer one would just get the session
 		// closed by the peer. Refuse it here, the one chokepoint both wires funnel
 		// through, rather than at each encoder.
 		if goaway.uri.len() > MAX_URI {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		// The session closing first is not an error: there is nothing left to drain.
 		if let Ok(mut state) = self.trigger.write() {
@@ -466,7 +466,7 @@ mod tests {
 				..Default::default()
 			})
 			.unwrap_err();
-		assert!(matches!(err, Error::Session(crate::SessionError::ProtocolViolation)));
+		assert!(matches!(err, Error::ProtocolViolation));
 
 		// An empty URI ("I am going away") is still allowed.
 		let (handle, _protocol) = Handle::new(false);
@@ -507,7 +507,7 @@ mod tests {
 	fn oversized_uri_is_refused() {
 		let (handle, _protocol) = Handle::new(true);
 		let err = handle.send(Goaway::redirect("x".repeat(MAX_URI + 1))).unwrap_err();
-		assert!(matches!(err, Error::Session(crate::SessionError::ProtocolViolation)));
+		assert!(matches!(err, Error::ProtocolViolation));
 
 		let (handle, _protocol) = Handle::new(true);
 		handle
@@ -521,7 +521,7 @@ mod tests {
 		let (_handle, protocol) = Handle::new(true);
 		protocol.record(Goaway::default()).unwrap();
 		let err = protocol.record(Goaway::default()).unwrap_err();
-		assert!(matches!(err, Error::Session(crate::SessionError::ProtocolViolation)));
+		assert!(matches!(err, Error::ProtocolViolation));
 	}
 
 	/// The consumer reports the recorded GOAWAY once it arrives.

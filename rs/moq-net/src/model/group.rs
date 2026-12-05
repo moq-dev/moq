@@ -2559,7 +2559,7 @@ impl Producer {
 		// Only a compressed group takes a stored slice, and every frame a local producer
 		// streams into one is plain until it commits.
 		if header.inflated.is_some() && !self.handle.track.compressed() {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		let scratch = self.handle.track.compressed() && header.inflated.is_none();
 
@@ -3494,7 +3494,7 @@ impl Handle {
 		};
 		let frames = frames.map(|frames| usize::try_from(frames).unwrap_or(usize::MAX));
 		if frames.is_some_and(|frames| state.next_index > frames) {
-			return Err(Error::Session(crate::SessionError::ProtocolViolation));
+			return Err(Error::ProtocolViolation);
 		}
 		state.limit = frames;
 		Ok(())
@@ -9151,7 +9151,7 @@ mod test {
 			let mut whole = copy();
 			assert!(matches!(
 				whole.write_frame(Frame::new(crate::Timestamp::unscaled(whole.start), verbose(10))),
-				Err(Error::Session(crate::SessionError::ProtocolViolation))
+				Err(Error::ProtocolViolation)
 			));
 			assert!(whole.handle.is_aborted());
 
@@ -9159,10 +9159,7 @@ mod test {
 			let mut frames = frame::Buffer::<2>::new();
 			frames.push(Frame::new(Timestamp::unscaled(0), verbose(0))).unwrap();
 			frames.push(Frame::new(Timestamp::unscaled(0), verbose(10))).unwrap();
-			assert!(matches!(
-				batch.write_frames(&mut frames),
-				Err(Error::Session(crate::SessionError::ProtocolViolation))
-			));
+			assert!(matches!(batch.write_frames(&mut frames), Err(Error::ProtocolViolation)));
 			assert!(batch.handle.is_aborted());
 		}
 	}
@@ -9203,10 +9200,7 @@ mod test {
 		assert!(matches!(res, Err(Error::Stream(StreamError::FrameTooLarge))));
 
 		let res = Info::from(0u64).produce_untimed().create_object(header(1));
-		assert!(matches!(
-			res,
-			Err(Error::Session(crate::SessionError::ProtocolViolation))
-		));
+		assert!(matches!(res, Err(Error::ProtocolViolation)));
 	}
 
 	/// A budget that gives up exactly when the test says so, waking the reads it judged as

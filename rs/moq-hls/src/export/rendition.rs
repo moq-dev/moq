@@ -2960,17 +2960,12 @@ struct GroupTrack {
 
 impl GroupTrack {
 	fn span(&self, first: u64, last: u64) -> Span {
-		let range = if self.timed {
-			moq_net::track::Range::from(moq_net::track::Start::Time(first))
-				.with_end(last)
-				.with_order(moq_net::track::Order::Ascending)
-		} else {
-			// An untimed track has no time to start from, and a legacy upstream may replay extra
-			// retained groups through the shared feed: [`Span::poll_group`] passes any group
-			// below the one it reads. A live budget here would expire a group while the indexer
-			// waits out a gap after it.
-			moq_net::track::Range::ALL
-		};
+		// A scale-less track reads `Start::Time` as a bare group key, so one bounded range serves
+		// both kinds; it also filters what a legacy upstream replays through the shared feed. No
+		// live budget: it would expire a group while the indexer waits out a gap after it.
+		let range = moq_net::track::Range::from(moq_net::track::Start::Time(first))
+			.with_end(last)
+			.with_order(moq_net::track::Order::Ascending);
 		let subscription = moq_net::track::Subscription::default().with_ranges([range]);
 		Span::Subscribing {
 			pending: self.track.subscribe(subscription).into_inner(),
@@ -3556,7 +3551,7 @@ mod tests {
 	fn a_real_failure_is_not_a_cache_miss() {
 		for err in [
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
-			moq_net::Error::Session(moq_net::SessionError::ProtocolViolation),
+			moq_net::Error::ProtocolViolation,
 			moq_net::Error::Timeout,
 			moq_net::Error::from(moq_net::SessionError::Unauthorized),
 			moq_net::Error::from(moq_net::StreamError::DeliveryTimeout),
