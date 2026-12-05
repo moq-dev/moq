@@ -331,8 +331,9 @@ A client whose source build fails fails only its own matrix cells (see
 `mark_broken` in `interop.sh`); it never aborts the rest of the run.
 
 On Linux, add `--finish-node-stack` to capture the Node reader's native thread
-stacks in its case log if a finish case reaches its timeout. With `eu-stack`
-from elfutils on `PATH`, run:
+stacks in its case log when the reader reaches its process deadline. The harness
+can stop a reader earlier if it fails the readiness check. With `eu-stack` from
+elfutils on `PATH`, run:
 
 ```bash
 just test interop --finish --publishers go --subscribers js-native-node --finish-node-stack
