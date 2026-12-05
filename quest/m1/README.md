@@ -18,7 +18,13 @@ handshake panics below. Decided the same day
 ([comment](https://github.com/moq-dev/moq/pull/10737#issuecomment-7442230564)):
 ✅ it adds the additive `moq_mux::Binding::poll_track` and moves every
 first-party holder onto it (rejected: an internal-only fix leaving renditions,
-WHEP, and moq-ffi on a warm path; a lite-07 RESOLVE stream).
+WHEP, and moq-ffi on a warm path; a lite-07 RESOLVE stream). Refined the same
+day after `/quest-advice` (the PR's `Design change:` comment), still additive
+with no wire change: `poll_track` becomes owned, cancel-safe `Binding` openers
+(`subscribe`, `track`, and `open` with an `Opener`) that keep SUBSCRIBE
+pipelined, plus `Binding::poll_closed`. Holders that already follow the path
+(`moq play`, the HLS follower and server, moq-ffi requests by identity and
+follows) take `Source::pinned`, so only bare `request(path)` holders hand off.
 
 Decided 2026-12-01 (maintainer, `/quest-import` of
 [moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)): ✅ a new
