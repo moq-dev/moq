@@ -5608,13 +5608,13 @@ impl Ranges {
 	}
 }
 
-/// A subscription's run loop: one subscriber cursor serving groups and SUBSCRIBE_UPDATE
-/// messages, with a machine per group it serves, one at a time
-/// waiting for stream credit.
 /// How many runs given up that go nowhere on the wire, held for the start or withheld below it,
 /// one step of [`TrackRun::poll_forward_drop`] takes before yielding.
 const QUIET_RUNS: usize = 32;
 
+/// A subscription's run loop: one subscriber cursor serving groups and SUBSCRIBE_UPDATE
+/// messages, with a machine per group it serves, one at a time
+/// waiting for stream credit.
 struct TrackRun {
 	ctx: Subscription,
 	track: track::Subscriber,
@@ -7265,15 +7265,8 @@ impl TrackRun {
 		source: Option<u64>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<(), Error> {
-		// Before lite-07 a live join with a bounded budget owes nothing that budget does not still
-		// read: it starts at the lowest group this read holds unread, never at where a relay's
-		// copy started its feed, which may be long ago and would owe every drop above, two per
-		// group on a key-sparse track (a lite-07 publisher's timestamp keys). A group arriving
-		// below later still lowers the start as it is served (see [`Self::lower_from`]). An
-		// unbounded join reads all the copy vouches for, so the feed start stands and the copy
-		// fills what it evicted.
-		let bounded = self.track.subscription().widest() != Duration::MAX;
-		let source = source.filter(|_| !(bounded && self.live_join()));
+		let budget = self.track.subscription().widest();
+		let bounded_join = budget != Duration::MAX && self.live_join();
 		let (first, held, skipped) = match &mut self.answer {
 			Answer::Single(Single::Waiting { first, skipped, .. }) => {
 				let group = first.take().expect("a held group");
@@ -7287,6 +7280,17 @@ impl TrackRun {
 				..
 			}) => (*served, None, &*skipped),
 			_ => unreachable!("a start resolves once, from a group"),
+		};
+		// Before lite-07 a live join with a bounded budget owes nothing that budget leaves stale:
+		// where a relay's copy started its feed may be long ago, and would owe every drop above,
+		// two per group on a key-sparse track (a lite-07 publisher's timestamp keys). So the feed
+		// start rises past the newest group held that the budget leaves stale, keeping a group
+		// still in flight above it, which a newer group's stream beat here. An unbounded join
+		// reads all the copy vouches for, so the feed start stands and the copy fills what it
+		// evicted.
+		let source = match bounded_join {
+			true => source.map(|source| self.track.stale_end(source, budget, first)),
+			false => source,
 		};
 		// A group given up, or held and not servable, cannot be where the feed starts.
 		let start = self.track.delivery_start(track::Opening {
@@ -14667,6 +14671,28 @@ mod serve_group_test {
 		assert_eq!(reader.fresh_start(0, budget, None), 0);
 	}
 
+	/// A bounded lite-06 join raises the feed start one past the newest group held below the
+	/// first out that its budget leaves stale, judged against that first group, on a copy whose
+	/// upstream answers joins too, and leaves it where it is when none below is stale.
+	#[test]
+	fn a_stale_end_passes_the_newest_stale_group_held() {
+		let mut track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		for key in (0..1000).step_by(20) {
+			write_group(&mut track, key, key);
+		}
+		let reader = track.subscribe(track::Subscription::default());
+		let budget = Duration::from_millis(200);
+		assert_eq!(reader.stale_end(0, budget, 1000), 761);
+		assert_eq!(reader.stale_end(0, budget, 500), 261);
+		assert_eq!(reader.stale_end(900, budget, 1000), 900);
+		track.answers_joins();
+		assert_eq!(reader.stale_end(0, budget, 1000), 761);
+	}
+
 	/// A wider budget serves the cached groups it newly covers below the start, and names the gaps
 	/// between them and the history below them as one stale drop, not a drop per gap and group: a
 	/// lite-06 track keyed by timestamp holds thousands a minute. On lite-05 the start pins the
@@ -14937,6 +14963,52 @@ mod serve_group_test {
 				"{label}: start {start}, {} named",
 				named.len()
 			);
+		}
+	}
+
+	/// A bounded lite-06 live join on a relay's copy starts where the copy's feed started when
+	/// its first group is still in flight: a newer group's stream can beat it, and the budget
+	/// still reads it once it lands. Stale history below raises the start past it instead, up to
+	/// the newest group held, which stays fresh until a successor ages a budget past it.
+	#[kio::test]
+	async fn a_lite06_join_keeps_a_group_still_in_flight_below_the_first() {
+		for history in [false, true] {
+			let mut track = track::Producer::new(
+				Arc::new(broadcast::Info::default()),
+				"test",
+				crate::track::Info::timed(),
+			);
+			track.received();
+			track.start_resolved(0).unwrap();
+			if history {
+				for group in 0..5 {
+					write_group(&mut track, group, group * 20);
+					kio::clock::sleep(Duration::from_millis(20)).await;
+				}
+				kio::clock::sleep(Duration::from_secs(2)).await;
+				write_group(&mut track, 5, 2100);
+				kio::clock::sleep(Duration::from_millis(500)).await;
+			}
+			// Group 6 is still in flight when group 7 arrives.
+			write_group(&mut track, 7, 2640);
+			let legacy = Bounds::legacy(Version::Lite06, Some(Duration::from_millis(300)));
+			let subscription = Bounds::new(&[lite::Range::span(None, 0, None, None)], legacy).groups();
+			let (mut run, mut writer, _log) = lite_run(
+				Version::Lite06,
+				SinkSession::new(Log::default()),
+				track.subscribe(subscription),
+			);
+			// As a lite-06 SUBSCRIBE naming no start asks.
+			run.replace(lite::SubscribeUpdate {
+				wanted_group: None,
+				order: crate::track::Order::Descending,
+				priority: 1,
+				max_delay: Some(Duration::from_millis(300)),
+				ranges: vec![lite::Range::span(None, 0, None, None)],
+			});
+			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			let expected = if history { 5 } else { 0 };
+			assert_eq!(run.answer.resolved(), Some(expected), "history {history}");
 		}
 	}
 

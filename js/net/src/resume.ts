@@ -2882,6 +2882,15 @@ class Reader implements ResumeSource {
 		return serving ? hooks.freshStart(serving.sub, placed, budget, cap) : placed;
 	}
 
+	// One past the newest group the serving copy holds in `[placed, cap)` that `budget`
+	// milliseconds leave stale. Mirrors the Rust `Subscriber::stale_end` on a reader following
+	// route copies.
+	staleEnd(placed: bigint, budget: number, cap: bigint): bigint {
+		this.sync();
+		const serving = this.#serving();
+		return serving ? hooks.staleEnd(serving.sub, placed, budget, cap) : placed;
+	}
+
 	// The reader's ranges as its window resolved them, whichever copy serves.
 	resolved(): (Resolved | undefined)[] {
 		this.sync();
