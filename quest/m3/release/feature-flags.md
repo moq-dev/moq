@@ -104,6 +104,22 @@ What to check first in this pass:
 
 Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on m2: it runs now as an interim delta pass over what has landed, so findings surface while the lite-07 proofs (cache-gap-soundness (finished in [moq-dev/moq#10446](https://github.com/moq-dev/moq/pull/10446)), range-accounting (settled in [moq-dev/moq#10447](https://github.com/moq-dev/moq/pull/10447))) still gate the freeze. Its PR stays draft with a `## Waiting` item on m2 and the cut's other code-changing Required quests finishing, then re-checks everything in scope that landed after this pass (the interim `main` SHA recorded in its PR), whichever milestone it is in, before the cut (rejected: waiting for all of m2 before starting; dropping the post-m2 re-check).
 
+The interim review covers `main` through
+[480f1cb712](https://github.com/moq-dev/moq/commit/480f1cb712b7dfef5811ae0f783a9b89fcca3433)
+(first pass at [eb929f283b](https://github.com/moq-dev/moq/commit/eb929f283b5061855c1fd82f7a6f47b75c9c16b5),
+then a delta). The [draft PR](https://github.com/moq-dev/moq/pull/10381) records
+the findings and the remaining re-check. Both [approved](https://github.com/moq-dev/moq/pull/10381#issuecomment-7366278171)
+changes landed: V4L2 in the Linux UniFFI and C artifacts
+([moq-dev/moq#10434](https://github.com/moq-dev/moq/pull/10434)) and the private
+`_relay` feature in moq-net and moq-tokio
+([moq-dev/moq#10428](https://github.com/moq-dev/moq/pull/10428)). A third
+interim delta through
+[b0205e40a2](https://github.com/moq-dev/moq/commit/b0205e40a20cc13829bcb27f2934605775f4fd5c)
+(2026-12-04) found no feature change: the kodecs bumps add no crate, and the
+new `wgc` recipe uses existing features. What remains is re-checking the
+landings after b0205e40a2 through the release candidate, including what the
+open m2 PRs land as.
+
 ## Related
 
 - [Cost audit](/quest/m3/audit-cost.md) - owns per-crate build cost and which
