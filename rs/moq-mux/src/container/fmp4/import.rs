@@ -239,11 +239,16 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	fn close(&mut self, end: Option<Timestamp>) -> crate::Result<()> {
 		self.cut_estimate(end)?;
 		self.plan.open = false;
+		self.seal();
+		Ok(())
+	}
+
+	/// Take no more fragments into the open group, which is whole.
+	fn seal(&mut self) {
 		self.group = match std::mem::take(&mut self.group) {
 			Group::Open { group, end } => Group::Closed { group, end },
 			group => group,
 		};
-		Ok(())
 	}
 
 	/// A rejoin can leave a partial group, so only an earlier cut can attest it was whole.
@@ -1922,15 +1927,17 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		};
 		match land {
 			Land::Opens => {
+				// A successor's keyframe shows the predecessor is whole, so a failed open below
+				// leaves it for the track's abort to finish at its own end.
+				self.seal();
 				let next = crate::start::key(&self.track, timestamp)?;
-				// Opening can fail. Keep the predecessor intact until there is a successor.
 				let frame = self.track.append_frame(info)?;
 				match std::mem::replace(&mut self.group, Group::Writing { frame, end }) {
-					Group::Open { group, end } | Group::Closed { group, end } => {
+					Group::Closed { group, end } => {
 						finish_group(group, end, Some(next))?;
 					}
 					Group::Empty => {}
-					Group::Writing { .. } => unreachable!("per-track fragments write in order"),
+					Group::Open { .. } | Group::Writing { .. } => unreachable!("sealed, and fragments write in order"),
 				}
 				self.estimator.cut(Some(timestamp));
 			}
