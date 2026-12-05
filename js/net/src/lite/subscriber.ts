@@ -406,16 +406,14 @@ function fillRun(range: WireRange): Run | undefined {
 }
 
 // Whether two lists hold the same items in order: values by identity, flat records field by field.
-function sameList<T>(a: readonly T[], b: readonly T[]): boolean {
-	return (
-		a.length === b.length &&
-		a.every((x, i) =>
-			typeof x === "object" && x !== null
-				? Object.entries(x).every(([key, value]) => (b[i] as Record<string, unknown>)[key] === value)
-				: x === b[i],
-		)
-	);
+function sameList<T>(a: readonly T[], b: readonly T[], same: (x: T, y: T) => boolean = Object.is): boolean {
+	return a.length === b.length && a.every((x, i) => same(x, b[i]));
 }
+
+const sameRun = (x: Run, y: Run) => x.start === y.start && x.end === y.end;
+
+const sameJoin = (x: JoinAsk, y: JoinAsk) =>
+	x.min === y.min && x.end === y.end && x.budget === y.budget && x.since === y.since;
 
 /** Subscribe to the peer and own its receive-side protocol tasks.
  * @internal
@@ -3230,10 +3228,10 @@ export class Subscriber {
 				current === undefined ||
 				(refresh === undefined &&
 					priority === sentPriority &&
-					sameList(fillGroups, sentFills) &&
+					sameList(fillGroups, sentFills, sameRun) &&
 					(fillGroups.length === 0 || fills?.order === sentFillOrder) &&
 					sameList(asks, sentAsks) &&
-					sameList(joins, sentJoins) &&
+					sameList(joins, sentJoins, sameJoin) &&
 					this.#sameSubscription(current, lastSent))
 			) {
 				// Each wake releases the quiet signals too, including when termination wins.
@@ -3486,7 +3484,13 @@ export class Subscriber {
 		for (const run of runs) insertRun(feed, run.start, run.end);
 		const next = { start: pending ? undefined : start, requested: entry.floor, feed };
 		const last = entry.declared;
-		if (last && last.start === next.start && last.requested === next.requested && sameList(last.feed, feed)) return;
+		if (
+			last &&
+			last.start === next.start &&
+			last.requested === next.requested &&
+			sameList(last.feed, feed, sameRun)
+		)
+			return;
 		entry.declared = next;
 		hooks.startTrack(entry.track, next);
 	}
