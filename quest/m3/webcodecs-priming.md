@@ -38,7 +38,7 @@ Decided 2026-11-04 (maintainer, /quest-plan):
   before the first input sample, as `moq-audio` does. An AudioSpecificConfig
   has no field for it, so the catalog is unchanged.
 - Opus: when the encoder emits no OpusHead, synthesize one carrying the
-  measured pre-skip, as `moq-audio` does (`js/hang/src/util/opus.ts` reads
+  measured pre-skip, as `moq-audio` does (`js/hang/src/catalog/opus.ts` reads
   them). When the emitted pre-skip disagrees with the measurement, fail the
   rendition: a wrong pre-skip cannot be repaired downstream, and failing loud
   surfaces the browser bug.

@@ -153,7 +153,6 @@ impl Rung {
 		let mut config = self.transcode.encoder(self.info.size, framerate);
 		config.bitrate = Some(self.info.bitrate);
 		config.color = Some(color);
-		config.resize = Some(self.transcode.resize.clone());
 		// Every source group boundary is a cut; the join is only a backstop
 		// against pathologically long source groups.
 		config.join = std::time::Duration::from_secs(8);
@@ -1259,7 +1258,7 @@ struct Pipeline {
 impl Pipeline {
 	async fn new(rung: &Rung, session: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Self, Error> {
 		let mut decode = rung.transcode.decoder();
-		decode.scale_hint = scale_hint(rung.info.size, rung.transcode.resize.output);
+		decode.scale_hint = scale_hint(rung.info.size, rung.transcode.output);
 		// A `Sink` for the same reason as the encoder above: a fetch task holds this
 		// pipeline across a group read, so the codec must own its thread.
 		let decoder = moq_video::decode::Sink::open(&rung.config, &decode).await?;
@@ -1519,7 +1518,7 @@ mod tests {
 		let source = moq_net::broadcast::Info::default().produce();
 		let broadcast = source.consume();
 		let config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -2359,7 +2358,12 @@ mod tests {
 	/// segment) answers what it never produced as missing rather than as a server error.
 	#[tokio::test(start_paused = true)]
 	async fn a_retired_rung_ends_its_track_as_not_found() {
-		let (rung, _source, retire) = idle_rung();
+		let (rung, source, retire) = idle_rung();
+		// Held open with no groups, so the shared feed waits on it rather than dying with NotFound
+		// as soon as its decoder opens, which would end the rung before it is retired.
+		let _video = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
 		let output = moq_net::broadcast::Info::default().produce();
 		let mut dynamic = output.requests();
 		let view = output.consume();

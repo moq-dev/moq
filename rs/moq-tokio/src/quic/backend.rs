@@ -1262,12 +1262,7 @@ mod tests {
 	fn each_algorithm_builds_its_controller() {
 		use crate::quic::CongestionControl;
 
-		let init = kongest::Init {
-			now: kio::clock::Instant::now(),
-			mtu: 1200,
-			rtt: std::time::Duration::from_millis(333),
-			seed: 0,
-		};
+		let init = kongest::Init::new(kio::clock::Instant::now(), 1200, std::time::Duration::from_millis(333));
 		let build = |algorithm: CongestionControl| {
 			let factory: Arc<dyn kongest::Factory + Send + Sync> = algorithm.into();
 			factory.build(init)

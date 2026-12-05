@@ -924,11 +924,9 @@ impl Controller for Unlimited {
 	}
 
 	fn metrics(&self) -> Metrics {
-		Metrics {
-			congestion_window: WINDOW,
-			probe_inflight: self.probe.then_some(WINDOW),
-			..Default::default()
-		}
+		let mut metrics = Metrics::new(WINDOW);
+		metrics.probe_inflight = self.probe.then_some(WINDOW);
+		metrics
 	}
 
 	fn probes(&self) -> bool {

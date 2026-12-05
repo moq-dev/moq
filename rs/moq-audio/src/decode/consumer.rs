@@ -1402,13 +1402,7 @@ mod tests {
 		assert_eq!(consumer.stats(), Stats::default());
 		let mut write = |timestamp: Timestamp, bytes: usize| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp,
-					decode: None,
-					duration: None,
-					payload: vec![0; bytes].into(),
-					keyframe: true,
-				})
+				.write(moq_mux::container::Frame::new(timestamp, vec![0; bytes]).with_keyframe(true))
 				.unwrap();
 		};
 		// Not a whole sample frame, so the decoder refuses it.
@@ -1455,24 +1449,12 @@ mod tests {
 			.await
 			.unwrap();
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::ZERO,
-					decode: None,
-					duration: None,
-					payload: vec![0; 4].into(),
-					keyframe: true,
-				})
+				.write(moq_mux::container::Frame::new(Timestamp::ZERO, vec![0; 4]).with_keyframe(true))
 				.unwrap();
 			assert!(matches!(consumer.read().await, Err(Error::Misaligned { .. })));
 			assert!(consumer.resampler.is_none(), "a refused packet allocated the resampler");
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::ZERO,
-					decode: None,
-					duration: None,
-					payload: vec![0; 960 * 8 * 4].into(),
-					keyframe: true,
-				})
+				.write(moq_mux::container::Frame::new(Timestamp::ZERO, vec![0; 960 * 8 * 4]).with_keyframe(true))
 				.unwrap();
 			let (read, stats) = crate::allocation::measure(|| {
 				let mut read = std::pin::pin!(consumer.read());
@@ -1543,13 +1525,7 @@ mod tests {
 					continue;
 				}
 				producer
-					.write(moq_mux::container::Frame {
-						timestamp,
-						decode: None,
-						duration: None,
-						payload: payload.clone(),
-						keyframe: true,
-					})
+					.write(moq_mux::container::Frame::new(timestamp, payload.clone()).with_keyframe(true))
 					.unwrap();
 				producer.cut(None).unwrap();
 			}
@@ -1694,13 +1670,13 @@ mod tests {
 		);
 		let mut write = |packet: u64| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(packet * 20_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: vec![0; 960 * size_of::<f32>()].into(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(packet * 20_000).unwrap(),
+						vec![0; 960 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		};
@@ -1774,13 +1750,13 @@ mod tests {
 		);
 		for packet in 0..10u64 {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(1_000_000 + packet * 20_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: vec![0; 960 * size_of::<f32>()].into(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(1_000_000 + packet * 20_000).unwrap(),
+						vec![0; 960 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -1833,13 +1809,13 @@ mod tests {
 			for group in 0..6u64 {
 				for packet in 0..5u64 {
 					producer
-						.write(moq_mux::container::Frame {
-							timestamp: Timestamp::from_micros(1_000_000 + group * 100_000 + packet * 20_000).unwrap(),
-							decode: None,
-							duration: None,
-							payload: vec![0; 960 * size_of::<f32>()].into(),
-							keyframe: packet == 0,
-						})
+						.write(
+							moq_mux::container::Frame::new(
+								Timestamp::from_micros(1_000_000 + group * 100_000 + packet * 20_000).unwrap(),
+								vec![0; 960 * size_of::<f32>()],
+							)
+							.with_keyframe(packet == 0),
+						)
 						.unwrap();
 				}
 				producer.cut(None).unwrap();
@@ -1916,13 +1892,7 @@ mod tests {
 		create_packet(&track, at(0), payload.clone());
 		let mut write = |packet: u64| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: at(packet),
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(moq_mux::container::Frame::new(at(packet), payload.clone()).with_keyframe(true))
 				.unwrap();
 			producer.cut(None).unwrap();
 		};
@@ -1992,13 +1962,13 @@ mod tests {
 		create_after_loss(&track, Timestamp::from_micros(1_000_000).unwrap(), payload.clone());
 		for micros in (20_000..=ceiling).step_by(20_000) {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(1_000_000 + micros).unwrap(),
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(1_000_000 + micros).unwrap(),
+						payload.clone(),
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -2085,13 +2055,13 @@ mod tests {
 		for (start, packets) in [(0, 5), (1_000_000, 6)] {
 			for packet in 0..packets {
 				producer
-					.write(moq_mux::container::Frame {
-						timestamp: Timestamp::from_micros(start + packet * 20_000).unwrap(),
-						decode: None,
-						duration: None,
-						payload: vec![0; 960 * size_of::<f32>()].into(),
-						keyframe: packet == 0,
-					})
+					.write(
+						moq_mux::container::Frame::new(
+							Timestamp::from_micros(start + packet * 20_000).unwrap(),
+							vec![0; 960 * size_of::<f32>()],
+						)
+						.with_keyframe(packet == 0),
+					)
 					.unwrap();
 			}
 			producer.cut(None).unwrap();
@@ -2307,13 +2277,10 @@ mod tests {
 				continue;
 			}
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_scale(packet * frames, 48_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_scale(packet * frames, 48_000).unwrap(), payload)
+						.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -2502,13 +2469,10 @@ mod tests {
 				vec![0; 960 * size_of::<f32>()]
 			};
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(packet * 20_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: payload.into(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_micros(packet * 20_000).unwrap(), payload)
+						.with_keyframe(true),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -2571,13 +2535,13 @@ mod tests {
 				producer.discontinuity().unwrap();
 			}
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(index * 1_000_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: vec![0u8; 1024 * size_of::<f32>()].into(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(index * 1_000_000).unwrap(),
+						vec![0u8; 1024 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -2608,7 +2572,7 @@ mod tests {
 			config: EncodeConfig::new(48_000, Layout::Mono),
 			..EncodeOptions::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input.clone(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input.clone(), &options).unwrap();
 		let mut catalog = Encoder::new(&EncodeConfig::new(input.sample_rate, input.layout))
 			.unwrap()
 			.catalog();
@@ -2669,13 +2633,10 @@ mod tests {
 
 		for (packet, payload) in opus_packets(3).into_iter().enumerate() {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(packet as u64 * 20_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload,
-					keyframe: packet == 0,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_micros(packet as u64 * 20_000).unwrap(), payload)
+						.with_keyframe(packet == 0),
+				)
 				.unwrap();
 		}
 
@@ -2712,13 +2673,14 @@ mod tests {
 		// Contiguous groups, so the container sees no gap: only the stamps jump.
 		for micros in [0, 20_000, 500_000] {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(micros).unwrap(),
-					decode: None,
-					duration: Some(Timestamp::from_micros(20_000).unwrap()),
-					keyframe: true,
-					payload: (0..960).flat_map(|_| 0.25f32.to_le_bytes()).collect::<Vec<_>>().into(),
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(micros).unwrap(),
+						(0..960).flat_map(|_| 0.25f32.to_le_bytes()).collect::<Vec<_>>(),
+					)
+					.with_keyframe(true)
+					.with_duration(Some(Timestamp::from_micros(20_000).unwrap())),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -2769,13 +2731,14 @@ mod tests {
 		.unwrap();
 		for (micros, sample) in [(0, 0.25f32), (30_000, 0.5)] {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(micros).unwrap(),
-					decode: None,
-					duration: Some(Timestamp::from_scale(1024, 44_100).unwrap()),
-					keyframe: true,
-					payload: (0..1024).flat_map(|_| sample.to_le_bytes()).collect::<Vec<_>>().into(),
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(micros).unwrap(),
+						(0..1024).flat_map(|_| sample.to_le_bytes()).collect::<Vec<_>>(),
+					)
+					.with_keyframe(true)
+					.with_duration(Some(Timestamp::from_scale(1024, 44_100).unwrap())),
+				)
 				.unwrap();
 			if micros == 0 {
 				producer.discontinuity().unwrap();
@@ -2851,13 +2814,13 @@ mod tests {
 		let payload: Bytes = vec![0u8; FRAMES as usize * size_of::<f32>()].into();
 		for packet in 0..2 {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_scale(packet * FRAMES, 44_100).unwrap(),
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_scale(packet * FRAMES, 44_100).unwrap(),
+						payload.clone(),
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		}
 
@@ -2912,13 +2875,7 @@ mod tests {
 		const FRAMES: usize = 1024;
 		let payload: Bytes = vec![0u8; FRAMES * size_of::<f32>()].into();
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: moq_net::Timestamp::ZERO,
-				decode: None,
-				duration: None,
-				payload,
-				keyframe: true,
-			})
+			.write(moq_mux::container::Frame::new(moq_net::Timestamp::ZERO, payload).with_keyframe(true))
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 
@@ -2995,13 +2952,7 @@ mod tests {
 				first_dtx = Some(timestamp);
 			}
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp,
-					decode: None,
-					payload: packet.payload,
-					keyframe: true,
-					duration: None,
-				})
+				.write(moq_mux::container::Frame::new(timestamp, packet.payload).with_keyframe(true))
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -3075,13 +3026,7 @@ mod tests {
 		let payload: Bytes = vec![0u8; frames * size_of::<f32>()].into();
 		for stamp in stamps {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: *stamp,
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(moq_mux::container::Frame::new(*stamp, payload.clone()).with_keyframe(true))
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -3132,13 +3077,10 @@ mod tests {
 		let payload: Bytes = vec![0u8; 960 * size_of::<f32>()].into();
 		let mut write = |index: u32| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::try_from(PACKET * index).unwrap(),
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::try_from(PACKET * index).unwrap(), payload.clone())
+						.with_keyframe(true),
+				)
 				.unwrap();
 		};
 		let read = async |consumer: &mut Consumer, wait: Duration| {
@@ -3318,13 +3260,10 @@ mod tests {
 		// so it doesn't fill the 960-frame chunk and is held whole.
 		let write = |producer: &mut moq_mux::container::Producer<_>, frames: u64, payload: Bytes, keyframe: bool| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_scale(frames, 48_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload,
-					keyframe,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_scale(frames, 48_000).unwrap(), payload)
+						.with_keyframe(keyframe),
+				)
 				.unwrap();
 		};
 		write(&mut producer, 0, active.payload, true);
@@ -3433,13 +3372,10 @@ mod tests {
 			Timestamp::from_micros(42_500).unwrap(),
 		] {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp,
-					decode: None,
-					duration: None,
-					payload: crate::single(encoder.encode_all(&pcm).unwrap()).payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(timestamp, crate::single(encoder.encode_all(&pcm).unwrap()).payload)
+						.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -3515,13 +3451,13 @@ mod tests {
 		let pcm = vec![0.25f32; encoder.frame_size()];
 		for packet in 0..2 {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(packet * 20_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: crate::single(encoder.encode_all(&pcm).unwrap()).payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(packet * 20_000).unwrap(),
+						crate::single(encoder.encode_all(&pcm).unwrap()).payload,
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -3632,13 +3568,7 @@ mod tests {
 				create_packet(&track, timestamp, payload.clone());
 			} else {
 				producer
-					.write(moq_mux::container::Frame {
-						timestamp,
-						decode: None,
-						duration: None,
-						payload: payload.clone(),
-						keyframe: true,
-					})
+					.write(moq_mux::container::Frame::new(timestamp, payload.clone()).with_keyframe(true))
 					.unwrap();
 				producer.cut(None).unwrap();
 			}
@@ -3740,13 +3670,9 @@ mod tests {
 					break;
 				}
 				let mut group = None;
-				let frame = moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(media * 1000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				};
+				let frame =
+					moq_mux::container::Frame::new(Timestamp::from_micros(media * 1000).unwrap(), payload.clone())
+						.with_keyframe(true);
 				container
 					.write(&mut moq_mux::container::Writer::new(&track, &mut group), &[frame])
 					.unwrap();
@@ -4012,13 +3938,13 @@ mod tests {
 			.unwrap();
 
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::from_micros(0).unwrap(),
-				decode: None,
-				duration: None,
-				payload: crate::single(encoder.encode_all(&vec![0.25f32; encoder.frame_size()]).unwrap()).payload,
-				keyframe: true,
-			})
+			.write(
+				moq_mux::container::Frame::new(
+					Timestamp::from_micros(0).unwrap(),
+					crate::single(encoder.encode_all(&vec![0.25f32; encoder.frame_size()]).unwrap()).payload,
+				)
+				.with_keyframe(true),
+			)
 			.unwrap();
 		producer.cut(None).unwrap();
 
@@ -4129,13 +4055,13 @@ mod tests {
 		let pcm = vec![0.25f32; encoder.frame_size()];
 		for packet in 0..2 {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_scale(packet * encoder.frame_size() as u64, 48_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: crate::single(encoder.encode_all(&pcm).unwrap()).payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_scale(packet * encoder.frame_size() as u64, 48_000).unwrap(),
+						crate::single(encoder.encode_all(&pcm).unwrap()).payload,
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -4187,13 +4113,13 @@ mod tests {
 		let pcm = vec![0.25f32; frame_size];
 		let write = |producer: &mut moq_mux::container::Producer<_>, packet: u64, payload: bytes::Bytes| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_scale(packet * frame_size as u64, 48_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_scale(packet * frame_size as u64, 48_000).unwrap(),
+						payload,
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		};
@@ -4263,13 +4189,7 @@ mod tests {
 		let samples = [0.25f32, -0.5, 0.75, -1.0];
 		let payload: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::ZERO,
-				decode: None,
-				duration: None,
-				payload: payload.into(),
-				keyframe: true,
-			})
+			.write(moq_mux::container::Frame::new(Timestamp::ZERO, payload).with_keyframe(true))
 			.unwrap();
 
 		let frame = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
@@ -4317,13 +4237,7 @@ mod tests {
 			.unwrap();
 
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::ZERO,
-				decode: None,
-				payload: packet.payload,
-				keyframe: true,
-				duration: None,
-			})
+			.write(moq_mux::container::Frame::new(Timestamp::ZERO, packet.payload).with_keyframe(true))
 			.unwrap();
 		producer.cut(None).unwrap();
 

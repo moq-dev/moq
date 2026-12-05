@@ -589,7 +589,7 @@ impl MoqAudioProducer {
 		let (producer, children) = match request {
 			None => broadcast.with_state(|state| {
 				let producer =
-					moq_audio::encode::Producer::new(&mut state.broadcast, state.catalog.clone(), input, &options)?;
+					moq_audio::encode::Producer::new(&state.broadcast, state.catalog.clone(), input, &options)?;
 				Ok((producer, state.children.clone()))
 			})?,
 			Some(request) => {

@@ -958,7 +958,7 @@ async fn run(recording: &Recording, arm: &Arm) -> Run {
 							catalog.audio = snapshot.audio;
 							catalog.ext = snapshot.ext;
 						},
-						catalog.next_timestamp(),
+						None,
 					)
 					.unwrap();
 				continue;

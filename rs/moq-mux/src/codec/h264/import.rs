@@ -326,7 +326,7 @@ pub fn config(buf: &[u8]) -> Result<hang::catalog::VideoConfig> {
 }
 
 /// The config an `AVCDecoderConfigurationRecord` describes, stored verbatim as the `description`
-/// (`inline: false`, the avc1 shape).
+/// (`in_band: false`, the avc1 shape).
 pub(crate) fn config_from_avcc(avcc_bytes: &[u8]) -> Result<hang::catalog::VideoConfig> {
 	let avcc = super::Avcc::parse(avcc_bytes)?;
 
@@ -334,7 +334,7 @@ pub(crate) fn config_from_avcc(avcc_bytes: &[u8]) -> Result<hang::catalog::Video
 		profile: avcc.profile,
 		constraints: avcc.constraints,
 		level: avcc.level,
-		inline: false,
+		in_band: false,
 	});
 	config.coded_width = avcc.coded_width;
 	config.coded_height = avcc.coded_height;
@@ -348,7 +348,7 @@ pub(crate) fn config_from_avcc(avcc_bytes: &[u8]) -> Result<hang::catalog::Video
 	Ok(config)
 }
 
-/// The config an inline SPS describes (`inline: true`, the avc3 shape). No `description`: the
+/// The config an inline SPS describes (`in_band: true`, the avc3 shape). No `description`: the
 /// parameter sets ride with every keyframe.
 fn config_from_sps(sps_nal: &[u8]) -> Result<hang::catalog::VideoConfig> {
 	let sps = Sps::parse(sps_nal)?;
@@ -357,7 +357,7 @@ fn config_from_sps(sps_nal: &[u8]) -> Result<hang::catalog::VideoConfig> {
 		profile: sps.profile,
 		constraints: sps.constraints,
 		level: sps.level,
-		inline: true,
+		in_band: true,
 	});
 	config.coded_width = Some(sps.coded_width);
 	config.coded_height = Some(sps.coded_height);
@@ -764,7 +764,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &cfg.codec else {
 			panic!("expected H.264 codec")
 		};
-		assert!(!h264.inline, "parameter sets only in the avcC land as avc1");
+		assert!(!h264.in_band, "parameter sets only in the avcC land as avc1");
 		assert_eq!(h264.profile, 0x42);
 		assert_eq!(h264.level, 0x1f);
 		assert_eq!(cfg.description.as_ref().expect("description").as_ref(), avcc.as_slice());
@@ -869,7 +869,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &h264_cfg.codec else {
 			panic!("expected H.264 codec")
 		};
-		assert!(h264.inline, "avc3 source should land as inline=true");
+		assert!(h264.in_band, "avc3 source should land as inline=true");
 		assert!(h264_cfg.description.is_none(), "avc3 has no out-of-band description");
 		assert_eq!(h264.profile, sps[1]);
 		assert_eq!(h264.level, sps[3]);
@@ -913,7 +913,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &h264_cfg.codec else {
 			panic!("expected H.264 codec")
 		};
-		assert!(h264.inline, "avc3 source should land as inline=true");
+		assert!(h264.in_band, "avc3 source should land as inline=true");
 		assert_eq!(h264.profile, sps[1]);
 		assert_eq!(h264.level, sps[3]);
 	}

@@ -1,7 +1,7 @@
+import * as Browser from "@moq/browser";
 import type { Stats as Report } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
 import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
@@ -572,7 +572,7 @@ export class Encoder {
 		const superseded = effect.abort;
 		effect.spawn(async () => {
 			try {
-				await Util.Libav.polyfill(hosted.url);
+				await Browser.Libav.polyfill(hosted.url);
 				if (superseded.aborted) return;
 				let description: Catalog.Hex | undefined;
 				let failure: Error | undefined;
@@ -583,7 +583,7 @@ export class Encoder {
 						const bytes = ArrayBuffer.isView(source)
 							? new Uint8Array(source.buffer, source.byteOffset, source.byteLength)
 							: new Uint8Array(source);
-						description = Util.Hex.fromBytes(bytes);
+						description = Catalog.Hex.fromBytes(bytes);
 					},
 					error: (error) => {
 						failure = error;
@@ -707,7 +707,7 @@ export class Encoder {
 		effect.cleanup(() => order.leave(this.#estimator));
 		effect.spawn(async () => {
 			// We're using an async polyfill temporarily for Safari support.
-			await Util.Libav.polyfill(hosted.url);
+			await Browser.Libav.polyfill(hosted.url);
 
 			effect.run((effect: Effect) => {
 				const aborted = effect.abort;
@@ -1036,7 +1036,7 @@ export function resolve(captured: Format, selected: Codec): Resolved {
 				bitrate: Catalog.u53(codec.bitrate ?? captured.channelCount * AAC_BITRATE_PER_CHANNEL),
 				container: { kind: "legacy" } as const,
 				// Frames are raw (no ADTS header), so the decoder needs the AudioSpecificConfig to init.
-				description: Util.Hex.fromBytes(Util.Aac.audioSpecificConfig(rate, captured.channelCount)),
+				description: Catalog.Hex.fromBytes(Catalog.Aac.audioSpecificConfig(rate, captured.channelCount)),
 			},
 		};
 	}
@@ -1051,7 +1051,7 @@ export function resolve(captured: Format, selected: Codec): Resolved {
 	return {
 		catalog: {
 			codec: "opus",
-			warmup: Catalog.u53(Util.Opus.WARMUP),
+			warmup: Catalog.u53(Catalog.Opus.WARMUP),
 			sampleRate,
 			numberOfChannels,
 			bitrate: Catalog.u53(codec.bitrate ?? captured.channelCount * OPUS_BITRATE_PER_CHANNEL),
@@ -1217,8 +1217,8 @@ function pickSampleRate(mime: CodecMime, requested: number | undefined): number 
 	const rate = requested !== undefined && Number.isFinite(requested) && requested > 0 ? requested : undefined;
 
 	// Opus only decodes at a handful of rates, and 44.1kHz is not one of them.
-	if (mime === "opus") return Util.Opus.pickRate(rate ?? Util.Opus.DEFAULT_SAMPLE_RATE);
+	if (mime === "opus") return Catalog.Opus.pickRate(rate ?? Catalog.Opus.DEFAULT_SAMPLE_RATE);
 
 	// The AAC table includes 44100, so an unknown rate can fall through to whatever we captured.
-	return rate !== undefined ? Util.Aac.pickRate(rate) : undefined;
+	return rate !== undefined ? Catalog.Aac.pickRate(rate) : undefined;
 }

@@ -156,10 +156,10 @@ if producer.close().is_err() { inspect(&producer.read()); }
   > endpoint instead of one per connection.
 - "Workers are unpinned by default (#5688)": `with_pin` is removed. Replace the second sentence and the example with:
   > Set the `pin` field to keep pinning; `worker::Config::auto()` sizes the group to the
-  > process's cores.
+  > process's cores. The count is a `NonZeroU16` ([#10684](https://github.com/moq-dev/moq/pull/10684)).
   >
   > ```rust
-  > let mut workers = moq_tokio::worker::Config::new(8);
+  > let mut workers = moq_tokio::worker::Config::new(std::num::NonZeroU16::new(8).unwrap());
   > workers.pin = true;
   > ```
 - "Accepted sessions return their driver task (#5562)": drop. `server::Request::ok()` returns `Session` again ([#6529](https://github.com/moq-dev/moq/pull/6529)), as in 0.19.38.
@@ -197,7 +197,8 @@ available. The default features are now `env-filter`, `toml`, and `watch`.
 #### `Client::connect` returns `Connecting`, and `Status` is gone ([#9979](https://github.com/moq-dev/moq/pull/9979), [#9150](https://github.com/moq-dev/moq/pull/9150), [#8370](https://github.com/moq-dev/moq/pull/8370), [#8954](https://github.com/moq-dev/moq/pull/8954))
 
 `Client::connect` returns a `Connecting` that resolves to the `Connection` once the first
-session is established, and `Client::publish` and `consume` return `Option<Connecting>`.
+session is established. `Client::publish` and `consume` are removed: call
+`client.with_publisher(origin).connect(url)` or `client.with_subscriber(origin).connect(url)`.
 `Connection::established()` and `poll_established()` are removed. Take a monitor or a
 persistent handle (`allocator()`, `tokens()`, ...) from the `Connecting` before awaiting it,
 and call `Connecting::abort` to stop the dial.
@@ -211,7 +212,8 @@ let connection = client.connect(url).await?;
 
 `Status`, `Connection::status()`, and `poll_status()` are removed. Watch
 `connection.monitor().state_changed(revision)` and match `connection::Phase`, whose variants
-carry their data (`Phase::Connected { transport, version }`, `Phase::Disconnected { failure }`).
+carry their data (`Phase::Connected { transport, version, .. }`, `Phase::Disconnected { failure, .. }`).
+`Phase` and its variants are `#[non_exhaustive]`, so a match also needs a `_` arm.
 
 `Restart` is `moq_net::reconnect::Restart`, re-exported: `Restart::Wait` is removed, so use
 `Restart::Handoff` or `Redial`. `connection::Goaway` is `connection::Handover`, the type of
@@ -605,10 +607,10 @@ tokio::spawn(driver);
 `ws::Server` does. With none set, it accepts only the bare `qmux-0X` ALPNs. Move ALPNs you set
 on the rustls config to those builders.
 
-#### `TcpStats` is Linux and macOS only ([#6855](https://github.com/moq-dev/moq/pull/6855))
+#### `TcpStats` is replaced by `tcp::stats` ([#6855](https://github.com/moq-dev/moq/pull/6855), [#10684](https://github.com/moq-dev/moq/pull/10684))
 
-`qmux::TcpStats` was on every Unix; it now exists only on Linux and macOS. Elsewhere, omit
-socket statistics or supply your own `SocketStats`.
+`qmux::TcpStats` is no longer public. `qmux::tcp::stats(&stream)`, given a tokio `TcpStream`, returns the same statistics
+as a `SharedSocketStats` on every platform: `Some` on Linux and macOS, `None` elsewhere.
 
 ### Disposition
 
@@ -998,7 +1000,7 @@ Rust API:
 - New readers: `consume::Consumer::{totals, presence, prefix}` and
   `aggregate::Consumer::{totals, bucket, presence, prefix}`, yielding `TotalsFrame`,
   `PresenceFrame`, `PrefixFrame`, and (for `bucket`) each tier's `Bucket`. Track names:
-  `totals_track()` (a `&'static str`), `presence_track(label)`, `prefix_track(path)`,
+  `TOTALS_TRACK` (a `&'static str`), `presence_track(label)`, `prefix_track(path)`,
   `bucket_track(bucket, &epoch)`, and `parse_bucket_track(name)`.
 - `consume::Consumer::new(broadcast)` takes no config.
 - `parse_node_path(prefix, path)` drops `depth` and returns the node as `Option<Path>`.
@@ -1040,11 +1042,13 @@ instead of panicking. `aggregate::Consumer::new(origin, config)` likewise return
 `moq_stats::Result<Consumer>`, failing with `Error::ZeroGrace` for a zero `grace`.
 
 `produce::Config::prefix` is a `moq_net::Prefix`, and `with_prefix` takes one, so a prefix
-holding `*` is refused when parsed. `produce::Config::node` is an `Option<moq_net::Path>`.
+holding `*` is refused when parsed, and an empty one fails `Producer::new` with
+`Error::EmptyPrefix`. `produce::Config::node` is an `Option<moq_net::Path>`.
+`produce::Config::new(origin)` takes the origin it publishes into; `with_origin` and `Default` are
+removed. Use `Producer::disabled()` for a producer that publishes nothing, such as when stats are off.
 
 ```rust
-let config = moq_stats::produce::Config::new()
-	.with_origin(origin)
+let config = moq_stats::produce::Config::new(origin)
 	.with_prefix(".stats".parse()?);
 let (producer, publisher) = moq_stats::Producer::new(config)?;
 tokio::spawn(publisher.run());
@@ -1061,7 +1065,9 @@ tokio::spawn(publisher.run());
 - Covered by the Missing notes above: #6428, #7046, #5731, #8340, #7769, #9919, #7360, #9874, #9800, #8298, #8247, #4904 (folded into the per-node broadcast note: a returning bucket is a new epoch, each announcement a fresh identity)
 - No note needed: #9967, #9848, #9770, #9720, #9550, #9490, #9409, #9362, #9386, #9196, #9130, #9150, #9054, #8938, #8908, #8910, #8962, #8961, #8638, #8375, #8220, #8369, #8276, #8292, #8063, #8023, #7806, #7678, #7736, #7729, #7752, #7489, #7027, #7475, #7036, #6994, #7037, #7172, #6445, #6648, #6752, #6744, #6464, #6138, #6470, #6298, #6054, #6020, #5677, #5930, #5732, #5560, #5083, #5087, #4916, #4708, 8c62e88b27, #4384, #4032 (moq-stats changed only as a caller of moq-net, moq-json, or kio; moq-net, moq-json, and kio types reached through moq-stats are covered by their own guides), #9041 (behavior: the producer aborts on any encoder error), #9384 (additive `produce::Config::roots`, `root_prefix`; wire adds a `<prefix>/root/...` sibling category readers already skip), #9398, #9328 (additive presence fields), #8266 (`membership` refusal field new since release), #8392 (feature-gated test support only), #8088 (no moq-stats surface change), #5681 (internal timing)
 
-## js/stats (@moq/stats, new)
+## js/stats (@moq/stats, private)
+
+Never published: [#10683](https://github.com/moq-dev/moq/pull/10683) makes it a private package.
 
 ### Disposition
 
