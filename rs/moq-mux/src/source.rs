@@ -788,7 +788,8 @@ mod tests {
 						)
 						.unwrap();
 					let tag = format!("job{}", served.lock().unwrap().len());
-					let frame = moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), tag.into_bytes());
+					let frame =
+						moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), tag.into_bytes());
 					video.append_group(frame).unwrap().finish().unwrap();
 					job.announce().unwrap();
 					served.lock().unwrap().push((job, video));
