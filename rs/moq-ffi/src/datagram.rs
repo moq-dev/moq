@@ -67,11 +67,14 @@ impl MoqBroadcastProducer {
 #[uniffi::export]
 impl MoqBroadcastConsumer {
 	/// Subscribe to a live datagram track, receiving only datagrams written from now on.
+	///
+	/// On a cold on-demand path it reads the job the claim started only once another read of
+	/// this broadcast followed the claim there, since it opens without waiting.
 	pub fn datagrams(&self, name: String) -> Result<Arc<MoqDatagramConsumer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		self.driver.check()?;
 		Ok(Arc::new(MoqDatagramConsumer::new(
-			self.inner.datagrams(&name)?,
+			self.current().datagrams(&name)?,
 			self.driver.clone(),
 		)))
 	}

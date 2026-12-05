@@ -168,6 +168,10 @@ impl Drop for Guard {
 impl Broadcaster {
 	/// Start tracking the own renditions of `source`'s catalog broadcast, once the returned
 	/// [`Driver`] runs.
+	///
+	/// It holds the broadcast `source` holds now for good, since its URLs name that identity.
+	/// On a cold on-demand path, resolve the job's broadcast first, as [`Server`](crate::Server)
+	/// does, or follow the path and start one per identity, rather than hand it a claim's.
 	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
 		Self::start(source, config, None)
 	}

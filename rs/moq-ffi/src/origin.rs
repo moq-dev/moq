@@ -659,7 +659,7 @@ impl MoqBroadcastRequest {
 		self.driver.check()?;
 		broadcast.driver.check()?;
 		self.inner.answer(|request| {
-			request.serve(&broadcast.inner);
+			request.serve(broadcast.current());
 			self.driver.check()
 		})
 	}

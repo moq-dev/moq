@@ -14,14 +14,46 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, ready};
 
 /// The broadcast held for each path, shared by a source's clones and its requests.
-type Pins = Arc<Mutex<HashMap<moq_net::Path, Pin>>>;
+type Pins = Arc<Mutex<Table>>;
+
+/// Each path's pin, and who waits on one moving.
+#[derive(Default)]
+struct Table {
+	pins: HashMap<moq_net::Path, Pin>,
+	/// Close waits, woken when a pin moves off the broadcast they wait on.
+	moved: kio::WaiterList,
+}
+
+impl Table {
+	fn new(pins: HashMap<moq_net::Path, Pin>) -> Self {
+		Self {
+			pins,
+			moved: kio::WaiterList::new(),
+		}
+	}
+}
+
+impl std::ops::Deref for Table {
+	type Target = HashMap<moq_net::Path, Pin>;
+
+	fn deref(&self) -> &Self::Target {
+		&self.pins
+	}
+}
+
+impl std::ops::DerefMut for Table {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.pins
+	}
+}
 
 /// The broadcast held for a path.
 enum Pin {
 	/// Nothing has read from it yet, so a track failing on it, or it closing, may move it onto
 	/// another identity serving the path (see [`Binding::open`]).
 	Provisional(moq_net::broadcast::Consumer),
-	/// Held for good: a track answered on it, or its holder follows the path's identities itself.
+	/// Held for good: a track answered on it, a provisional pin moved onto it, or its holder
+	/// follows the path's identities itself.
 	Settled(moq_net::broadcast::Consumer),
 }
 
@@ -131,7 +163,7 @@ impl Source {
 		Self {
 			origin,
 			path,
-			pins: Arc::new(Mutex::new(pins)),
+			pins: Arc::new(Mutex::new(Table::new(pins))),
 			priority: Arc::default(),
 			received: Default::default(),
 			billed: false,
@@ -145,7 +177,7 @@ impl Source {
 		Self {
 			origin: self.origin.clone(),
 			path: self.path.clone(),
-			pins: Arc::new(Mutex::new(pins)),
+			pins: Arc::new(Mutex::new(Table::new(pins))),
 			priority: Arc::default(),
 			received: self.received.clone(),
 			billed: self.billed,
@@ -416,8 +448,11 @@ impl Source {
 	/// Unlike [`resolve`](Self::resolve), this issues the request without awaiting or polling.
 	/// A path nothing announces yet resolves once something does, and a remote or dynamic
 	/// handler may answer later. A client session that only discovers what is watched is asked
-	/// about the path while the binding waits. Once answered, the binding never resolves the path again, even
-	/// after its publisher is replaced or goes; [`follow`](Self::follow) does.
+	/// about the path while the binding waits. Until a track answers on the broadcast, a track
+	/// failing there or the broadcast closing asks the path again, moving at most once onto
+	/// another identity that took it over (see [`Binding::open`]). After that the binding never
+	/// resolves the path again, even after its publisher is replaced or goes;
+	/// [`follow`](Self::follow) does.
 	///
 	/// A path this source already resolved binds to that broadcast; otherwise the origin is
 	/// asked, deduplicating repeat requests for one path so the catalog and every rendition share
@@ -607,8 +642,9 @@ impl Binding {
 	/// Ready once the bound broadcast closes for good, or never resolved.
 	///
 	/// A provisional pin closing asks the origin for its path again, as a cold claim's broadcast
-	/// does when its job announces: another identity serving it is followed, and the same one or
-	/// none settles the closed broadcast. Clones share that request, and cancelled waits keep it.
+	/// does when its job announces: another identity serving it is followed and held for good, and
+	/// the same one or none settles the closed broadcast. Clones share that request, and cancelled
+	/// waits keep it. A pin another reader moves is followed too.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let pinned = match &self.bound {
@@ -629,7 +665,18 @@ impl Binding {
 			let Ok(broadcast) = ready!(self.poll_broadcast(waiter)) else {
 				return Poll::Ready(());
 			};
-			ready!(broadcast.poll_closed(waiter));
+			if broadcast.poll_closed(waiter).is_pending() {
+				// Another reader may move the pin off it while it stays open: wait on that too.
+				let mut pins = pinned.pins.lock().expect("pins poisoned");
+				let held = pins
+					.get(&pinned.path)
+					.is_some_and(|pin| pin.broadcast().is_clone(&broadcast));
+				if !held && pins.contains_key(&pinned.path) {
+					continue;
+				}
+				waiter.register(&mut pins.moved);
+				return Poll::Pending;
+			}
 			match self.closing(&broadcast) {
 				Closing::Moved => {}
 				Closing::Ended => return Poll::Ready(()),
@@ -727,9 +774,14 @@ impl Binding {
 			return Reasked::Moved;
 		}
 		match next {
+			// Held for good, so a path hands off once: a cold claim to its job. Following again
+			// would ask the claim for a new job each time the last one ended.
 			Ok(next) if next.info().identity != from.info().identity => {
 				tracing::debug!(path = %pinned.path, "following a superseded broadcast onto the identity serving its path");
-				*pin = Pin::Provisional(next);
+				*pin = Pin::Settled(next);
+				let mut moved = pins.moved.take();
+				drop(pins);
+				moved.wake();
 				Reasked::Moved
 			}
 			// The path's own identity answered again, or nothing did: hold it, so a failure reads
@@ -1399,8 +1451,9 @@ mod tests {
 	}
 
 	/// A source holding its broadcast provisionally follows it closing onto the identity that
-	/// took its path over, as a cold claim's broadcast closes once its job announces, and ends only
-	/// once nothing serves the path. One pinned to it reports the close.
+	/// took its path over, as a cold claim's broadcast closes once its job announces, then holds
+	/// that one: it ends with it, even while yet another serves the path, as the claim's next job
+	/// would. One pinned to it reports the close.
 	#[tokio::test(start_paused = true)]
 	async fn a_provisional_source_follows_its_broadcast_closing() {
 		let timeout = std::time::Duration::from_secs(5);
@@ -1425,11 +1478,53 @@ mod tests {
 		let next = source.broadcast();
 		assert_eq!(next.info().identity.as_ref(), Some(&new.identity()));
 
+		let _third = origin.route("live", Default::default()).unwrap();
+		settle().await;
 		drop(new);
 		kio::clock::timeout(timeout, source.closed())
 			.await
-			.expect("nothing serves the path any more");
-		assert!(source.broadcast().is_clone(&next), "the last identity is held");
+			.expect("the identity it followed onto ended");
+		assert!(
+			source.broadcast().is_clone(&next),
+			"the identity it followed onto is held"
+		);
+	}
+
+	/// A close wait follows the pin another reader moves, so it ends with the identity the
+	/// source moved onto rather than the one it left, which may stay open.
+	#[tokio::test(start_paused = true)]
+	async fn a_close_wait_follows_a_pin_another_reader_moves() {
+		let timeout = std::time::Duration::from_secs(5);
+		let origin = produce_origin();
+		let _old = origin.route("live", Default::default()).unwrap();
+		settle().await;
+		let consumer = origin.consume();
+		let first = consumer.request("live", None).await.unwrap();
+		let new = origin.route("live", Default::default()).unwrap();
+		let late = new.broadcast().create_track("late", None).unwrap();
+		settle().await;
+
+		let source = Source::new(consumer, first.clone());
+		// The read's lookup on the broadcast it leaves starts before the wait, so only the move
+		// can wake it.
+		let mut read = source.request_catalog().track("late");
+		assert!(futures::poll!(&mut read).is_pending());
+		let closed = tokio::spawn({
+			let source = source.clone();
+			async move { source.closed().await }
+		});
+		settle().await;
+		assert!(!closed.is_finished());
+		let (broadcast, _track) = read.await.unwrap();
+		assert!(!broadcast.is_clone(&first), "the read moved the pin");
+
+		drop(late);
+		drop(new);
+		kio::clock::timeout(timeout, closed)
+			.await
+			.expect("the wait ends with the identity the pin moved onto")
+			.unwrap();
+		assert!(!first.is_closed(), "the identity it left still serves");
 	}
 
 	/// Settling holds the catalog broadcast for good, so a track failing on it no longer moves it

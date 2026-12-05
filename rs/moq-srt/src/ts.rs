@@ -248,7 +248,8 @@ impl Subscriber {
 			Err(moq_net::Error::Closed) => return Ok(None),
 			Err(err) => return Err(err.into()),
 		};
-		let source = moq_mux::Source::new(origin.clone(), broadcast);
+		// Followed, and the follower switches identities itself, so the source holds this one.
+		let source = moq_mux::Source::pinned(origin.clone(), broadcast);
 		let catalog = source.catalog::<ts::Ext>(moq_mux::catalog::CatalogFormat::Hang).await?;
 		let export = ts::Export::new(source, catalog, options.latency.max(MIN_DELAY));
 		let follower = ts::Follower::new(export)?

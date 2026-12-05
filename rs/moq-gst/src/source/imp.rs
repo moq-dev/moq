@@ -909,7 +909,8 @@ impl Session {
 				if let Some(cancel) = latest.take() {
 					let _ = cancel.send(true);
 				}
-				latest = Some(self.play(&mut runs, moq_mux::Source::new(origin.clone(), broadcast)));
+				// The follower hands out each identity, so a run never moves off its own.
+				latest = Some(self.play(&mut runs, moq_mux::Source::pinned(origin.clone(), broadcast)));
 			}
 		};
 

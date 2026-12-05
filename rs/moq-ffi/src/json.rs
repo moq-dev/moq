@@ -283,6 +283,9 @@ impl MoqJsonSnapshotConsumer {
 	/// Subscribe to the track `name` on `broadcast` and read it as a JSON snapshot track (lossy
 	/// latest-value).
 	///
+	/// On a cold on-demand path it reads the job the claim started only once another read of
+	/// `broadcast` followed the claim there, since it opens without waiting.
+	///
 	/// The consumer owns its subscription, at `config`'s priority and delay (null for priority 0 and
 	/// a zero delay): a read waits for it to resolve and fails if it cannot. Reads a compressed
 	/// track the same as a plain one.
@@ -294,7 +297,7 @@ impl MoqJsonSnapshotConsumer {
 	) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = config.map(Into::into).unwrap_or_default();
-		let consumer = moq_json::snapshot::Consumer::<Value>::new(broadcast.inner.track(&name)?, config);
+		let consumer = moq_json::snapshot::Consumer::<Value>::new(broadcast.current().track(&name)?, config);
 		Ok(Arc::new(Self {
 			reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
 		}))

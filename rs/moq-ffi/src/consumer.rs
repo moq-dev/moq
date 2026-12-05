@@ -304,6 +304,15 @@ impl MoqBroadcastConsumer {
 		&self.inner
 	}
 
+	/// The broadcast its reads use now: the job a cold claim handed off to, once a read followed
+	/// it there. For a synchronous lookup, which cannot wait for the path to be asked again.
+	pub(crate) fn current(&self) -> moq_net::broadcast::Consumer {
+		match &self.source {
+			Some(source) => source.broadcast(),
+			None => self.inner.clone(),
+		}
+	}
+
 	/// Resolve a catalog rendition's `broadcast` reference to the broadcast it names, without
 	/// waiting for any of its tracks.
 	async fn resolve_broadcast(&self, reference: Option<&str>) -> Result<moq_net::broadcast::Consumer, MoqError> {

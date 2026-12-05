@@ -160,7 +160,8 @@ Request the path again for the next stream. `moq_mux::Source::new` has one
 exception, for [work on demand](#work-on-demand): until a track answers on the
 broadcast it holds, a track failing there, or the broadcast closing, requests
 the path again and moves to another identity that took it over, so nothing it
-read splices. `Source::pinned` holds the broadcast it is given from the start,
+read splices. It moves at most once, holding the identity it moves onto for good.
+`Source::pinned` holds the broadcast it is given from the start,
 for one requested by identity or handed out by a follower.
 
 A catalog can reference renditions in a sibling broadcast. Followers restart

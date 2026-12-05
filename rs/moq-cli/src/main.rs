@@ -1049,7 +1049,8 @@ async fn run_container(
 		() = finish.cancelled() => return Ok(()),
 	};
 
-	let subscribe = Subscribe::new(moq_mux::Source::new(consumer, broadcast), catalog, args).with_finish(finish);
+	// Followed, so the path's own identity is held; siblings still follow a cold claim.
+	let subscribe = Subscribe::new(moq_mux::Source::pinned(consumer, broadcast), catalog, args).with_finish(finish);
 	let Some(echo) = echo else {
 		return subscribe.run().await;
 	};

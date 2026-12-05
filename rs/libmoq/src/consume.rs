@@ -129,14 +129,14 @@ pub struct Rendition<C> {
 }
 
 impl<C: hang::catalog::Reference> Rendition<C> {
-	/// The broadcast serving the rendition, honoring its reference like
-	/// [`moq_consume_video`](crate::moq_consume_video) does. Awaited inside the decode task.
-	pub(crate) async fn resolve(
+	/// The binding serving the rendition, honoring its reference like
+	/// [`moq_consume_video`](crate::moq_consume_video) does.
+	pub(crate) fn resolve(
 		broadcast: moq_net::broadcast::Consumer,
 		origin: Option<crate::origin::Consumer>,
 		config: &C,
-	) -> Result<moq_net::broadcast::Consumer, Error> {
-		resolve(broadcast, origin, config.broadcast().cloned()).await
+	) -> Result<moq_mux::Binding, Error> {
+		resolve(broadcast, origin, config.broadcast().cloned())
 	}
 }
 
@@ -152,26 +152,23 @@ struct ConsumeBroadcast {
 	origin: Option<crate::origin::Consumer>,
 }
 
-/// The broadcast serving a rendition, honoring its catalog `broadcast` reference.
+/// The binding serving a rendition, honoring its catalog `broadcast` reference.
 ///
 /// An absent or empty reference names the catalog's own broadcast; anything else resolves
 /// against that broadcast's path through the origin, which deduplicates the subscription the
-/// catalog itself already holds. Awaited inside the track task, never under the state lock, so
-/// `origin` is cloned out rather than borrowed.
-pub(crate) async fn resolve(
+/// catalog itself already holds. A sibling on a cold on-demand path is followed onto the job its
+/// claim starts once a track opens through the binding. Made inside the track task, never under
+/// the state lock, so `origin` is cloned out rather than borrowed.
+pub(crate) fn resolve(
 	broadcast: moq_net::broadcast::Consumer,
 	origin: Option<crate::origin::Consumer>,
 	reference: Option<moq_net::path::Relative>,
-) -> Result<moq_net::broadcast::Consumer, Error> {
+) -> Result<moq_mux::Binding, Error> {
 	let Some(reference) = reference.filter(|reference| !reference.is_empty()) else {
-		return Ok(broadcast);
+		return Ok(moq_mux::Binding::new(broadcast));
 	};
 	let origin = origin.ok_or_else(|| Error::UnresolvableBroadcast(reference.as_str().to_string()))?;
-	let source = moq_mux::Source::new(origin.inner, broadcast);
-	origin
-		.driver
-		.watch(async { Ok(source.resolve(Some(&reference)).await?) })
-		.await
+	Ok(moq_mux::Source::new(origin.inner, broadcast).bind(Some(&reference))?)
 }
 
 /// A raw track task also accepts subscription updates and refreshes while it is running.
@@ -726,8 +723,8 @@ impl Consume {
 						);
 						// Resolving a sibling broadcast can wait too, so the close races both steps.
 						let setup = async {
-							let broadcast = resolve(broadcast, origin, reference).await?;
-							Self::subscribe(&broadcast, &name, subscription).await
+							let binding = resolve(broadcast, origin, reference)?;
+							Self::subscribe_bound(&binding, &name, subscription).await
 						};
 						let Some(track) = Self::until_closed(&mut close, setup).await? else {
 							return Ok(());
@@ -811,6 +808,21 @@ impl Consume {
 		subscription: impl Into<Option<moq_net::track::Subscription>>,
 	) -> Result<moq_net::track::Subscriber, Error> {
 		Ok(broadcast.track(name)?.subscribe(subscription).await?)
+	}
+
+	/// [`subscribe`](Self::subscribe) through `binding`, which follows a cold on-demand claim
+	/// onto its job.
+	async fn subscribe_bound(
+		binding: &moq_mux::Binding,
+		name: &str,
+		subscription: impl Into<Option<moq_net::track::Subscription>>,
+	) -> Result<moq_net::track::Subscriber, Error> {
+		match binding.subscribe(name, subscription).await {
+			Ok((_, subscriber)) => Ok(subscriber),
+			// A lost track keeps its protocol code, as a direct subscription's did.
+			Err(moq_mux::Error::Moq(err)) => Err(Error::Moq(err)),
+			Err(err) => Err(err.into()),
+		}
 	}
 
 	/// Run a consumer's `setup`, or return `None` once `close` fires first.
