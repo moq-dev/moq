@@ -1891,11 +1891,8 @@ mod tests {
 					// The edge still caches the earlier hold's finished groups. The re-hold drops
 					// the keys below its first group rather than skipping them, so a history reader
 					// still gets one, and no skip contradicts it.
-					let history = track::Subscription::default().with_ranges([track::Range {
-						start: track::Start::Time(old),
-						order: track::Order::Ascending,
-						..Default::default()
-					}]);
+					let history = track::Subscription::default()
+						.with_ranges([track::Range::from(track::Start::Time(old)).with_order(track::Order::Ascending)]);
 					let mut ordered = pumping(&mut drain, broadcast.track(&name).unwrap().subscribe(history))
 						.await
 						.unwrap()
@@ -2074,7 +2071,9 @@ mod tests {
 		publish(oversized_paths(""), 2);
 		assert!(matches!(
 			next(),
-			Err(moq_json::Error::Net(moq_net::Error::FrameTooLarge))
+			Err(moq_json::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
 		));
 	}
 
@@ -3134,11 +3133,8 @@ mod tests {
 
 		// The next drain opens its group, and drops rather than skips the keys below it, where a
 		// relay may still serve the released hold's groups.
-		let history = track::Subscription::default().with_ranges([track::Range {
-			start: track::Start::Time(0),
-			order: track::Order::Ascending,
-			..Default::default()
-		}]);
+		let history = track::Subscription::default()
+			.with_ranges([track::Range::from(track::Start::Time(0)).with_order(track::Order::Ascending)]);
 		let mut reader = broadcast
 			.track(&presence_track(label.clone()))
 			.expect("track")
@@ -3925,7 +3921,9 @@ mod tests {
 		assert!(
 			matches!(
 				end,
-				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::FrameTooLarge
+				))))
 			),
 			"{end:?}"
 		);

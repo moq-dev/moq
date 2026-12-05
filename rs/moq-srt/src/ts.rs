@@ -666,7 +666,7 @@ mod tests {
 		assert!(
 			matches!(
 				origin.consume().request("ingest", None).await,
-				Err(moq_net::Error::Unroutable)
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 			),
 			"nothing is published on the bare path"
 		);

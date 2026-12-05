@@ -193,10 +193,14 @@ pub(crate) fn decode_time(
 	presentation: moq_net::Timestamp,
 	delay: moq_net::Timestamp,
 ) -> Result<moq_net::Timestamp, moq_net::Error> {
-	let scale = presentation.scale().ok_or(moq_net::Error::TimestampMismatch)?;
-	let delay = delay.convert(scale).map_err(|_| moq_net::Error::TimestampMismatch)?;
+	let scale = presentation
+		.scale()
+		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+	let delay = delay
+		.convert(scale)
+		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 	moq_net::Timestamp::new(presentation.value().saturating_sub(delay.value()), scale)
-		.map_err(|_| moq_net::Error::TimestampMismatch)
+		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
 }
 
 /// Stamp `frame` with the duration that ends at `bound`, unless it already has one.

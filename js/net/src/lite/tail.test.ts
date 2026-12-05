@@ -5,7 +5,7 @@ import { ProtocolViolation, StreamCode, StreamError, toTransport } from "../erro
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { randomHop } from "../hop.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream } from "../stream.ts";
 import { withMax } from "../subscription.test-util.ts";
@@ -120,7 +120,7 @@ async function readAll(group: GroupConsumer | undefined): Promise<string[]> {
 	if (!group) throw new Error("no group");
 	const payloads: string[] = [];
 	for (;;) {
-		const frame = await group.readString();
+		const frame = await group.readFrame().then(frameText);
 		if (frame === undefined) return payloads;
 		payloads.push(frame);
 	}
@@ -184,7 +184,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		await respond({ end: new SubscribeEnd(1n) });
 		await fin();
 		const received = await reader.recvGroup();
-		expect(await received?.readString()).toBe("0.0");
+		expect(await received?.readFrame().then(frameText)).toBe("0.0");
 
 		// The FIN does not end the group: only its own stream does.
 		group.write("0.1");
@@ -203,9 +203,9 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		await fin();
 
 		const received = await reader.recvGroup();
-		expect(await received?.readString()).toBe("0.0");
+		expect(await received?.readFrame().then(frameText)).toBe("0.0");
 		group.reset();
-		await expect(received?.readString() ?? Promise.resolve()).rejects.toThrow();
+		await expect(received?.readFrame().then(frameText) ?? Promise.resolve()).rejects.toThrow();
 
 		// The track still ends cleanly: the group was accounted for, as a reset.
 		expect(await reader.recvGroup()).toBeUndefined();
@@ -240,7 +240,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			expect((await reader.recvGroup())?.start).toBe(1n);
 			let ended = false;
 			const held = reader.recvGroup().finally(() => (ended = true));
-			const orderedHeld = ordered.readString();
+			const orderedHeld = ordered.readFrame().then(frameText);
 			let orderedReady = false;
 			void orderedHeld.then(() => (orderedReady = true));
 			await settle();
@@ -253,7 +253,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			// The grace gives up on group 0, and the settled subscription ends the reader.
 			expect(await clock.drive(orderedHeld)).toBe("1.0");
 			expect(await clock.drive(held)).toBeUndefined();
-			expect(await ordered.readString()).toBeUndefined();
+			expect(await ordered.readFrame().then(frameText)).toBeUndefined();
 			expect(await reader.closed).toBeNull();
 			ordered.close();
 		} finally {
@@ -284,7 +284,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		await low.handled;
 		const late = await held;
 		expect(late?.start).toBe(0n);
-		expect(await late?.readString()).toBe("0.0");
+		expect(await late?.readFrame().then(frameText)).toBe("0.0");
 		expect(await reader.recvGroup()).toBeUndefined();
 
 		await fin();
@@ -325,13 +325,16 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		const arriving = groupStream(subscriber, 0n);
 		arriving.write("0.0");
 		const group = await reader.recvGroup();
-		expect(await group?.readString()).toBe("0.0");
+		expect(await group?.readFrame().then(frameText)).toBe("0.0");
 
 		await respond({ drop: new SubscribeDrop({ start: 0n, end: 1n }) });
-		const err = await group?.readString().then(
-			() => undefined,
-			(err: unknown) => err,
-		);
+		const err = await group
+			?.readFrame()
+			.then(frameText)
+			.then(
+				() => undefined,
+				(err: unknown) => err,
+			);
 		expect(err).toBeInstanceOf(StreamError);
 		expect((err as StreamError).code).toBe(version === Version.DRAFT_07 ? StreamCode.Cancel : StreamCode.Old);
 		expect(reader.closed.peek()).toBeUndefined();
@@ -341,7 +344,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		following.write("1.0");
 		const next = await reader.recvGroup();
 		expect(next?.start).toBe(1n);
-		expect(await next?.readString()).toBe("1.0");
+		expect(await next?.readFrame().then(frameText)).toBe("1.0");
 		subscriber.close();
 	});
 

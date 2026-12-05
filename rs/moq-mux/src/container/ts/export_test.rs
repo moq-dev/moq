@@ -10179,7 +10179,7 @@ fn finish((broadcast, mut catalog): (moq_net::origin::Route, crate::catalog::Pro
 #[tokio::test(start_paused = true)]
 async fn a_follower_fails_at_once_on_its_own_failure() {
 	let causes = [
-		moq_net::Error::MalformedTrack,
+		moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
 		moq_net::Error::Stream(moq_net::StreamError::NotFound),
 		moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
 	];
@@ -10209,11 +10209,11 @@ async fn a_follower_fails_at_once_on_its_own_failure() {
 #[tokio::test(start_paused = true)]
 async fn a_follower_waits_out_the_follow_on_a_lost_route() {
 	let causes = [
-		moq_net::Error::Unroutable,
+		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Session(moq_net::SessionError::Cancel),
 		moq_net::Error::Stream(moq_net::StreamError::Cancel),
-		moq_net::Error::GoingAway,
+		moq_net::Error::Stream(moq_net::StreamError::GoingAway),
 		moq_net::Error::Stream(moq_net::StreamError::Internal),
 		moq_net::Error::Stream(moq_net::StreamError::GoingAway),
 		moq_net::Error::Remote(0),
@@ -10297,7 +10297,9 @@ async fn a_follower_awaits_a_return_catalog_until_it_fails() {
 		"awaiting the return's catalog past the follow"
 	);
 
-	silent.abort(moq_net::Error::Unroutable).unwrap();
+	silent
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
+		.unwrap();
 	let end = kio::clock::timeout(Duration::from_secs(1), follower.next())
 		.await
 		.expect("the failed return ends the wait");
@@ -10610,8 +10612,8 @@ async fn a_follower_follows_a_return_after_a_lost_route() {
 	let mut follower = follower(&origin).await.with_follow(Duration::from_secs(10));
 	assert!(waits(&mut follower, Duration::from_secs(1)).await, "nothing to mux yet");
 
-	track.abort(moq_net::Error::Unroutable);
-	catalog.abort(moq_net::Error::Unroutable);
+	track.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+	catalog.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 	drop(broadcast);
 	let (broadcast, mut catalog) = publish_bare(&origin, Some(&identity));
 	let track = aac_rendition(&mut broadcast.broadcast().clone(), &mut catalog, "a.aac");
@@ -10805,8 +10807,8 @@ async fn a_follower_continues_through_a_same_identity_handoff_after_a_gap() {
 
 	// Left unpolled across the handoff, and long enough for the first route's retraction to
 	// end the export's request before the second arrives.
-	track.abort(moq_net::Error::Unroutable);
-	catalog.abort(moq_net::Error::Unroutable);
+	track.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+	catalog.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 	drop(exact);
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	let hidden = moq_net::origin::RouteOptions::hidden().with_identity(identity.clone(), 0);
@@ -10882,8 +10884,8 @@ async fn a_follower_carries_on_into_a_return_while_it_plays_out() {
 		});
 		for frame in 0..20 {
 			if Some(frame) == leave {
-				track.abort(moq_net::Error::Unroutable);
-				catalog.abort(moq_net::Error::Unroutable);
+				track.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+				catalog.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 				drop(route_held);
 				kio::clock::sleep(Duration::from_millis(100)).await;
 				(route_held, catalog) = publish_live::<()>(&origin, route.clone());
@@ -11029,8 +11031,8 @@ async fn a_cancelled_replacement_after_the_follow_can_follow_again() {
 		.await
 		.expect("the expired follow releases the old catalog");
 
-		audio.abort(moq_net::Error::Unroutable);
-		catalog.abort(moq_net::Error::Unroutable);
+		audio.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+		catalog.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 		drop(second);
 		assert!(
 			waits(&mut follower, Duration::from_secs(1)).await,
@@ -12488,8 +12490,8 @@ async fn a_publisher_that_leaves_drains_its_buffered_tail_before_the_end() {
 		if elapsed < left {
 			write_aac(&mut publisher.as_mut().unwrap().1, elapsed.as_millis() as u64);
 		} else if let Some((catalog, audio)) = publisher.take() {
-			audio.abort(moq_net::Error::Unroutable);
-			catalog.abort(moq_net::Error::Unroutable);
+			audio.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+			catalog.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 		}
 		tokio::task::yield_now().await;
 		let end = loop {
@@ -12574,8 +12576,8 @@ async fn a_replacement_leaving_before_it_commits_keeps_the_old_program() {
 		// Before the replacement's clock acquires, a delay after its first frame.
 		if ms == 1200 {
 			let (new, catalog, audio) = replacement.take().unwrap();
-			audio.abort(moq_net::Error::Unroutable);
-			catalog.abort(moq_net::Error::Unroutable);
+			audio.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+			catalog.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 			drop(new);
 		}
 		tokio::task::yield_now().await;

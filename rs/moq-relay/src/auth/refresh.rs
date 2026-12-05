@@ -1424,7 +1424,7 @@ mod tests {
 		let (client, supervising) = sessions(lease).await;
 		assert!(matches!(
 			added(&client.auth(), "token").await,
-			Err(moq_net::Error::Unsupported)
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported))
 		));
 		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		supervising.abort();
@@ -1452,7 +1452,7 @@ mod tests {
 		let (client, supervising) = sessions(lease.unwrap()).await;
 		assert!(matches!(
 			added(&client.auth(), "replacement").await,
-			Err(moq_net::Error::Unsupported)
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported))
 		));
 		assert!(admissions.next().now_or_never().is_none());
 		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));

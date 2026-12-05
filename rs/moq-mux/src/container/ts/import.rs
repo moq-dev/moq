@@ -1550,13 +1550,13 @@ impl<E: catalog::Catalog> Import<E> {
 		self.pending.remove(&pid);
 		self.headers.remove(&pid);
 		if let Some(section) = self.retire_section(pid) {
-			section.abort(moq_net::Error::Unsupported);
+			section.abort(moq_net::Error::Stream(moq_net::StreamError::NotSupported));
 		}
 		// MPEG-1/2 video still paces the program once its PES are refused.
 		let clock = match self.retire_stream(pid) {
 			Some(stream) => {
 				let video = stream.video();
-				stream.abort(moq_net::Error::Unsupported);
+				stream.abort(moq_net::Error::Stream(moq_net::StreamError::NotSupported));
 				video
 			}
 			None => false,

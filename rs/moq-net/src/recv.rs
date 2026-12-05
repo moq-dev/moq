@@ -138,11 +138,11 @@ impl Group {
 
 	/// Finish receiving a whole group that ends at `end`, as GROUP_END says, without running
 	/// cancellation cleanup. An `end` the group refuses (see [`group::Producer::finish_at`]) is
-	/// [`Error::MalformedTrack`], which aborts the group; one already aborted stays so.
+	/// [`StreamError::MalformedTrack`], which aborts the group; one already aborted stays so.
 	pub fn finish_at(mut self, end: u64) -> Result<(), Error> {
 		if self.check_end(end).is_err() {
-			let _ = self.abort(Error::MalformedTrack);
-			return Err(Error::MalformedTrack);
+			let _ = self.abort(Error::Stream(crate::StreamError::MalformedTrack));
+			return Err(Error::Stream(crate::StreamError::MalformedTrack));
 		}
 		let _ = self.writer.take().expect("group owned until consumed").finish_at(end);
 		self.armed = false;
@@ -244,11 +244,11 @@ mod tests {
 				.into(),
 			)
 			.unwrap();
-		receiving.abort(Error::App(42)).unwrap();
+		receiving.abort(Error::Stream(crate::StreamError::App(42))).unwrap();
 		drop(frame);
 		assert!(matches!(
 			consumer.poll_read_frame(&kio::Waiter::noop()),
-			std::task::Poll::Ready(Err(Error::App(42)))
+			std::task::Poll::Ready(Err(Error::Stream(crate::StreamError::App(42))))
 		));
 	}
 }

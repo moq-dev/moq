@@ -50,7 +50,7 @@ use crate::{Error, Result, StreamError, Timestamp};
 /// frames from the copy's front until it fits, and a compressed group's inflated copy
 /// sheds the same way. A reader that reaches a shed frame rides a flight, or gets
 /// `Error::Stream(StreamError::Evicted)` when nothing serves one (see the module docs). A larger declared
-/// frame size is [`Error::FrameTooLarge`] before allocating.
+/// frame size is [`StreamError::FrameTooLarge`] before allocating.
 pub(crate) const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024; // 32 MB
 
 /// How far behind a copy's fastest reader a reader may board it: half the live tail, less
@@ -863,7 +863,7 @@ impl Inflate {
 				continue;
 			}
 			let frame = usize::try_from(slice.inflated)
-				.map_err(|_| Error::FrameTooLarge)
+				.map_err(|_| Error::Stream(StreamError::FrameTooLarge))
 				.and_then(|size| {
 					let bill = &self.plain.bill;
 					let decoder = state.decoder.get_or_insert_with(|| {
@@ -1643,10 +1643,10 @@ impl GroupState {
 	///
 	/// A group's timestamps never decrease, so lite-07 carries them as unsigned deltas and a
 	/// moq-transport Object ID as their offset from the group's start: a frame below its
-	/// predecessor is [`Error::TimestampMismatch`].
+	/// predecessor is [`StreamError::TimestampMismatch`].
 	///
 	/// On a [keyed](Producer::keyed) group, a timed frame 0 off the group's `key` is
-	/// [`Error::TimestampMismatch`] too, since lite-07 could not carry it.
+	/// [`StreamError::TimestampMismatch`] too, since lite-07 could not carry it.
 	///
 	/// Frame 0 is also checked against the track's `neighbors`. Anything but a timed frame 0
 	/// checked under an open local track is unchecked, including a relayed copy's first object
@@ -1655,11 +1655,13 @@ impl GroupState {
 		if let Timeline::Timed { latest, .. } = self.timeline
 			&& timestamp.value() < latest.value()
 		{
-			return Err(Error::TimestampMismatch);
+			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 		let first = self.next_index == 0 && !self.wire().is_some_and(|wire| !wire.first_object);
 		match (neighbors, timestamp.timed()) {
-			(_, Some(start)) if first && self.keyed && start.value() != key => Err(Error::TimestampMismatch),
+			(_, Some(start)) if first && self.keyed && start.value() != key => {
+				Err(Error::Stream(StreamError::TimestampMismatch))
+			}
 			(Some(neighbors), Some(start)) if first => neighbors.admit(start),
 			_ => Ok(self.origin),
 		}
@@ -2227,14 +2229,14 @@ impl Producer {
 	///
 	/// Its timestamp is converted into the parent track's timescale. On a scale-less track it
 	/// is [`Timestamp::unscaled`] at this group's start; a frame that doesn't match its track
-	/// is [`Error::TimestampMismatch`]. So is one below the previous frame's timestamp: a
+	/// is [`StreamError::TimestampMismatch`]. So is one below the previous frame's timestamp: a
 	/// group's timestamps never decrease, so a stream with B-frames stamps decode time and
 	/// carries presentation time in its payload. The frame's [`frame::Frame::created`] is
 	/// replaced with when it enters this group, so a frame copied from another group is restamped.
 	pub fn write_frame(&mut self, frame: frame::Frame) -> Result<()> {
 		// A metadata copy holds no payload, so nothing writes one into it.
 		if self.handle.alive.meta {
-			return Err(Error::Unsupported);
+			return Err(Error::Stream(StreamError::NotSupported));
 		}
 		self.write_stored(frame.timestamp, Stored::Payload(frame.payload))
 	}
@@ -2245,7 +2247,7 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn write_header(&mut self, header: frame::Header) -> Result<()> {
 		if !self.handle.alive.meta {
-			return Err(Error::Unsupported);
+			return Err(Error::Stream(StreamError::NotSupported));
 		}
 		let stored = Stored::Header {
 			size: header.info.size,
@@ -2263,7 +2265,7 @@ impl Producer {
 		};
 		let timestamp = self.handle.track.rescale_in(timestamp, self.handle.info.start)?;
 		if payload.len() as u64 > MAX_CACHE_BYTES {
-			return Err(Error::FrameTooLarge);
+			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 
 		let producer = self.first_frame_track();
@@ -2360,18 +2362,18 @@ impl Producer {
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn write_frames<const N: usize>(&mut self, frames: &mut frame::Buffer<N>) -> Result<()> {
 		if self.handle.alive.meta {
-			return Err(Error::Unsupported);
+			return Err(Error::Stream(StreamError::NotSupported));
 		}
 		let mut prev: Option<Timestamp> = None;
 		for frame in frames.filled() {
 			let timestamp = self.handle.track.rescale_in(frame.timestamp, self.handle.info.start)?;
 			// The group checks the first against its own frames; the rest are checked here.
 			if prev.is_some_and(|prev| timestamp.value() < prev.value()) {
-				return Err(Error::TimestampMismatch);
+				return Err(Error::Stream(StreamError::TimestampMismatch));
 			}
 			prev = Some(timestamp);
 			if frame.payload.len() as u64 > MAX_CACHE_BYTES {
-				return Err(Error::FrameTooLarge);
+				return Err(Error::Stream(StreamError::FrameTooLarge));
 			}
 		}
 
@@ -2503,9 +2505,9 @@ impl Producer {
 	///
 	/// The `timestamp` is converted into the parent track's timescale, so the scale you
 	/// build it with doesn't have to match the track. A frame the group cannot take
-	/// aborts the group with the error: [`Error::FrameTooLarge`] if the declared size
+	/// aborts the group with the error: [`StreamError::FrameTooLarge`] if the declared size
 	/// exceeds 32 MiB, what a copy holds (refused before allocating),
-	/// [`Error::TimestampMismatch`] if the timestamp can't be converted or falls below the
+	/// [`StreamError::TimestampMismatch`] if the timestamp can't be converted or falls below the
 	/// previous frame's, or [`Error::Closed`] once the group finished.
 	///
 	/// The declared size is allocated up front while the frames in flight through the
@@ -2521,7 +2523,7 @@ impl Producer {
 		let meter = self.chunk_meter(frame.inflated);
 		// A metadata copy holds no payload, so nothing streams one into it.
 		let opened = match self.handle.alive.meta {
-			true => Err(Error::Unsupported),
+			true => Err(Error::Stream(StreamError::NotSupported)),
 			false => self.open_frame(frame),
 		};
 		let (info, buf, admission) = match opened {
@@ -2552,12 +2554,12 @@ impl Producer {
 		let frame = header.info;
 		let timestamp = self.handle.track.rescale_in(frame.timestamp, self.handle.info.start)?;
 		if frame.size > MAX_CACHE_BYTES || header.inflated.is_some_and(|inflated| inflated > MAX_CACHE_BYTES) {
-			return Err(Error::FrameTooLarge);
+			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		// Only a compressed group takes a stored slice, and every frame a local producer
 		// streams into one is plain until it commits.
 		if header.inflated.is_some() && !self.handle.track.compressed() {
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(crate::SessionError::ProtocolViolation));
 		}
 		let scratch = self.handle.track.compressed() && header.inflated.is_none();
 
@@ -2774,7 +2776,7 @@ impl Producer {
 	/// paused or finished track ages out without a successor (see
 	/// [`track::Info::max_age`]). Its span, from its start to `end`, holds no other group's
 	/// start, so no successor may start before `end`. An `end` below the group's start or
-	/// below any of its frames' timestamps is [`Error::TimestampMismatch`], which aborts the
+	/// below any of its frames' timestamps is [`StreamError::TimestampMismatch`], which aborts the
 	/// group; one equal to either is a group that presents no further. Fails with the abort
 	/// error if the group was already aborted.
 	pub fn finish_at(self, end: u64) -> Result<Finished> {
@@ -2785,7 +2787,7 @@ impl Producer {
 		self.end(Some(end))
 	}
 
-	/// Whether [`Self::finish_at`] takes `end`: [`Error::TimestampMismatch`] below the
+	/// Whether [`Self::finish_at`] takes `end`: [`StreamError::TimestampMismatch`] below the
 	/// group's start or below its highest frame timestamp, in its track's timescale.
 	pub(crate) fn check_end(&self, end: u64) -> Result<()> {
 		let highest = match self.handle.state.read().timeline {
@@ -2793,7 +2795,7 @@ impl Producer {
 			Timeline::Empty | Timeline::Untimed => 0,
 		};
 		match end < self.start.max(highest) {
-			true => Err(Error::TimestampMismatch),
+			true => Err(Error::Stream(StreamError::TimestampMismatch)),
 			false => Ok(()),
 		}
 	}
@@ -2869,8 +2871,9 @@ impl Producer {
 	/// Abort a write that shedding the front could not make room for, holding the lock
 	/// already taken for that write so nothing else lands in between.
 	fn abort_too_large(&self, state: kio::Mut<'_, GroupState>) -> Error {
-		self.handle.commit_abort(state, Error::GroupTooLarge);
-		Error::GroupTooLarge
+		self.handle
+			.commit_abort(state, Error::Stream(StreamError::GroupTooLarge));
+		Error::Stream(StreamError::GroupTooLarge)
 	}
 
 	/// Fail the group with a whole frame that another copy of it holds differently. A
@@ -3040,7 +3043,7 @@ impl Handle {
 	#[cfg(feature = "async")]
 	pub(crate) fn mark_gap(&self, id: u64, gap: Option<u64>) -> Result<()> {
 		if gap.is_some_and(|gap| gap > id) {
-			return Err(Error::MalformedTrack);
+			return Err(Error::Stream(StreamError::MalformedTrack));
 		}
 		let mut state = modify(&self.state)?;
 		let offset = state.offset as u64;
@@ -3048,14 +3051,16 @@ impl Handle {
 		let next = state.next_index as u64;
 		if let Some(wire) = state.wire_mut() {
 			let missing = match wire.last {
-				None => id.checked_sub(offset).ok_or(Error::MalformedTrack)?,
+				None => id
+					.checked_sub(offset)
+					.ok_or(Error::Stream(StreamError::MalformedTrack))?,
 				Some(prior) => id
 					.checked_sub(prior)
 					.and_then(|step| step.checked_sub(1))
-					.ok_or(Error::MalformedTrack)?,
+					.ok_or(Error::Stream(StreamError::MalformedTrack))?,
 			};
 			if wire.last.is_some() && gap.is_some_and(|gap| gap > missing) {
-				return Err(Error::MalformedTrack);
+				return Err(Error::Stream(StreamError::MalformedTrack));
 			}
 			// A first object's gap may also cover IDs below where this copy starts. Timestamp
 			// Object IDs skip the ticks between frames with no Prior Object ID Gap, so a FETCH
@@ -3071,11 +3076,11 @@ impl Handle {
 	pub(crate) fn set_end_object(&self, fields: super::object::Fields) -> Result<()> {
 		let mut state = modify(&self.state)?;
 		if state.outcome.frames().is_some() || state.relay.as_ref().is_some_and(|relay| relay.end_object.is_some()) {
-			return Err(Error::MalformedTrack);
+			return Err(Error::Stream(StreamError::MalformedTrack));
 		}
 		let bytes = fields.heap();
 		if !state.trim(bytes) {
-			return Err(Error::GroupTooLarge);
+			return Err(Error::Stream(StreamError::GroupTooLarge));
 		}
 		state.charge.add(bytes);
 		let relay = state.relay();
@@ -3482,14 +3487,14 @@ impl Handle {
 
 	/// Cap the group at `frames`, for a track end inside it, or lift the cap with `None`:
 	/// later writes past the cap are [`Error::Closed`]. A frame already at or past the cap is
-	/// [`Error::ProtocolViolation`]. An aborted group gets no more frames, so it takes no cap.
+	/// [`SessionError::ProtocolViolation`]. An aborted group gets no more frames, so it takes no cap.
 	pub(super) fn limit(&self, frames: Option<u64>) -> Result<()> {
 		let Ok(mut state) = self.state.write() else {
 			return Ok(());
 		};
 		let frames = frames.map(|frames| usize::try_from(frames).unwrap_or(usize::MAX));
 		if frames.is_some_and(|frames| state.next_index > frames) {
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(crate::SessionError::ProtocolViolation));
 		}
 		state.limit = frames;
 		Ok(())
@@ -3526,7 +3531,11 @@ impl Handle {
 		// Cache policy frees the frames, as does an oversized group whichever write found it,
 		// and a skip, which no copy of the group follows; a copy that failed or was given up
 		// lends them on.
-		let salvage = !policy && !matches!(err, Error::GroupTooLarge | Error::Stream(StreamError::Skip));
+		let salvage = !policy
+			&& !matches!(
+				err,
+				Error::Stream(StreamError::GroupTooLarge) | Error::Stream(StreamError::Skip)
+			);
 		let fall = match guard.outcome {
 			// A finished group's outcome is settled: an abort only releases its cache.
 			Outcome::Finished(..) => Fall::Released,
@@ -4655,7 +4664,7 @@ impl Consumer {
 						if self.cursor.state.read().sparse() {
 							// `read_frame` pops prefetched frames without coming back here.
 							self.cursor.prefetch = Prefetch::default();
-							return Poll::Ready(Err(Error::Unsupported));
+							return Poll::Ready(Err(Error::Stream(StreamError::NotSupported)));
 						}
 						self.adopted = false;
 					}
@@ -4771,7 +4780,7 @@ impl Consumer {
 	fn replacement(&mut self, cause: Cause, waiter: &kio::Waiter) -> Poll<Result<super::resume::Replacement>> {
 		// An ordinal FETCH would request different content after an Object ID gap.
 		if self.cursor.state.read().sparse() {
-			return Poll::Ready(Err(Error::Unsupported));
+			return Poll::Ready(Err(Error::Stream(StreamError::NotSupported)));
 		}
 		let index = self.cursor.index as u64;
 		let recover = self.recover_mut().expect("only a recovering group needs a replacement");
@@ -6030,7 +6039,10 @@ mod test {
 				let label = format!("mode {mode}, start {start}");
 				match refused {
 					None => res.unwrap(),
-					Some(_) => assert!(matches!(res, Err(Error::TimestampMismatch)), "{label}: {res:?}"),
+					Some(_) => assert!(
+						matches!(res, Err(Error::Stream(StreamError::TimestampMismatch))),
+						"{label}: {res:?}"
+					),
 				}
 				// A refused batch writes none of it.
 				let written = match (mode, refused) {
@@ -6255,7 +6267,10 @@ mod test {
 		};
 		let charged = size_of::<Relay>() as u64 + fields.heap();
 		group.set_end_object(fields.clone()).unwrap();
-		assert!(matches!(group.set_end_object(fields), Err(Error::MalformedTrack)));
+		assert!(matches!(
+			group.set_end_object(fields),
+			Err(Error::Stream(StreamError::MalformedTrack))
+		));
 		let group = group.finish().unwrap();
 		let consumer = group.consume();
 		group.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
@@ -6658,7 +6673,10 @@ mod test {
 			let mut frames = frame::Buffer::<2>::new();
 			frames.push(Frame::new(time(timed), Bytes::from_static(b"a"))).unwrap();
 			frames.push(Frame::new(time(!timed), Bytes::from_static(b"b"))).unwrap();
-			assert!(matches!(group.write_frames(&mut frames), Err(Error::TimestampMismatch)));
+			assert!(matches!(
+				group.write_frames(&mut frames),
+				Err(Error::Stream(StreamError::TimestampMismatch))
+			));
 			assert_eq!(frames.len(), 2, "a refused tail leaves the whole batch intact");
 			assert_eq!(group.frame_count(), 0, "a refused tail publishes no prefix");
 			assert!(!group.handle().is_aborted(), "a bad timestamp does not fail the group");
@@ -6668,7 +6686,7 @@ mod test {
 		let mut untimed = Info { start: 0 }.produce_untimed();
 		assert!(matches!(
 			untimed.write_frame(Frame::new(untimed.key_time(), Bytes::from_static(b"x"))),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 
 		let mut timed = Info { start: 0 }.produce();
@@ -6677,19 +6695,19 @@ mod test {
 				crate::Timestamp::unscaled(timed.start),
 				Bytes::from_static(b"x")
 			)),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		// A scale-less frame carries its group's key, so another key is a mismatch.
 		assert!(matches!(
 			untimed.write_frame(Frame::new(Timestamp::unscaled(1), Bytes::from_static(b"x"))),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		assert!(matches!(
 			timed.create_frame(frame::Info {
 				size: 1,
 				timestamp: Timestamp::unscaled(0)
 			}),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 	}
 
@@ -6701,17 +6719,20 @@ mod test {
 		let mut group = Info { start: 100 }.produce().keyed();
 		assert!(matches!(
 			group.write_frame(Frame::new(at(101), Bytes::from_static(b"x"))),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		let mut frames = frame::Buffer::<1>::new();
 		frames.push(Frame::new(at(99), Bytes::from_static(b"x"))).unwrap();
-		assert!(matches!(group.write_frames(&mut frames), Err(Error::TimestampMismatch)));
+		assert!(matches!(
+			group.write_frames(&mut frames),
+			Err(Error::Stream(StreamError::TimestampMismatch))
+		));
 		assert!(matches!(
 			Info { start: 100 }.produce().keyed().create_frame(frame::Info {
 				size: 1,
 				timestamp: at(101)
 			}),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		assert_eq!(group.frame_count(), 0);
 		group
@@ -6878,7 +6899,7 @@ mod test {
 		for (err, kept) in [
 			(Error::Stream(StreamError::Cancel), true),
 			(Error::Stream(StreamError::Evicted), false),
-			(Error::GroupTooLarge, false),
+			(Error::Stream(StreamError::GroupTooLarge), false),
 		] {
 			let pool = cache::Pool::unbounded();
 			let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
@@ -8042,7 +8063,7 @@ mod test {
 			size: MAX_CACHE_BYTES + 1,
 			timestamp: Timestamp::ZERO,
 		});
-		assert!(matches!(result, Err(Error::FrameTooLarge)));
+		assert!(matches!(result, Err(Error::Stream(StreamError::FrameTooLarge))));
 	}
 
 	fn sized(size: u64) -> frame::Info {
@@ -8113,11 +8134,11 @@ mod test {
 		let handle = producer.handle();
 		assert!(matches!(
 			producer.create_frame(sized(MAX_CACHE_BYTES + 1)),
-			Err(Error::FrameTooLarge)
+			Err(Error::Stream(StreamError::FrameTooLarge))
 		));
 		assert!(matches!(
 			handle.poll_closed(&kio::Waiter::noop()),
-			Poll::Ready(Err(Error::FrameTooLarge))
+			Poll::Ready(Err(Error::Stream(StreamError::FrameTooLarge)))
 		));
 	}
 
@@ -9130,7 +9151,7 @@ mod test {
 			let mut whole = copy();
 			assert!(matches!(
 				whole.write_frame(Frame::new(crate::Timestamp::unscaled(whole.start), verbose(10))),
-				Err(Error::ProtocolViolation)
+				Err(Error::Session(crate::SessionError::ProtocolViolation))
 			));
 			assert!(whole.handle.is_aborted());
 
@@ -9138,7 +9159,10 @@ mod test {
 			let mut frames = frame::Buffer::<2>::new();
 			frames.push(Frame::new(Timestamp::unscaled(0), verbose(0))).unwrap();
 			frames.push(Frame::new(Timestamp::unscaled(0), verbose(10))).unwrap();
-			assert!(matches!(batch.write_frames(&mut frames), Err(Error::ProtocolViolation)));
+			assert!(matches!(
+				batch.write_frames(&mut frames),
+				Err(Error::Session(crate::SessionError::ProtocolViolation))
+			));
 			assert!(batch.handle.is_aborted());
 		}
 	}
@@ -9159,7 +9183,10 @@ mod test {
 		let group = frame.finish().unwrap();
 		let group = group.finish().unwrap();
 
-		assert!(matches!(read_plain(&mut group.consume()), Err(Error::WrongSize)));
+		assert!(matches!(
+			read_plain(&mut group.consume()),
+			Err(Error::Stream(StreamError::WrongSize))
+		));
 	}
 
 	/// A declared inflated size past the cache budget is refused before anything inflates,
@@ -9173,10 +9200,13 @@ mod test {
 		};
 		let pool = cache::Pool::unbounded();
 		let res = compressed_group(&pool).create_object(header(MAX_CACHE_BYTES + 1));
-		assert!(matches!(res, Err(Error::FrameTooLarge)));
+		assert!(matches!(res, Err(Error::Stream(StreamError::FrameTooLarge))));
 
 		let res = Info::from(0u64).produce_untimed().create_object(header(1));
-		assert!(matches!(res, Err(Error::ProtocolViolation)));
+		assert!(matches!(
+			res,
+			Err(Error::Session(crate::SessionError::ProtocolViolation))
+		));
 	}
 
 	/// A budget that gives up exactly when the test says so, waking the reads it judged as

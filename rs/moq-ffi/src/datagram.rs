@@ -182,7 +182,9 @@ impl MoqDatagramProducer {
 	/// Abort the track with an application error, discarding unread datagrams.
 	pub fn abort(&self, error_code: u16) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		self.inner.take(|_| Ok(()))?.abort(moq_net::Error::App(error_code));
+		self.inner
+			.take(|_| Ok(()))?
+			.abort(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
 		Ok(())
 	}
 }
@@ -324,7 +326,7 @@ impl MoqDatagramRequest {
 	pub fn reject(&self, error_code: u16) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.inner.answer(|request| {
-			request.reject(moq_net::Error::App(error_code));
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
 			Ok(())
 		})
 	}

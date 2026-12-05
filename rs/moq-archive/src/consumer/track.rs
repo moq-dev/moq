@@ -728,24 +728,36 @@ async fn serve_stored<S: ObjectStore>(
 		// Refused before it is accepted: a group given up after would be asked again.
 		let Ok(timestamp) = timestamp(stored.timestamp, timescale, sequence) else {
 			tracing::warn!(sequence, "archived group's timestamp is out of range, refusing it");
-			fill.refuse_groups(key..key + 1, moq_net::Error::ProtocolViolation);
+			fill.refuse_groups(
+				key..key + 1,
+				moq_net::Error::Session(moq_net::SessionError::ProtocolViolation),
+			);
 			return true;
 		};
 		if *index == 0 && timestamp.value() != sequence {
 			tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
-			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+			fill.refuse_groups(
+				key..key + 1,
+				moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+			);
 			return true;
 		}
 		if decreases(timestamp, latest) {
 			tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
-			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+			fill.refuse_groups(
+				key..key + 1,
+				moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+			);
 			return true;
 		}
 		latest = Some(timestamp);
 	}
 	if latest.zip(end).is_some_and(|(timestamp, end)| timestamp.value() > end) {
 		tracing::warn!(sequence, "archived group ends before its last frame, refusing it");
-		fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+		fill.refuse_groups(
+			key..key + 1,
+			moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+		);
 		return true;
 	}
 	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {
@@ -756,7 +768,7 @@ async fn serve_stored<S: ObjectStore>(
 			continue;
 		}
 		let written = timestamp(stored.timestamp, timescale, sequence)
-			.map_err(|_| moq_net::Error::ProtocolViolation)
+			.map_err(|_| moq_net::Error::Session(moq_net::SessionError::ProtocolViolation))
 			.and_then(|timestamp| producer.write_frame(moq_net::frame::Frame::new(timestamp, stored.payload.clone())));
 		if let Err(err) = written {
 			tracing::warn!(sequence, %err, "archived group is malformed");

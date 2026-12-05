@@ -150,8 +150,8 @@ pub(super) fn is_protocol_violation(err: &Error) -> bool {
 		err,
 		Error::Decode(_)
 			| Error::BoundsExceeded(_)
-			| Error::WrongSize
-			| Error::ProtocolViolation
+			| Error::Stream(crate::StreamError::WrongSize)
+			| Error::Session(SessionError::ProtocolViolation)
 			| Error::UnexpectedMessage
 			| Error::UnexpectedStream
 	)
@@ -390,7 +390,7 @@ impl Fill {
 					// hole the model cannot express, so neither half of the group is usable.
 					tracing::warn!(key, next, start, "the fill does not meet the live tail");
 					self.cancel();
-					return Err(Error::Unsupported);
+					return Err(Error::Stream(crate::StreamError::NotSupported));
 				}
 			}
 			// Nothing of ours: no head at all, or one for another group whose own tail may
@@ -581,7 +581,7 @@ impl RangeWriter {
 				key,
 				"a group fetch's group is out of order or past FETCH_OK's End Location"
 			);
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(SessionError::ProtocolViolation));
 		}
 		self.finish()?;
 		let fill = &self.fetch.fill;
@@ -701,8 +701,8 @@ impl RangeWriter {
 			}
 			Err(err) => {
 				// As for a subgroup object: the track is malformed, not just this fetch.
-				if matches!(err, Error::MalformedTrack) {
-					let _ = track::TrackState::abort(&fill.track(), Error::MalformedTrack);
+				if matches!(err, Error::Stream(crate::StreamError::MalformedTrack)) {
+					let _ = track::TrackState::abort(&fill.track(), Error::Stream(crate::StreamError::MalformedTrack));
 				}
 				fill.refuse_groups(self.next..end, err.clone());
 				Err(err)
@@ -865,9 +865,9 @@ fn accepted_info(properties: &ietf::Properties, version: Version) -> track::Info
 
 /// Why a track a `version` publisher answered with `properties` is neither processed nor
 /// forwarded, if it is not.
-fn refused(properties: &ietf::Properties, version: Version, negotiated: bool) -> Option<Error> {
+fn refused(properties: &ietf::Properties, version: Version, negotiated: bool) -> Option<ietf::properties::Refused> {
 	if properties.compress && !negotiated {
-		return Some(Error::UnsupportedExtension);
+		return Some(ietf::properties::Refused::Extension);
 	}
 	let info = accepted_info(properties, version);
 	info.properties.as_deref()?.refused(&info)
@@ -1468,7 +1468,7 @@ impl Subscriber {
 	/// alias to several subscriptions of one track, which draft-22 section 3.1.3 allows and
 	/// expects the subscriber to demux by re-applying each subscription's filter. Ours are
 	/// all LargestObject, so they are indistinguishable and we cannot: that costs the one
-	/// subscription ([`Error::Unsupported`]). The same alias naming a *different* track is
+	/// subscription ([`StreamError::NotSupported`]). The same alias naming a *different* track is
 	/// the collision section 11.1 makes fatal ([`Error::Duplicate`]).
 	fn register_alias(&self, request_id: RequestId, alias: u64) -> Result<(), Error> {
 		let mut state = self.state.lock();
@@ -1478,7 +1478,7 @@ impl Subscriber {
 
 		if let Err(err) = insert_track_alias(&state.aliases, alias, request_id) {
 			return Err(match self.alias_names_same_track(&state, alias, request_id) {
-				true => Error::Unsupported,
+				true => Error::Stream(crate::StreamError::NotSupported),
 				false => err,
 			});
 		}
@@ -1595,8 +1595,8 @@ impl Subscriber {
 					let Some(framed) = ready!(Self::poll_namespace_message(request, live, waiter))? else {
 						return Poll::Ready(Ok(namespaces::Ended::Local));
 					};
-					let super::request_stream::Framed(type_id, body) =
-						framed.ok_or_else(|| request.messages.failed(Error::ProtocolViolation))?;
+					let super::request_stream::Framed(type_id, body) = framed
+						.ok_or_else(|| request.messages.failed(Error::Session(SessionError::ProtocolViolation)))?;
 					let mut data = body.decoder(self.version);
 
 					let count = match type_id {
@@ -1617,7 +1617,7 @@ impl Subscriber {
 					// count the negotiation did not promise, or a missing one it did, is the peer
 					// breaking the extension. Without it, the answer is the best boundary there is.
 					if declared.active_count != count.is_some() {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 					}
 					let initial = count.unwrap_or(0);
 					if initial == 0 {
@@ -1737,7 +1737,9 @@ impl Subscriber {
 					Some(Some(message)) => message,
 					None => return Poll::Ready(Ok(namespaces::Ended::Local)),
 					// A stream ending inside the counted set cut it short.
-					Some(None) if *initial > 0 => return Poll::Ready(Err(Error::ProtocolViolation)),
+					Some(None) if *initial > 0 => {
+						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+					}
 					Some(None) => return Poll::Ready(Ok(namespaces::Ended::Peer)),
 				};
 			let prefix = &request.prefix;
@@ -1751,7 +1753,7 @@ impl Subscriber {
 				ietf::Namespace::ID => {
 					let msg = ietf::Namespace::decode_body(&mut data, self.version, *negotiated)?;
 					if !data.is_empty() {
-						return Poll::Ready(Err(Error::WrongSize));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::WrongSize)));
 					}
 					*initial = initial.saturating_sub(1);
 					let path = prefix.join(&msg.suffix)?;
@@ -1801,7 +1803,9 @@ impl Subscriber {
 					}
 				}
 				// Only NAMESPACE may come before the counted set is in.
-				ietf::NamespaceDone::ID if *initial > 0 => return Poll::Ready(Err(Error::ProtocolViolation)),
+				ietf::NamespaceDone::ID if *initial > 0 => {
+					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+				}
 				ietf::NamespaceDone::ID => {
 					let msg = ietf::NamespaceDone::decode_msg(&mut data, self.version)?;
 					let path = prefix.join(&msg.suffix)?;
@@ -1991,14 +1995,14 @@ impl Subscriber {
 					Err(err) if super::token::refuses_request(&err) => {
 						// Junk after the fields is fatal, which a token refusal must not hide.
 						if !data.is_empty() {
-							return Err(Error::WrongSize);
+							return Err(Error::Stream(crate::StreamError::WrongSize));
 						}
 						return Ok(this.reject_token(stream, request::Kind::Publish, err));
 					}
 					msg => msg?,
 				};
 				if !data.is_empty() {
-					return Err(Error::WrongSize);
+					return Err(Error::Stream(crate::StreamError::WrongSize));
 				}
 				tracing::debug!(message = ?msg, "received publish");
 				// Owned, since the task outlives the body it was read from.
@@ -2021,14 +2025,14 @@ impl Subscriber {
 					Err(err) if super::token::refuses_request(&err) => {
 						// Junk after the fields is fatal, which a token refusal must not hide.
 						if !data.is_empty() {
-							return Err(Error::WrongSize);
+							return Err(Error::Stream(crate::StreamError::WrongSize));
 						}
 						return Ok(this.reject_token(stream, request::Kind::PublishNamespace, err));
 					}
 					msg => msg?,
 				};
 				if !data.is_empty() {
-					return Err(Error::WrongSize);
+					return Err(Error::Stream(crate::StreamError::WrongSize));
 				}
 				tracing::debug!(message = ?msg, "received publish_namespace");
 				let gate = crate::auth::Gate::new(
@@ -2172,7 +2176,7 @@ impl Subscriber {
 	/// Spend a peer's request ID, closing the session on one it already used.
 	fn spend(&self, id: RequestId) -> Result<(), Error> {
 		if let Err(err) = self.control.accept(id) {
-			if matches!(err, Error::GoingAway) {
+			if matches!(err, Error::Stream(crate::StreamError::GoingAway)) {
 				return Err(err);
 			}
 			self.session.clone().close(
@@ -2482,14 +2486,18 @@ impl ServePublishNamespace {
 
 		if this.unsolicited_is_a_violation(declared) {
 			tracing::warn!(%path, "unsolicited publish_namespace from a peer that implements MoQ Solicit");
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(SessionError::ProtocolViolation));
 		}
 
 		// A path that already contains our own Hop ID looped back. Reject it rather
 		// than attaching a source we would then have to route around.
 		let Some(advert) = this.route(msg.params.cluster.as_ref(), &peer) else {
 			tracing::debug!(%path, "dropping reflected publish_namespace");
-			this.buffer_error(stream, &Error::Unroutable, "route loops through this relay")?;
+			this.buffer_error(
+				stream,
+				&Error::Stream(crate::StreamError::Unroutable),
+				"route loops through this relay",
+			)?;
 			return Ok(ServeNamespaceState::Close { flush: true });
 		};
 
@@ -2718,7 +2726,7 @@ impl PublishNamespaceUpdates {
 						// GOAWAY's cutoff past it.
 						let update_id = ietf::RequestId::decode(&mut body.decoder(this.version), this.version)?;
 						if let Err(err) = this.spend(update_id) {
-							if matches!(err, Error::GoingAway) {
+							if matches!(err, Error::Stream(crate::StreamError::GoingAway)) {
 								return Poll::Ready(Ok(Withdraw::Cancel(crate::auth::Refusal {
 									error: err,
 									reason: "going away".to_string(),
@@ -2738,7 +2746,7 @@ impl PublishNamespaceUpdates {
 							}
 						}
 						if !data.is_empty() {
-							return Poll::Ready(Err(Error::WrongSize));
+							return Poll::Ready(Err(Error::Stream(crate::StreamError::WrongSize)));
 						}
 					}
 					match renewal.queue((id, body), this.version) {
@@ -2805,7 +2813,7 @@ impl PublishNamespaceUpdates {
 			if !spent.remove(&update_id)
 				&& let Err(err) = this.spend(update_id)
 			{
-				if matches!(err, Error::GoingAway) {
+				if matches!(err, Error::Stream(crate::StreamError::GoingAway)) {
 					return Poll::Ready(Ok(Withdraw::Cancel(crate::auth::Refusal {
 						error: err,
 						reason: "going away".to_string(),
@@ -2819,7 +2827,7 @@ impl PublishNamespaceUpdates {
 				Err(err) if super::token::refuses_request(&err) => {
 					// Junk after the fields is fatal, which a token refusal must not hide.
 					if !data.is_empty() {
-						return Poll::Ready(Err(Error::WrongSize));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::WrongSize)));
 					}
 					let refusal = crate::auth::Refusal {
 						reason: super::token::reason(&err).to_string(),
@@ -2832,7 +2840,7 @@ impl PublishNamespaceUpdates {
 			// Junk inside the declared size would otherwise be applied silently, which
 			// is the one decode path that skipped the check the others make.
 			if !data.is_empty() {
-				return Poll::Ready(Err(Error::WrongSize));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::WrongSize)));
 			}
 
 			// Cluster parameters and a token renewal can ride the same update, so apply the
@@ -2845,7 +2853,7 @@ impl PublishNamespaceUpdates {
 				Some(current) => Some(msg.apply(current)),
 				None if carries_cluster => {
 					tracing::warn!(%path, "cluster parameters on a session that negotiated none");
-					return Poll::Ready(Err(Error::ProtocolViolation));
+					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 				}
 				None => None,
 			};
@@ -2901,7 +2909,7 @@ impl PublishNamespaceUpdates {
 					// An announce is admitted by the session or by a token, and that never
 					// changes, so a token here is refused rather than taken unread.
 					return Poll::Ready(Ok(Withdraw::Cancel(crate::auth::Refusal {
-						error: Error::Unsupported,
+						error: Error::Stream(crate::StreamError::NotSupported),
 						reason: "AUTHORIZATION TOKEN on an announce admitted without one".to_string(),
 					})));
 				};
@@ -3448,7 +3456,7 @@ impl RunBroadcast {
 		loop {
 			while let Poll::Ready(Ok(request)) = self.datagrams.poll_requested(waiter) {
 				if self.this.session.max_datagram_size() == 0 {
-					request.reject(Error::Unsupported);
+					request.reject(Error::Stream(crate::StreamError::NotSupported));
 					continue;
 				}
 				let key = (self.path.clone(), request.name().into());
@@ -4527,7 +4535,7 @@ impl SubscribeOnce {
 			// A track that needs a property we do not understand, or carries more than we
 			// could forward, is neither processed nor forwarded: the subscription is
 			// cancelled and the subscribers refused.
-			Ok(accepted) => match refused(&accepted.properties, this.version, sent.flate) {
+			Ok(accepted) => match refused(&accepted.properties, this.version, sent.flate).map(Error::from) {
 				Some(err) => {
 					tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, %err, "subscribe refused");
 					// Refuse before waiting on the peer to acknowledge the cancellation.
@@ -6031,7 +6039,7 @@ impl LearnTrackStatus {
 					drop(stream);
 					// The peer answered: a track it describes with a property we do not
 					// understand stays refused, whatever a FETCH_OK might leave out.
-					if let Some(err) = refused(&ok.properties, this.version, flate) {
+					if let Some(err) = refused(&ok.properties, this.version, flate).map(Error::from) {
 						tracing::debug!(%err, broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track status refused");
 						return asked.reject(err);
 					}
@@ -6061,7 +6069,7 @@ impl LearnTrackStatus {
 									return Poll::Pending;
 								}
 							};
-							if let Some(err) = refused(&ok.properties, this.version, flate) {
+							if let Some(err) = refused(&ok.properties, this.version, flate).map(Error::from) {
 								return asked.reject(err);
 							}
 							tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track known from FETCH_OK");
@@ -6242,15 +6250,15 @@ impl Subscriber {
 fn end_track(track: &mut track::Producer, end: track::Position, properties: bool) -> Result<(), Error> {
 	if properties {
 		tracing::warn!(?end, "END_OF_TRACK properties are unsupported");
-		let _ = track.clone().abort(Error::Unsupported);
-		return Err(Error::Unsupported);
+		let _ = track.clone().abort(Error::Stream(crate::StreamError::NotSupported));
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	// Lower groups may still be on the wire, behind the one that carried the end: the
 	// received copy holds readers at a hole for the grace.
 	if let Err(err) = track.finish_at(end) {
 		tracing::warn!(%err, ?end, "invalid END_OF_TRACK");
-		let _ = track.clone().abort(Error::ProtocolViolation);
-		return Err(Error::ProtocolViolation);
+		let _ = track.clone().abort(Error::Session(SessionError::ProtocolViolation));
+		return Err(Error::Session(SessionError::ProtocolViolation));
 	}
 	Ok(())
 }
@@ -6345,7 +6353,7 @@ impl RecvGroup {
 
 		if group.sub_group_id != 0 {
 			tracing::warn!(sub_group_id = %group.sub_group_id, "subgroup ID is not supported, dropping stream");
-			return Poll::Ready(Err(Error::Unsupported));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 		}
 
 		// SUBSCRIBE_OK or PUBLISH can be reordered behind this stream. Hold only the
@@ -6416,13 +6424,13 @@ impl RecvGroup {
 			// can repair.
 			Err(Error::Closed) => {
 				tracing::warn!(group = group.group_id, "group past the declared end of track");
-				let _ = track.abort(Error::ProtocolViolation);
-				return Poll::Ready(Err(Error::ProtocolViolation));
+				let _ = track.abort(Error::Session(SessionError::ProtocolViolation));
+				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 			}
-			Err(Error::MalformedTrack) => {
+			Err(Error::Stream(crate::StreamError::MalformedTrack)) => {
 				tracing::warn!(group = group.group_id, "malformed track");
-				let _ = track.abort(Error::MalformedTrack);
-				return Poll::Ready(Err(Error::MalformedTrack));
+				let _ = track.abort(Error::Stream(crate::StreamError::MalformedTrack));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::MalformedTrack)));
 			}
 			Err(err) => return Poll::Ready(Err(err)),
 			Ok(opened) => opened,
@@ -6438,7 +6446,10 @@ impl RecvGroup {
 							frame: existing.timed_frame(object).unwrap_or(existing.frame_count() as u64),
 						},
 						_ => track::Position {
-							group: group.group_id.checked_add(1).ok_or(Error::ProtocolViolation)?,
+							group: group
+								.group_id
+								.checked_add(1)
+								.ok_or(Error::Session(SessionError::ProtocolViolation))?,
 							frame: 0,
 						},
 					}
@@ -6490,12 +6501,12 @@ impl RecvGroup {
 			}
 			// The peer's fault: a group we cannot carry, or one it sent malformed.
 			Err(
-				err @ (Error::Unsupported
+				err @ (Error::Stream(crate::StreamError::NotSupported)
 				| Error::Session(SessionError::ProtocolViolation)
 				| Error::Decode(_)
-				| Error::WrongSize
-				| Error::FrameTooLarge
-				| Error::GroupTooLarge),
+				| Error::Stream(crate::StreamError::WrongSize)
+				| Error::Stream(crate::StreamError::FrameTooLarge)
+				| Error::Stream(crate::StreamError::GroupTooLarge)),
 			) => {
 				tracing::warn!(%err, group = %producer.key, "refusing group");
 				let _ = producer.abort(err.clone());
@@ -6503,11 +6514,11 @@ impl RecvGroup {
 				Err(err)
 			}
 			// The track is malformed, not just this group, so no later group is trusted.
-			Err(Error::MalformedTrack) => {
+			Err(Error::Stream(crate::StreamError::MalformedTrack)) => {
 				tracing::warn!(group = %producer.key, "malformed track");
-				let _ = producer.abort(Error::MalformedTrack);
-				let _ = track.abort(Error::MalformedTrack);
-				Err(Error::MalformedTrack)
+				let _ = producer.abort(Error::Stream(crate::StreamError::MalformedTrack));
+				let _ = track.abort(Error::Stream(crate::StreamError::MalformedTrack));
+				Err(Error::Stream(crate::StreamError::MalformedTrack))
 			}
 			// The peer reset the stream, the transport failed, or the track went away.
 			Err(err) => {
@@ -6615,7 +6626,7 @@ impl OpenGroup {
 						&& id != 0
 					{
 						tracing::warn!(sub_group_id = id, "subgroup ID is not supported, dropping stream");
-						return Poll::Ready(Err(Error::Unsupported));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
 
 					// The subgroup header is enough to hand a promised head to its live tail.
@@ -6679,7 +6690,7 @@ impl OpenGroup {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							// Never arriving whole, the group is dropped so readers stop owing it.
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
-							return Poll::Ready(Err(Error::Unsupported));
+							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 						}
 						return Poll::Ready(Ok(Opened::Group(create(track)?, start)));
 					}
@@ -6699,7 +6710,7 @@ impl OpenGroup {
 								if let Ok(mut state) = fill.write() {
 									state.cancel();
 								}
-								return Poll::Ready(Err(Error::Unsupported));
+								return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 							}
 
 							return Poll::Ready(Ok(Opened::Group(create(track)?, id)));
@@ -6713,7 +6724,7 @@ impl OpenGroup {
 				}
 				OpenStep::EndOfTrack { object, properties } => {
 					if ready!(stream.poll_has_more(waiter))? {
-						return Poll::Ready(Err(Error::MalformedTrack));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::MalformedTrack)));
 					}
 					return Poll::Ready(Ok(Opened::EndOfTrack { object, properties }));
 				}
@@ -6724,7 +6735,7 @@ impl OpenGroup {
 						(Some(start), None) => {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
-							Err(Error::Unsupported)
+							Err(Error::Stream(crate::StreamError::NotSupported))
 						}
 						(None, Some((producer, next))) => Ok(Opened::Group(producer, next)),
 						(None, None) => Ok(Opened::Group(create(track)?, 0)),
@@ -6937,7 +6948,7 @@ impl RecvFill {
 			.ok_or(Error::Stream(crate::StreamError::NotFound))?;
 		// Once an update owns the fill, a delayed initial fill cannot claim its slot.
 		if joined.is_none() && entry.fetch_id.is_some() {
-			return Poll::Ready(Err(Error::Unsupported));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 		}
 		// A fill is one of the subscription's own data streams, so PUBLISH_DONE counts
 		// it. A joining FETCH is a request of its own.
@@ -6963,7 +6974,7 @@ impl RecvFill {
 					}
 					// We requested no fill, or this is a second stream answering the one we
 					// did. Either way its objects would duplicate a group already in flight.
-					_ => Err(Error::Unsupported),
+					_ => Err(Error::Stream(crate::StreamError::NotSupported)),
 				}),
 				// Fill is never explicitly closed, and this task holds a producer.
 				Poll::Ready(Err(_)) => {
@@ -7009,8 +7020,8 @@ impl RecvFill {
 					*state = Fill::failed(largest);
 				}
 				// As for a subgroup object: the track is malformed, not just this fill.
-				if matches!(err, Error::MalformedTrack) {
-					let _ = track.abort(Error::MalformedTrack);
+				if matches!(err, Error::Stream(crate::StreamError::MalformedTrack)) {
+					let _ = track.abort(Error::Stream(crate::StreamError::MalformedTrack));
 				}
 				drop(filling);
 				drop(counted);
@@ -7160,7 +7171,7 @@ impl RunFill {
 					// Past an End of Group only an object that names another group can follow.
 					if std::mem::take(&mut self.ended) && object.group.is_none() {
 						tracing::warn!("a fill object continues a group past its End of Group");
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 					}
 					self.first = false;
 					self.step = FillStep::Yield(object);
@@ -7179,13 +7190,17 @@ impl RunFill {
 				FillStep::Skip(skip, id) => {
 					ready!(skip.poll(waiter, stream))?;
 					let (_, next) = self.skipped.as_mut().expect("skipping a group");
-					*next = id.checked_add(1).ok_or(Error::ProtocolViolation)?;
+					*next = id
+						.checked_add(1)
+						.ok_or(Error::Session(SessionError::ProtocolViolation))?;
 					self.step = FillStep::Header;
 				}
 				FillStep::Payload(recv, id) => {
 					let (_, next, producer) = self.head.as_mut().expect("the head was created above");
 					ready!(recv.poll(waiter, stream, producer))?;
-					*next = id.checked_add(1).ok_or(Error::ProtocolViolation)?;
+					*next = id
+						.checked_add(1)
+						.ok_or(Error::Session(SessionError::ProtocolViolation))?;
 					self.step = FillStep::Header;
 				}
 			}
@@ -7197,7 +7212,7 @@ impl RunFill {
 	fn take(&mut self, object: FetchedObject, track: &mut track::Producer) -> Result<FillStep, Error> {
 		if !object.datagram && !object.subgroup_ok {
 			tracing::warn!("subgroup ID is not supported, dropping fill");
-			return Err(Error::Unsupported);
+			return Err(Error::Stream(crate::StreamError::NotSupported));
 		}
 
 		// Object ID still keys off whether the wire Group ID field was present.
@@ -7205,7 +7220,7 @@ impl RunFill {
 		if let (Some(prior), Some(group)) = (self.prior_group, group)
 			&& group < prior
 		{
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(SessionError::ProtocolViolation));
 		}
 		if let Some(key) = group {
 			self.prior_group = Some(key);
@@ -7236,15 +7251,15 @@ impl RunFill {
 				.checked_sub(1)
 				.and_then(|prior| prior.checked_add(delta))
 				.and_then(|id| id.checked_add(ietf::FetchObject::object_delta_bias(self.version)))
-				.ok_or(Error::ProtocolViolation)?,
+				.ok_or(Error::Session(SessionError::ProtocolViolation))?,
 			(false, None) => expected,
-			_ => return Err(Error::ProtocolViolation),
+			_ => return Err(Error::Session(SessionError::ProtocolViolation)),
 		};
 		if id < expected {
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(SessionError::ProtocolViolation));
 		}
 		if !self.timing.is_some() && id > expected && decoded.gap.is_none_or(|gap| gap < id - expected) {
-			return Err(Error::Unsupported);
+			return Err(Error::Stream(crate::StreamError::NotSupported));
 		}
 		let current = self
 			.head
@@ -7252,14 +7267,14 @@ impl RunFill {
 			.map(|(key, _, _)| *key)
 			.or_else(|| self.skipped.map(|(key, _)| key));
 		if current.is_some() && group.is_some_and(|group| Some(group) != current) && !self.multiple {
-			return Err(Error::Unsupported);
+			return Err(Error::Stream(crate::StreamError::NotSupported));
 		}
 		if current.is_none() || group.is_some_and(|group| Some(group) != current) {
 			if let Some((_, _, producer)) = self.head.take() {
 				producer.finish()?;
 			}
 			self.skipped = None;
-			let key = group.ok_or(Error::ProtocolViolation)?;
+			let key = group.ok_or(Error::Session(SessionError::ProtocolViolation))?;
 			if !open_fill_group(track, &mut self.head, key)? {
 				// Widening a range can fill groups the copy already owns. Drain their
 				// objects without replacing their producer or cutting the rest of the fill.
@@ -7930,9 +7945,9 @@ impl FetchRun {
 	fn bad_answer(&self, req: FetchRequest, bad: AnswerEnd) -> FetchRunStep {
 		let run = self.run.clone();
 		match bad {
-			AnswerEnd::Overflow => self.refuse(req, run, Error::ProtocolViolation),
+			AnswerEnd::Overflow => self.refuse(req, run, Error::Session(SessionError::ProtocolViolation)),
 			AnswerEnd::Outside(end) => {
-				let err = Error::ProtocolViolation;
+				let err = Error::Session(SessionError::ProtocolViolation);
 				tracing::warn!(groups = ?run, ?end, "FETCH_OK's End Location is outside the requested range");
 				self.this.session.clone().close(
 					super::error::to_session_code(&SessionError::from(&err)),
@@ -7962,7 +7977,7 @@ impl FetchRun {
 		// The publisher knows where the track ends, which a range FETCH downstream needs.
 		if ok.end_of_track {
 			let Some(final_key) = end.group.checked_add(u64::from(whole_last || end.object > 0)) else {
-				return self.refuse(req, run, Error::ProtocolViolation);
+				return self.refuse(req, run, Error::Session(SessionError::ProtocolViolation));
 			};
 			self.fill.finish_track_at(final_key);
 		}
@@ -8120,7 +8135,7 @@ impl RecvGroupFetch {
 				}
 				other => {
 					*state = other;
-					Err(Error::Unsupported)
+					Err(Error::Stream(crate::StreamError::NotSupported))
 				}
 			}),
 			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
@@ -8220,10 +8235,12 @@ impl GroupFetchObjects {
 				}
 				let (key, id) = (*key, *id);
 				self.payload = None;
-				self.next = id.checked_add(1).ok_or(Error::ProtocolViolation)?;
+				self.next = id
+					.checked_add(1)
+					.ok_or(Error::Session(SessionError::ProtocolViolation))?;
 				if writer.bound(key).is_some_and(|end| self.next > end) {
 					tracing::warn!(key, "a group fetch continued past FETCH_OK's End Location");
-					return Poll::Ready(Err(Error::ProtocolViolation));
+					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 				}
 			}
 
@@ -8234,7 +8251,9 @@ impl GroupFetchObjects {
 					// The publisher knows where the track ends, which a range FETCH downstream
 					// needs. Draft-23 says so here rather than in FETCH_OK.
 					if track && let Some(key) = self.prior_group {
-						let final_key = key.checked_add(1).ok_or(Error::ProtocolViolation)?;
+						let final_key = key
+							.checked_add(1)
+							.ok_or(Error::Session(SessionError::ProtocolViolation))?;
 						writer.fetch.fill.finish_track_at(final_key);
 					}
 					// The group is whole now, so a stream that stalls or resets after this keeps it.
@@ -8249,11 +8268,11 @@ impl GroupFetchObjects {
 			// another group can follow (draft-23 section 11.4.2.2).
 			if std::mem::take(&mut self.ended) && object.group.is_none() {
 				tracing::warn!("a fetch object continues a group past its End of Group");
-				return Poll::Ready(Err(Error::ProtocolViolation));
+				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 			}
 			if !object.subgroup_ok && !object.datagram {
 				tracing::warn!("subgroup ID is not supported, dropping group fetch");
-				return Poll::Ready(Err(Error::Unsupported));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 			}
 
 			let group = resolve_fetch_group(self.prior_group, object.group)?;
@@ -8261,12 +8280,14 @@ impl GroupFetchObjects {
 				self.prior_group = Some(group);
 			}
 			// The first object always names its group, so a later one leaving it out stays in it.
-			let key = group.or(writer.key()).ok_or(Error::ProtocolViolation)?;
+			let key = group
+				.or(writer.key())
+				.ok_or(Error::Session(SessionError::ProtocolViolation))?;
 			if writer.key() != Some(key) {
 				self.next = writer.open(key, object.datagram)?;
 			} else if object.datagram {
 				// A datagram group has one object, so it never shares one with a stream.
-				return Poll::Ready(Err(Error::ProtocolViolation));
+				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 			}
 
 			let next = self.next;
@@ -8276,17 +8297,17 @@ impl GroupFetchObjects {
 					.checked_sub(1)
 					.and_then(|prior| prior.checked_add(delta))
 					.and_then(|id| id.checked_add(ietf::FetchObject::object_delta_bias(self.version)))
-					.ok_or(Error::ProtocolViolation)?,
+					.ok_or(Error::Session(SessionError::ProtocolViolation))?,
 				(false, None) => next,
-				_ => return Poll::Ready(Err(Error::ProtocolViolation)),
+				_ => return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation))),
 			};
 			if id < next {
-				return Poll::Ready(Err(Error::ProtocolViolation));
+				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 			}
 			let raw = bytes::Bytes::from(object.properties.unwrap_or_default());
 			let decoded = super::object::read(&raw, self.version)?;
 			if !timing.is_some() && id > next && decoded.gap.is_none_or(|gap| gap < id - next) {
-				return Poll::Ready(Err(Error::Unsupported));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 			}
 			let payload = if writer.skip_frames > 0 {
 				writer.skip_frames -= 1;
@@ -8346,7 +8367,8 @@ impl SkipPayload {
 				self.passing = true;
 			}
 			let max = usize::try_from(left).unwrap_or(usize::MAX);
-			let chunk = ready!(stream.poll_read_chunk(waiter, max))?.ok_or(Error::ProtocolViolation)?;
+			let chunk =
+				ready!(stream.poll_read_chunk(waiter, max))?.ok_or(Error::Session(SessionError::ProtocolViolation))?;
 			self.passing = false;
 			left -= chunk.len() as u64;
 			self.left = Some(left);
@@ -8396,7 +8418,7 @@ impl FetchPayloadRecv {
 		let timestamp = object_time(timing, producer.key, id, decoded.tie.unwrap_or(0))?;
 		// A timed group starts at its first object's time, so that object sits at the Group ID.
 		if timing.is_some() && first && timestamp.value() != producer.key {
-			return Poll::Ready(Err(Error::TimestampMismatch));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::TimestampMismatch)));
 		}
 		let plain = id == producer.frame_count() as u64 && decoded.properties.is_empty();
 		let fields = (!plain).then(|| {
@@ -8462,12 +8484,12 @@ fn poll_fetch_object<R: crate::transport::poll::RecvStream>(
 			None => None,
 			Some(ietf::FetchObject::EndOfRange { .. }) => {
 				tracing::warn!("a fill with an End of Range cannot be stitched");
-				return Poll::Ready(Err(Error::Unsupported));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 			}
 			Some(ietf::FetchObject::EndOfGroup { track }) => {
 				if first {
 					tracing::warn!("a fetch stream starts with an End of Group");
-					return Poll::Ready(Err(Error::ProtocolViolation));
+					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 				}
 				Some(Fetched::End { track })
 			}
@@ -8484,7 +8506,7 @@ fn poll_fetch_object<R: crate::transport::poll::RecvStream>(
 					|| matches!(subgroup, ietf::FetchSubgroup::Prior | ietf::FetchSubgroup::PriorPlusOne);
 				if first && inherits {
 					tracing::warn!("the first fetch object refers to a prior object");
-					return Poll::Ready(Err(Error::ProtocolViolation));
+					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 				}
 				Some(Fetched::Object(FetchedObject {
 					group,
@@ -8512,8 +8534,12 @@ fn resolve_fetch_group(prior: Option<u64>, wire: Option<u64>) -> Result<Option<u
 	let Some(prior) = prior else {
 		return Ok(Some(wire));
 	};
-	let step = wire.checked_add(1).ok_or(Error::Unsupported)?;
-	let group = prior.checked_add(step).ok_or(Error::Unsupported)?;
+	let step = wire
+		.checked_add(1)
+		.ok_or(Error::Stream(crate::StreamError::NotSupported))?;
+	let group = prior
+		.checked_add(step)
+		.ok_or(Error::Stream(crate::StreamError::NotSupported))?;
 	Ok(Some(group))
 }
 
@@ -8641,8 +8667,8 @@ fn object_time(timing: Option<Timescale>, key: u64, object_id: u64, tie: u64) ->
 			let dts = key
 				.checked_add(object_id)
 				.and_then(|sum| sum.checked_sub(tie))
-				.ok_or(Error::MalformedTrack)?;
-			crate::Timestamp::new(dts, timescale).map_err(|_| Error::Unsupported)
+				.ok_or(Error::Stream(crate::StreamError::MalformedTrack))?;
+			crate::Timestamp::new(dts, timescale).map_err(|_| Error::Stream(crate::StreamError::NotSupported))
 		}
 		None => Ok(crate::Timestamp::unscaled(key)),
 	}
@@ -8654,7 +8680,7 @@ impl GroupIngest {
 	fn check_first(&self, group: &crate::recv::Group, id: u64, timestamp: crate::Timestamp) -> Result<(), Error> {
 		let first = group.frame_count() == 0 && (self.first_object || id == 0);
 		match self.timing.is_some() && first && timestamp.value() != group.start {
-			true => Err(Error::TimestampMismatch),
+			true => Err(Error::Stream(crate::StreamError::TimestampMismatch)),
 			false => Ok(()),
 		}
 	}
@@ -8667,7 +8693,9 @@ impl GroupIngest {
 		let Some(gap) = gap.filter(|gap| *gap > 0) else {
 			return Ok(());
 		};
-		let start = key.checked_sub(gap).ok_or(Error::MalformedTrack)?;
+		let start = key
+			.checked_sub(gap)
+			.ok_or(Error::Stream(crate::StreamError::MalformedTrack))?;
 		let Some(track) = self.track.take() else {
 			return Ok(());
 		};
@@ -8731,7 +8759,7 @@ impl GroupIngest {
 						false => self.expected_first.is_some_and(|expected| expected != id),
 					};
 					if self.prior_object.is_none() && bad_first {
-						return Poll::Ready(Err(Error::Unsupported));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
 					self.prior_object = Some(id);
 					self.properties = Default::default();
@@ -8817,7 +8845,7 @@ impl GroupIngest {
 							properties: !self.properties.is_empty(),
 						});
 					} else {
-						return Poll::Ready(Err(Error::Unsupported));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
 				}
 				IngestPhase::Payload { frame } => {
@@ -8843,7 +8871,7 @@ impl GroupIngest {
 				IngestPhase::Finished(ended) => {
 					// An object past the group's final one makes the track malformed.
 					if ready!(reader.poll_has_more(waiter))? {
-						return Poll::Ready(Err(Error::MalformedTrack));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::MalformedTrack)));
 					}
 					let ended = std::mem::replace(ended, Ended::Group);
 					return Poll::Ready(Ok(ended));
@@ -8910,7 +8938,7 @@ mod tests {
 		if clean {
 			assert_eq!(result.unwrap().stream_count, 0);
 		} else {
-			assert!(matches!(result, Err(Error::ProtocolViolation)));
+			assert!(matches!(result, Err(Error::Session(SessionError::ProtocolViolation))));
 		}
 	}
 
@@ -9386,7 +9414,7 @@ mod tests {
 			settle().await;
 		}
 		assert!(
-			matches!(result, Some(Err(Error::TooManyRequests))),
+			matches!(result, Some(Err(Error::Session(SessionError::TooManyRequests)))),
 			"the second namespace held at once fit a budget of one: {result:?}",
 		);
 	}
@@ -9449,7 +9477,7 @@ mod tests {
 				)
 				.await;
 			assert!(
-				matches!(res, Err(Error::ProtocolViolation)),
+				matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
 				"negotiated {negotiated}, count {count:?}: {res:?}"
 			);
 		}
@@ -9593,7 +9621,10 @@ mod tests {
 			let res = subscriber
 				.run_subscribe_namespace(stream, crate::Path::from_static(""), snapshot, live)
 				.await;
-			assert!(matches!(res, Err(Error::ProtocolViolation)), "{entries:?}: {res:?}");
+			assert!(
+				matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
+				"{entries:?}: {res:?}"
+			);
 		}
 	}
 
@@ -9769,7 +9800,10 @@ mod tests {
 		subscriber.register_alias(RequestId(11), 7).unwrap();
 
 		assert!(
-			matches!(subscriber.register_alias(RequestId(13), 7), Err(Error::Unsupported)),
+			matches!(
+				subscriber.register_alias(RequestId(13), 7),
+				Err(Error::Stream(crate::StreamError::NotSupported))
+			),
 			"a shared alias must not be reported as the fatal collision",
 		);
 	}
@@ -10340,7 +10374,10 @@ mod tests {
 		settle().await;
 		drop(route);
 		serving.await.unwrap();
-		assert!(matches!(subscription.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			subscription.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		assert_eq!(log.stops(), vec![crate::ietf::error::CANCELLED]);
 	}
 
@@ -10481,7 +10518,7 @@ mod tests {
 		let expected = match cause {
 			Invalidated::Retired => {
 				drop(route);
-				Error::Unroutable
+				Error::Stream(crate::StreamError::Unroutable)
 			}
 			Invalidated::Revoked => {
 				auth.ended(0, Error::Stream(crate::StreamError::Unauthorized));
@@ -10512,11 +10549,13 @@ mod tests {
 		assert!(
 			matches!(
 				(&result, &expected),
-				(Poll::Ready(Err(Error::Unroutable)), Error::Unroutable)
-					| (
-						Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized))),
-						Error::Stream(crate::StreamError::Unauthorized)
-					)
+				(
+					Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable))),
+					Error::Stream(crate::StreamError::Unroutable)
+				) | (
+					Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized))),
+					Error::Stream(crate::StreamError::Unauthorized)
+				)
 			),
 			"{stage:?}/{version}/{cause:?}: {result:?}"
 		);
@@ -11120,7 +11159,7 @@ mod tests {
 			);
 			let info = learned_info(version, 0, status_ok, fetch_ok).await;
 			assert!(
-				matches!(info, Ok(Err(Error::UnsupportedExtension))),
+				matches!(info, Ok(Err(Error::Stream(crate::StreamError::NotSupported)))),
 				"{version}: the track was not refused: {info:?}"
 			);
 		}
@@ -11259,7 +11298,7 @@ mod tests {
 						.run_subscribe(Path::from_static("broadcast"), dynamic, None, request)
 						.await;
 					match pending.await.expect_err("TRACK_STATUS was refused") {
-						Error::Unsupported => assert_eq!(code, 3),
+						Error::Stream(crate::StreamError::NotSupported) => assert_eq!(code, 3),
 						Error::Remote(value) => assert_eq!(u64::from(value), code),
 						err => panic!("{version}, fetching: {fetching}: wrong refusal: {err:?}"),
 					}
@@ -11546,7 +11585,7 @@ mod tests {
 			.unwrap();
 		assert!(matches!(
 			subscriber.start_announce(b.clone(), over, Admit::Session(None)),
-			Err(Error::TooManyRequests)
+			Err(Error::Session(SessionError::TooManyRequests))
 		));
 		assert_eq!(
 			log.closes(),
@@ -15825,9 +15864,15 @@ mod stitch_tests {
 			let h = Harness::new(Fill::Done, vec![bytes]);
 			let mut stream = h.stream().await;
 			let res = h.subscriber.clone().recv_group(&mut stream).await;
-			assert!(matches!(res, Err(Error::MalformedTrack)), "{status}: {res:?}");
 			assert!(
-				matches!(h.track.closed().now_or_never(), Some(Err(Error::MalformedTrack))),
+				matches!(res, Err(Error::Stream(crate::StreamError::MalformedTrack))),
+				"{status}: {res:?}"
+			);
+			assert!(
+				matches!(
+					h.track.closed().now_or_never(),
+					Some(Err(Error::Stream(crate::StreamError::MalformedTrack)))
+				),
 				"{status}"
 			);
 		}
@@ -16330,7 +16375,10 @@ mod stitch_tests {
 		let h = Harness::new(Fill::Done, vec![object_stream(VERSION, true, &[(0, &past, None)])]);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_group(&mut stream).await;
-		assert!(matches!(res, Err(Error::MalformedTrack)), "{res:?}");
+		assert!(
+			matches!(res, Err(Error::Stream(crate::StreamError::MalformedTrack))),
+			"{res:?}"
+		);
 
 		// A status object may not carry properties, so one refused for them skips nothing.
 		let h = Harness::new(
@@ -16517,7 +16565,7 @@ mod stitch_tests {
 			let mut stream = h.stream().await;
 			assert!(matches!(
 				h.subscriber.clone().recv_group(&mut stream).await,
-				Err(Error::MalformedTrack)
+				Err(Error::Stream(crate::StreamError::MalformedTrack))
 			));
 		}
 	}
@@ -16774,7 +16822,10 @@ mod stitch_tests {
 
 		let mut stream = h.stream().await;
 		let result = h.subscriber.clone().recv_group(&mut stream).await;
-		assert!(matches!(result, Err(Error::Unsupported)), "{result:?}");
+		assert!(
+			matches!(result, Err(Error::Stream(crate::StreamError::NotSupported))),
+			"{result:?}"
+		);
 
 		let mut stream = h.stream().await;
 		h.subscriber.clone().recv_group(&mut stream).await.unwrap();
@@ -16828,7 +16879,10 @@ mod stitch_tests {
 
 			let mut stream = h.stream().await.with_version(version);
 			let result = h.subscriber.clone().recv_group(&mut stream).await;
-			assert!(matches!(result, Err(Error::Unsupported)), "{version}: {result:?}");
+			assert!(
+				matches!(result, Err(Error::Stream(crate::StreamError::NotSupported))),
+				"{version}: {result:?}"
+			);
 			assert_eq!(
 				h.track.latest_key(),
 				None,
@@ -16837,7 +16891,10 @@ mod stitch_tests {
 
 			let mut stream = h.stream().await.with_version(version);
 			let result = h.subscriber.clone().recv_group(&mut stream).await;
-			assert!(matches!(result, Err(Error::Unsupported)), "{version}: {result:?}");
+			assert!(
+				matches!(result, Err(Error::Stream(crate::StreamError::NotSupported))),
+				"{version}: {result:?}"
+			);
 			assert_eq!(
 				h.track.latest_key(),
 				None,
@@ -17099,10 +17156,13 @@ mod stitch_tests {
 		let mut stream = h.stream().await;
 
 		let res = h.subscriber.clone().recv_group(&mut stream).await;
-		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
+		assert!(
+			matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
+			"{res:?}"
+		);
 		assert!(matches!(
 			h.track.closed().now_or_never(),
-			Some(Err(Error::ProtocolViolation))
+			Some(Err(Error::Session(SessionError::ProtocolViolation)))
 		));
 	}
 
@@ -17189,7 +17249,10 @@ mod stitch_tests {
 		let mut serve_fill = h.subscriber.clone();
 		let (tail, head) = futures::join!(serve_tail.recv_group(&mut tail), serve_fill.recv_fill(&mut fill));
 		head.expect("fill");
-		assert!(matches!(tail, Err(Error::Unsupported)), "{tail:?}");
+		assert!(
+			matches!(tail, Err(Error::Stream(crate::StreamError::NotSupported))),
+			"{tail:?}"
+		);
 
 		let mut next = h.stream().await;
 		h.subscriber.clone().recv_group(&mut next).await.expect("next group");
@@ -17466,7 +17529,7 @@ mod stitch_tests {
 		let mut head = consumer.recv_group().await.unwrap().unwrap();
 		assert!(matches!(
 			h.subscriber.clone().recv_group(&mut again).await,
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 
 		assert!(matches!(
@@ -17702,10 +17765,13 @@ mod stitch_tests {
 		let mut head = consumer.recv_group().await.unwrap().unwrap();
 		assert!(matches!(
 			h.subscriber.clone().recv_group(&mut tail).await,
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 
-		assert!(matches!(head.read_frame().await, Err(Error::Unsupported)));
+		assert!(matches!(
+			head.read_frame().await,
+			Err(Error::Stream(crate::StreamError::NotSupported))
+		));
 	}
 
 	/// On a timed track (draft-lcurley-moq-timestamp), Object IDs are sparse timestamp offsets,
@@ -17787,7 +17853,10 @@ mod stitch_tests {
 		let mut consumer = h.track.subscribe(None);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_fill(&mut stream).await;
-		assert!(matches!(res, Err(Error::TimestampMismatch)), "{res:?}");
+		assert!(
+			matches!(res, Err(Error::Stream(crate::StreamError::TimestampMismatch))),
+			"{res:?}"
+		);
 		if let Some(Ok(Some(mut group))) = consumer.recv_group().now_or_never() {
 			assert!(
 				!matches!(group.read_frame().now_or_never(), Some(Ok(Some(_)))),
@@ -17820,7 +17889,7 @@ mod stitch_tests {
 		h.subscriber.settle_control();
 		assert!(matches!(
 			futures::FutureExt::now_or_never(receiving),
-			Some(Err(Error::Unsupported))
+			Some(Err(Error::Stream(crate::StreamError::NotSupported)))
 		));
 	}
 
@@ -17880,7 +17949,7 @@ mod stitch_tests {
 		h.subscriber.settle_control();
 		assert!(matches!(
 			futures::FutureExt::now_or_never(receiving),
-			Some(Err(Error::Unsupported))
+			Some(Err(Error::Stream(crate::StreamError::NotSupported)))
 		));
 	}
 
@@ -17915,7 +17984,7 @@ mod stitch_tests {
 
 		assert!(matches!(
 			h.subscriber.clone().recv_fill(&mut fill).await,
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 	}
 
@@ -18035,7 +18104,7 @@ mod stitch_tests {
 		let mut fill = h.stream().await;
 		assert!(matches!(
 			h.subscriber.clone().recv_fill(&mut fill).await,
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 	}
 
@@ -18073,7 +18142,7 @@ mod stitch_tests {
 				let mut run = GroupFetchRun::new(version, buf.to_vec()).await;
 				let res = run.recv_objects().await;
 				assert!(
-					matches!(res, Err(Error::ProtocolViolation)),
+					matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
 					"{version} {header:?}: {res:?}"
 				);
 			}
@@ -18504,11 +18573,17 @@ mod stitch_tests {
 		let continued = [first, group_end(false), second].concat();
 		let mut run = GroupFetchRun::new(Version::Draft23, continued).await;
 		let res = run.recv_objects().await;
-		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
+		assert!(
+			matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
+			"{res:?}"
+		);
 
 		let mut run = GroupFetchRun::new(Version::Draft23, group_end(false)).await;
 		let res = run.recv_objects().await;
-		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
+		assert!(
+			matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
+			"{res:?}"
+		);
 
 		let ended = [group_fetch_objects(KEY, 0, &[b"a"]), group_end(false)].concat();
 		let mut run = GroupFetchRun::new(VERSION, ended).await;
@@ -19414,7 +19489,10 @@ mod joining_fetch_tests {
 		let [tail, next] = &mut streams[..] else { unreachable!() };
 		// Accepted, the tail's stream would park unended, so it must be refused at once.
 		let refused = run.subscriber.clone().recv_group(tail).now_or_never();
-		assert!(matches!(refused, Some(Err(Error::Unsupported))), "{refused:?}");
+		assert!(
+			matches!(refused, Some(Err(Error::Stream(crate::StreamError::NotSupported)))),
+			"{refused:?}"
+		);
 
 		// The next group's stream never ends, so read it while it is still ingesting.
 		let mut ingesting = run.subscriber.clone();
@@ -19938,7 +20016,7 @@ mod joining_fetch_tests {
 			assert!(subscriber.state.lock().group_fetches.is_empty());
 			assert!(matches!(
 				outcome.read().refused(GROUP).cloned(),
-				Some(Error::Stream(crate::StreamError::Cancel) | Error::Unroutable)
+				Some(Error::Stream(crate::StreamError::Cancel) | Error::Stream(crate::StreamError::Unroutable))
 			));
 			return;
 		}
@@ -19956,7 +20034,7 @@ mod joining_fetch_tests {
 			);
 			assert!(matches!(
 				outcome.read().refused(GROUP).cloned(),
-				Some(Error::Stream(crate::StreamError::Cancel) | Error::Unroutable)
+				Some(Error::Stream(crate::StreamError::Cancel) | Error::Stream(crate::StreamError::Unroutable))
 			));
 		} else {
 			session.push(&message_bytes(
@@ -20358,8 +20436,11 @@ mod joining_fetch_tests {
 					.await;
 
 				assert_eq!(consumer.final_key(), None, "{version}: rejected end changed the track");
-				assert!(matches!(fetch.await, Err(Error::ProtocolViolation)));
-				let violation = SessionError::from(&Error::ProtocolViolation).to_code();
+				assert!(matches!(
+					fetch.await,
+					Err(Error::Session(SessionError::ProtocolViolation))
+				));
+				let violation = SessionError::from(&Error::Session(SessionError::ProtocolViolation)).to_code();
 				assert!(
 					session.log.closes().iter().any(|(code, _)| *code == violation),
 					"{:?}",
@@ -21022,7 +21103,7 @@ mod new_group_tests {
 		let mut initial = header(subscription).await;
 		assert!(matches!(
 			relay.probe.clone().recv_fill(&mut initial).await,
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 
 		// This update's header overtakes its REQUEST_OK and parks on the old slot.
@@ -21045,7 +21126,10 @@ mod new_group_tests {
 		assert_eq!(id, ietf::SubscribeUpdate::ID);
 		let newest = ietf::SubscribeUpdate::decode_msg(&mut body.decoder(VERSION), VERSION).unwrap();
 		assert!(newest.fill.is_some());
-		assert!(matches!(early.await, Err(Error::Unsupported)));
+		assert!(matches!(
+			early.await,
+			Err(Error::Stream(crate::StreamError::NotSupported))
+		));
 
 		// The same old header arriving after retirement has no mapping left, either.
 		let mut late = header(old.request_id).await;
@@ -21289,7 +21373,7 @@ mod track_property_tests {
 			for property in [mandatory, sealed] {
 				let (subscribed, probe) = subscribe(version, &block(version, &[property])).await;
 				assert!(
-					matches!(subscribed, Err(Error::UnsupportedExtension)),
+					matches!(subscribed, Err(Error::Stream(crate::StreamError::NotSupported))),
 					"{version}: {:?}",
 					subscribed.map(|subscriber| subscriber.info().clone())
 				);
@@ -21435,7 +21519,7 @@ mod compression_negotiation_tests {
 		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 			assert!(matches!(
 				refused(&properties, version, false),
-				Some(Error::UnsupportedExtension)
+				Some(ietf::properties::Refused::Extension)
 			));
 			assert!(refused(&properties, version, true).is_none(), "{version}");
 		}

@@ -509,7 +509,7 @@ impl Session {
 	///
 	/// # Errors
 	///
-	/// Returns [`Error::ProtocolViolation`] when a client names a redirect URI, which
+	/// Returns [`SessionError::ProtocolViolation`] when a client names a redirect URI, which
 	/// the peer would be required to close the session over (draft-22 section 9.2), or
 	/// when the URI exceeds the 8,192-byte wire cap.
 	///
@@ -969,7 +969,10 @@ impl Supervisor {
 			self.goaway = None;
 			if let Some(timeout) = timeout {
 				tracing::warn!(?timeout, "peer did not leave before the GOAWAY deadline; closing");
-				self.close(Error::GoawayTimeout, &Error::GoawayTimeout.to_string());
+				self.close(
+					Error::Session(SessionError::GoawayTimeout),
+					&Error::Session(SessionError::GoawayTimeout).to_string(),
+				);
 			}
 		}
 
@@ -1369,7 +1372,7 @@ impl Slots {
 			.saturating_sub(self.live.load(std::sync::atomic::Ordering::Acquire))
 	}
 
-	/// Take one slot until the returned guard drops, or [`Error::TooManyRequests`] at the cap.
+	/// Take one slot until the returned guard drops, or [`SessionError::TooManyRequests`] at the cap.
 	///
 	/// A peer whose own request runs past its limits loses the session.
 	pub(crate) fn acquire(&self) -> Result<Slot, Error> {
@@ -1379,7 +1382,7 @@ impl Slots {
 			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
 				(live < self.max).then_some(live + 1)
 			})
-			.map_err(|_| Error::TooManyRequests)?
+			.map_err(|_| Error::Session(SessionError::TooManyRequests))?
 			+ 1;
 		Ok(self.held(held))
 	}

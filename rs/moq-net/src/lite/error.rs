@@ -20,7 +20,7 @@ pub(super) fn control(session: &mut crate::driver::Transport, err: Error) -> Err
 		Error::Decode(crate::DecodeError::Short) => err,
 		err => crate::auth::protocol_error(err),
 	};
-	if matches!(err, Error::ProtocolViolation) {
+	if matches!(err, Error::Session(SessionError::ProtocolViolation)) {
 		session.close(SessionError::ProtocolViolation.to_code(), &err.to_string());
 	}
 	err

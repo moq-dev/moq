@@ -266,7 +266,7 @@ impl Children {
 			Family::Released => Ok(child),
 			Family::Closed => {
 				drop(family);
-				child.abort(moq_net::Error::Unroutable);
+				child.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 				Err(MoqError::Closed)
 			}
 		}
@@ -291,7 +291,7 @@ impl Children {
 		if let Family::Open { open, kept, .. } = family {
 			// Outside the lock: a child's own finish keeps into it while holding the child's lock.
 			for child in open.iter().filter_map(std::sync::Weak::upgrade) {
-				child.abort(moq_net::Error::Unroutable);
+				child.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 			}
 			drop(kept);
 		}
@@ -823,7 +823,7 @@ impl MoqTrackRequest {
 		self.inner.answer(|request| {
 			// Without a handle keeping it open, the broadcast has ended.
 			let Some(_broadcast) = self.children.broadcast() else {
-				request.reject(moq_net::Error::Unroutable);
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 				return Err(MoqError::Closed);
 			};
 			let track = request.accept(Some(info));
@@ -835,7 +835,7 @@ impl MoqTrackRequest {
 	pub fn reject(&self, error_code: u16) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.inner.answer(|request| {
-			request.reject(moq_net::Error::App(error_code));
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
 			Ok(())
 		})
 	}
@@ -951,7 +951,7 @@ impl MoqTrackProducer {
 				// Checked after the restore: a close during `f` found nothing to end, so the
 				// restored track ends here, and a close after the restore ends it there.
 				if family.is_some_and(|family| family.is_closed()) {
-					Child::abort(self, moq_net::Error::Unroutable);
+					Child::abort(self, moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 				}
 				Err(err)
 			}
@@ -1038,7 +1038,9 @@ impl MoqTrackProducer {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();
 		match std::mem::take(&mut *phase) {
-			TrackPhase::Open { raw, .. } | TrackPhase::Finished(raw) => raw.abort(moq_net::Error::App(error_code))?,
+			TrackPhase::Open { raw, .. } | TrackPhase::Finished(raw) => {
+				raw.abort(moq_net::Error::Stream(moq_net::StreamError::App(error_code)))?
+			}
 			TrackPhase::Closed => return Err(MoqError::Closed),
 		}
 		Ok(())

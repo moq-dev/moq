@@ -167,7 +167,7 @@ pub struct Info {
 	///
 	/// A track is all timed or all untimed: every frame on a timed track
 	/// carries a timestamp, none on an untimed one does, and a write that doesn't match
-	/// is refused with [`Error::TimestampMismatch`]. Defaults to `None` (untimed). On
+	/// is refused with [`StreamError::TimestampMismatch`]. Defaults to `None` (untimed). On
 	/// Lite05+ it is reported in TRACK_INFO and the publisher zigzag-delta encodes
 	/// per-frame timestamps at this scale on the wire; on moq-transport it is the
 	/// `ID_TIMESCALE` (`0x40B70`) Track Property. A track received without one (pre-Lite05
@@ -367,24 +367,26 @@ impl Info {
 	///
 	/// A track is all timed or all scale-less, so a frame must match it: a scaled timestamp
 	/// on a scale-less track, or an [unscaled](Timestamp::unscaled) one on a timed track, is
-	/// [`Error::TimestampMismatch`], as is a timestamp the track's scale can't hold. A writer
+	/// [`StreamError::TimestampMismatch`], as is a timestamp the track's scale can't hold. A writer
 	/// that changes state before its frame reaches the track, such as signing or encrypting
 	/// it, rescales first so a refused timestamp changes nothing.
 	pub fn rescale(&self, timestamp: Timestamp) -> Result<Timestamp> {
 		match (timestamp.scale(), self.timescale) {
-			(Some(_), Some(timescale)) => timestamp.convert(timescale).map_err(|_| Error::TimestampMismatch),
+			(Some(_), Some(timescale)) => timestamp
+				.convert(timescale)
+				.map_err(|_| Error::Stream(StreamError::TimestampMismatch)),
 			(None, None) => Ok(timestamp),
-			_ => Err(Error::TimestampMismatch),
+			_ => Err(Error::Stream(StreamError::TimestampMismatch)),
 		}
 	}
 
 	/// [`Self::rescale`] for a frame of group `key`: a scale-less track's frame carries its
-	/// group's key, so any other is [`Error::TimestampMismatch`]. A writer that changes state
+	/// group's key, so any other is [`StreamError::TimestampMismatch`]. A writer that changes state
 	/// before its frame reaches the group checks this first, as with [`Self::rescale`].
 	pub fn rescale_in(&self, timestamp: Timestamp, key: u64) -> Result<Timestamp> {
 		let timestamp = self.rescale(timestamp)?;
 		match timestamp.scale() {
-			None if timestamp.value() != key => Err(Error::TimestampMismatch),
+			None if timestamp.value() != key => Err(Error::Stream(StreamError::TimestampMismatch)),
 			_ => Ok(timestamp),
 		}
 	}
@@ -1107,10 +1109,10 @@ pub(super) struct Neighbors {
 
 impl Neighbors {
 	/// Refuse a `start` that rewinds past a neighbor's, or ties one, with
-	/// [`Error::TimestampMismatch`], or say how the group holds it: starts strictly increase.
+	/// [`StreamError::TimestampMismatch`], or say how the group holds it: starts strictly increase.
 	pub(super) fn admit(&self, start: Timestamp) -> Result<group::Origin> {
 		if self.floor.is_some_and(|floor| start <= floor) || self.ceiling.is_some_and(|ceiling| start >= ceiling) {
-			return Err(Error::TimestampMismatch);
+			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 		Ok(if self.late {
 			group::Origin::Unverified
@@ -5026,7 +5028,7 @@ impl TrackState {
 		// a fill's are not. A group created there is refused by `declare` already.
 		let own = |run: &ops::Range<u64>| self.produced.overlaps(&(run.start.max(fin)..run.end));
 		if (self.drops.overlapping(&(fin..u64::MAX))).any(|(run, hole)| *hole != Hole::Skip && own(run)) {
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(crate::SessionError::ProtocolViolation));
 		}
 		Ok(())
 	}
@@ -5038,7 +5040,7 @@ impl TrackState {
 		if let Some(max) = self.max_key
 			&& fin <= max
 		{
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(crate::SessionError::ProtocolViolation));
 		}
 		if end.frame != 0
 			&& let Some(slot) = self.lookup.get(&end.group)
@@ -5433,7 +5435,7 @@ impl TrackState {
 	/// Readers wait until the cache shows that position: before then its newest group would
 	/// read as the live edge, though the route already holds a newer one.
 	///
-	/// [`Error::MalformedTrack`] when the answer is behind the cache; see [`Self::judge`].
+	/// [`StreamError::MalformedTrack`] when the answer is behind the cache; see [`Self::judge`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn set_live(&mut self, largest: Option<Position>, finished: Option<bool>, start: Option<u64>) -> Result<()> {
 		self.judge(largest)?;
@@ -5489,7 +5491,7 @@ impl TrackState {
 		if largest.is_some_and(|largest| largest >= held) {
 			return Ok(());
 		}
-		let err = Error::MalformedTrack;
+		let err = Error::Stream(StreamError::MalformedTrack);
 		let keys: Vec<u64> = self.lookup.keys().copied().collect();
 		for key in keys {
 			self.evict_group(key, err.clone());
@@ -6027,7 +6029,7 @@ impl Refly {
 				ReflyState::Aboard(group) => {
 					let res = ready!(group.poll_next_frame(waiter));
 					self.state = ReflyState::Idle;
-					return Poll::Ready(res?.ok_or(Error::WrongSize));
+					return Poll::Ready(res?.ok_or(Error::Stream(StreamError::WrongSize)));
 				}
 			}
 		}
@@ -6342,7 +6344,7 @@ impl Writer<'_> {
 	/// refused before the group exists, so a refused frame leaves no group behind.
 	fn first_frame(&self, timestamp: Timestamp, size: u64) -> Result<Timestamp> {
 		if size > group::MAX_CACHE_BYTES {
-			return Err(Error::FrameTooLarge);
+			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		// A request not yet accepted has no timescale to place the frame by.
 		TrackState::modify(self.0)?
@@ -6813,14 +6815,14 @@ impl Producer {
 	///
 	/// A timed track converts that timestamp into its timescale, as [`Self::write_frame`] does; a
 	/// scale-less track takes [`Timestamp::unscaled`] at the group's key. A timestamp that
-	/// doesn't match the track, or that its scale can't hold, is [`Error::TimestampMismatch`].
+	/// doesn't match the track, or that its scale can't hold, is [`StreamError::TimestampMismatch`].
 	///
 	/// Appending says the producer will not go back, so it skips every start below the new
 	/// group that it never produced or dropped, from just past its previous append (from 0
 	/// before the first, even after [`Requests::create_group`]), as [`Requests::skip_groups`]
 	/// would: consecutive appends name the span between their starts. A drop given there stays
 	/// a drop. The skipped starts are then final: creating one is refused. A start at or before
-	/// a group this track holds, or below an earlier append, is [`Error::TimestampMismatch`],
+	/// a group this track holds, or below an earlier append, is [`StreamError::TimestampMismatch`],
 	/// like a rewound frame (a skipped start is [`Error::Skipped`]).
 	///
 	/// The same broadcast, track, and group start always name the same content, and nothing
@@ -6859,7 +6861,7 @@ impl Producer {
 			return Err(coding::BoundsExceeded.into());
 		}
 		if state.max_key.is_some_and(|max| start <= max) {
-			return Err(Error::TimestampMismatch);
+			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 		if let Some(fin) = state.final_key()
 			&& start >= fin
@@ -6871,7 +6873,7 @@ impl Producer {
 		}
 		// Below the head an append settled: the producer said it will not go back.
 		if state.appended.is_some_and(|head| start < head) {
-			return Err(Error::TimestampMismatch);
+			return Err(Error::Stream(StreamError::TimestampMismatch));
 		}
 
 		let track = state.info.clone().unwrap();
@@ -6959,14 +6961,14 @@ impl Producer {
 	/// Groups and frames below `end` may still be created afterwards; anything at or past
 	/// it is rejected ([`Error::Closed`]). An end that would orphan a group or frame that
 	/// already exists, or a group [`Requests::drop_groups`] gave up, is
-	/// [`Error::ProtocolViolation`]; on a copy a session received, a drop its wire gave there
+	/// [`SessionError::ProtocolViolation`]; on a copy a session received, a drop its wire gave there
 	/// is forgotten instead. Consumers only see end-of-stream
 	/// once the live edge reaches the end's group. Use [`Self::finish`] to finish at the live
 	/// edge, or past it when [`Requests::drop_groups`] gave up a higher group.
 	///
 	/// Repeating the declared end is a no-op, and a mid-group end may refine the group
 	/// boundary it falls just before (a peer may name only the boundary first). Any other
-	/// second end is [`Error::ProtocolViolation`].
+	/// second end is [`SessionError::ProtocolViolation`].
 	///
 	/// On a copy a session received, groups below the end may still be in flight:
 	/// readers wait for a missing one until a grace passes, the subscription's max delay
@@ -7001,7 +7003,7 @@ impl Producer {
 			}
 			outcome => {
 				state.outcome = outcome;
-				Err(Error::ProtocolViolation)
+				Err(Error::Session(crate::SessionError::ProtocolViolation))
 			}
 		}
 	}
@@ -7293,7 +7295,7 @@ impl Producer {
 	/// track's largest from then on; `None` for a largest in IETF Object IDs, which do not
 	/// count frames.
 	///
-	/// [`Error::MalformedTrack`] when the answer is behind the cache (no Largest while the
+	/// [`StreamError::MalformedTrack`] when the answer is behind the cache (no Largest while the
 	/// copy shows groups, or a Largest before its newest position): the cache is likely
 	/// another track, so the caller fails the copy and the next request builds a fresh one.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -8000,8 +8002,8 @@ impl Requests {
 	/// create it: an ordered reader waits on it, locally or through a relay. Once the last
 	/// handle drops, every such start is skipped, except those a fill already taken still
 	/// answers. A start already skipped is refused with [`Error::Skipped`], a timestamp that
-	/// doesn't match the track with [`Error::TimestampMismatch`] (as
-	/// [`Producer::write_frame`] says), and a request not yet accepted with [`Error::Stream(StreamError::NotFound)`](StreamError::NotFound).
+	/// doesn't match the track with [`StreamError::TimestampMismatch`] (as
+	/// [`Producer::write_frame`] says), and a request not yet accepted with [`StreamError::NotFound`](StreamError::NotFound).
 	///
 	/// A start another group holds is replaced: the new group takes the slot, and readers
 	/// already draining the old one keep their own handle. The same broadcast, track, and
@@ -9139,7 +9141,7 @@ impl Consumer {
 			Source::Track(state) => state.clone(),
 			Source::Broadcast(broadcast, current) => match broadcast.resolve_track(&self.key(), subscription) {
 				Ok(resolved) => return resolved,
-				Err(Error::Unroutable) if let Some(current) = current => current.clone(),
+				Err(Error::Stream(StreamError::Unroutable)) if let Some(current) = current => current.clone(),
 				Err(err) => {
 					let request = Request::new(self.broadcast.clone(), self.key());
 					let state = request.peek();
@@ -10494,22 +10496,17 @@ pub(crate) struct Opening<'a, V> {
 /// directly from a [`Producer`] for an in-process track. Carries this
 /// subscriber's [`Subscription`] preferences, which feed the producer's aggregate.
 ///
-/// # Local cursor vs wire preference
+/// # Ranges
 ///
-/// Group bounds exist at two levels:
+/// [`Subscription::ranges`], set via [`Self::update`], are both a **request to the publisher**
+/// and **this subscriber's read filter**. The publisher sees the union across every live
+/// subscriber, but each subscriber reads only the groups its own ranges cover, resolved where
+/// it is served: a live join placed by its [`Start::Live`] lag behind the latest group (or at
+/// the first to arrive, before any exists), again whenever the ranges are replaced.
 ///
-/// - [`Subscription::ranges`], set via [`Self::update`], are both a **request to the
-///   publisher** and **this subscriber's read filter**. The publisher sees the union across
-///   every live subscriber, but each subscriber reads only the groups its own ranges cover,
-///   resolved where it is served: a live join placed by its [`Start::Live`] lag behind the latest
-///   group (or at the first to arrive, before any exists), again whenever the ranges are
-///   replaced.
-/// - [`Self::with_range`] narrows **this subscriber's reads** further, without changing the
-///   publisher's demand.
-///
-/// A group outside either is held rather than skipped past, so widening either one later
-/// makes it available again. Within both, a live join's `max` decides what it
-/// still delivers, measured against the track's live edge; a history range delivers every group.
+/// A group outside them is held rather than skipped past, so widening them later makes it
+/// available again. Within them, a live join's `max` decides what it still delivers, measured
+/// against the track's live edge; a history range delivers every group.
 pub struct Subscriber {
 	name: Arc<str>,
 	// The broadcast this track belongs to; see [`Self::broadcast`].
@@ -14885,18 +14882,15 @@ impl Subscriber {
 	/// The budget remains attached to a returned group: if it stalls while newer data
 	/// advances, its pending frame read ends with `Error::Stream(StreamError::Old)`.
 	///
-	/// Honors the group range set by [`Self::with_range`]: a group beyond the cap is
-	/// passed without blocking in-range groups that arrive behind it, and holds nothing
-	/// here. Raising the cap, or widening the ranges, offers the groups it newly covers
-	/// that the cache still holds, newest first unless [`Order::Ascending`]. Widening the
+	/// Widening the ranges offers the groups they newly cover that the cache still holds,
+	/// newest first unless [`Order::Ascending`]. Widening the
 	/// budget offers the cached groups it skipped as stale and now covers the same way.
 	/// Once the track finishes, a reader with nothing left in range ends.
 	///
 	/// A reader whose [`Subscription::ranges`] all end ends too, once every group in them
 	/// was handed out, dropped, skipped as stale, or given up as unfillable, rather than
 	/// waiting for an update to widen them: a reader that wants more keeps a range open. A
-	/// [`Self::with_range`] cap never ends a read, since it may rise again, and a group it
-	/// keeps out stays owed. A track an origin serves from whichever of its routes is up ends
+	/// track an origin serves from whichever of its routes is up ends
 	/// the same way, once no route it left may still deliver a group in range.
 	/// Later reads return `Ok(None)` immediately too. Widening the ranges with
 	/// [`Self::update`] resumes reading the newly covered groups without replaying any.
@@ -16357,10 +16351,22 @@ impl Subscriber {
 	///
 	/// A local filter, not a request: it tells the publisher nothing, so groups outside it
 	/// are still delivered and simply not returned. To change what is requested, set
-	/// [`Subscription::ranges`] via [`Self::update`]. See [Local cursor vs wire
-	/// preference](Self#local-cursor-vs-wire-preference). One exception: on a track served
+	/// [`Subscription::ranges`] via [`Self::update`]. See [Ranges](Self#ranges). One exception: on a track served
 	/// across route changes, lowering the floor asks the serving route again for the groups
 	/// it newly covers within those ranges, since the route that delivered them may be gone.
+	#[cfg(not(feature = "test-support"))]
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
+		self.set_range(groups);
+		self
+	}
+
+	/// Return only the groups within `groups`: a local filter that tells the publisher
+	/// nothing, so it wastes the bandwidth of what it drops. Set [`Subscription::ranges`]
+	/// instead.
+	///
+	/// Behind the `test-support` feature: a test's door, not an API.
+	#[cfg(feature = "test-support")]
 	pub fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
 		self.set_range(groups);
 		self
@@ -16524,7 +16530,8 @@ impl Subscriber {
 		Ok(())
 	}
 
-	/// Poll for the track's largest location within [`Self::with_range`]: the current one, then each newer one, and `None` once the track ends.
+	/// Poll for the track's largest location: the current one, then each newer one, and `None`
+	/// once the track ends.
 	///
 	/// The largest is the newest group at the newest frame (0 while empty), as
 	/// the source reported it and its live feed delivered since, so nothing reports until
@@ -17009,10 +17016,8 @@ impl Ordered {
 	/// The next group with a higher key than any previously returned, or a gap this reader
 	/// gave up on (see [Gaps](Self#gaps)).
 	///
-	/// Honors the group range set by [`Subscriber::with_range`] before [`Subscriber::ordered`]:
-	/// a group past the cap stays in the producer's cache and becomes eligible again if
-	/// the cap rises or is removed. Ranges that all end end the read once they are
-	/// accounted for, as for [`Subscriber::poll_recv_group`].
+	/// Ranges that all end end the read once they are accounted for, as for
+	/// [`Subscriber::poll_recv_group`].
 	/// Later reads return `Ok(None)` immediately too; widening the ranges with
 	/// [`Self::update`] resumes reading above the end the read passed (or the cap, when that
 	/// was lower), so a group created below that end afterward is never handed out.
@@ -17353,7 +17358,7 @@ impl Ordered {
 		self.inner.poll_finished(waiter)
 	}
 
-	/// The largest location within [`Subscriber::with_range`]; see [`Subscriber::poll_largest`].
+	/// The track's largest location; see [`Subscriber::poll_largest`].
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_largest(&mut self, waiter: &kio::Waiter) -> Poll<Option<Position>> {
 		self.inner.poll_largest(waiter)
@@ -17642,7 +17647,7 @@ impl Request {
 	/// The name is taken from [`Self::name`]; `info` supplies the remaining knobs
 	/// (`None` for the defaults). A track asked for again because its last producer dropped
 	/// while read must be accepted with the info it was first accepted with, which its
-	/// readers already hold: a different `info` aborts the track with [`Error::MalformedTrack`],
+	/// readers already hold: a different `info` aborts the track with [`StreamError::MalformedTrack`],
 	/// so those readers end and a later lookup asks for the track afresh. Such a track also
 	/// keeps the groups its last producer finished, so continue past them, as
 	/// [`Producer::append_group`] does, rather than numbering from zero again. If the track was
@@ -17669,7 +17674,7 @@ impl Request {
 			// would abort it: a fill answered before this accept may have opened groups. A cause
 			// every version carries as terminal, so a relay stops rather than asks again.
 			Ok(state) if conflicts => {
-				commit_abort(state, Error::MalformedTrack, None).abort();
+				commit_abort(state, Error::Stream(StreamError::MalformedTrack), None).abort();
 				false
 			}
 			Ok(mut state) => {
@@ -19538,12 +19543,15 @@ mod test {
 			let answered = producer.set_live(largest, Some(false), None);
 			assert_eq!(answered.is_ok(), ok, "{largest:?}");
 			if let Err(err) = answered {
-				assert!(matches!(err, Error::MalformedTrack), "{largest:?}");
+				assert!(matches!(err, Error::Stream(StreamError::MalformedTrack)), "{largest:?}");
 				// The session fails the copy, and its readers get the error, not the cache.
 				producer.abort(err).unwrap();
 				let noop = kio::Waiter::noop();
 				assert!(
-					matches!(reader.poll_recv_group(&noop), Poll::Ready(Err(Error::MalformedTrack))),
+					matches!(
+						reader.poll_recv_group(&noop),
+						Poll::Ready(Err(Error::Stream(StreamError::MalformedTrack)))
+					),
 					"{largest:?}"
 				);
 			}
@@ -19552,7 +19560,7 @@ mod test {
 		let mut producer = idle_copy();
 		assert!(matches!(
 			producer.set_live_ahead(Some(Position::group(2)), Some(false), None),
-			Err(Error::MalformedTrack)
+			Err(Error::Stream(StreamError::MalformedTrack))
 		));
 
 		// Largest names the newest object, which an empty newest group does not hold.
@@ -21585,7 +21593,7 @@ mod test {
 					panic!("the missing history was never requested");
 				};
 				assert_eq!((fill.start(), fill.end()), (Position::group(1), 3));
-				fill.refuse_groups(1..3, Error::Unsupported);
+				fill.refuse_groups(1..3, Error::Stream(StreamError::NotSupported));
 				assert!(
 					reader.poll_drop(&waiter).is_pending(),
 					"a late live arrival may still answer"
@@ -25214,7 +25222,7 @@ mod test {
 		for track in [&mut created, &mut accepted] {
 			assert!(matches!(
 				track.write_frame(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"x"))),
-				Err(Error::TimestampMismatch)
+				Err(Error::Stream(StreamError::TimestampMismatch))
 			));
 			let mut group = track.append_empty(Timestamp::unscaled(0)).unwrap();
 			group
@@ -25306,7 +25314,7 @@ mod test {
 		let mut producer = untimed_producer();
 		assert!(matches!(
 			producer.write_frame(Frame::new(Timestamp::ZERO, bytes::Bytes::from_static(b"x"))),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		assert_eq!(producer.append_next().unwrap().start, 0);
 	}
@@ -25645,7 +25653,7 @@ mod test {
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_failed_fill_answer_holds_an_ordered_reader() {
-		for error in [Error::Stream(StreamError::Cancel), Error::App(1)] {
+		for error in [Error::Stream(StreamError::Cancel), Error::Stream(StreamError::App(1))] {
 			let producer = received_producer(None);
 			let dynamic = producer.requests();
 			let consumer = producer.consume();
@@ -26728,11 +26736,11 @@ mod test {
 		let mut reading = consumer.peek_group(0).expect("the head serves group 0");
 		assert!(reading.read_frame().now_or_never().unwrap().unwrap().is_some());
 
-		producer.abort(Error::App(7)).unwrap();
+		producer.abort(Error::Stream(StreamError::App(7))).unwrap();
 		let read = reading.read_frame().now_or_never().expect("the abort settles the head");
-		assert!(matches!(read, Err(Error::App(7))), "{read:?}");
+		assert!(matches!(read, Err(Error::Stream(StreamError::App(7)))), "{read:?}");
 		let write = head.write_frame(Frame::new(head.key_time(), bytes::Bytes::from_static(b"delta")));
-		assert!(matches!(write, Err(Error::App(7))), "{write:?}");
+		assert!(matches!(write, Err(Error::Stream(StreamError::App(7)))), "{write:?}");
 	}
 
 	#[test]
@@ -27010,7 +27018,10 @@ mod test {
 		producer.finish_at(Position { group: 5, frame: 5 }).unwrap();
 		assert_eq!(producer.finished(), Some(Position { group: 5, frame: 5 }));
 		for moved in [Position { group: 5, frame: 4 }, Position::group(6), Position::group(5)] {
-			assert!(matches!(producer.finish_at(moved), Err(Error::ProtocolViolation)));
+			assert!(matches!(
+				producer.finish_at(moved),
+				Err(Error::Session(crate::SessionError::ProtocolViolation))
+			));
 		}
 	}
 
@@ -27027,7 +27038,7 @@ mod test {
 		}
 		assert!(matches!(
 			producer.finish_at(Position { group: 5, frame: 5 }),
-			Err(Error::ProtocolViolation)
+			Err(Error::Session(crate::SessionError::ProtocolViolation))
 		));
 		assert_eq!(producer.finished(), None, "a refused end declares nothing");
 		producer.finish_at(Position { group: 5, frame: 6 }).unwrap();
@@ -27155,7 +27166,7 @@ mod test {
 		);
 		assert!(matches!(
 			timed.append_empty(Timestamp::unscaled(2_000)),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		assert_eq!(timed.largest().map(|largest| largest.group), Some(1_000));
 
@@ -27163,7 +27174,7 @@ mod test {
 		assert_eq!(untimed.append_empty(Timestamp::unscaled(5)).unwrap().start, 5);
 		assert!(matches!(
 			untimed.append_empty(Timestamp::from_millis(6).unwrap()),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		assert_eq!(untimed.largest().map(|largest| largest.group), Some(5));
 		untimed
@@ -27696,7 +27707,10 @@ mod test {
 		producer.finish_at(Position::group(3)).unwrap();
 		assert!(arrival.recv_group().now_or_never().is_none(), "held at the hole");
 		assert!(
-			matches!(producer.finish_at(Position::group(2)), Err(Error::ProtocolViolation)),
+			matches!(
+				producer.finish_at(Position::group(2)),
+				Err(Error::Session(crate::SessionError::ProtocolViolation))
+			),
 			"a second end is refused"
 		);
 		assert_eq!(producer.finished(), Some(Position::group(3)), "the first end stands");
@@ -28846,7 +28860,7 @@ mod test {
 			assert_eq!(fill.start().group..fill.end(), 0..3, "{answer}");
 			let want: &[&str] = match answer {
 				"refuse" => {
-					fill.refuse_groups(0..3, Error::Unsupported);
+					fill.refuse_groups(0..3, Error::Stream(StreamError::NotSupported));
 					&["gap 0..3 (not found)", "group 3"]
 				}
 				"drop fill" => {
@@ -29153,7 +29167,7 @@ mod test {
 			assert!(
 				matches!(
 					producer.clone().finish_at(Position::group(end)),
-					Err(Error::ProtocolViolation)
+					Err(Error::Session(crate::SessionError::ProtocolViolation))
 				),
 				"an end at {end} sits at or below the drop"
 			);
@@ -30405,15 +30419,21 @@ mod test {
 		assert_eq!(half, Timestamp::from_millis(1).unwrap());
 		assert!(matches!(
 			timed.rescale(Timestamp::unscaled(2)),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		// (2^61-1) seconds overflows conversion to the milli-scale track.
 		let huge = Timestamp::from_secs((1 << 61) - 1).unwrap();
-		assert!(matches!(timed.rescale(huge), Err(Error::TimestampMismatch)));
+		assert!(matches!(
+			timed.rescale(huge),
+			Err(Error::Stream(StreamError::TimestampMismatch))
+		));
 
 		let untimed = Info::default();
 		assert_eq!(untimed.rescale(Timestamp::unscaled(2)).unwrap(), Timestamp::unscaled(2));
-		assert!(matches!(untimed.rescale(ms), Err(Error::TimestampMismatch)));
+		assert!(matches!(
+			untimed.rescale(ms),
+			Err(Error::Stream(StreamError::TimestampMismatch))
+		));
 	}
 
 	#[test]
@@ -30423,7 +30443,7 @@ mod test {
 
 		assert!(matches!(
 			producer.write_frame(Frame::new(Timestamp::ZERO, frame)),
-			Err(Error::FrameTooLarge)
+			Err(Error::Stream(StreamError::FrameTooLarge))
 		));
 		assert_eq!(
 			producer.latest_key(),
@@ -31662,7 +31682,7 @@ mod test {
 
 		assert!(matches!(
 			producer.finish_at(Position { group: 0, frame: 2 }),
-			Err(Error::ProtocolViolation)
+			Err(Error::Session(crate::SessionError::ProtocolViolation))
 		));
 		assert_eq!(producer.finished(), None);
 		live.write_frame(Frame::new(live.key_time(), b"delta".as_slice()))
@@ -31809,7 +31829,7 @@ mod test {
 	async fn an_aborted_head_hands_the_end_back_to_the_live_copy() {
 		use std::sync::atomic::{AtomicBool, Ordering};
 
-		for (live, settles) in [(None, true), (Some(Error::App(5)), false)] {
+		for (live, settles) in [(None, true), (Some(Error::Stream(StreamError::App(5))), false)] {
 			let (producer, head) = live_group_under_a_writing_head(live.clone()).await;
 			let woken = Arc::new(AtomicBool::new(false));
 			let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
@@ -31863,7 +31883,7 @@ mod test {
 		for (err, parked) in [
 			(Error::Stream(StreamError::Cancel), false),
 			(Error::Stream(StreamError::Cancel), true),
-			(Error::App(5), true),
+			(Error::Stream(StreamError::App(5)), true),
 		] {
 			let mut producer = track_producer("test", Info::timed());
 			let dynamic = producer.requests();
@@ -35255,8 +35275,11 @@ mod test {
 		let Poll::Ready(Ok(first)) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("an evicted group is a miss");
 		};
-		first.refuse_groups(3..4, Error::Unsupported);
-		assert!(matches!(tail.now_or_never(), Some(Err(Error::Unsupported))));
+		first.refuse_groups(3..4, Error::Stream(StreamError::NotSupported));
+		assert!(matches!(
+			tail.now_or_never(),
+			Some(Err(Error::Stream(StreamError::NotSupported)))
+		));
 		drop(first);
 
 		// From group 2, which names the start, so group 3 is owed rather than looked up.
@@ -36365,7 +36388,7 @@ mod test {
 				break;
 			};
 			while let Some(key) = fill.wanted() {
-				fill.group(key).reject(Error::App(key as u16));
+				fill.group(key).reject(Error::Stream(StreamError::App(key as u16)));
 			}
 		}
 		assert_eq!(read, [0, 1, 2]);
@@ -36390,7 +36413,7 @@ mod test {
 		assert_eq!((fill.start().group, fill.end()), (0, 100));
 		for key in 0..50 {
 			assert_eq!(fill.wanted(), Some(key));
-			fill.group(key).reject(Error::App(key as u16));
+			fill.group(key).reject(Error::Stream(StreamError::App(key as u16)));
 			let _ = subscriber.poll_recv_group(&waiter);
 			assert!(fill.answers() <= 1, "group {key}: {} answers held", fill.answers());
 		}
@@ -39689,13 +39712,19 @@ mod test {
 
 		let mut group = producer.append_next().unwrap();
 		let refused = group.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
-		assert!(matches!(refused, Err(Error::TimestampMismatch)), "{refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Stream(StreamError::TimestampMismatch))),
+			"{refused:?}"
+		);
 		assert_eq!(group.frame_count(), 0);
 		assert_eq!(group.handle().timestamp(), None);
 
 		// Starts strictly increase, so an equal start is refused like a rewind.
 		let tie = group.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]));
-		assert!(matches!(tie, Err(Error::TimestampMismatch)), "{tie:?}");
+		assert!(
+			matches!(tie, Err(Error::Stream(StreamError::TimestampMismatch))),
+			"{tie:?}"
+		);
 		group
 			.write_frame(Frame::new(Timestamp::from_millis(1001).unwrap(), &b"x"[..]))
 			.unwrap();
@@ -39707,7 +39736,10 @@ mod test {
 		let mut producer = track_producer("test", Info::timed());
 		append_at(&mut producer, 1000);
 		let refused = producer.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
-		assert!(matches!(refused, Err(Error::TimestampMismatch)), "{refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Stream(StreamError::TimestampMismatch))),
+			"{refused:?}"
+		);
 		// Aborted, so the track reclaims it at once.
 		assert!(!producer.state.read().lookup.contains_key(&500));
 	}
@@ -39719,13 +39751,13 @@ mod test {
 		start_at_millis(&producer, 5, 1000).unwrap().finish().unwrap();
 		assert!(matches!(
 			start_at_millis(&producer, 3, 2000),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		start_at_millis(&producer, 3, 500).unwrap().finish().unwrap();
 		for millis in [400, 500, 1000] {
 			assert!(matches!(
 				start_at_millis(&producer, 4, millis),
-				Err(Error::TimestampMismatch)
+				Err(Error::Stream(StreamError::TimestampMismatch))
 			));
 		}
 		start_at_millis(&producer, 4, 800).unwrap().finish().unwrap();
@@ -39745,7 +39777,7 @@ mod test {
 			.unwrap();
 		assert!(matches!(
 			batched.write_frames(&mut frames),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		assert_eq!(frames.len(), 1, "the batch is left to retry");
 		assert_eq!(batched.frame_count(), 0);
@@ -39758,7 +39790,10 @@ mod test {
 				timestamp: rewound,
 			})
 			.err();
-		assert!(matches!(refused, Some(Error::TimestampMismatch)), "{refused:?}");
+		assert!(
+			matches!(refused, Some(Error::Stream(StreamError::TimestampMismatch))),
+			"{refused:?}"
+		);
 		assert_eq!(handle.frame_count(), 0);
 		assert!(handle.is_aborted(), "a refused frame aborts its group");
 	}
@@ -39774,7 +39809,10 @@ mod test {
 		evict(&producer, 1);
 
 		let refused = delayed.write_frame(Frame::new(Timestamp::from_millis(500).unwrap(), &b"x"[..]));
-		assert!(matches!(refused, Err(Error::TimestampMismatch)), "{refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Stream(StreamError::TimestampMismatch))),
+			"{refused:?}"
+		);
 		delayed
 			.write_frame(Frame::new(Timestamp::from_millis(1500).unwrap(), &b"x"[..]))
 			.unwrap();
@@ -39796,7 +39834,7 @@ mod test {
 		for millis in [500, 3500] {
 			assert!(matches!(
 				start_at_millis(&producer, 1, millis),
-				Err(Error::TimestampMismatch)
+				Err(Error::Stream(StreamError::TimestampMismatch))
 			));
 		}
 		let late = start_at_millis(&producer, 1, 2900).unwrap();
@@ -39821,7 +39859,7 @@ mod test {
 		assert_eq!(replacement.handle().bound(), None, "a late replacement bounds nothing");
 		assert!(matches!(
 			start_at_millis(&producer, 1, 600),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(StreamError::TimestampMismatch))
 		));
 		start_at_millis(&producer, 1, 1500).unwrap().finish().unwrap();
 	}
@@ -43758,7 +43796,7 @@ mod test {
 			.write_frame(Frame::new(group.key_time(), bytes::Bytes::from_static(b"filled")))
 			.unwrap();
 		group.finish().unwrap();
-		fill.refuse_groups(1..2, Error::Unsupported);
+		fill.refuse_groups(1..2, Error::Stream(StreamError::NotSupported));
 		assert_eq!(read_now(&mut reader, false), Some(Some(0)));
 		assert_eq!(read_now(&mut reader, false), Some(None), "the refusal is final");
 	}

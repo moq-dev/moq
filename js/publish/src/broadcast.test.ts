@@ -20,7 +20,7 @@ async function settle(times = 5): Promise<void> {
 // Read the current catalog by seeding a fresh subscriber (CatalogProducer seeds each one).
 async function readCatalog(broadcast: Broadcast): Promise<Catalog.Root | undefined> {
 	const effect = new Effect();
-	const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
+	const track = new Track.Producer("catalog.json", { timescale: Time.Timescale.MILLI });
 	serveCatalog(broadcast.catalog, track, effect);
 	const catalog = (await new Json.Snapshot.Consumer<Catalog.Root>({ track }).latest())?.value;
 	effect.close();
@@ -385,7 +385,9 @@ test("serves no catalog until announced, so the first snapshot is the one at ann
 	const group = await subscriber.ordered().nextGroup();
 	// Reaching back over every group, the oldest is also the newest: nothing was published before it.
 	expect(group?.start).toBe((await subscriber.largest())?.group);
-	const catalog = (await group?.readJson()) as Catalog.Root;
+	const catalog = (await group
+		?.readFrame()
+		.then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload)))) as Catalog.Root;
 	expect(Object.keys(catalog.video?.renditions ?? {})).toEqual(["video"]);
 	expect(Object.keys(catalog.audio?.renditions ?? {})).toEqual(["audio"]);
 
@@ -429,7 +431,9 @@ test("a re-announce continues the catalog's group sequence", async () => {
 	expect(broadcast.out.active.peek()).toBe(net);
 	const group = await first.nextGroup();
 	expect(group?.start).toBeGreaterThan(start);
-	const catalog = (await group?.readJson()) as Catalog.Root;
+	const catalog = (await group
+		?.readFrame()
+		.then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload)))) as Catalog.Root;
 	expect(Object.keys(catalog.audio?.renditions ?? {})).toEqual(["audio"]);
 
 	first.close();

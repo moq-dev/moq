@@ -142,7 +142,7 @@ async fn an_aborted_datagram_track_ends_with_its_error() {
 	let chain = Chain::new(&["moq-lite-07"]).await;
 	let producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 	let mut consumer = chain.consume(&producer, 0).await;
-	producer.abort(Error::App(7));
+	producer.abort(Error::Stream(StreamError::App(7)));
 	let err = recv(&mut consumer).await.unwrap_err();
 	assert!(matches!(err, Error::Stream(StreamError::App(7))), "{err:?}");
 }
@@ -493,7 +493,7 @@ async fn lite06_shared_datagrams_end_with_their_subscription() {
 		.expect("info timeout")
 		.expect("info");
 
-	track.abort(Error::App(7)).unwrap();
+	track.abort(Error::Stream(StreamError::App(7))).unwrap();
 	let end = recv(&mut consumer).await;
 	assert!(matches!(end, Err(Error::Stream(StreamError::App(7)))), "{end:?}");
 }
@@ -720,7 +720,10 @@ async fn a_datagram_track_needs_datagrams() {
 		let _producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 		let mut consumer = chain.remote().await.datagrams(TRACK).unwrap();
 		let err = recv(&mut consumer).await.unwrap_err();
-		assert!(matches!(err, Error::Unsupported), "{version}: {err:?}");
+		assert!(
+			matches!(err, Error::Stream(StreamError::NotSupported)),
+			"{version}: {err:?}"
+		);
 	}
 }
 

@@ -799,7 +799,7 @@ async fn fetch(rung: &Rung, fill: &moq_net::track::FillGroups, sequence: u64, li
 	let frame = fill.frame_start(sequence);
 	if frame != 0 {
 		tracing::debug!(sequence, frame, "refusing a fetch that starts mid-group");
-		refuse(moq_net::Error::Unsupported);
+		refuse(moq_net::Error::Stream(moq_net::StreamError::NotSupported));
 		return Ok(());
 	}
 
@@ -948,12 +948,10 @@ async fn newest(
 		return Ok((group.start >= from).then_some((group, read)));
 	}
 	let span = |from: u64, order: Order| {
-		Subscription::default().with_ranges([Range {
-			start: Start::Time(from),
-			end: Some(time),
-			priority,
-			order,
-		}])
+		Subscription::default().with_ranges([Range::from(Start::Time(from))
+			.with_end(time)
+			.with_priority(priority)
+			.with_order(order)])
 	};
 	let mut candidates = track.subscribe(span(from, Order::Descending)).await?;
 	let candidate = loop {
@@ -989,12 +987,10 @@ async fn containing(
 ) -> moq_net::Result<Option<(moq_net::group::Consumer, moq_net::track::Ordered)>> {
 	use moq_net::track::{Order, Range, Start, Subscription};
 
-	let subscription = Subscription::default().with_ranges([Range {
-		start: Start::Time(time),
-		end: Some(time),
-		priority,
-		order: Order::Ascending,
-	}]);
+	let subscription = Subscription::default().with_ranges([Range::from(Start::Time(time))
+		.with_end(time)
+		.with_priority(priority)
+		.with_order(Order::Ascending)]);
 	let mut read = track.subscribe(subscription).await?.ordered();
 	Ok(read.next_group().await?.map(|group| (group, read)))
 }
@@ -1048,12 +1044,10 @@ async fn drop_gap(
 		}
 		// Read in key order from the group containing the miss through the fill's last key, which
 		// it has since it holds the miss.
-		let subscription = Subscription::default().with_ranges([Range {
-			start: Start::Time(sequence),
-			end: Some(end - 1),
-			priority: fill.priority(),
-			order: Order::Ascending,
-		}]);
+		let subscription = Subscription::default().with_ranges([Range::from(Start::Time(sequence))
+			.with_end(end - 1)
+			.with_priority(fill.priority())
+			.with_order(Order::Ascending)]);
 		let mut groups = track.subscribe(subscription).await?.ordered();
 		let mut before = None;
 		// A group given up on is no source group.
@@ -1577,14 +1571,10 @@ mod tests {
 		let output = moq_net::broadcast::Info::default().produce();
 		let track = output.create_track("video/120p", timed).unwrap();
 		let fills = track.requests();
-		let mut reader =
-			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-					start: moq_net::track::Start::Time(5),
-					end: None,
-					..Default::default()
-				}]),
-			);
+		let mut reader = track.subscribe(
+			moq_net::track::Subscription::default()
+				.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(5))]),
+		);
 		// A live group past it, so the reader asks for the history before it.
 		fills
 			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
@@ -1638,12 +1628,9 @@ mod tests {
 		let track = output.create_track("video/120p", timed).unwrap();
 		let fills = track.requests();
 		let ascending = |from| {
-			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-				start: moq_net::track::Start::Time(from),
-				end: None,
-				..Default::default()
-			}
-			.with_order(moq_net::track::Order::Ascending)])
+			moq_net::track::Subscription::default()
+				.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(from))
+					.with_order(moq_net::track::Order::Ascending)])
 		};
 		let mut reader = track.subscribe(ascending(7));
 		let live = fills
@@ -1899,12 +1886,11 @@ mod tests {
 		let fills = track.requests();
 		// Between the first group's second and third frames.
 		let time = FRAME + FRAME / 2;
-		let mut reader = track.subscribe(Subscription::default().with_ranges([Range {
-			start: Start::Time(time),
-			end: None,
-			order: Order::Ascending,
-			..Range::default()
-		}]));
+		let mut reader = track.subscribe(
+			Subscription::default().with_ranges([Range::from(Start::Time(time))
+				.with_end(None)
+				.with_order(Order::Ascending)]),
+		);
 		stand_in(&track, &fills, 60 * FRAME).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let std::task::Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
@@ -1957,12 +1943,11 @@ mod tests {
 		let time = 40 * FRAME;
 		stand_in(&track, &fills, 60 * FRAME).finish().unwrap();
 		let mut reader = track
-			.subscribe(Subscription::default().with_ranges([Range {
-				start: Start::Time(time),
-				end: None,
-				order: Order::Ascending,
-				..Range::default()
-			}]))
+			.subscribe(
+				Subscription::default().with_ranges([Range::from(Start::Time(time))
+					.with_end(None)
+					.with_order(Order::Ascending)]),
+			)
 			.ordered();
 		let waiter = kio::Waiter::noop();
 		let _ = reader.poll_next_group(&waiter);
@@ -2002,12 +1987,10 @@ mod tests {
 		let output = moq_net::broadcast::Info::default().produce();
 		let track = output.create_track("video/120p", info).unwrap();
 		let fills = track.requests();
-		let mut reader = track.subscribe(Subscription::default().with_ranges([Range {
-			start: Start::Time(1),
-			end: None,
-			order: Order::Descending,
-			..Range::default()
-		}]));
+		let mut reader = track.subscribe(
+			Subscription::default()
+				.with_ranges([Range::from(Start::Time(1)).with_end(None).with_order(Order::Descending)]),
+		);
 		stand_in(&track, &fills, HOUR).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
@@ -2081,12 +2064,8 @@ mod tests {
 			.unwrap();
 		let fills = track.requests();
 		let mut reader = track.subscribe(
-			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-				start: moq_net::track::Start::Time(1),
-				end: None,
-				..Default::default()
-			}
-			.with_order(order)]),
+			moq_net::track::Subscription::default()
+				.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(1)).with_order(order)]),
 		);
 		stand_in(&track, &fills, HOUR).finish().unwrap();
 		let waiter = kio::Waiter::noop();
@@ -2159,14 +2138,12 @@ mod tests {
 		let output = moq_net::broadcast::Info::default().produce();
 		let track = output.create_track("video/120p", timed).unwrap();
 		let fills = track.requests();
-		let mut reader = track.subscribe(
-			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-				start: moq_net::track::Start::Time(7),
-				end: None,
-				..Default::default()
-			}
-			.with_order(moq_net::track::Order::Ascending)]),
-		);
+		let mut reader =
+			track.subscribe(
+				moq_net::track::Subscription::default()
+					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(7))
+						.with_order(moq_net::track::Order::Ascending)]),
+			);
 		let live = fills
 			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap();
@@ -2490,11 +2467,7 @@ mod tests {
 		use moq_net::track::{Range, Start, Subscription};
 		let reaches = |start, end, edge| {
 			reaches_live(
-				&Subscription::default().with_ranges([Range {
-					start,
-					end,
-					..Default::default()
-				}]),
+				&Subscription::default().with_ranges([Range::from(start).with_end(end)]),
 				edge,
 			)
 		};

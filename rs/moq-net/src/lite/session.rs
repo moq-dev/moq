@@ -113,7 +113,7 @@ impl SetupAccept {
 				continue;
 			}
 			if setup.is_some() {
-				return Poll::Ready(Err(Error::ProtocolViolation));
+				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 			}
 			ready!(reader.poll_decode::<DataType>(waiter))?;
 			reader.set_priority(crate::priority::RECV_CONTROL);
@@ -133,7 +133,7 @@ impl SetupAccept {
 			},
 		};
 		if session.address() == crate::transport::Address::Uri && setup.path.is_some() {
-			return Poll::Ready(Err(Error::ProtocolViolation));
+			return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 		}
 		// A stream need not have delivered even its type yet. Keep it intact for the
 		// session instead of letting it block SETUP or dropping it at the handoff.
@@ -658,10 +658,16 @@ impl kio::Task for PresentToken {
 				stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 			}
 			let err = match err {
+				// Our own drain: the successor presents the token instead.
+				Error::Stream(crate::StreamError::GoingAway) => err,
+				// A reply that does not parse is the peer breaking the session protocol.
+				Error::Stream(crate::StreamError::WrongSize | crate::StreamError::FrameTooLarge) => {
+					crate::auth::protocol_error(err)
+				}
 				// A peer that predates AUTH resets a stream type it does not know, and one
 				// that takes no tokens in band refuses the same way: either way, before any
 				// reply, this token earns nothing here.
-				Error::Stream(_) if !answered && !evicted => Error::Unsupported,
+				Error::Stream(_) if !answered && !evicted => Error::Stream(crate::StreamError::NotSupported),
 				// A malformed reply, truncated ones included, is the peer breaking the session
 				// protocol, not refusing a token.
 				err => crate::auth::protocol_error(err),
@@ -676,7 +682,7 @@ impl kio::Task for PresentToken {
 			}
 			match &err {
 				Error::Stream(crate::StreamError::Cancel)
-				| Error::Unsupported
+				| Error::Stream(crate::StreamError::NotSupported)
 				| Error::Transport(_)
 				| Error::IdleTimeout
 				| Error::Session(_) => {
@@ -684,7 +690,7 @@ impl kio::Task for PresentToken {
 				}
 				err => tracing::warn!(%err, "auth token ended"),
 			}
-			if let Error::ProtocolViolation = err {
+			if let Error::Session(SessionError::ProtocolViolation) = err {
 				self.violation.lock().get_or_insert(err.clone());
 			}
 			self.handle.ended(self.id, err);
@@ -702,7 +708,7 @@ impl PresentToken {
 				PresentState::Open { token, answered } => {
 					// After a GOAWAY, sent or received, the peer must not see new streams.
 					if !self.handle.active() {
-						return Poll::Ready(Error::GoingAway);
+						return Poll::Ready(Error::Stream(crate::StreamError::GoingAway));
 					}
 					let token = token.clone();
 					let answered = *answered;
@@ -737,7 +743,7 @@ impl PresentToken {
 							self.handle.finished(self.id);
 							return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
 						}
-						Ok(None) => return Poll::Ready(Error::Unsupported),
+						Ok(None) => return Poll::Ready(Error::Stream(crate::StreamError::NotSupported)),
 						Err(err) => return Poll::Ready(err),
 					};
 					match reply {
@@ -746,7 +752,7 @@ impl PresentToken {
 							// The expiry is the peer's number: one past the local clock's range
 							// is malformed, not a reason to panic.
 							let expires = match ok.expires.map(|expires| now.checked_add(expires)) {
-								Some(None) => return Poll::Ready(Error::ProtocolViolation),
+								Some(None) => return Poll::Ready(Error::Session(SessionError::ProtocolViolation)),
 								expires => expires.flatten(),
 							};
 							*answered = true;
@@ -765,14 +771,14 @@ impl PresentToken {
 						super::AuthReply::Error(refused) => {
 							// Session codes are u32 everywhere else, so a wider one is malformed.
 							let Ok(code) = u32::try_from(refused.code) else {
-								return Poll::Ready(Error::ProtocolViolation);
+								return Poll::Ready(Error::Session(SessionError::ProtocolViolation));
 							};
 							let err = match crate::SessionError::from_code(code) {
-								crate::SessionError::Unsupported => Error::Unsupported,
+								crate::SessionError::Unsupported => Error::Stream(crate::StreamError::NotSupported),
 								code => Error::Session(code),
 							};
 							tracing::warn!(%err, reason = %refused.reason, "auth token refused");
-							if !matches!(err, Error::Unsupported) {
+							if !matches!(err, Error::Stream(crate::StreamError::NotSupported)) {
 								self.handle.refused(self.id, refused.undecided());
 							}
 							*answered = true;
@@ -1029,7 +1035,10 @@ mod tests {
 		)
 		.await
 		.expect("the session outlived a malformed AUTH_ERROR");
-		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
+		assert!(
+			matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
+			"{res:?}"
+		);
 		assert_eq!(log.closes()[0].0, SessionError::ProtocolViolation.to_code());
 	}
 
@@ -1260,7 +1269,10 @@ mod tests {
 		)
 		.await
 		.expect("the session outlived a malformed AUTH reply");
-		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
+		assert!(
+			matches!(res, Err(Error::Session(SessionError::ProtocolViolation))),
+			"{res:?}"
+		);
 		assert_eq!(log.closes()[0].0, SessionError::ProtocolViolation.to_code());
 	}
 
@@ -1289,7 +1301,7 @@ mod tests {
 			crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_unis(vec![vec![1], vec![1]]);
 		assert!(matches!(
 			accept_setup(&crate::driver::Transport::new(session.clone()), Version::Lite05).now_or_never(),
-			Some(Err(Error::ProtocolViolation))
+			Some(Err(Error::Session(SessionError::ProtocolViolation)))
 		));
 	}
 
@@ -1524,7 +1536,7 @@ mod tests {
 					client
 						.goaway
 						.send(crate::goaway::Goaway::redirect("https://other.example/")),
-					Err(Error::ProtocolViolation)
+					Err(Error::Session(SessionError::ProtocolViolation))
 				),
 				"{version}"
 			);

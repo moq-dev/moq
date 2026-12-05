@@ -26,7 +26,9 @@ struct Live {
 impl Live {
 	/// The suffix of the live announcement with this id.
 	fn suffix(&self, id: u64) -> Result<&Path, Error> {
-		self.suffixes.get(&id).ok_or(Error::ProtocolViolation)
+		self.suffixes
+			.get(&id)
+			.ok_or(Error::Session(crate::SessionError::ProtocolViolation))
 	}
 
 	/// The id `distance` back from the next, or `None` for 0.
@@ -37,7 +39,7 @@ impl Live {
 		self.next
 			.checked_sub(distance)
 			.map(Some)
-			.ok_or(Error::ProtocolViolation)
+			.ok_or(Error::Session(crate::SessionError::ProtocolViolation))
 	}
 }
 
@@ -47,8 +49,10 @@ fn resolve(base: Option<&Path>, path: PathRef) -> Result<Option<Path>, Error> {
 	let Some(base) = base else {
 		return Ok(Some(path.rest));
 	};
-	let keep = usize::try_from(path.keep).map_err(|_| Error::ProtocolViolation)?;
-	let end = base.head_len(keep).ok_or(Error::ProtocolViolation)?;
+	let keep = usize::try_from(path.keep).map_err(|_| Error::Session(crate::SessionError::ProtocolViolation))?;
+	let end = base
+		.head_len(keep)
+		.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?;
 	let head = &base.as_str()[..end];
 	let suffix = match (head.is_empty(), path.rest.is_empty()) {
 		(true, _) => Ok(path.rest),
@@ -109,7 +113,7 @@ impl AnnounceDecoder {
 		}
 		match self.refused.remove(&id) {
 			true => Ok(None),
-			false => Err(Error::ProtocolViolation),
+			false => Err(Error::Session(crate::SessionError::ProtocolViolation)),
 		}
 	}
 }
@@ -311,7 +315,7 @@ mod tests {
 		let mut decoder = AnnounceDecoder::default();
 		assert!(matches!(
 			decoder.start(Some(path(1, 0, "a"))),
-			Err(Error::ProtocolViolation)
+			Err(Error::Session(crate::SessionError::ProtocolViolation))
 		));
 	}
 
@@ -325,12 +329,12 @@ mod tests {
 		// Id 0 is two back, and retired.
 		assert!(matches!(
 			decoder.start(Some(path(2, 1, "x"))),
-			Err(Error::ProtocolViolation)
+			Err(Error::Session(crate::SessionError::ProtocolViolation))
 		));
 		// Three back was never assigned.
 		assert!(matches!(
 			decoder.start(Some(path(3, 0, "x"))),
-			Err(Error::ProtocolViolation)
+			Err(Error::Session(crate::SessionError::ProtocolViolation))
 		));
 		// Id 1 is still live, so reusing it works after the END.
 		let suffix = decoder.start(Some(path(1, 1, "x"))).unwrap().unwrap();
@@ -343,7 +347,7 @@ mod tests {
 		decoder.start(Some(literal("a/b"))).unwrap();
 		assert!(matches!(
 			decoder.start(Some(path(1, 3, "x"))),
-			Err(Error::ProtocolViolation)
+			Err(Error::Session(crate::SessionError::ProtocolViolation))
 		));
 	}
 
@@ -358,7 +362,10 @@ mod tests {
 		assert_eq!(decoder.last(), 1);
 		assert_eq!(decoder.start(Some(path(1, 1, "z"))).unwrap(), None);
 		decoder.end(1).unwrap();
-		assert!(matches!(decoder.end(1), Err(Error::ProtocolViolation)));
+		assert!(matches!(
+			decoder.end(1),
+			Err(Error::Session(crate::SessionError::ProtocolViolation))
+		));
 		// A start refused before its suffix resolved takes an id all the same.
 		assert_eq!(decoder.start(None).unwrap(), None);
 		assert_eq!(decoder.last(), 3);
@@ -447,7 +454,7 @@ mod tests {
 		// And one more than it has is refused.
 		assert!(matches!(
 			decoder.start(Some(path(5, 4, "x"))),
-			Err(Error::ProtocolViolation)
+			Err(Error::Session(crate::SessionError::ProtocolViolation))
 		));
 	}
 

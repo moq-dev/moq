@@ -53,7 +53,7 @@ impl Control {
 	/// Admit a request the peer opened.
 	///
 	/// A wrong-parity ID closes with INVALID_REQUEST_ID, and once GOAWAY froze admission, an
-	/// ID at or past its cutoff is refused with [`Error::GoingAway`].
+	/// ID at or past its cutoff is refused with [`StreamError::GoingAway`].
 	pub fn accept(&self, id: RequestId) -> Result<(), Error> {
 		let mut state = self.state.lock();
 		// No peer reaches 2^62 requests, and refusing the IDs past it keeps `peer_next` from
@@ -65,7 +65,7 @@ impl Control {
 			return Ok(());
 		}
 		if state.going_away {
-			return Err(Error::GoingAway);
+			return Err(Error::Stream(crate::StreamError::GoingAway));
 		}
 		state.peer_next = id.0 + 2;
 		Ok(())
@@ -87,7 +87,10 @@ mod tests {
 			let control = Control::new(client);
 			let first = u64::from(client);
 			assert_eq!(control.goaway().unwrap(), RequestId(first));
-			assert!(matches!(control.accept(RequestId(first)), Err(Error::GoingAway)));
+			assert!(matches!(
+				control.accept(RequestId(first)),
+				Err(Error::Stream(crate::StreamError::GoingAway))
+			));
 
 			let control = Control::new(client);
 			control.accept(RequestId(first)).unwrap();
@@ -101,7 +104,10 @@ mod tests {
 			assert_eq!(control.goaway().unwrap(), RequestId(first + 6));
 			control.accept(RequestId(first + 2)).unwrap();
 			for id in [first + 6, first + 8] {
-				assert!(matches!(control.accept(RequestId(id)), Err(Error::GoingAway)));
+				assert!(matches!(
+					control.accept(RequestId(id)),
+					Err(Error::Stream(crate::StreamError::GoingAway))
+				));
 			}
 			assert_eq!(control.goaway().unwrap(), RequestId(first + 6));
 		}

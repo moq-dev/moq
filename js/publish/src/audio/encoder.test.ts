@@ -312,7 +312,7 @@ function configured(): Promise<AudioEncoderConfig> {
 async function setup(order = new Order(), codec?: Codec, join?: Duration) {
 	const configuring = configured();
 
-	const track = new Moq.Track.Producer("audio").accept({ timescale: Moq.Time.Timescale.MICRO });
+	const track = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MICRO });
 	const written: [number, number][] = [];
 	const groups: number[] = [];
 	const appended: ReturnType<typeof track.appendGroup>[] = [];
@@ -523,7 +523,7 @@ test("a closed track's held audio stays off its replacement", async () => {
 		rendition.track.set(undefined);
 		await settle();
 
-		const replacement = new Moq.Track.Producer("audio").accept({ timescale: Moq.Time.Timescale.MICRO });
+		const replacement = new Moq.Track.Producer("audio", { timescale: Moq.Time.Timescale.MICRO });
 		encode.mockClear();
 		rendition.track.set(replacement);
 		await push(200_000, 4);

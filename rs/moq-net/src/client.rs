@@ -432,7 +432,10 @@ impl Client {
 					_ => ietf::Version::Draft18,
 				};
 
-				let v = self.versions.select(Version::ietf(draft)).ok_or(Error::Version)?;
+				let v = self
+					.versions
+					.select(Version::ietf(draft))
+					.ok_or(Error::Session(crate::SessionError::Version))?;
 
 				// SETUP is exchanged by the connection driver.
 				// We advertise the request path in our SETUP for URL-less transports.
@@ -490,7 +493,9 @@ impl Client {
 					ALPN_LITE_06 => lite::Version::Lite06,
 					_ => lite::Version::Lite05,
 				};
-				self.versions.select(Version::lite(version)).ok_or(Error::Version)?;
+				self.versions
+					.select(Version::lite(version))
+					.ok_or(Error::Session(crate::SessionError::Version))?;
 				return self
 					.start_lite(runtime, session, version, peer_node)
 					.map(|started| Connect::Started(Box::new(started)));
@@ -498,7 +503,7 @@ impl Client {
 			Some(ALPN_LITE_04) => {
 				self.versions
 					.select(Version::lite(lite::Version::Lite04))
-					.ok_or(Error::Version)?;
+					.ok_or(Error::Session(crate::SessionError::Version))?;
 				return self
 					.start_lite(runtime, session, lite::Version::Lite04, peer_node)
 					.map(|started| Connect::Started(Box::new(started)));
@@ -506,13 +511,16 @@ impl Client {
 			Some(ALPN_LITE_03) => {
 				self.versions
 					.select(Version::lite(lite::Version::Lite03))
-					.ok_or(Error::Version)?;
+					.ok_or(Error::Session(crate::SessionError::Version))?;
 				return self
 					.start_lite(runtime, session, lite::Version::Lite03, peer_node)
 					.map(|started| Connect::Started(Box::new(started)));
 			}
 			// No ALPN, or `moql`: negotiate moq-lite in a bidi SETUP.
-			Some(ALPN_LITE) | None => self.versions.filter(&NEGOTIATED.into()).ok_or(Error::Version)?,
+			Some(ALPN_LITE) | None => self
+				.versions
+				.filter(&NEGOTIATED.into())
+				.ok_or(Error::Session(crate::SessionError::Version))?,
 			Some(p) => return Err(Error::UnknownAlpn(p.to_string())),
 		};
 
@@ -687,9 +695,9 @@ impl Connect {
 						.iter()
 						.find(|v| coding::Version::from(**v) == server.version)
 						.copied()
-						.ok_or(Error::Version)?;
+						.ok_or(Error::Session(crate::SessionError::Version))?;
 					let Version(crate::Draft::Lite(version)) = version else {
-						return Poll::Ready(Err(Error::Version));
+						return Poll::Ready(Err(Error::Session(crate::SessionError::Version)));
 					};
 					let Self::Exchange { negotiation, stream } = std::mem::replace(self, Self::Done) else {
 						unreachable!("matched above");
@@ -1262,7 +1270,7 @@ mod tests {
 		assert_eq!(failed.count(Failure::Expired), 1);
 
 		// Anything the peer is told is "no error" is a clean close.
-		let (err, failed) = ended(Error::GoingAway);
+		let (err, failed) = ended(Error::Stream(crate::StreamError::GoingAway));
 		assert!(matches!(err, Error::Session(SessionError::Cancel)), "{err:?}");
 		assert_eq!(failed, Failures::default());
 	}
@@ -1287,7 +1295,7 @@ mod tests {
 		let (session, mut driver) =
 			futures::executor::block_on(client.connect_boxed(runtime.now(), task.clone())).unwrap();
 		task.close(SessionError::ProtocolViolation.to_code(), "malformed");
-		session.abort(Error::App(7));
+		session.abort(Error::Stream(crate::StreamError::App(7)));
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		let err = futures::executor::block_on(session.closed());

@@ -484,7 +484,7 @@ impl Server {
 		// rendition's sibling `broadcast` reference through the same origin.
 		let broadcast = match kio::clock::timeout(RESOLVE_TIMEOUT, self.inner.origin.request(name, None)).await {
 			Ok(Ok(broadcast)) => broadcast,
-			Ok(Err(moq_net::Error::Unroutable)) => return unserved(Unserved::NotLive),
+			Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))) => return unserved(Unserved::NotLive),
 			Ok(Err(err)) => {
 				tracing::warn!(%err, %name, "failed to resolve broadcast");
 				return unserved(Unserved::NotLive);

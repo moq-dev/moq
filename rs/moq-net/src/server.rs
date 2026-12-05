@@ -633,7 +633,10 @@ impl Handshaking {
 								ALPN_20 => ietf::Version::Draft20,
 								_ => ietf::Version::Draft18,
 							};
-							server.versions.select(Version::ietf(version)).ok_or(Error::Version)?;
+							server
+								.versions
+								.select(Version::ietf(version))
+								.ok_or(Error::Session(SessionError::Version))?;
 							AcceptStep::Ietf {
 								runtime,
 								session,
@@ -655,7 +658,10 @@ impl Handshaking {
 						Some(ALPN_LITE) | None => AcceptStep::Negotiate {
 							runtime,
 							session,
-							supported: server.versions.filter(&NEGOTIATED.into()).ok_or(Error::Version)?,
+							supported: server
+								.versions
+								.filter(&NEGOTIATED.into())
+								.ok_or(Error::Session(SessionError::Version))?,
 							stream: None,
 						},
 						Some(p) => return Poll::Ready(Err(Error::UnknownAlpn(p.to_string()))),
@@ -786,7 +792,10 @@ impl Handshaking {
 		session: Transport,
 		version: lite::Version,
 	) -> Result<AcceptStep, Error> {
-		server.versions.select(Version::lite(version)).ok_or(Error::Version)?;
+		server
+			.versions
+			.select(Version::lite(version))
+			.ok_or(Error::Session(SessionError::Version))?;
 		Ok(AcceptStep::Lite {
 			runtime,
 			session,
@@ -2013,7 +2022,7 @@ mod tests {
 	#[kio::test]
 	async fn a_rejection_counts_by_its_code() {
 		for (err, failed) in [
-			(Error::GoingAway, None),
+			(Error::Stream(crate::StreamError::GoingAway), None),
 			(Error::Session(SessionError::Cancel), None),
 			(
 				Error::Stream(crate::StreamError::Unauthorized),
@@ -2166,7 +2175,7 @@ mod tests {
 					.handshake(kio::clock::now(), session)
 					.await;
 				assert!(
-					matches!(result, Err(Error::ProtocolViolation)),
+					matches!(result, Err(Error::Session(SessionError::ProtocolViolation))),
 					"{alpn}: URI address accepted a SETUP path"
 				);
 				assert_eq!(observed.close_code(), Some(3));

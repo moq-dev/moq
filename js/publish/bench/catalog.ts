@@ -25,7 +25,7 @@ async function measure(tracks: number, viewers: number, clock: Manual) {
 			),
 		};
 	});
-	const output = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
+	const output = new Track.Producer("catalog.json", { timescale: Time.Timescale.MILLI });
 	serveCatalog(catalog, output, scope);
 	const subscribers = Array.from({ length: viewers }, () => {
 		return {

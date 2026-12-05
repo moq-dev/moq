@@ -123,7 +123,7 @@ impl GoAways {
 	/// session, closes the session.
 	pub fn receive(&mut self, redirect: bool) -> Result<(), Error> {
 		if std::mem::replace(&mut self.seen, true) || (redirect && !self.client) {
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(crate::SessionError::ProtocolViolation));
 		}
 		Ok(())
 	}
@@ -191,7 +191,7 @@ impl Messages {
 	) -> Poll<Result<Framed, Error>> {
 		match ready!(self.poll_next(reader, waiter))? {
 			Some(framed) => Poll::Ready(Ok(framed)),
-			None => Poll::Ready(Err(self.failed(Error::ProtocolViolation))),
+			None => Poll::Ready(Err(self.failed(Error::Session(crate::SessionError::ProtocolViolation)))),
 		}
 	}
 
@@ -335,8 +335,8 @@ pub(crate) struct Update {
 	/// The update's own Request ID.
 	pub(super) request_id: super::RequestId,
 	pub(super) priority: Option<u8>,
-	/// Why the update is refused, which fails the subscription: [`Error::GoingAway`],
-	/// [`Error::Unsupported`], a
+	/// Why the update is refused, which fails the subscription: [`StreamError::GoingAway`],
+	/// [`StreamError::NotSupported`], a
 	/// [`DecodeError::MalformedAuthToken`] for tokens that repeat, or a
 	/// [`DecodeError::MultipleAuthTokens`] for more than one token.
 	pub(super) refused: Option<Error>,
@@ -406,7 +406,10 @@ impl Update {
 	) -> (Option<Error>, Option<super::token::RequestToken>) {
 		match super::token::single(tokens) {
 			Err(err) => (Some(err.into()), None),
-			Ok(token) => (unsupported.then_some(Error::Unsupported), token),
+			Ok(token) => (
+				unsupported.then_some(Error::Stream(crate::StreamError::NotSupported)),
+				token,
+			),
 		}
 	}
 }
@@ -510,7 +513,7 @@ mod tests {
 			assert_eq!(messages.message(&mut stream.reader).await.unwrap().0, 0x07);
 			assert!(matches!(
 				messages.message(&mut stream.reader).await,
-				Err(Error::ProtocolViolation)
+				Err(Error::Session(crate::SessionError::ProtocolViolation))
 			));
 			assert_eq!(session.log.closes()[0].0, 0x03, "{version}");
 		}
@@ -574,7 +577,7 @@ mod tests {
 					fin_cancels(version),
 					waiter,
 				))),
-				Poll::Ready(Err(Error::ProtocolViolation))
+				Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)))
 			));
 			assert_eq!(session.log.closes()[0].0, 0x03);
 		}

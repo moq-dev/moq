@@ -1154,7 +1154,7 @@ impl FillGroups {
 	/// [`Error::Skipped`] if the track skipped it, or the track's abort error.
 	///
 	/// A group is named by its frame 0's timestamp, so on a timed track writing frame 0 at any
-	/// other time is [`Error::TimestampMismatch`].
+	/// other time is [`StreamError::TimestampMismatch`].
 	pub fn accept(&self, key: u64, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
 		Ok(self.inner.accept(key, info.into())?.map(group::Producer::keyed))
 	}

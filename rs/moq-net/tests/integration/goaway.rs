@@ -227,7 +227,10 @@ async fn goaway_client_redirect_refused_moq_transport_18() {
 			.client
 			.goaway(Goaway::redirect("https://elsewhere.example/"))
 			.expect_err("a client may not name a redirect URI");
-		assert!(matches!(err, moq_net::Error::ProtocolViolation));
+		assert!(matches!(
+			err,
+			moq_net::Error::Session(moq_net::SessionError::ProtocolViolation)
+		));
 		// The refusal is local, so nothing was claimed: the client may still send the
 		// empty-URI GOAWAY it was always allowed to send.
 		pair.client.goaway(Goaway::new()).expect("an empty URI is legal");

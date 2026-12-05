@@ -12,7 +12,7 @@ import { ALPN, Version as IetfVersion } from "./ietf/version.ts";
 import { Goaway } from "./lite/goaway.ts";
 import { StreamId } from "./lite/stream.ts";
 import { ALPN_06, Version as LiteVersion } from "./lite/version.ts";
-import { createMockTransportPair, type MockTransport, textFrame } from "./mock.ts";
+import { createMockTransportPair, frameText, type MockTransport, textFrame } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Stream, Writer } from "./stream.ts";
@@ -153,7 +153,7 @@ async function handover(kind: "lite" | "ietf"): Promise<void> {
 		});
 
 		const video = front.track("video").subscribe().ordered();
-		expect(await video.readString()).toBe("one");
+		expect(await video.readFrame().then(frameText)).toBe("one");
 		armVideo = false;
 
 		const opened = pair.client.sendStreams.bidi.length;
@@ -173,16 +173,16 @@ async function handover(kind: "lite" | "ietf"): Promise<void> {
 		for (const producer of served) {
 			if (producer.closed.peek() === undefined) producer.writeFrame(textFrame("two", Timestamp.fromMillis(1)));
 		}
-		expect(await video.readString()).toBe("two");
+		expect(await video.readFrame().then(frameText)).toBe("two");
 
 		// With no replacement yet, a new subscribe opens on the draining session instead of failing.
 		const later = front.track("later").subscribe().ordered();
-		expect(await later.readString()).toBe("from-draining");
+		expect(await later.readFrame().then(frameText)).toBe("from-draining");
 
 		// A fresh consumer caches nothing, so the publisher's answer proves the FETCH reached the wire.
 		const fetched = wireOf(client).consume(Path.from("room")).track("video").fetchGroup(0n);
 		const group = await fetched;
-		expect(await group.readString()).toBe("one");
+		expect(await group.readFrame().then(frameText)).toBe("one");
 		group.close();
 
 		// A new announce-interest opens too, and sees the route draining.
@@ -212,7 +212,7 @@ async function handover(kind: "lite" | "ietf"): Promise<void> {
 		expect(fresh.active.peek()).not.toBe(front);
 		const audio = fresh.active.peek()?.track("audio").subscribe().ordered();
 		if (!audio) throw new Error("replacement did not answer");
-		expect(await audio.readString()).toBe("from-replacement");
+		expect(await audio.readFrame().then(frameText)).toBe("from-replacement");
 		// Once the replacement wins, nothing new opens on the draining session.
 		expect(pair.client.sendStreams.bidi.length).toBe(drainingOpened);
 		expect(pair2.client.sendStreams.bidi.length).toBeGreaterThan(0);
@@ -329,7 +329,7 @@ async function routeDeath(kind: "lite" | "ietf", after: boolean): Promise<void> 
 		const front = request.active.peek();
 		if (!front) throw new Error("no route");
 		const video = front.track("video").subscribe().ordered();
-		expect(await video.readString()).toBe("one");
+		expect(await video.readFrame().then(frameText)).toBe("one");
 
 		if (inject && goawayBytes) await inject.inject(goawayBytes);
 		else await sendLiteGoaway(pair.server);
@@ -353,7 +353,7 @@ async function routeDeath(kind: "lite" | "ietf", after: boolean): Promise<void> 
 		for (const producer of served) {
 			if (producer.closed.peek() === undefined) producer.writeFrame(textFrame("two", Timestamp.fromMillis(1)));
 		}
-		expect(await video.readString()).toBe("two");
+		expect(await video.readFrame().then(frameText)).toBe("two");
 
 		// A draining close of a session still serving a live track gives up after its drain.
 		const closing = server.close().catch(() => {});
@@ -362,7 +362,7 @@ async function routeDeath(kind: "lite" | "ietf", after: boolean): Promise<void> 
 		await expect(
 			(async () => {
 				for (;;) {
-					if ((await video.readString()) === undefined) return "ended cleanly";
+					if ((await video.readFrame().then(frameText)) === undefined) return "ended cleanly";
 				}
 			})(),
 		).rejects.toThrow();

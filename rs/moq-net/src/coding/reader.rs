@@ -606,7 +606,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			}
 			// A FIN mid-payload: the declared size never arrived.
 			if ended {
-				break Err(Error::WrongSize);
+				break Err(Error::Stream(StreamError::WrongSize));
 			}
 		};
 
@@ -1257,7 +1257,7 @@ mod tests {
 		let waiter = &kio::Waiter::noop();
 		assert!(matches!(
 			reader.poll_read_frame(waiter, &mut frame),
-			Poll::Ready(Err(Error::WrongSize))
+			Poll::Ready(Err(Error::Stream(StreamError::WrongSize)))
 		));
 	}
 

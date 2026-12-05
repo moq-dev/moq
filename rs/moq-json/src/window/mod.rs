@@ -107,7 +107,9 @@ mod test {
 		let (mut producer, mut track) = producer_on(Config::default(), timed());
 		assert!(matches!(
 			producer.push(&json!({ "n": 0 }), key()),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		assert_eq!(
 			track.largest().now_or_never().flatten().map(|position| position.group),
@@ -141,7 +143,9 @@ mod test {
 		let refused = |result: crate::Result<()>| {
 			assert!(matches!(
 				result,
-				Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+				Err(crate::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::TimestampMismatch
+				)))
 			));
 		};
 
@@ -172,7 +176,6 @@ mod test {
 			.create_track("test", timed())
 			.unwrap();
 		let mut live = consumer(track.subscribe(None));
-		let late = track.subscribe(None);
 		let mut producer = Producer::new(track, Config::default());
 		let at = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
 
@@ -205,8 +208,8 @@ mod test {
 		// gets the header frame's time rather than the record's original push time.
 		producer.cut().unwrap();
 		producer.push(&rec(3), at(400)).unwrap();
-		let late = late.with_range(1..);
-		let mut late = consumer(late);
+		// Joining at the latest group, as the default subscription does.
+		let mut late = consumer(producer.consume());
 		let events: Vec<_> = drain_timed(&mut late).into_iter().map(|e| (e.value, e.at)).collect();
 		assert_eq!(
 			events,
@@ -561,15 +564,8 @@ mod test {
 			producer.push(&rec(n), key()).unwrap();
 		}
 		producer.pop(3, key()).unwrap();
-		let mut subscriber = producer.consume();
-		let largest = subscriber
-			.largest()
-			.now_or_never()
-			.flatten()
-			.map(|position| position.group)
-			.unwrap();
-		subscriber = subscriber.with_range(largest..);
-		let mut fresh = consumer(subscriber);
+		// The default subscription joins at the latest group, where the window starts.
+		let mut fresh = consumer(producer.consume());
 		let _finished = producer.finish().unwrap();
 
 		// Joining at offset 3 must not report 3 skips for records that were never this reader's to

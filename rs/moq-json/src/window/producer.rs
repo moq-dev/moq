@@ -360,7 +360,7 @@ struct Track {
 }
 
 impl Track {
-	/// `timestamp` at the track's timescale, or [`moq_net::Error::TimestampMismatch`] when it is
+	/// `timestamp` at the track's timescale, or [`moq_net::StreamError::TimestampMismatch`] when it is
 	/// unscaled on a timed track, scaled on a scale-less one, or beyond what the scale can hold.
 	///
 	/// An edit checks this before encoding. Found by `write_frame` instead, the mismatch would
@@ -382,8 +382,8 @@ impl Track {
 	/// Write the header as the first frame of a new group starting at `timestamp`, then close the
 	/// previous group.
 	///
-	/// A start at or before the newest group's is [`moq_net::Error::TimestampMismatch`], and a
-	/// frame too large [`moq_net::Error::FrameTooLarge`]: both are refused before the previous
+	/// A start at or before the newest group's is [`moq_net::StreamError::TimestampMismatch`], and a
+	/// frame too large [`moq_net::StreamError::FrameTooLarge`]: both are refused before the previous
 	/// group closes, leaving no group behind.
 	fn write_header(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
 		let group = self.inner.append_group(Frame::new(timestamp, payload))?;
@@ -573,14 +573,22 @@ mod tests {
 		let aborted = other
 			.append_group(Frame::new(moq_net::Timestamp::unscaled(1), b"{}".as_slice()))
 			.unwrap();
-		other.abort(moq_net::Error::GroupTooLarge).unwrap();
+		other
+			.abort(moq_net::Error::Stream(moq_net::StreamError::GroupTooLarge))
+			.unwrap();
 		let open = inner.track.group.replace(aborted).expect("an open group");
 		let _finished = open.finish().unwrap();
 		let err = inner
 			.track
 			.write_header(moq_net::Timestamp::unscaled(2), bytes::Bytes::from_static(b"{}"))
 			.unwrap_err();
-		assert!(matches!(err, crate::Error::Net(moq_net::Error::GroupTooLarge)), "{err}");
+		assert!(
+			matches!(
+				err,
+				crate::Error::Net(moq_net::Error::Stream(moq_net::StreamError::GroupTooLarge))
+			),
+			"{err}"
+		);
 		assert!(inner.track.group.is_none());
 		drop(inner);
 

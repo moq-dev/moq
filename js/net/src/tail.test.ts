@@ -8,7 +8,7 @@ import * as Ietf from "./ietf/index.ts";
 import { NO_MAX_DELAY } from "./internal.ts";
 import { MAX_RUNS, GRACE as TAIL_GRACE_MS } from "./ledger.ts";
 import * as Lite from "./lite/index.ts";
-import { createMockTransportPair, manual, textFrame } from "./mock.ts";
+import { createMockTransportPair, frameText, manual, textFrame } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { withMax } from "./subscription.test-util.ts";
@@ -54,7 +54,7 @@ async function session(protocol: string) {
 async function readAll(reader: Ordered): Promise<string[]> {
 	const out: string[] = [];
 	for (;;) {
-		const next = await reader.readString();
+		const next = await reader.readFrame().then(frameText);
 		if (next === undefined) return out;
 		out.push(next);
 	}
@@ -68,9 +68,9 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 		const { video, reader, close } = await session(alpn);
 		try {
 			video.writeFrame(textFrame("0", Timestamp.fromMillis(0)));
-			expect(await reader.readString()).toBe("0");
+			expect(await reader.readFrame().then(frameText)).toBe("0");
 			video.writeFrame(textFrame("1", Timestamp.fromMillis(1)));
-			expect(await reader.readString()).toBe("1");
+			expect(await reader.readFrame().then(frameText)).toBe("1");
 
 			video.finishAt({ group: 3n, frame: 0 });
 			expect(await reader.finished()).toEqual({ group: 3n, frame: 0 });
@@ -95,7 +95,7 @@ test.each([Ietf.ALPN.DRAFT_22])("%s: END_OF_TRACK carries the declared end", asy
 	const { video, reader, close } = await session(alpn);
 	try {
 		video.writeFrame(textFrame("0", Timestamp.fromMillis(0)));
-		expect(await reader.readString()).toBe("0");
+		expect(await reader.readFrame().then(frameText)).toBe("0");
 
 		video.finishAt({ group: 4n, frame: 0 });
 		video.writeFrame(textFrame("1", Timestamp.fromMillis(1)));

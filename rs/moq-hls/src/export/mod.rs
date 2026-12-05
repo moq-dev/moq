@@ -4233,15 +4233,16 @@ mod tests {
 		let test = Groups::new();
 		let rendition = test.rendition("video0");
 		let mut segments = rendition.segments();
-		test.renditions
-			.finish(Err(crate::Error::Moq(moq_net::Error::Unroutable)));
+		test.renditions.finish(Err(crate::Error::Moq(moq_net::Error::Stream(
+			moq_net::StreamError::Unroutable,
+		))));
 		// Wrapped, so a recorder can tell the final failure from a retryable fetch error.
 		for _ in 0..2 {
 			let Err(err) = segments.next().await else {
 				panic!("a failed catalog ends the cursor");
 			};
 			assert!(
-				matches!(&err, crate::Error::CatalogFailed { source } if matches!(**source, crate::Error::Moq(moq_net::Error::Unroutable))),
+				matches!(&err, crate::Error::CatalogFailed { source } if matches!(**source, crate::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))),
 				"{err}"
 			);
 		}

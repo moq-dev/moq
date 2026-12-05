@@ -95,7 +95,9 @@ fn list(data: &Bytes, version: Version, immutable: bool) -> Result<List, Error> 
 	let mut previous = 0u64;
 	while !decoder.is_empty() {
 		let key = decoder.varint()?;
-		let id = previous.checked_add(key).ok_or(Error::MalformedTrack)?;
+		let id = previous
+			.checked_add(key)
+			.ok_or(Error::Stream(crate::StreamError::MalformedTrack))?;
 		previous = id;
 		let value = if id % 2 == 0 {
 			let value = decoder.varint()?;
@@ -107,20 +109,21 @@ fn list(data: &Bytes, version: Version, immutable: bool) -> Result<List, Error> 
 				_ => false,
 			};
 			if repeated {
-				return Err(Error::MalformedTrack);
+				return Err(Error::Stream(crate::StreamError::MalformedTrack));
 			}
 			Value::Int(value)
 		} else {
 			let bytes = decoder.bytes()?;
 			if bytes.len() > u16::MAX as usize {
-				return Err(Error::MalformedTrack);
+				return Err(Error::Stream(crate::StreamError::MalformedTrack));
 			}
 			let bytes = data.slice_ref(bytes);
 			if id == 0x0b {
 				if immutable || std::mem::replace(&mut result.immutable, true) {
-					return Err(Error::MalformedTrack);
+					return Err(Error::Stream(crate::StreamError::MalformedTrack));
 				}
-				let nested = list(&bytes, version, true).map_err(|_| Error::MalformedTrack)?;
+				let nested =
+					list(&bytes, version, true).map_err(|_| Error::Stream(crate::StreamError::MalformedTrack))?;
 				result.sealed_inflated = nested.inflated;
 				// Each appears once, inside the Immutable Properties or outside them.
 				for (outer, inner) in [
@@ -132,7 +135,7 @@ fn list(data: &Bytes, version: Version, immutable: bool) -> Result<List, Error> 
 					if let Some(value) = inner
 						&& outer.replace(value).is_some()
 					{
-						return Err(Error::MalformedTrack);
+						return Err(Error::Stream(crate::StreamError::MalformedTrack));
 					}
 				}
 			}
@@ -211,11 +214,11 @@ pub(crate) struct Checked {
 /// as the publisher sent them.
 pub(crate) fn check(bytes: &Bytes, version: Version) -> Result<Checked, Error> {
 	if bytes.is_empty() || bytes.len() > MAX_BLOCK {
-		return Err(Error::MalformedTrack);
+		return Err(Error::Stream(crate::StreamError::MalformedTrack));
 	}
 	let parsed = list(bytes, version, false)?;
 	if !parsed.values.is_sorted_by_key(|property| property.id) {
-		return Err(Error::MalformedTrack);
+		return Err(Error::Stream(crate::StreamError::MalformedTrack));
 	}
 	Ok(Checked {
 		immutable: parsed.immutable,
@@ -232,7 +235,7 @@ pub(super) fn compression(data: Vec<u8>, version: Version, inflated: Option<u64>
 	if let Some(sealed) = parsed.sealed_inflated {
 		return match inflated == Some(sealed) {
 			true => serialize(&parsed.values, version),
-			false => Err(Error::Unsupported),
+			false => Err(Error::Stream(crate::StreamError::NotSupported)),
 		};
 	}
 	parsed.values.retain(|p| p.id != super::flate::INFLATED);
@@ -244,7 +247,7 @@ pub(super) fn compression(data: Vec<u8>, version: Version, inflated: Option<u64>
 	}
 	let out = serialize(&parsed.values, version)?;
 	if out.len() > MAX_BLOCK {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(out)
 }
@@ -252,7 +255,7 @@ pub(super) fn compression(data: Vec<u8>, version: Version, inflated: Option<u64>
 /// A compressed frame must declare its inflated size; a plain frame must not.
 pub(super) fn inflated(size: Option<u64>, compressed: bool) -> Result<Option<u64>, Error> {
 	if size.is_some() != compressed {
-		return Err(Error::MalformedTrack);
+		return Err(Error::Stream(crate::StreamError::MalformedTrack));
 	}
 	Ok(size)
 }
@@ -281,7 +284,7 @@ pub(crate) fn read(data: &Bytes, version: Version) -> Result<Decoded, Error> {
 pub(crate) fn unframed(data: &Bytes, version: Version) -> Result<Properties, Error> {
 	let decoded = decode(data, version, false)?;
 	if decoded.inflated.is_some() {
-		return Err(Error::MalformedTrack);
+		return Err(Error::Stream(crate::StreamError::MalformedTrack));
 	}
 	Ok(decoded.properties)
 }
@@ -295,7 +298,7 @@ fn decode(data: &Bytes, version: Version, framed: bool) -> Result<Decoded, Error
 		block: block(&parsed.values, version)?,
 	};
 	if properties.heap() > MAX_BLOCK as u64 {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(Decoded {
 		properties,
@@ -314,7 +317,7 @@ pub(crate) fn write(properties: &Properties, source: Option<Version>, version: V
 	let Some(block) = &properties.block else {
 		return Ok(Vec::new());
 	};
-	let source = source.ok_or(Error::MalformedTrack)?;
+	let source = source.ok_or(Error::Stream(crate::StreamError::MalformedTrack))?;
 	// Between draft-18 and draft-22, forwarding 0x06 would give it a different meaning.
 	// A mutable one is dropped; a sealed one is refused.
 	if has_delivery_timeout(source) == has_delivery_timeout(version) {
@@ -323,13 +326,13 @@ pub(crate) fn write(properties: &Properties, source: Option<Version>, version: V
 	}
 	let values = values(block, source)?;
 	if sealed_key(&values, source, 0x06)? {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	let out = serialize(values.iter().filter(|property| property.id != 0x06), version)?;
 	// Another draft's varints can be wider, so a block re-encoded for it may not fit:
 	// refused, as the receiver would refuse it.
 	if out.len() > MAX_BLOCK {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(out)
 }
@@ -351,14 +354,14 @@ pub(crate) fn write_with_tie(
 	let Some(block) = &properties.block else {
 		return own_properties(None, new_tie, version);
 	};
-	let source = source.ok_or(Error::MalformedTrack)?;
+	let source = source.ok_or(Error::Stream(crate::StreamError::MalformedTrack))?;
 	let mut props = values(block, source)?;
 	let drop_delivery_timeout = has_delivery_timeout(source) != has_delivery_timeout(version);
 	if drop_delivery_timeout && sealed_key(&props, source, 0x06)? {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	if sealed_key(&props, source, TIMESTAMP_TIE)? || sealed_key(&props, source, PRIOR_OBJECT_ID_GAP)? {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	props.retain(|p| p.id != TIMESTAMP_TIE && p.id != PRIOR_OBJECT_ID_GAP && (!drop_delivery_timeout || p.id != 0x06));
 	if let Some(tie_val) = new_tie.filter(|v| *v > 0) {
@@ -370,7 +373,7 @@ pub(crate) fn write_with_tie(
 	}
 	let out = serialize(&props, version)?;
 	if out.len() > MAX_BLOCK {
-		return Err(Error::Unsupported);
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(out)
 }
@@ -381,7 +384,7 @@ fn sealed_key(values: &[Property], version: Version, id: u64) -> Result<bool, Er
 		return Ok(false);
 	};
 	let Value::Bytes(bytes) = &sealed.value else {
-		return Err(Error::MalformedTrack);
+		return Err(Error::Stream(crate::StreamError::MalformedTrack));
 	};
 	let nested = list(bytes, version, true)?;
 	Ok(nested.values.iter().any(|property| property.id == id))
@@ -486,7 +489,7 @@ mod tests {
 			for repeated in [&[0x3c, 1, 0, 1][..], &[0x0b, 2, 0x3c, 5, 0x3c - 0x0b, 5][..]] {
 				assert!(matches!(
 					read(&Bytes::copy_from_slice(repeated), version),
-					Err(Error::MalformedTrack)
+					Err(Error::Stream(crate::StreamError::MalformedTrack))
 				));
 			}
 		}
@@ -523,12 +526,12 @@ mod tests {
 		);
 		assert!(matches!(
 			write(&decoded.properties, Some(Version::Draft22), Version::Draft18),
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 		let legacy = read(&sealed, Version::Draft18).unwrap();
 		assert!(matches!(
 			write(&legacy.properties, Some(Version::Draft18), Version::Draft22),
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 	}
 
@@ -568,7 +571,10 @@ mod compression_tests {
 			fields: None,
 			inflated: inflated(Some(crate::group::MAX_CACHE_BYTES + 1), true).unwrap(),
 		};
-		assert!(matches!(group.create_object(header), Err(Error::FrameTooLarge)));
+		assert!(matches!(
+			group.create_object(header),
+			Err(Error::Stream(crate::StreamError::FrameTooLarge))
+		));
 	}
 
 	fn property(id: u64, value: u64) -> Property {
@@ -602,7 +608,10 @@ mod compression_tests {
 				},
 			] {
 				let wire = serialize([&value], version).unwrap();
-				assert!(matches!(unframed(&wire.into(), version), Err(Error::MalformedTrack)));
+				assert!(matches!(
+					unframed(&wire.into(), version),
+					Err(Error::Stream(crate::StreamError::MalformedTrack))
+				));
 			}
 		}
 	}
@@ -624,16 +633,16 @@ mod compression_tests {
 			assert!(super::super::flate::egress_object(&decoded.properties, Some(version), true).is_ok());
 			assert!(matches!(
 				super::super::flate::egress_object(&decoded.properties, Some(version), false),
-				Err(Error::Unsupported)
+				Err(Error::Stream(crate::StreamError::NotSupported))
 			));
 			assert_eq!(compression(wire.clone(), version, Some(23)).unwrap(), wire);
 			assert!(matches!(
 				compression(wire.clone(), version, None),
-				Err(Error::Unsupported)
+				Err(Error::Stream(crate::StreamError::NotSupported))
 			));
 			assert!(matches!(
 				compression(wire.clone(), version, Some(24)),
-				Err(Error::Unsupported)
+				Err(Error::Stream(crate::StreamError::NotSupported))
 			));
 			let repeated = serialize([&sealed, &property(super::super::flate::INFLATED, 23)], version).unwrap();
 			assert!(read(&repeated.into(), version).is_err());
@@ -703,7 +712,10 @@ mod compression_tests {
 			assert_eq!(read(&wire.into(), version).unwrap().tie, Some(9), "{version}");
 
 			let repeated = serialize([&sealed, &property(TIMESTAMP_TIE, 2)], version).unwrap();
-			assert!(matches!(read(&repeated.into(), version), Err(Error::MalformedTrack)));
+			assert!(matches!(
+				read(&repeated.into(), version),
+				Err(Error::Stream(crate::StreamError::MalformedTrack))
+			));
 		}
 	}
 }

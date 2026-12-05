@@ -632,7 +632,7 @@ fn join(prefixes: &Prefixes) -> String {
 pub(crate) fn error(reason: &lease::Reason) -> moq_net::Error {
 	match reason {
 		lease::Reason::Expired => moq_net::Error::Expired,
-		lease::Reason::Shutdown => moq_net::Error::GoingAway,
+		lease::Reason::Shutdown => moq_net::Error::Stream(moq_net::StreamError::GoingAway),
 		_ => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 	}
 }
