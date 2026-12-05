@@ -338,13 +338,10 @@ fn import_eac3_catalog() {
 /// document the capture, the audio path is what's under test) and the PMT,
 /// which evidences that the Kyrion itself pairs stream_type 0x81 with the
 /// 'AC-3' registration descriptor, the same announcement our export writes.
-/// `bbb_cbr.ts` is `scte35/bbb5s.ts` remuxed at a constant 400 kb/s (`ffmpeg -i
-/// scte35/bbb5s.ts -t 2.8 -c copy -muxrate 400000 -f mpegts bbb_cbr.ts`): ffmpeg
-/// byte-locks the PCR to the mux rate and fills the rest with null packets, so the
-/// whole-multiplex rate lands in the catalog exactly.
+/// [`BBB_CBR`](super::fixture::BBB_CBR) is constant-rate, so its mux rate lands in the catalog exactly.
 #[test]
 fn import_records_the_cbr_mux_rate() {
-	let data = include_bytes!("test_data/bbb_cbr.ts");
+	let data = super::fixture::BBB_CBR;
 	let catalog = import_ts_ext(data);
 
 	let rate = catalog.ext.mpegts.mux_rate.expect("a CBR source records its mux rate");
@@ -741,7 +738,7 @@ async fn import_stream(data: &[u8]) -> Imported {
 /// the offset their PES headers gave them, and the catalog clock maps it to the arrival time.
 #[tokio::test]
 async fn import_publishes_stream_pts_on_an_arrival_clock() {
-	let data: &[u8] = include_bytes!("test_data/bbb_cbr.ts");
+	let data: &[u8] = super::fixture::BBB_CBR;
 	let hours = std::time::Duration::from_secs(10 * 3600);
 	let original = import_stream(data).await;
 	let shifted = import_stream(&shift_clock(data, hours.as_secs() * 90_000)).await;

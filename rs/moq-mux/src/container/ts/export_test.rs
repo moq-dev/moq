@@ -2401,7 +2401,7 @@ async fn read_frames(consumer: &moq_net::broadcast::Consumer, name: &str, kind: 
 /// the frames a subscriber reads back, and only video counts keyframes.
 #[tokio::test(start_paused = true)]
 async fn stats_count_what_the_import_writes_and_the_export_reads() {
-	let data = include_bytes!("test_data/bbb_cbr.ts");
+	let data = super::fixture::BBB_CBR;
 
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
@@ -8173,12 +8173,12 @@ async fn export_fixture(data: &[u8], mux_rate: Option<u64>) -> BytesMut {
 	ts
 }
 
-/// `bbb_cbr.ts` is a 400 kb/s multiplex carrying 167 kb/s of media, which import
+/// `BBB_CBR` is a 400 kb/s multiplex carrying 167 kb/s of media, which import
 /// records as such, so export pads the media back to the recorded rate, and a packet a slot
 /// more for its own clock and framing.
 #[tokio::test(start_paused = true)]
 async fn export_pads_to_the_recorded_mux_rate() {
-	let ts = export_fixture(include_bytes!("test_data/bbb_cbr.ts"), None).await;
+	let ts = export_fixture(super::fixture::BBB_CBR, None).await;
 	let clocked = Clocked::of(&ts);
 	assert!(clocked.nulls > 0, "no null stuffing was emitted");
 	let rate = clocked.rate();
@@ -8196,7 +8196,7 @@ async fn export_pads_to_the_recorded_mux_rate() {
 /// The builder override wins over the catalog's recorded rate.
 #[tokio::test(start_paused = true)]
 async fn export_mux_rate_override_beats_the_catalog() {
-	let ts = export_fixture(include_bytes!("test_data/bbb_cbr.ts"), Some(1_000_000)).await;
+	let ts = export_fixture(super::fixture::BBB_CBR, Some(1_000_000)).await;
 	let rate = Clocked::of(&ts).rate();
 	assert!(
 		rate.abs_diff(1_000_000) * 100 <= 1_000_000,
@@ -8210,7 +8210,7 @@ async fn export_mux_rate_override_beats_the_catalog() {
 #[tokio::test(start_paused = true)]
 async fn export_mux_rate_override_is_bounded() {
 	for rate in [0, i64::MAX as u64] {
-		let ts = export_fixture(include_bytes!("test_data/bbb_cbr.ts"), Some(rate)).await;
+		let ts = export_fixture(super::fixture::BBB_CBR, Some(rate)).await;
 		assert_eq!(
 			Clocked::of(&ts).nulls,
 			0,

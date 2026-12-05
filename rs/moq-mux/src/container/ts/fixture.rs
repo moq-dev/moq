@@ -5,6 +5,14 @@ use std::collections::HashMap;
 
 use super::psi;
 
+/// `scte35/bbb5s.ts` remuxed at a constant 400 kb/s (`ffmpeg -i scte35/bbb5s.ts -c copy -muxrate
+/// 400000 -f mpegts bbb5s_cbr.ts`): ffmpeg byte-locks the PCR to the mux rate and fills the rest
+/// with null packets, so the whole-multiplex rate lands in the catalog exactly.
+pub(super) const BBB5S_CBR: &[u8] = include_bytes!("test_data/bbb5s_cbr.ts");
+
+/// The first 2.8 seconds of [`BBB5S_CBR`], which is all a test cut at `-t 2.8` needs.
+pub(super) const BBB_CBR: &[u8] = BBB5S_CBR.split_at(144_948).0;
+
 /// Builds a transport stream packet by packet.
 #[derive(Default)]
 pub(super) struct Mux {

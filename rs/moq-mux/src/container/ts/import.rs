@@ -5498,12 +5498,7 @@ pub(super) mod test {
 			.track(&name)
 			.unwrap()
 			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(RECORDING_MAX_AGE),
-						max: Some(RECORDING_MAX_AGE),
-					},
-				)]),
+				crate::container::test_util::live(RECORDING_MAX_AGE),
 			)
 			.await
 			.unwrap();
@@ -6187,12 +6182,7 @@ pub(super) mod test {
 			.track(&name)
 			.unwrap()
 			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(RECORDING_MAX_AGE),
-						max: Some(RECORDING_MAX_AGE),
-					},
-				)]),
+				crate::container::test_util::live(RECORDING_MAX_AGE),
 			)
 			.await
 			.unwrap();
@@ -7364,12 +7354,7 @@ pub(super) mod test {
 			.track(hang::catalog::Catalog::DEFAULT_NAME)
 			.unwrap()
 			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(RECORDING_MAX_AGE),
-						max: Some(RECORDING_MAX_AGE),
-					},
-				)]),
+				crate::container::test_util::live(RECORDING_MAX_AGE),
 			)
 			.await
 			.unwrap();
@@ -7712,12 +7697,7 @@ pub(super) mod test {
 			.track(&name)
 			.unwrap()
 			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(RECORDING_MAX_AGE),
-						max: Some(RECORDING_MAX_AGE),
-					},
-				)]),
+				crate::container::test_util::live(RECORDING_MAX_AGE),
 			)
 			.await
 			.unwrap();
@@ -8014,12 +7994,7 @@ pub(super) mod test {
 		// A generous max delay: the default of zero would shed every non-latest group, the
 		// declared breaks among them, and the subscribe start is resolved from it too, so
 		// it has to reach back past a 30 s leap to the first frame.
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(std::time::Duration::from_secs(3600)),
-				max: Some(std::time::Duration::from_secs(3600)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(std::time::Duration::from_secs(3600));
 		let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
 		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(kind));
 		let mut frames = Vec::new();
@@ -9335,12 +9310,7 @@ pub(super) mod test {
 		name: &str,
 		kind: crate::container::Kind,
 	) -> Vec<crate::container::Frame> {
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(3600)),
-				max: Some(Duration::from_secs(3600)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(Duration::from_secs(3600));
 		let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
 		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(kind));
 		let mut frames = Vec::new();
@@ -11396,12 +11366,7 @@ pub(super) mod test {
 				.track(&name)
 				.unwrap()
 				.subscribe(
-					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-						moq_net::track::Start::Live {
-							min: Some(RECORDING_MAX_AGE),
-							max: Some(RECORDING_MAX_AGE),
-						},
-					)]),
+					crate::container::test_util::live(RECORDING_MAX_AGE),
 				)
 				.await
 				.unwrap();

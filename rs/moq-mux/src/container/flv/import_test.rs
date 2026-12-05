@@ -131,12 +131,7 @@ async fn import_emits_frames() {
 		.track(&video_name)
 		.unwrap()
 		.subscribe(
-			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-				moq_net::track::Start::Live {
-					min: Some(Duration::from_secs(1)),
-					max: Some(Duration::from_secs(1)),
-				},
-			)]),
+			crate::container::test_util::live(Duration::from_secs(1)),
 		)
 		.await
 		.unwrap();
@@ -598,12 +593,7 @@ async fn config_churn_keeps_flat_state() {
 		.track(&replaced)
 		.unwrap()
 		.subscribe(
-			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-				moq_net::track::Start::Live {
-					min: Some(Duration::from_secs(1)),
-					max: Some(Duration::from_secs(1)),
-				},
-			)]),
+			crate::container::test_util::live(Duration::from_secs(1)),
 		)
 		.await
 		.unwrap();
@@ -619,12 +609,7 @@ async fn config_churn_keeps_flat_state() {
 		.track(snap.video.renditions.keys().next().unwrap())
 		.unwrap()
 		.subscribe(
-			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-				moq_net::track::Start::Live {
-					min: Some(Duration::from_secs(1)),
-					max: Some(Duration::from_secs(1)),
-				},
-			)]),
+			crate::container::test_util::live(Duration::from_secs(1)),
 		)
 		.await
 		.unwrap();
@@ -670,12 +655,7 @@ async fn import_enhanced_av1() {
 		.track(name)
 		.unwrap()
 		.subscribe(
-			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-				moq_net::track::Start::Live {
-					min: Some(Duration::from_secs(1)),
-					max: Some(Duration::from_secs(1)),
-				},
-			)]),
+			crate::container::test_util::live(Duration::from_secs(1)),
 		)
 		.await
 		.unwrap();
@@ -809,12 +789,7 @@ async fn import_reports_negative_pts_and_can_resume() {
 		.track(name)
 		.unwrap()
 		.subscribe(
-			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-				moq_net::track::Start::Live {
-					min: Some(Duration::from_secs(1)),
-					max: Some(Duration::from_secs(1)),
-				},
-			)]),
+			crate::container::test_util::live(Duration::from_secs(1)),
 		)
 		.await
 		.unwrap();
@@ -854,12 +829,7 @@ async fn import_enhanced_hvc1_applies_composition_time() {
 		.track(name)
 		.unwrap()
 		.subscribe(
-			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-				moq_net::track::Start::Live {
-					min: Some(Duration::from_secs(1)),
-					max: Some(Duration::from_secs(1)),
-				},
-			)]),
+			crate::container::test_util::live(Duration::from_secs(1)),
 		)
 		.await
 		.unwrap();
@@ -1205,12 +1175,7 @@ async fn a_changed_sequence_header_waits_for_its_keyframe() {
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let mut importer = Import::new(broadcast, catalog.reserve());
 	let replay = || {
-		moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(3600)),
-				max: Some(Duration::from_secs(3600)),
-			},
-		)])
+		crate::container::test_util::live(Duration::from_secs(3600))
 	};
 	importer.decode(&headers).unwrap();
 	importer.decode(&keyframe).unwrap();
@@ -1384,12 +1349,7 @@ async fn audio_groups(data: &[u8]) -> Vec<(u64, Option<u64>)> {
 
 /// Each group of the track `name`, by start, with its declared end.
 async fn groups_of(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<(u64, Option<u64>)> {
-	let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-		moq_net::track::Start::Live {
-			min: Some(Duration::from_secs(3600)),
-			max: Some(Duration::from_secs(3600)),
-		},
-	)]);
+	let replay = crate::container::test_util::live(Duration::from_secs(3600));
 	let mut track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
 	let mut groups = Vec::new();
 	while let Some(mut group) = track.recv_group().await.unwrap() {
@@ -1435,12 +1395,7 @@ async fn a_full_opus_group_closes_at_once() {
 
 	let snapshot = catalog.snapshot();
 	let name = snapshot.audio.renditions.keys().next().unwrap();
-	let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-		moq_net::track::Start::Live {
-			min: Some(Duration::from_secs(3600)),
-			max: Some(Duration::from_secs(3600)),
-		},
-	)]);
+	let replay = crate::container::test_util::live(Duration::from_secs(3600));
 	let mut track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
 	let mut group = track.recv_group().await.unwrap().unwrap();
 	for _ in 0..5 {

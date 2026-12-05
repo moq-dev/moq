@@ -2252,12 +2252,7 @@ mod tests {
 		});
 		control
 			.update(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(30)),
-						max: Some(Duration::from_secs(30)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(30)),
 			)
 			.unwrap();
 		consumer
@@ -2270,12 +2265,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -2347,12 +2337,7 @@ mod tests {
 		let track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let subscription =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		let mut consumer = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Audio));
 		let mut head = Lazy::new(&track);
@@ -2390,12 +2375,7 @@ mod tests {
 		let mut track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let subscription =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		let mut reader = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Audio));
 		write_marker_group(&mut track, ts(1_000_000));
@@ -2520,12 +2500,7 @@ mod tests {
 		let requests = copy.track.requests();
 		let subscriber = copy
 			.subscribe_with(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(100)),
-						max: Some(Duration::from_millis(100)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(100)),
 			)
 			.await;
 		let mut reader = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
@@ -2580,12 +2555,7 @@ mod tests {
 		let mut track = track_producer("data", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscriber =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
-						max: Some(Duration::from_secs(1)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(1)),
 			);
 		let mut reader = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
 		assert_eq!(reader.arrival(), None, "nothing read yet");
@@ -2628,12 +2598,7 @@ mod tests {
 		write_group(&mut track, &[ts(20_000)]);
 		let subscriber =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
-						max: Some(Duration::from_secs(1)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(1)),
 			);
 		let mut reader = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Audio)).live();
 		assert!(matches!(
@@ -2655,12 +2620,7 @@ mod tests {
 		write_group(&mut track, &[ts(40_000)]);
 		let subscriber =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(50)),
-						max: Some(Duration::from_millis(50)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(50)),
 			);
 		let mut reader = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Audio));
 		assert!(matches!(
@@ -2747,12 +2707,7 @@ mod tests {
 			.track("data")
 			.unwrap()
 			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
-						max: Some(Duration::from_secs(1)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(1)),
 			)
 			.await
 			.unwrap();
@@ -2779,12 +2734,7 @@ mod tests {
 		let (mut open, rest) = in_flight(&track, ts(0));
 		let subscriber =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
-						max: Some(Duration::from_secs(1)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(1)),
 			);
 		let mut reader = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Audio)).live();
 		// The newest group's first frame is still in flight, so the start waits, though the
@@ -2824,12 +2774,7 @@ mod tests {
 		let requests = copy.track.requests();
 		let subscriber = copy
 			.subscribe_with(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(budget),
-						max: Some(budget),
-					},
-				)]),
+				crate::container::test_util::live(budget),
 			)
 			.await;
 		let mut reader = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
@@ -2902,12 +2847,7 @@ mod tests {
 		let requests = copy.track.requests();
 		let subscriber = copy
 			.subscribe_with(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
-						max: Some(Duration::from_secs(1)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(1)),
 			)
 			.await;
 		let mut reader = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
@@ -2973,12 +2913,7 @@ mod tests {
 		let requests = copy.track.requests();
 		let subscriber = copy
 			.subscribe_with(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(budget),
-						max: Some(budget),
-					},
-				)]),
+				crate::container::test_util::live(budget),
 			)
 			.await;
 		let mut reader = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
@@ -3012,12 +2947,7 @@ mod tests {
 		let requests = copy.track.requests();
 		let subscriber = copy
 			.subscribe_with(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(budget),
-						max: Some(budget),
-					},
-				)]),
+				crate::container::test_util::live(budget),
 			)
 			.await;
 		let mut reader = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
@@ -3302,12 +3232,7 @@ mod tests {
 		let mut track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let subscription =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		let mut reader = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Audio));
 		// Held, so the starts before the second group can be lost rather than skipped.
@@ -3342,12 +3267,7 @@ mod tests {
 		let mut track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let subscription =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		let mut reader = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Audio));
 		let requests = track.requests();
@@ -3378,12 +3298,7 @@ mod tests {
 		let track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let subscription =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 		let mut reader = Consumer::new(subscription, Wire::try_from(&config).unwrap());
@@ -3665,12 +3580,7 @@ mod tests {
 		let mut track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let subscription =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		let mut reader = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Audio));
 		reader.max_delay = Duration::ZERO;
@@ -3700,12 +3610,7 @@ mod tests {
 		let track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscription =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		let mut reader = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Video));
 		let wire = Wire::legacy(crate::container::Kind::Video);
@@ -3738,12 +3643,7 @@ mod tests {
 		let mut track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let subscription =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		let mut reader = Consumer::new(subscription, Wire::legacy(crate::container::Kind::Audio));
 		write_group(&mut track, &[ts(0), ts(20_000)]);
@@ -3771,12 +3671,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(2)),
-						max: Some(Duration::from_secs(2)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(2)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Audio));
 
@@ -3794,12 +3689,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(2)),
-						max: Some(Duration::from_secs(2)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(2)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Audio));
 
@@ -3823,12 +3713,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(2)),
-						max: Some(Duration::from_secs(2)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(2)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Audio));
 		// Keep transport filtering out of this test so it isolates the mux skip logic.
@@ -3860,12 +3745,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -3886,12 +3766,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -3959,19 +3834,7 @@ mod tests {
 
 		// Group 0 at ts 0 keeps timestamps monotonic with sequence (groups 1-9 follow at
 		// g*50 ms), so the test exercises age skipping and not rewind detection.
-		let mut group0 = Lazy::new(&track);
-		Wire::legacy(crate::container::Kind::Data)
-			.write(
-				&mut group0.writer(),
-				&[Frame {
-					timestamp: ts(0),
-					decode: None,
-					payload: Bytes::from_static(&[0xDE, 0xAD]),
-					keyframe: false,
-					duration: None,
-				}],
-			)
-			.unwrap();
+		let group0 = open_group(&track, ts(0));
 
 		// Read group 0's frame before the later groups land, so they skip a stalled group rather
 		// than move the start.
@@ -4002,19 +3865,7 @@ mod tests {
 		let consumer_track = track.subscribe(None);
 		let mut consumer = container_max_delay_only(consumer_track, Duration::from_millis(100));
 
-		let mut group0 = Lazy::new(&track);
-		Wire::legacy(crate::container::Kind::Data)
-			.write(
-				&mut group0.writer(),
-				&[Frame {
-					timestamp: ts(0),
-					decode: None,
-					payload: Bytes::from_static(&[0xDE, 0xAD]),
-					keyframe: false,
-					duration: None,
-				}],
-			)
-			.unwrap();
+		let group0 = open_group(&track, ts(0));
 
 		// Read group 0's frame before the later groups land, so they skip a stalled group rather
 		// than move the start.
@@ -4113,19 +3964,7 @@ mod tests {
 				let timestamps: Vec<_> = (0..10).map(|f| ts(g * 1_000_000 + f * 100_000)).collect();
 				write_group(&mut track, &timestamps);
 			}
-			let mut last = Lazy::new(&track);
-			Wire::legacy(crate::container::Kind::Data)
-				.write(
-					&mut last.writer(),
-					&[Frame {
-						timestamp: ts(5_000_000),
-						decode: None,
-						payload: Bytes::from_static(&[0xDE, 0xAD]),
-						keyframe: false,
-						duration: None,
-					}],
-				)
-				.unwrap();
+			let last = open_group(&track, ts(5_000_000));
 			if !open {
 				last.finish().unwrap();
 			}
@@ -4264,12 +4103,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let mut consumer = Consumer::new(
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(2)),
-						max: Some(Duration::from_secs(2)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(2)),
 			),
 			Wire::legacy(crate::container::Kind::Audio),
 		);
@@ -4288,12 +4122,7 @@ mod tests {
 		let requests = copy.track.requests();
 		let mut consumer =
 			Consumer::new(
-				copy.subscribe_with(moq_net::track::Subscription::default().with_ranges([
-					moq_net::track::Range::from(moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(30)),
-						max: Some(Duration::from_secs(30)),
-					}),
-				]))
+				copy.subscribe_with(crate::container::test_util::live(Duration::from_secs(30)))
 				.await,
 				Wire::legacy(crate::container::Kind::Audio),
 			);
@@ -4430,12 +4259,7 @@ mod tests {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Video));
 
@@ -4469,12 +4293,7 @@ mod tests {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Video));
 
@@ -4508,12 +4327,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Video));
 
@@ -4654,12 +4468,7 @@ mod tests {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::loc(crate::container::Kind::Video));
 
@@ -4702,29 +4511,12 @@ mod tests {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 		let requests = track.requests();
 
-		let mut group0 = Lazy::new(&track);
-		Wire::legacy(crate::container::Kind::Data)
-			.write(
-				&mut group0.writer(),
-				&[Frame {
-					timestamp: ts(0),
-					decode: None,
-					payload: Bytes::from_static(&[0xDE, 0xAD]),
-					keyframe: false,
-					duration: None,
-				}],
-			)
-			.unwrap();
+		let group0 = open_group(&track, ts(0));
 
 		// Group 2 lands before group 1, and nothing else starts between them.
 		requests.skip_groups(1..30_000);
@@ -4751,12 +4543,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -4778,12 +4565,7 @@ mod tests {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -4804,12 +4586,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -4972,29 +4749,12 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(100)),
-						max: Some(Duration::from_millis(100)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(100)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
 		// Group 0: a frame the consumer reads, positioning it there.
-		let mut group0 = Lazy::new(&track);
-		Wire::legacy(crate::container::Kind::Data)
-			.write(
-				&mut group0.writer(),
-				&[Frame {
-					timestamp: ts(0),
-					decode: None,
-					payload: Bytes::from_static(&[0xDE, 0xAD]),
-					keyframe: false,
-					duration: None,
-				}],
-			)
-			.unwrap();
+		let group0 = open_group(&track, ts(0));
 		let first = consumer.read_frame().await.unwrap().unwrap();
 		assert_eq!(first.timestamp, ts(0));
 
@@ -5034,12 +4794,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(100)),
-						max: Some(Duration::from_millis(100)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(100)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -5078,12 +4833,7 @@ mod tests {
 		let requests = copy.track.requests();
 		let consumer_track = copy
 			.subscribe_with(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			)
 			.await;
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
@@ -5127,12 +4877,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -5475,12 +5220,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track = track
 			.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			)
 			.with_range(5..);
 		let mut consumer = Playout::new(
@@ -5775,12 +5515,7 @@ mod tests {
 	async fn a_decode_error_at_the_head_of_a_group_ends_the_reader() {
 		tokio::time::pause();
 		let track = track_producer("test", timed());
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(10)),
-				max: Some(Duration::from_secs(10)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(Duration::from_secs(10));
 		let mut consumer = Consumer::new(track.subscribe(subscription), FailingDecode);
 
 		let mut group = Lazy::new(&track);
@@ -5821,12 +5556,7 @@ mod tests {
 	async fn an_error_releases_the_subscription_and_its_groups() {
 		tokio::time::pause();
 		let track = track_producer("test", timed());
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(10)),
-				max: Some(Duration::from_secs(10)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(Duration::from_secs(10));
 		let mut consumer = Consumer::new(track.subscribe(subscription), FailingDecode);
 
 		let mut malformed = Lazy::new(&track);
@@ -5849,12 +5579,7 @@ mod tests {
 	async fn a_decode_error_mid_group_found_by_lookahead_ends_the_reader() {
 		tokio::time::pause();
 		let track = track_producer("test", timed());
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(10)),
-				max: Some(Duration::from_secs(10)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(Duration::from_secs(10));
 		let mut consumer = Consumer::new(track.subscribe(subscription), FailingDecode);
 
 		// The current group stays open, so the reader looks ahead into the next one.
@@ -5891,12 +5616,7 @@ mod tests {
 	async fn a_decode_error_in_a_later_group_waits_for_current_frames() {
 		tokio::time::pause();
 		let track = track_producer("test", timed());
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(10)),
-				max: Some(Duration::from_secs(10)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(Duration::from_secs(10));
 		let mut consumer = Consumer::new(track.subscribe(subscription), FailingDecode);
 
 		let mut current = Lazy::new(&track);
@@ -5925,12 +5645,7 @@ mod tests {
 	async fn a_decode_error_comes_before_a_later_rewind() {
 		tokio::time::pause();
 		let track = track_producer("test", timed());
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(10)),
-				max: Some(Duration::from_secs(10)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(Duration::from_secs(10));
 		let mut consumer = Consumer::new(track.subscribe(subscription), FailingDecode);
 
 		let mut current = Lazy::new(&track);
@@ -5966,12 +5681,7 @@ mod tests {
 	async fn a_startup_discard_returns_a_malformed_group() {
 		tokio::time::pause();
 		let track = track_producer("test", timed());
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(10)),
-				max: Some(Duration::from_secs(10)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(Duration::from_secs(10));
 		let mut consumer = Consumer::new(track.subscribe(subscription), FailingDecode).live();
 
 		let mut old = Lazy::new(&track);
@@ -5992,12 +5702,7 @@ mod tests {
 	async fn an_aborted_later_group_keeps_its_fault_in_delivery_order() {
 		tokio::time::pause();
 		let track = track_producer("test", timed());
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(10)),
-				max: Some(Duration::from_secs(10)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(Duration::from_secs(10));
 		let mut consumer = Consumer::new(track.subscribe(subscription), FailingDecode);
 
 		let mut current = Lazy::new(&track);
@@ -6031,12 +5736,7 @@ mod tests {
 	async fn a_decode_error_before_a_reset_tail_ends_the_reader() {
 		tokio::time::pause();
 		let track = track_producer("test", timed());
-		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(10)),
-				max: Some(Duration::from_secs(10)),
-			},
-		)]);
+		let subscription = crate::container::test_util::live(Duration::from_secs(10));
 		let mut consumer = Consumer::new(track.subscribe(subscription), FailingDecode);
 
 		let mut group = Lazy::new(&track);
@@ -6086,12 +5786,7 @@ mod tests {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6133,28 +5828,11 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
-		let mut group0 = Lazy::new(&track);
-		Wire::legacy(crate::container::Kind::Data)
-			.write(
-				&mut group0.writer(),
-				&[Frame {
-					timestamp: ts(0),
-					decode: None,
-					payload: Bytes::from_static(&[0xDE, 0xAD]),
-					keyframe: false,
-					duration: None,
-				}],
-			)
-			.unwrap();
+		let group0 = open_group(&track, ts(0));
 
 		write_group(&mut track, &[ts(100_000)]);
 
@@ -6188,12 +5866,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(3700)),
-						max: Some(Duration::from_secs(3700)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(3700)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6212,12 +5885,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6241,12 +5909,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(110)),
-						max: Some(Duration::from_millis(110)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(110)),
 			);
 		// max delay must exceed (group1_max - group0_min) = 100ms - 0ms = 100ms
 		// to avoid the age skip and test B-frame timestamp tracking.
@@ -6302,12 +5965,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(100)),
-						max: Some(Duration::from_millis(100)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(100)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6368,12 +6026,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6408,12 +6061,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6552,12 +6200,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6577,12 +6220,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6604,12 +6242,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(50)),
-						max: Some(Duration::from_millis(50)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(50)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6649,12 +6282,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(100)),
-						max: Some(Duration::from_millis(100)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(100)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6698,19 +6326,7 @@ mod tests {
 		let mut consumer = container_max_delay_only(consumer_track, Duration::from_millis(100));
 
 		// Group 0: stalled at ts=0, NOT finished
-		let mut group0 = Lazy::new(&track);
-		Wire::legacy(crate::container::Kind::Data)
-			.write(
-				&mut group0.writer(),
-				&[Frame {
-					timestamp: ts(0),
-					decode: None,
-					payload: Bytes::from_static(&[0xDE, 0xAD]),
-					keyframe: false,
-					duration: None,
-				}],
-			)
-			.unwrap();
+		let group0 = open_group(&track, ts(0));
 
 		// Read before group 1 lands, so the skip comes after the start.
 		assert_eq!(consumer.read_frame().await.unwrap().unwrap().timestamp, ts(0));
@@ -6755,12 +6371,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6784,12 +6395,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6830,12 +6436,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6866,12 +6467,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6907,12 +6503,7 @@ mod tests {
 		let track = track_producer("video", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			);
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
@@ -6960,12 +6551,7 @@ mod tests {
 		let track = track_producer("test", timed());
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		// The max delay dwarfs the gap, so only duration coverage can trigger the skip.
 		let mut consumer = Consumer::new(consumer_track, DurationWire);
@@ -6998,12 +6584,7 @@ mod tests {
 		let track = track_producer("test", timed());
 		let mut consumer = Consumer::new(
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			),
 			DurationWire,
 		);
@@ -7028,12 +6609,7 @@ mod tests {
 		let track = track_producer("test", timed());
 		let consumer_track =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(10)),
 			);
 		let mut consumer = Consumer::new(consumer_track, DurationWire);
 
@@ -7104,7 +6680,7 @@ mod tests {
 
 	/// Write one unfinished Legacy data frame into a new group, with nothing between it and the
 	/// newest group, leaving it open.
-	fn open_group(track: &mut moq_net::track::Producer, timestamp: Timestamp) -> moq_net::group::Producer {
+	fn open_group(track: &moq_net::track::Producer, timestamp: Timestamp) -> moq_net::group::Producer {
 		let mut group = Lazy::new(track);
 		Wire::legacy(crate::container::Kind::Data)
 			.write(
@@ -7187,12 +6763,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscriber =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(100)),
-						max: Some(Duration::from_millis(100)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(100)),
 			);
 		let mut consumer = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Data));
 		consumer.set_max_buffer(MAX_BUFFER);
@@ -7218,12 +6789,7 @@ mod tests {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscriber =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(30)),
-						max: Some(Duration::from_secs(30)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(30)),
 			);
 		let mut consumer = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Video));
 		consumer.set_max_buffer(MAX_BUFFER);
@@ -7289,12 +6855,7 @@ mod tests {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscriber =
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(30)),
-						max: Some(Duration::from_secs(30)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_secs(30)),
 			);
 		let mut consumer = Consumer::new(subscriber, Wire::loc(crate::container::Kind::Data));
 
@@ -7585,12 +7146,7 @@ mod tests {
 		let mut track = track_producer("finite", timed());
 		let mut consumer = Consumer::new(
 			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_millis(500)),
-						max: Some(Duration::from_millis(500)),
-					},
-				)]),
+				crate::container::test_util::live(Duration::from_millis(500)),
 			),
 			Wire::legacy(crate::container::Kind::Data),
 		);
