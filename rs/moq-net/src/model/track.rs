@@ -15764,7 +15764,7 @@ impl Subscriber {
 	}
 
 	/// The lowest group this subscriber's ranges name, as resolved here when it last read,
-	/// raised to the start of [`Self::with_range`]: `None` while one reaches back to the
+	/// raised to the start of `with_range`: `None` while one reaches back to the
 	/// oldest group still around, or a live join still waits on the first group from the
 	/// live feed.
 	///

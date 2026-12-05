@@ -124,7 +124,7 @@ impl Tokens {
 	///
 	/// # Errors
 	///
-	/// The peer's refusal of a token as [`Error::Session`], [`StreamError::NotSupported`] when the
+	/// The peer's refusal of a token as [`Error::Session`], [`StreamError::NotSupported`](crate::StreamError::NotSupported) when the
 	/// session cannot carry an in-band token, or the connection's end, such as a refused dial.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_answered(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {

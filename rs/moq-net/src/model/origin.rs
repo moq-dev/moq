@@ -2640,7 +2640,7 @@ impl Producer {
 	///
 	/// Announced at once unless created [`RouteOptions::hidden`]. A hidden route exists
 	/// for nobody until [`Route::announce`]: until then no announce cursor lists it and
-	/// a request for its path fails with [`StreamError::Unroutable`], for a consumer of this
+	/// a request for its path fails with [`StreamError::Unroutable`](crate::StreamError::Unroutable), for a consumer of this
 	/// origin exactly as for a peer. Create it hidden when the tracks a subscriber needs
 	/// first, such as a catalog, are not there yet. To serve paths on demand without
 	/// publishing each one, use [`Self::claim`].
@@ -3412,7 +3412,7 @@ impl Route {
 	/// it afresh: onto this route, under its own identity, unless pinned to the claim's.
 	///
 	/// Fails with [`Error::Closed`] once the route's broadcast closed or the origin's
-	/// [`Driver`] was dropped, and with [`StreamError::Unroutable`], announcing nothing, when a
+	/// [`Driver`] was dropped, and with [`StreamError::Unroutable`](crate::StreamError::Unroutable), announcing nothing, when a
 	/// job's request was released or its claim retracted meanwhile: that route can never
 	/// announce. A job's route priced above its visible claim at the claim's own path (see
 	/// [`Request::route`]) fails the same way, and its first announce can never be retried.
@@ -3460,7 +3460,7 @@ impl Route {
 
 	/// Hide the route from everyone, local and remote alike, keeping its broadcast and
 	/// identity: [`Self::announce`] brings the same stream back. Requests for the path
-	/// fail with [`StreamError::Unroutable`] meanwhile, while tracks already in flight carry
+	/// fail with [`StreamError::Unroutable`](crate::StreamError::Unroutable) meanwhile, while tracks already in flight carry
 	/// on to their own end. Idempotent.
 	pub fn withdraw(&self) {
 		self.state.withdraw()
@@ -3476,7 +3476,7 @@ impl Route {
 	/// keeps the price for when it next announces.
 	///
 	/// Fails with [`Error::Closed`] once the route's broadcast closed or the origin's
-	/// [`Driver`] was dropped, and with [`StreamError::Unroutable`], keeping the old price, when a
+	/// [`Driver`] was dropped, and with [`StreamError::Unroutable`](crate::StreamError::Unroutable), keeping the old price, when a
 	/// job's route would cost more than its visible claim at the claim's own path (see
 	/// [`Request::route`]).
 	pub fn set_cost(&self, cost: impl Into<Cost>) -> Result<(), Error> {
@@ -3530,7 +3530,7 @@ impl Claim {
 	/// before it returns.
 	///
 	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped, and with
-	/// [`StreamError::Unroutable`], staying hidden, when it would cost less than a visible job's
+	/// [`StreamError::Unroutable`](crate::StreamError::Unroutable), staying hidden, when it would cost less than a visible job's
 	/// route at the claim's own path (see [`Request::route`]).
 	pub fn announce(&self) -> Result<(), Error> {
 		let control = self.state.control.lock();
@@ -3539,7 +3539,7 @@ impl Claim {
 
 	/// Hide the claim from everyone, local and remote alike, keeping its identity:
 	/// [`Self::announce`] brings it back. Requests beneath it fail with
-	/// [`StreamError::Unroutable`] meanwhile. Idempotent.
+	/// [`StreamError::Unroutable`](crate::StreamError::Unroutable) meanwhile. Idempotent.
 	pub fn withdraw(&self) {
 		self.state.withdraw()
 	}
@@ -3554,7 +3554,7 @@ impl Claim {
 	/// keeps the price for when it next announces.
 	///
 	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped, and with
-	/// [`StreamError::Unroutable`], keeping the old price, when the claim would cost less than a
+	/// [`StreamError::Unroutable`](crate::StreamError::Unroutable), keeping the old price, when the claim would cost less than a
 	/// visible job's route at the claim's own path (see [`Request::route`]).
 	pub fn set_cost(&self, cost: impl Into<Cost>) -> Result<(), Error> {
 		let cost = cost.into();
@@ -7359,7 +7359,7 @@ impl Request {
 	/// prefix route, which would ask for another job. Neither may be re-priced past the other
 	/// while both are visible.
 	///
-	/// Fails with [`StreamError::Unroutable`] on a request a session forwarded, which can only
+	/// Fails with [`StreamError::Unroutable`](crate::StreamError::Unroutable) on a request a session forwarded, which can only
 	/// [`serve`](Self::serve) its peer's broadcast, when `options` price the job above its
 	/// prefix route at that route's own path, refusing the requesters, and, announcing
 	/// nothing, once the request was released or its prefix route retracted. Otherwise it
@@ -8468,7 +8468,7 @@ impl Consumer {
 	/// and when an asynchronous answer resolves. `None` leaves lookup unpinned.
 	///
 	/// The request owns discovery for its path and retries when its covering routes change.
-	/// It reports [`StreamError::Unroutable`] once discovery has synced without a covering route
+	/// It reports [`StreamError::Unroutable`](crate::StreamError::Unroutable) once discovery has synced without a covering route
 	/// for the requested identity. A selected handler's explicit refusal is returned as-is.
 	/// A broadcast resolved through a discovered route keeps
 	/// its path watched until dropped; no separate announcement watcher is needed.

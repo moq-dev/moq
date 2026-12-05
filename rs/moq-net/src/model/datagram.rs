@@ -105,7 +105,7 @@ pub struct Info {
 	/// Units per second of each datagram's timestamp, or `None` for a track without one.
 	///
 	/// A track is all timed or all untimed: a write that doesn't match is refused with
-	/// [`StreamError::TimestampMismatch`].
+	/// [`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch).
 	pub timescale: Option<Timescale>,
 	/// The publisher's priority for this track, higher first, defaulting to 0. It breaks
 	/// ties between subscriptions of equal subscriber priority.
@@ -128,7 +128,7 @@ impl Info {
 	/// `timestamp` at this track's [`timescale`](Self::timescale).
 	///
 	/// A track is all timed or all scale-less: a timestamp that doesn't match it, or one the
-	/// track's scale can't hold, is [`StreamError::TimestampMismatch`]. A writer that changes
+	/// track's scale can't hold, is [`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch). A writer that changes
 	/// state before its datagram reaches the track, such as encrypting it, rescales first so
 	/// a refused timestamp changes nothing.
 	pub fn rescale(&self, timestamp: Timestamp) -> Result<Timestamp> {
@@ -315,7 +315,7 @@ impl Producer {
 	/// The same timestamp must always carry the same payload, and new content takes a fresh
 	/// one, as a group's start does; the track doesn't check, and delivers a repeat or an older
 	/// key, since datagrams are unordered. A timestamp that doesn't match the track's
-	/// [`timescale`](Info::timescale) is [`StreamError::TimestampMismatch`]. Keep payloads well under
+	/// [`timescale`](Info::timescale) is [`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch). Keep payloads well under
 	/// the 1200-byte minimum path MTU: a hop drops a datagram that does not fit.
 	pub fn write(&mut self, datagram: Datagram) -> Result<()> {
 		self.push(datagram, None)

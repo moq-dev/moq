@@ -31,7 +31,7 @@
 //! Older moq-lite versions and moq-transport carry no AUTH exchange: there the grant stays
 //! `None`. On moq-transport a [`Credential`] is still answered, with a grant that stays
 //! unknown, since a request that names it carries its token; on moq-lite without AUTH its
-//! answer is [`StreamError::NotSupported`]. moq-lite carries a grant's prefixes as they are, and refuses one
+//! answer is [`StreamError::NotSupported`](crate::StreamError::NotSupported). moq-lite carries a grant's prefixes as they are, and refuses one
 //! too large for a single AUTH_OK rather than trim it.
 
 use std::{
@@ -754,7 +754,7 @@ impl Handle {
 	///
 	/// # Errors
 	///
-	/// The handle's end, or [`StreamError::GoingAway`] when its one session is draining.
+	/// The handle's end, or [`StreamError::GoingAway`](crate::StreamError::GoingAway) when its one session is draining.
 	pub fn add(&self, token: impl Into<Bytes>) -> Result<Credential> {
 		let token = token.into();
 		let mut guard = self.state.lock();
@@ -1666,7 +1666,7 @@ impl Credential {
 	///
 	/// # Errors
 	///
-	/// [`StreamError::NotSupported`] when neither the session nor its requests can carry a token
+	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) when neither the session nor its requests can carry a token
 	/// (moq-lite without AUTH, or a peer that takes no tokens in band), the peer's refusal as
 	/// [`Error::Session`], or the handle's end.
 	#[cfg_attr(feature = "async", kio::wrapper)]

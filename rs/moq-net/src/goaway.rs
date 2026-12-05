@@ -68,7 +68,7 @@ impl Goaway {
 		}
 	}
 
-	/// Force-close the session with [`SessionError::GoawayTimeout`] if the peer is still
+	/// Force-close the session with [`SessionError::GoawayTimeout`](crate::SessionError::GoawayTimeout) if the peer is still
 	/// around after `timeout`, or never with `None` (the default).
 	///
 	/// Zero closes the session at once, without waiting for the GOAWAY to be written, so

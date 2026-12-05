@@ -607,7 +607,7 @@ impl Consumer {
 	/// Lists the tracks the producer created and any a session answers with, such as a
 	/// relay's copy listing its upstream's. A track served only on
 	/// request is never listed, and listing never requests one. Fails with
-	/// [`StreamError::Unroutable`] once the broadcast has ended.
+	/// [`StreamError::Unroutable`](crate::StreamError::Unroutable) once the broadcast has ended.
 	pub fn tracks(&self) -> Result<Tracks, Error> {
 		self.list(None)
 	}

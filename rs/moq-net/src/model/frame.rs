@@ -30,7 +30,7 @@ pub struct Info {
 	/// Total payload size in bytes. Declared up front so consumers can preallocate.
 	pub size: u64,
 	/// Presentation timestamp, or on a scale-less track [`Timestamp::unscaled`] at its
-	/// group's key. It must match the track ([`StreamError::TimestampMismatch`] otherwise).
+	/// group's key. It must match the track ([`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch) otherwise).
 	///
 	/// [`group::Producer::create_frame`] converts it into the parent track's
 	/// timescale, so the scale you build it with doesn't have to match the track.
@@ -1343,7 +1343,7 @@ impl Producer {
 
 	/// Write a chunk of data to the frame, waking its readers.
 	///
-	/// Returns [`StreamError::WrongSize`] if the chunk would exceed the remaining bytes.
+	/// Returns [`StreamError::WrongSize`](crate::StreamError::WrongSize) if the chunk would exceed the remaining bytes.
 	pub fn write<B: IntoBytes>(&mut self, chunk: B) -> Result<()> {
 		self.write_deferred(chunk)?;
 		self.notify();
@@ -1395,7 +1395,7 @@ impl Producer {
 	/// Commit the frame, verifying that all bytes were written, and return the group's
 	/// writer for its next frame or its finish.
 	///
-	/// Returns [`StreamError::WrongSize`] if the bytes written don't match [`Info::size`].
+	/// Returns [`StreamError::WrongSize`](crate::StreamError::WrongSize) if the bytes written don't match [`Info::size`].
 	pub fn finish(mut self) -> Result<group::Producer> {
 		if self.buf.written(Ordering::Acquire) != self.buf.size() {
 			return Err(Error::Stream(crate::StreamError::WrongSize));

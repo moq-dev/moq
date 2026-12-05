@@ -579,7 +579,7 @@ impl Producer {
 	/// Retracts its announcement and local discovery; a later [`super::origin::Route::announce`] fails
 	/// with [`Error::Closed`]. Tracks already handed out carry on and end with their
 	/// own finish or abort. Every later [`Consumer::track`], and every name reserved or
-	/// still queued for a handler, answers [`StreamError::Unroutable`]: the same answer an
+	/// still queued for a handler, answers [`StreamError::Unroutable`](crate::StreamError::Unroutable): the same answer an
 	/// origin gives for a path nobody publishes. A request a [`Requests`] already took is
 	/// left for that handler to answer.
 	///
@@ -1187,7 +1187,7 @@ impl Consumer {
 	/// Get a lazy handle to a track on this broadcast.
 	///
 	/// Nothing is requested until the handle queries, subscribes, or fetches, each of
-	/// which looks the name up again. Fails with [`StreamError::Unroutable`] once the broadcast
+	/// which looks the name up again. Fails with [`StreamError::Unroutable`](crate::StreamError::Unroutable) once the broadcast
 	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no
 	/// [`Requests`] would serve a request for it.
 	pub fn track(&self, name: &str) -> Result<track::Consumer, Error> {
@@ -1235,7 +1235,7 @@ impl Consumer {
 	/// Consume the datagram track `name`, live from now.
 	///
 	/// Joins the track a producer publishes, or asks a [`DatagramRequests`] handler for it,
-	/// whose answer the consumer reads. Fails with [`StreamError::Unroutable`] once the broadcast
+	/// whose answer the consumer reads. Fails with [`StreamError::Unroutable`](crate::StreamError::Unroutable) once the broadcast
 	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no handler
 	/// would serve a request for it.
 	pub fn datagrams(&self, name: &str) -> Result<datagram::Consumer, Error> {
