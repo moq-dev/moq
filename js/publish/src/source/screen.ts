@@ -1,7 +1,7 @@
-import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
 import type * as Audio from "../audio/index.ts";
 import type * as Video from "../video/index.ts";
-import { ended, type Media, OFF, type State } from "./types.ts";
+import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the screen capture reads. */
 export type ScreenInput = {
@@ -36,12 +36,12 @@ export class Screen {
 	/** The audio constraints the next picker uses, or false to capture video only. */
 	readonly audio: Signal<Audio.Constraints | boolean | undefined>;
 
-	readonly #state = new Signal<State>(OFF);
+	readonly #state = new Phase();
 
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<ScreenOutput> = readonlys({
-		state: this.#state,
-		source: new Derived([this.#state], (state) => (state.kind === "live" ? state.media : undefined)),
+		state: this.#state.state,
+		source: this.#state.source,
 	});
 
 	#signals = new Effect();

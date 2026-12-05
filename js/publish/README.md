@@ -87,7 +87,7 @@ and `el.sources.file`. Every source reports its phase in `out.state`: `off`,
 `prompting`, `live` with its media, or `ended` with a reason (`dismissed` when
 permission is refused or a picker dismissed, `stopped`, or `error` with the `Error`). A refused capture is not retried until permission, device selection,
 constraints, or the source's enabled state changes. `<moq-publish-ui>` shows
-capture failures in its status badge.
+camera and microphone failures in its status badge.
 
 ## JavaScript API
 

@@ -153,3 +153,23 @@ test("close releases the connection for good", async () => {
 	await settle();
 	expect(el.connection.closed.peek()).toBeNull();
 });
+
+// Ignoring the replaced attribute would publish the camera an `invisible` page meant to hide.
+test("the replaced invisible attribute suspends the element", async () => {
+	const el = new MoqPublish();
+	try {
+		el.connectedCallback();
+		await settle();
+		expect(() => el.attributeChangedCallback("invisible", null, "")).toThrow('visible="never"');
+		await settle();
+		expect(el.connection.enabled.peek()).toBe(false);
+		el.attributeChangedCallback("invisible", "", null);
+		await settle();
+		expect(el.connection.enabled.peek()).toBe(true);
+		expect(() => {
+			(el as unknown as { invisible: boolean }).invisible = true;
+		}).toThrow("visible");
+	} finally {
+		el.close();
+	}
+});

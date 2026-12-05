@@ -1,3 +1,4 @@
+import { Signal } from "@moq/signals";
 import type * as Audio from "../audio/index.ts";
 import type * as Video from "../video/index.ts";
 
@@ -37,4 +38,22 @@ export function ended(error: unknown): State {
 	if (error instanceof DOMException && error.name === "NotAllowedError")
 		return { kind: "ended", reason: "dismissed" };
 	return { kind: "ended", reason: "error", error: error instanceof Error ? error : new Error(String(error)) };
+}
+
+/**
+ * A source's state and the media it holds while live, kept in step so `source` notifies only when
+ * the media changes, not on every phase change.
+ */
+export class Phase {
+	readonly state = new Signal<State>(OFF);
+	readonly source = new Signal<Media | undefined>(undefined);
+
+	set(state: State): void {
+		this.source.set(state.kind === "live" ? state.media : undefined);
+		this.state.set(state);
+	}
+
+	update(fn: (state: State) => State): void {
+		this.set(fn(this.state.peek()));
+	}
 }

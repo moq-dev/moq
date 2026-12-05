@@ -21,7 +21,7 @@ export default class extends HTMLElement {
 	constructor();
 	get announce(): AnnounceMode;
 	set announce(value: AnnounceMode);
-	attributeChangedCallback(name: "source" | "url" | "stats" | "announce" | "name" | "backend" | "versions" | "muted" | "visible" | "preview" | "echo-path" | "idle", oldValue: string | null, newValue: string | null): void;
+	attributeChangedCallback(name: "source" | "url" | "stats" | "announce" | "name" | "backend" | "versions" | "muted" | "visible" | "invisible" | "preview" | "echo-path" | "idle", oldValue: string | null, newValue: string | null): void;
 	readonly audio: Audio.Encoder;
 	get backend(): Preview.Backend;
 	set backend(value: Preview.Backend);
@@ -53,7 +53,7 @@ export default class extends HTMLElement {
 	set muted(value: boolean);
 	get name(): Net.Path.Valid;
 	set name(value: string | Net.Path.Valid);
-	static observedAttributes: readonly ["url", "versions", "name", "muted", "visible", "source", "preview", "backend", "announce", "stats", "echo-path", "idle"];
+	static observedAttributes: readonly ["url", "versions", "name", "muted", "visible", "invisible", "source", "preview", "backend", "announce", "stats", "echo-path", "idle"];
 	get preview(): Preview.Mode;
 	set preview(value: Preview.Mode);
 	readonly signals: Signals.Effect;

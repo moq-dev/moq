@@ -1,8 +1,8 @@
-import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type * as Audio from "../audio/index.ts";
 import { captureDevice, Device, type DeviceProps } from "./device.ts";
 import { Retry } from "./retry.ts";
-import { ended, type Media, OFF, type State } from "./types.ts";
+import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the microphone reads. */
 export type MicrophoneInput = {
@@ -37,10 +37,10 @@ export class Microphone {
 	/** The live-editable capture constraints. */
 	readonly constraints: Signal<Audio.Constraints | undefined>;
 
-	readonly #state = new Signal<State>(OFF);
+	readonly #state = new Phase();
 	readonly #out = {
-		state: this.#state,
-		source: new Derived([this.#state], (state) => (state.kind === "live" ? state.media : undefined)),
+		state: this.#state.state,
+		source: this.#state.source,
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<MicrophoneOutput> = this.#out;

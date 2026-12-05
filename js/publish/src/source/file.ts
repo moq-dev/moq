@@ -1,12 +1,12 @@
 import { now } from "@moq/clock";
 import * as Util from "@moq/hang/util";
-import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { InputAudioTrack, InputVideoTrack, VideoSample } from "mediabunny";
 import { hosted } from "../assets.ts";
 import * as MediaClock from "../media-clock.ts";
 import { decodedStream, pace } from "./pace.ts";
 import { Timeline } from "./timeline.ts";
-import { ended, type Media, OFF, type State } from "./types.ts";
+import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the file source reads. */
 export type FileInput = {
@@ -52,10 +52,10 @@ export class File {
 	/** The file to decode. Written by {@link prompt}, or set it directly. */
 	readonly file: Signal<globalThis.File | undefined>;
 
-	readonly #state = new Signal<State>(OFF);
+	readonly #state = new Phase();
 	readonly #out = {
-		state: this.#state,
-		source: new Derived([this.#state], (state) => (state.kind === "live" ? state.media : undefined)),
+		state: this.#state.state,
+		source: this.#state.source,
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<FileOutput> = this.#out;
@@ -73,12 +73,14 @@ export class File {
 			if (!values) return;
 			const [file] = values;
 
-			effect.set(this.#state, { kind: "prompting" }, OFF);
+			this.#state.set({ kind: "prompting" });
+			effect.cleanup(() => this.#state.set(OFF));
 			const signal = effect.abort;
 			const onError = (err: unknown) => {
 				if (signal.aborted) return;
 				console.error("Failed to decode file:", err);
-				this.#state.set(ended(err));
+				// A track that fails mid-stream ends only itself; the other keeps publishing.
+				if (this.#state.state.peek().kind !== "live") this.#state.set(ended(err));
 			};
 			const decode = file.type.startsWith("image/")
 				? this.#decodeImage(file, effect, onError)
