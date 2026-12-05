@@ -4,16 +4,16 @@ import * as Container from "@moq/hang/container";
 import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
 import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import { hosted } from "../assets";
-import type { Broadcast } from "../broadcast";
-import { Estimator, type Order } from "../order";
-import { Slot } from "../publication";
-import type { AudioFrame, Capture, Format } from "./capture";
-import { Gain } from "./gain";
-import { Gate } from "./gate";
-import { Resampler } from "./resampler";
-import type { CodecMime, Kind } from "./types";
-import { sourceKind } from "./types";
+import { hosted } from "../assets.ts";
+import type { Broadcast } from "../broadcast.ts";
+import { Estimator, type Order } from "../order.ts";
+import { Slot } from "../publication.ts";
+import type { AudioFrame, Capture, Format } from "./capture.ts";
+import { Gain } from "./gain.ts";
+import { Gate } from "./gate.ts";
+import { Resampler } from "./resampler.ts";
+import type { CodecMime, Kind } from "./types.ts";
+import { sourceKind } from "./types.ts";
 
 const OPUS_BITRATE_PER_CHANNEL = 32_000;
 const OPUS_FRAME_DURATION = Duration.millis(20);
@@ -28,9 +28,9 @@ const FADE = Duration.millis(50);
 const AAC_CODEC = "mp4a.40.2";
 
 import { Duration } from "@moq/clock";
-import * as MediaClock from "../media-clock";
-import { Backlog } from "./backlog";
-import { Framer } from "./framer";
+import * as MediaClock from "../media-clock.ts";
+import { Backlog } from "./backlog.ts";
+import { Framer } from "./framer.ts";
 
 /**
  * Selects the audio codec and its encoder settings. Either the bare codec name (all defaults) or an
@@ -351,7 +351,7 @@ export class Encoder {
 
 		effect.spawn(async () => {
 			for (;;) {
-				const next = await effect.race(reader.read());
+				const next = await effect.race([reader.read()]);
 				if (!next?.value) break;
 
 				const format = capture.out.format.peek();
@@ -521,7 +521,7 @@ export class Encoder {
 				if (!effect.get(demanded)) return;
 
 				let reservation: Moq.Bandwidth.Reservation | undefined;
-				effect.subscribe(this.#config, (config) => {
+				effect.watch(this.#config, (config) => {
 					const bitrate = config?.catalog.bitrate;
 					if (bitrate === undefined) return;
 					if (!reservation) reservation = allocator.reserve(track.demand(), bitrate);
@@ -541,7 +541,7 @@ export class Encoder {
 	// waiting on a probe.
 	#runConfig(effect: Effect): void {
 		const join = effect.get(this.join);
-		if (!(join instanceof Duration) || join.isZero()) {
+		if (!Duration.is(join) || join.isZero()) {
 			// The broadcast reads every registered rendition's spacing, listed or not.
 			this.#spacing.set(undefined);
 			throw new Error(`audio join must be a Duration greater than 0: ${join}`);
@@ -613,7 +613,7 @@ export class Encoder {
 				} finally {
 					frame.close();
 				}
-				await effect.race(encoder.flush());
+				await effect.race([encoder.flush()]);
 				if (superseded.aborted) return;
 				if (failure) throw failure;
 				encoder.close();

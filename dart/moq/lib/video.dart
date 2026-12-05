@@ -34,8 +34,23 @@ typedef EncoderInput = MoqVideoEncoderInput;
 /// The codec, bitrate, group mode, and backend preference.
 typedef EncoderOutput = MoqVideoEncoderOutput;
 
-/// What a [Consumer] delivers: an optional resize, a delay, and whether to keep the decoder's surface (macOS and iOS).
+/// Selects the decoder and configures what a [Consumer] delivers.
+/// On Raspberry Pi 4, automatic selection may pick the higher-latency V4L2 decoder.
+/// Set `backend: SoftwareDecoder()` to use OpenH264 for H.264.
 typedef DecoderOutput = MoqVideoDecoderOutput;
+
+/// A specific decoder backend. A null `backend` prefers a platform hardware
+/// decoder, falling back to software.
+typedef DecoderBackend = MoqVideoDecoderBackend;
+
+/// Hardware only; fails if none is available.
+typedef HardwareDecoder = HardwareMoqVideoDecoderBackend;
+
+/// Software only, such as OpenH264 for H.264.
+typedef SoftwareDecoder = SoftwareMoqVideoDecoderBackend;
+
+/// A specific decoder by name, such as `videotoolbox`, `v4l2`, or `openh264`.
+typedef NamedDecoder = NamedMoqVideoDecoderBackend;
 
 /// One raw picture with its presentation timestamp.
 typedef Frame = MoqVideoFrame;
@@ -49,11 +64,9 @@ typedef Codec = MoqVideoCodec;
 /// A CPU pixel layout (I420 or RGBA).
 typedef PixelFormat = MoqVideoPixelFormat;
 
-/// The encoder backend preference.
+/// A specific encoder backend. A null `backend` prefers a platform hardware
+/// encoder, falling back to software.
 typedef EncoderBackend = MoqVideoEncoderBackend;
-
-/// Prefer a platform hardware encoder, falling back to software.
-typedef AutoEncoder = AutoMoqVideoEncoderBackend;
 
 /// Hardware only; fails if none is available. On Android this means MediaCodec,
 /// whose preferred encoder is a software one on a device without hardware for

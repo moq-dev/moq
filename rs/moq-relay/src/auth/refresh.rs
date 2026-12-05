@@ -224,7 +224,7 @@ impl Refresh {
 		}
 		(!self.valid(grant)).then(|| {
 			format!(
-				"token must retain root {}, connection routing, and usable SETUP role permissions",
+				"token must retain root {}, mounts, hidden exclusions, connection routing, and usable SETUP role permissions",
 				self.admitted.root
 			)
 		})
@@ -243,6 +243,7 @@ impl Refresh {
 			&& super::still_valid(grant).is_ok()
 			&& fresh.root == self.admitted.root
 			&& fresh.mounts == self.admitted.mounts
+			&& fresh.exclude_hidden == self.admitted.exclude_hidden
 			&& fresh.link == self.admitted.link
 			&& match self.role {
 				Some(Role::Publisher) => !grant.publish.path.is_empty(),
@@ -607,7 +608,7 @@ mod tests {
 		let config = || {
 			let mut config = qmux::Config::new(qmux::Version::QMux01);
 			config.protocol = qmux::Protocol::Negotiate(
-				moq_net::Versions::from("moq-lite-07-wip".parse::<moq_net::Version>().unwrap())
+				moq_net::Versions::from("moq-lite-07".parse::<moq_net::Version>().unwrap())
 					.alpns()
 					.iter()
 					.map(|alpn| alpn.to_string())
@@ -634,7 +635,7 @@ mod tests {
 		let client = async {
 			let origin = moq_tokio::origin::spawn();
 			let (session, driver) = moq_net::Client::new()
-				.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 				.with_publisher(origin.consume())
 				.connect(now, client)
 				.await
@@ -645,7 +646,7 @@ mod tests {
 		let server = async {
 			let origin = moq_tokio::origin::spawn();
 			let mut request = moq_net::Server::new()
-				.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 				.with_subscriber(origin)
 				.with_stats(lease.stats.clone())
 				.handshake(now, server)
@@ -774,7 +775,7 @@ mod tests {
 		let now = moq_net::clock::Instant::now();
 		let origin = moq_tokio::origin::spawn();
 		let client = moq_net::Client::new()
-			.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+			.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 			.with_publisher(origin.consume());
 		let connecting = async {
 			let (session, driver) = client.connect(now, client_transport).await.unwrap();
@@ -782,7 +783,7 @@ mod tests {
 		};
 		let refusing = async {
 			let mut request = moq_net::Server::new()
-				.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
+				.with_versions("moq-lite-07".parse::<moq_net::Version>().unwrap().into())
 				.with_subscriber(origin)
 				.with_stats(stats.clone())
 				.handshake(now, server)
@@ -1274,7 +1275,7 @@ mod tests {
 					admission.grant(lease::Consumer::fixed(other));
 				} else if refusal == 2 {
 					let mut other = grant("b", 30);
-					other.subscribe = other.publish.clone();
+					other.subscribe = other.publish.access();
 					other.publish = Default::default();
 					admission.grant(lease::Consumer::fixed(other));
 				} else {

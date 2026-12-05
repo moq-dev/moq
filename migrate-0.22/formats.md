@@ -9,6 +9,8 @@ Baseline: `origin/release` source (moq-mux 0.10.25). Many PRs dated before the m
 - "Selection never holds a disabled rendition ([#7942](https://github.com/moq-dev/moq/pull/7942))": `select::Broadcast::retain(&mut catalog)` has the same signature as release, and `select::Selected` never shipped ([#7156](https://github.com/moq-dev/moq/pull/7156) added it, #7942 removed it). Replace with:
   > `select::Broadcast::retain` and `catalog::Select` never select a rendition the catalog marks `enabled: false`, and drop one already selected on the snapshot that disables it. No API change.
 
+- "Shared H.265 SPS parsing": drop. `codec::h265::Sps` and `VideoSignal` never shipped (release's `sps` module is private), and [#10179](https://github.com/moq-dev/moq/pull/10179) made them private on main, where `kodecs-h265` parses H.265.
+
 - "The async API is opt-in": `follow::Instances` is `follow::Identities` ([#9720](https://github.com/moq-dev/moq/pull/9720)), `rate::Follower` is `rate::Grant` ([#9923](https://github.com/moq-dev/moq/pull/9923)), and `timeline::Resume` never shipped ([#6517](https://github.com/moq-dev/moq/pull/6517) removed it on main). Replace `follow::Instances` with `follow::Identities` and `rate::Follower` with `rate::Grant` in the list, delete `timeline::Resume` from it, and delete the sentence "`timeline::Resume::ready` borrows the resume instead of consuming it, and".
 
 - "`follow::Instances` folds into `Following` ([#7678](https://github.com/moq-dev/moq/pull/7678))": drop. Release had no `follow` module; `Source::follow` returning `follow::Identities` is new API.
@@ -456,10 +458,10 @@ Keep the `Finished` to read the ended track (`consume()`, `demand()`, and for a 
 
 ### Missing notes
 
-#### Schemas are `zod/mini` types ([#7601](https://github.com/moq-dev/moq/pull/7601))
+#### Schemas are any `{ parse }` validator ([#7601](https://github.com/moq-dev/moq/pull/7601), [#10695](https://github.com/moq-dev/moq/pull/10695))
 
-`@moq/json` no longer peer-depends on `@zod/mini`: a `schema` option is a `ZodMiniType` from `zod/mini`, part of the `zod` peer.
-Build schemas with `import * as z from "zod/mini"`, and drop `@zod/mini` if nothing else uses it.
+`@moq/json` peer-depends on neither `@zod/mini` nor `zod`: a `schema` option is a `Schema<T>`, any object with `parse(value: unknown): T`.
+Zod schemas still fit unchanged; drop `@zod/mini` and `zod` if nothing else of yours uses them.
 
 ### Disposition
 
@@ -596,7 +598,7 @@ let bytes = moq_loc::encode(&moq_loc::Frame { timestamp, timescale: None, payloa
 
 #### `Packaging` gains `Raw` and `Cts` ([#9553](https://github.com/moq-dev/moq/pull/9553))
 
-`Packaging` has two new variants, `Raw` (`"raw"`) and `Cts` (`"cts"`), so an exhaustive `match` needs arms for them.
+`Packaging` has two new variants, `Raw` (`"raw"`) and `Cts` (`"cts"`), so match them where you matched `Unknown`. `Packaging`, `Role`, and `hang::catalog::Container` are `#[non_exhaustive]`: add a wildcard arm (`_ =>`) to each exhaustive `match`.
 Those strings used to parse as `Packaging::Unknown("raw")` and `Unknown("cts")`: match the new variants where you matched those.
 
 ### Disposition
@@ -638,7 +640,8 @@ The exported schemas are built from `zod/mini` instead of `@zod/mini`, and the `
 - "Recording format version 3 replaces version 1": wrong version and stale types since [#8932](https://github.com/moq-dev/moq/pull/8932) and [#9924](https://github.com/moq-dev/moq/pull/9924). Replace heading and body with:
   > ### Recording format version 2 replaces version 1 ([#8932](https://github.com/moq-dev/moq/pull/8932))
   >
-  > Release wrote version 1. `VERSION` is `2`, the only version written or read, and a reader refuses any other with `Error::Version`, naming the supported version. Start a new recording prefix, and keep a release build's reader to serve a retained version 1 archive. Archives written by main builds before this release (versions 2 to 4) are unsupported: discard or re-record them.
+  > Release wrote version 1. Start a new recording prefix and keep a version 1 reader to serve retained version 1 archives. Archives written by development builds of the earlier experimental layouts (versions 2 to 4) also need a fresh prefix.
+  > Version 2 objects preserve declared group ends. Track `.info` remains at version 2 as binary objects evolve. Binary readers accept versions `2..=VERSION`, and `Error::Version` reports the rejected version.
   > `Info::version` is removed, and `Info` no longer implements `Serialize`/`Deserialize`: use `Info::encode`/`Info::decode`. `Info` is `#[non_exhaustive]`, so build it with `Info::new`.
   > `Info::priority` and `Info::new` take a signed `i8` priority, higher first, with 0 unset, rather than the moq-lite byte. Subtract 128 from an old byte to keep its wire priority.
   > `Info::timescale` is `Option<moq_net::Timescale>` instead of `u64`, and `Info::new(priority, timescale)` takes one: `Some(moq_net::Timescale::new(scale)?)` for a timed track, or `None` for an untimed one, whose frames store no timestamps.

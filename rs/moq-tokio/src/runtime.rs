@@ -7,8 +7,13 @@
 
 use std::sync::OnceLock;
 
-/// Enter the fallback runtime until the guard drops, unless the caller is already in one.
+/// Enter the fallback runtime until the guard drops, unless the caller is already in one
+/// or in the `kio::clock` simulator, which runs what the guard would hand the fallback.
 pub(crate) fn enter() -> Option<tokio::runtime::EnterGuard<'static>> {
+	#[cfg(feature = "test-support")]
+	if kio::clock::sim::is_running() {
+		return None;
+	}
 	match tokio::runtime::Handle::try_current() {
 		Ok(_) => None,
 		Err(_) => Some(fallback().enter()),
@@ -59,6 +64,12 @@ where
 }
 
 fn fallback() -> &'static tokio::runtime::Runtime {
+	// Its workers would wake the simulator's tasks at moments no seed replays.
+	#[cfg(feature = "test-support")]
+	assert!(
+		!kio::clock::sim::is_running(),
+		"moq-tokio's fallback runtime started inside kio's simulator; give the simulated client a `sim` host or `network`"
+	);
 	static FALLBACK: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 	FALLBACK.get_or_init(|| {
 		tokio::runtime::Builder::new_multi_thread()

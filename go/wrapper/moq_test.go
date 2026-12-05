@@ -93,8 +93,8 @@ func TestDynamicBroadcastRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer runtime.KeepAlive(served)
-	if !served.Identity().Eq(dynamic.Identity()) {
-		t.Fatal("a job's route continues the identity its claim lends")
+	if served.Identity().Eq(dynamic.Identity()) {
+		t.Fatal("a job's route took its claim's identity")
 	}
 	broadcast := served.Broadcast()
 	track, err := broadcast.PublishTrack("status", timedInfo())
@@ -487,7 +487,11 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 		t.Fatalf("catalog has no %q rendition: %v", track, catalog.Video)
 	}
 
-	decoder, err := moqvideo.Subscribe(ctx, bc, track, rendition, moqvideo.DecoderOutput{Surface: surface})
+	output := moqvideo.DecoderOutput{Surface: surface, Delay: moq.Delay{MaxUnlimited: true}}
+	if !surface {
+		output.Backend = moqvideo.SoftwareDecoder()
+	}
+	decoder, err := moqvideo.Subscribe(ctx, bc, track, rendition, output)
 	if surface && runtime.GOOS != "darwin" {
 		if !errors.Is(err, moq.ErrUnsupported) {
 			t.Fatalf("surface decode off macOS: err = %v, want ErrUnsupported", err)
@@ -2067,8 +2071,8 @@ func TestNewRouteReachesFollowers(t *testing.T) {
 	if err := route.SetCost(1); err != nil {
 		t.Fatal(err)
 	}
-	stable := parseIdentity(t, "cam")
-	second, _ := newRoute(t, origin, "identity", moq.RouteOptions{Identity: stable, Epoch: 1})
+	stable := moq.NewStableIdentity(parseIdentity(t, "cam"), 1)
+	second, _ := newRoute(t, origin, "identity", moq.RouteOptions{Identity: &stable})
 	if _, err := following.Available(ctx); err != nil {
 		t.Fatalf("follow after the identity change: %v", err)
 	}
@@ -2132,16 +2136,27 @@ func TestPinnedFollowReportsTakeoverOffline(t *testing.T) {
 	}
 	defer following.Cancel()
 
-	newRoute(t, origin, "pinned", moq.RouteOptions{Identity: pinned})
+	first := moq.NewStableIdentity(pinned, 0)
+	newRoute(t, origin, "pinned", moq.RouteOptions{Identity: &first})
 	if broadcast, err := following.Available(ctx); err != nil || broadcast == nil {
 		t.Fatalf("first Available = %v, %v; want a broadcast", broadcast, err)
 	}
 
-	other := parseIdentity(t, "other")
-	newRoute(t, origin, "pinned", moq.RouteOptions{Identity: other, Epoch: 1})
+	other := moq.NewStableIdentity(parseIdentity(t, "other"), 1)
+	newRoute(t, origin, "pinned", moq.RouteOptions{Identity: &other})
 	if broadcast, err := following.Available(ctx); err != nil || broadcast != nil {
 		t.Fatalf("Available after takeover = %v, %v; want nil", broadcast, err)
 	}
+}
+
+// A stable identity without a stream fails at its constructor, not deep in Route.
+func TestNewStableIdentityPanicsOnNil(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("NewStableIdentity(nil, 1) did not panic")
+		}
+	}()
+	moq.NewStableIdentity(nil, 1)
 }
 
 // Callers only name identities: the same text names the same one, and empty text names none.

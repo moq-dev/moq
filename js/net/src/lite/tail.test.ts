@@ -68,7 +68,10 @@ function groupStream(subscriber: Subscriber, key: bigint, subscribe = 0n) {
 			controller.enqueue(frame(payload, subscriber.version, at));
 			first = false;
 		},
-		finish: () => controller.close(),
+		finish: (end?: bigint) => {
+			if (end !== undefined) controller.enqueue(new Uint8Array([0, Number(end - key)]));
+			controller.close();
+		},
 		// With a code, as a publisher resets.
 		reset: () => controller.error(toTransport(StreamCode.Cancel, "reset")),
 		handled,
@@ -83,10 +86,8 @@ function groupStream(subscriber: Subscriber, key: bigint, subscribe = 0n) {
 async function subscribed(version: Version, maxDelay: Duration | null = GRACE, range?: Range) {
 	const pair = createMockTransportPair(ALPN_05);
 	const subscriber = new Subscriber(pair.client, version, randomHop());
-	const reader = subscriber
-		.consume(Path.from("room"))
-		.track("video")
-		.subscribe(withMax({ delay: { max: maxDelay }, ranges: range && [range] }));
+	const track = subscriber.consume(Path.from("room")).track("video");
+	const reader = track.subscribe(withMax({ delay: { max: maxDelay }, ranges: range && [range] }));
 
 	const info = await Stream.accept(pair.server, version);
 	if (!info) throw new Error("the subscriber never asked for TRACK_INFO");
@@ -102,6 +103,7 @@ async function subscribed(version: Version, maxDelay: Duration | null = GRACE, r
 
 	return {
 		subscriber,
+		track,
 		reader,
 		respond: (resp: SubscribeResponse) => encodeSubscribeResponse(sub.writer, resp, version),
 		update: () => SubscribeUpdate.decode(sub.reader, version),
@@ -486,18 +488,207 @@ test("lite-07 settles a skipped group with SUBSCRIBE_DROP", async () => {
 	expect(await reader.closed).toBeNull();
 });
 
-test("lite-07 settles a dropped range without grace", async () => {
+test.each(["answer", "refusal"])("lite-07 late time probe after FIN: %s", async (result) => {
 	using clock = manual();
-	const { reader, respond, fin } = await subscribed(Version.DRAFT_07, Duration.millis(60_000));
-	await respond({ start: answer(Version.DRAFT_07, 0n) });
-	await respond({ end: new SubscribeEnd(3n) });
-	await respond({ drop: new SubscribeDrop({ start: 0n, end: 3n }) });
-	await fin();
+	const version = Version.DRAFT_07;
+	const { subscriber, track, reader, respond, fin, subscriberFin, accept } = await subscribed(version, null, {
+		start: 4n,
+	});
+	const edge = { position: { group: 4n, frame: 0 }, ended: true };
+	await respond({ start: answer(version, 4n, 0n, edge) });
+	const last = groupStream(subscriber, 4n);
+	last.write("4.0");
+	last.finish();
+	await last.handled;
+	expect(await readAll(await reader.recvGroup())).toEqual(["4.0"]);
+	await respond({ end: new SubscribeEnd(5n) });
+	expect(await settlesWithin(subscriberFin(), clock, Duration.ZERO)).toBe(true);
 
-	expect(await settlesWithin(reader.recvGroup(), clock, Duration.millis(1000))).toBe(true);
-	expect(await reader.closed).toBeNull();
-	expect(hooks.subscriberEnd(reader)).toEqual({ group: 3n, frame: 0 });
+	// The original publisher half is still open. Time 3 can only be placed by a new request.
+	const subscribe = () => track.subscribe({ ranges: [{ start: 3n, end: 3n }] });
+	const late = subscribe();
+	const pending = late.recvGroup();
+	const opening = accept();
+	expect(await settlesWithin(opening, clock, Duration.ZERO)).toBe(true);
+	const stream = await opening;
+	if (!stream) throw new Error("the reader never opened a time probe");
+	expect(await stream.reader.u53()).toBe(StreamId.Subscribe);
+	const ask = await Subscribe.decode(stream.reader, version);
+	expect(ask.ranges).toHaveLength(1);
+	expect(ask.ranges?.[0].start).toEqual({ time: 3n });
+	expect(ask.ranges?.[0].end).toEqual({ time: 3n });
+	expect(await stream.reader.done()).toBe(true);
+	if (result === "refusal") {
+		// Both readers already waiting share the refusal, even if one has not polled it.
+		const waiting = subscribe();
+		await settle();
+		stream.writer.reset(new StreamError(StreamCode.NotFound));
+		expect(await settlesWithin(pending, clock)).toBe(true);
+		await expect(pending).rejects.toMatchObject({ code: StreamCode.NotFound });
+
+		const later = subscribe();
+		const retry = accept();
+		expect(await settlesWithin(retry, clock)).toBe(true);
+		const fresh = await retry;
+		if (!fresh) throw new Error("the later reader never opened a fresh probe");
+		expect(await fresh.reader.u53()).toBe(StreamId.Subscribe);
+		const askedAgain = await Subscribe.decode(fresh.reader, version);
+		expect(askedAgain.id).not.toBe(ask.id);
+		expect(askedAgain.ranges).toEqual(ask.ranges);
+		expect(await fresh.reader.done()).toBe(true);
+		fresh.writer.reset(new StreamError(StreamCode.Cancel));
+		await expect(later.recvGroup()).rejects.toMatchObject({ code: StreamCode.Cancel });
+		await expect(waiting.recvGroup()).rejects.toMatchObject({ code: StreamCode.NotFound });
+		later.close();
+		waiting.close();
+
+		const ended = reader.recvGroup();
+		expect(await settlesWithin(ended, clock)).toBe(true);
+		expect(await ended).toBeUndefined();
+	} else {
+		// The group stream can arrive before START. The probe still owns it while the reader
+		// has yet to place its time.
+		const containing = groupStream(subscriber, 2n, ask.id);
+		containing.write("2.0");
+		await settle();
+		await encodeSubscribeResponse(stream.writer, { start: answer(version, 2n, 0n, edge) }, version);
+		await encodeSubscribeResponse(stream.writer, { end: new SubscribeEnd(5n) }, version);
+		await stream.writer.close();
+		containing.finish(4n);
+		await containing.handled;
+		expect(await settlesWithin(pending, clock)).toBe(true);
+		expect(await readAll(await pending)).toEqual(["2.0"]);
+		const ended = late.recvGroup();
+		expect(await settlesWithin(ended, clock)).toBe(true);
+		expect(await ended).toBeUndefined();
+	}
+	await fin();
+	late.close();
+	reader.close();
+	subscriber.close();
 });
+
+test("lite-07 a delivered containing group wins over a time probe refusal", async () => {
+	using clock = manual();
+	const version = Version.DRAFT_07;
+	const { subscriber, track, reader, respond, fin, subscriberFin, accept } = await subscribed(version, null, {
+		start: 4n,
+	});
+	try {
+		const edge = { position: { group: 4n, frame: 0 }, ended: true };
+		await respond({ start: answer(version, 4n, 0n, edge) });
+		const last = groupStream(subscriber, 4n);
+		last.finish();
+		await last.handled;
+		await respond({ end: new SubscribeEnd(5n) });
+		expect(await settlesWithin(subscriberFin(), clock)).toBe(true);
+
+		const probe = async (time: bigint) => {
+			const waiting = track.subscribe({ ranges: [{ start: time, end: time }] });
+			const opening = accept();
+			expect(await settlesWithin(opening, clock)).toBe(true);
+			const stream = await opening;
+			if (!stream) throw new Error("the reader never opened a time probe");
+			expect(await stream.reader.u53()).toBe(StreamId.Subscribe);
+			const ask = await Subscribe.decode(stream.reader, version);
+			expect(ask.ranges?.map((range) => range.start)).toEqual([{ time }]);
+			return { waiting, stream, id: ask.id };
+		};
+		const refused = await probe(3n);
+		const recovery = await probe(2n);
+		await encodeSubscribeResponse(recovery.stream.writer, { start: answer(version, 2n, 0n, edge) }, version);
+		await encodeSubscribeResponse(recovery.stream.writer, { end: new SubscribeEnd(5n) }, version);
+		await recovery.stream.writer.close();
+		const containing = groupStream(subscriber, 2n, recovery.id);
+		containing.write("2.0");
+		containing.finish(4n);
+		await containing.handled;
+		expect(await readAll(await recovery.waiting.recvGroup())).toEqual(["2.0"]);
+
+		// The reader for time 3 has yet to poll since the group covering [2, 4) arrived.
+		refused.stream.writer.reset(new StreamError(StreamCode.NotFound));
+		await settle();
+		expect(await readAll(await refused.waiting.recvGroup())).toEqual(["2.0"]);
+		expect(await refused.waiting.recvGroup()).toBeUndefined();
+		await fin();
+	} finally {
+		reader.close();
+		subscriber.close();
+	}
+});
+
+test("lite-07 a late bounded time reader ends on an empty track without START", async () => {
+	using clock = manual();
+	const version = Version.DRAFT_07;
+	const { subscriber, track, reader, respond, fin, subscriberFin, accept } = await subscribed(version);
+	try {
+		await respond({ end: new SubscribeEnd(0n) });
+		expect(await settlesWithin(subscriberFin(), clock)).toBe(true);
+
+		// Attach after the subscriber's FIN, while the original publisher half is still open.
+		const late = track.subscribe({ ranges: [{ start: 3n, end: 3n }] });
+		const pending = late.recvGroup();
+		expect(await settlesWithin(accept(), clock)).toBe(false);
+		await fin();
+		expect(await settlesWithin(pending, clock)).toBe(true);
+		expect(await pending).toBeUndefined();
+		expect(await late.closed).toBeNull();
+		expect(hooks.subscriberEnd(late)).toEqual({ group: 0n, frame: 0 });
+		late.close();
+	} finally {
+		reader.close();
+		subscriber.close();
+	}
+});
+
+for (const mode of ["asked after FIN", "already open", "open across a reset"] as const) {
+	test(`lite-07 settles a dropped range without grace with recovery ${mode}`, async () => {
+		using clock = manual();
+		const version = Version.DRAFT_07;
+		const { subscriber, reader, respond, fin, reset, subscriberFin, accept } = await subscribed(
+			version,
+			Duration.millis(60_000),
+			{ start: 0n },
+		);
+		const edge = { position: { group: 1n, frame: 0 }, ended: true };
+		await respond({ start: answer(version, 0n, 0n, edge) });
+		await respond({ end: new SubscribeEnd(2n) });
+		await respond({ drop: new SubscribeDrop({ start: 1n, end: 2n }) });
+
+		// Keep an earlier key unaccounted for until the early recovery opens.
+		const receive = async () => {
+			const group = reader.recvGroup();
+			const stream = await accept();
+			if (!stream) throw new Error("the reader never opened a recovery");
+			expect(await stream.reader.u53()).toBe(StreamId.Subscribe);
+			const ask = await Subscribe.decode(stream.reader, version);
+			expect(ask.ranges).toHaveLength(1);
+			expect(ask.ranges?.[0].start).toEqual({ absolute: 1n, frame: 0 });
+			expect(ask.ranges?.[0].end).toEqual({ absolute: 2n, frame: 0 });
+			return { group, stream, id: ask.id };
+		};
+		const running = mode !== "asked after FIN" ? await receive() : undefined;
+		await respond({ skip: new SubscribeSkip({ start: 0n, end: 1n }) });
+		expect(await settlesWithin(subscriberFin(), clock, Duration.ZERO)).toBe(true);
+		if (mode === "open across a reset") reset(new StreamError(StreamCode.Cancel));
+		else await fin();
+		await settle();
+
+		const recovery = running ?? (await receive());
+		await encodeSubscribeResponse(recovery.stream.writer, { start: answer(version, 1n, 0n, edge) }, version);
+		await encodeSubscribeResponse(recovery.stream.writer, { end: new SubscribeEnd(2n) }, version);
+		await recovery.stream.writer.close();
+		const last = groupStream(subscriber, 1n, recovery.id);
+		last.write("1.0");
+		last.finish();
+		await last.handled;
+		expect(await readAll(await recovery.group)).toEqual(["1.0"]);
+		expect(await reader.recvGroup()).toBeUndefined();
+		expect(hooks.subscriberEnd(reader)).toEqual({ group: 2n, frame: 0 });
+		reader.close();
+		subscriber.close();
+	});
+}
 
 for (const started of [false, true]) {
 	test(`a bare FIN ${started ? "after SUBSCRIBE_START" : "without responses"} aborts the track`, async () => {
@@ -530,7 +721,7 @@ test("lite-07 FIN waits for the skipped and reset final range to settle", async 
 	const last = groupStream(subscriber, 2n);
 	last.write("tail");
 	await respond({ end: new SubscribeEnd(3n) });
-	await respond({ drop: new SubscribeDrop({ start: 1n, end: 2n }) });
+	await respond({ skip: new SubscribeSkip({ start: 1n, end: 2n }) });
 	await fin();
 	let finished = false;
 	const ack = subscriberFin().then(() => {

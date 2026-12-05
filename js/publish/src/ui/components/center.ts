@@ -1,8 +1,8 @@
 import type { Effect } from "@moq/signals";
 import * as DOM from "@moq/ui/dom";
-import type MoqPublish from "../../element";
-import type { SourceType } from "../../element";
-import { camera, cameraOff, file, icon, screen } from "../icons";
+import type MoqPublish from "../../element.ts";
+import type { SourceType } from "../../element.ts";
+import { camera, cameraOff, file, icon, screen } from "../icons.ts";
 
 const OPTIONS: { id: SourceType; label: string; svg: string }[] = [
 	{ id: "camera", label: "Camera", svg: camera },

@@ -6,12 +6,14 @@ import { $brand } from "zod/mini";
 import { $loose } from "zod/v4/core";
 import { $strip } from "zod/v4/core";
 import { Net } from "@moq/hang";
+import { ZodMiniArray } from "zod/mini";
 import { ZodMiniBase64 } from "zod/mini";
 import { ZodMiniBoolean } from "zod/mini";
 import { ZodMiniCustom } from "zod/mini";
 import { ZodMiniDefault } from "zod/mini";
 import { ZodMiniDiscriminatedUnion } from "zod/mini";
 import { ZodMiniEnum } from "zod/mini";
+import { ZodMiniInt } from "zod/mini";
 import { ZodMiniInt32 } from "zod/mini";
 import { ZodMiniLiteral } from "zod/mini";
 import { ZodMiniNumber } from "zod/mini";
@@ -285,6 +287,14 @@ export const PRIORITY: {
 	readonly video: 60;
 };
 
+export type PassthroughTrack = infer<typeof PassthroughTrackSchema>;
+
+export const PassthroughTrackSchema: ZodMiniObject<{
+	pcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
+	randomAccess: ZodMiniDefault<ZodMiniBoolean<boolean>>;
+	track: ZodMiniString<string>;
+}, $loose>;
+
 export type Projection = infer<typeof ProjectionSchema>;
 
 export const ProjectionSchema: ZodMiniUnion<readonly [ZodMiniDiscriminatedUnion<[ZodMiniObject<{
@@ -377,6 +387,13 @@ export const RootSchema: ZodMiniObject<{
 			track?: string | undefined;
 		}>, Record<string, unknown>>>;
 	}, $strip>>;
+	mpegts: ZodMiniOptional<ZodMiniObject<{
+		passthrough: ZodMiniOptional<ZodMiniObject<{
+			pcrPid: ZodMiniOptional<ZodMiniNumber<number>>;
+			randomAccess: ZodMiniDefault<ZodMiniBoolean<boolean>>;
+			track: ZodMiniString<string>;
+		}, $loose>>;
+	}, $loose>>;
 	stats: ZodMiniOptional<ZodMiniObject<{
 		track: ZodMiniString<string>;
 	}, $strip>>;
@@ -610,6 +627,34 @@ export const TimelineSchema: ZodMiniObject<{
 		wall: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
 	}, $strip>>;
 	interval: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
+}, $strip>;
+
+export type Transcript = infer<typeof TranscriptSchema>;
+
+export const TranscriptSchema: ZodMiniObject<{
+	end: ZodMiniNumber<number>;
+	entities: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+		confidence: ZodMiniOptional<ZodMiniNumber<number>>;
+		label: ZodMiniString<string>;
+		value: ZodMiniString<string>;
+		words: ZodMiniObject<{
+			end: ZodMiniInt;
+			start: ZodMiniInt;
+		}, $strip>;
+	}, $strip>>>;
+	final: ZodMiniBoolean<boolean>;
+	id: ZodMiniInt;
+	lang: ZodMiniOptional<ZodMiniString<string>>;
+	speaker: ZodMiniOptional<ZodMiniInt>;
+	start: ZodMiniNumber<number>;
+	text: ZodMiniString<string>;
+	words: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+		confidence: ZodMiniOptional<ZodMiniNumber<number>>;
+		end: ZodMiniNumber<number>;
+		speaker: ZodMiniOptional<ZodMiniInt>;
+		start: ZodMiniNumber<number>;
+		text: ZodMiniString<string>;
+	}, $strip>>>;
 }, $strip>;
 
 export type U53 = number & $brand<"u53">;

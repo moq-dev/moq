@@ -9,11 +9,11 @@
 import { Duration } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
 import * as DOM from "@moq/ui/dom";
-import type MoqPublish from "../element";
-import { center } from "./components/center";
-import { controlBar } from "./components/control-bar";
-import { settingsPanel } from "./components/settings-panel";
-import type { Tab, UiState } from "./state";
+import type MoqPublish from "../element.ts";
+import { center } from "./components/center.ts";
+import { controlBar } from "./components/control-bar.ts";
+import { settingsPanel } from "./components/settings-panel.ts";
+import type { Tab, UiState } from "./state.ts";
 import styles from "./styles/index.css?inline";
 
 // How long the chrome lingers after the pointer stops moving while previewing.

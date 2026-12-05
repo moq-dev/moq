@@ -10,7 +10,7 @@ this quest and every `Required` entry that links it.
 
 ## Plan
 
-moq.pro's lite-07 rollout waits on [Finalize moq-lite-07](/quest/m2/lite07-finalize.md), so this
+moq.pro's lite-07 rollout waits on [Finalize moq-lite-07](https://github.com/moq-dev/moq/pull/10595), so this
 condition cannot clear before a release carries the final version.
 
 Decided 2026-10-05, and redesigned 2026-11-15 by

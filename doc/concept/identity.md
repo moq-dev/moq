@@ -63,7 +63,7 @@ one is, so it fences out an older run. Nothing assumes it is a clock.
 | A restarted or replaced publisher | A fresh one | A restart, then the new stream from its start |
 | A publisher whose timestamps continue across restarts | Stable, with a higher epoch each run | The same stream; readers continue without a seam |
 | Independent publishers of one source | One each | Two streams; see [redundant ingest](/setup/redundancy) |
-| A pool of hosts producing paths on demand | One per host, carried by its jobs; a fresh one per restart | See [work on demand](#work-on-demand) |
+| A pool of hosts producing paths on demand | One per host's claim, kept for its life; one per job, fresh on each restart | See [work on demand](#work-on-demand) |
 
 ## Choosing a route
 
@@ -97,8 +97,8 @@ order, and so does every relay deciding what to advertise.
 
 ## Routes over older wires
 
-Identities and epochs travel only over moq-lite 07 (`moq-lite-07-wip`,
-opt-in). Older moq-lite versions and moq-transport carry neither, so the
+Identities and epochs travel only over moq-lite 07 (`moq-lite-07`).
+Older moq-lite versions and moq-transport carry neither, so the
 receiving session mints an identity for each announcement it receives, with
 epoch 0. Whether an identity was minted is a flag beside it
 (`Identity::is_minted` in Rust, `Identity.isMinted` in JavaScript) that only a
@@ -187,16 +187,15 @@ the claim without a restart.
 A job that may restart independently, such as a transcoder claiming
 `transcode`, instead creates each requested path's own exact route. A claim
 promises capability, not content. Each requested path is a separate job,
-announced at its exact path.
+announced at its exact path under an identity of its own.
 
 ```rust
 let claim = origin.claim("transcode", RouteOptions::default())?;
 while let Some(request) = claim.requested().await {
-    // Takes the claim's identity, so readers resolved through the claim continue.
-    // Hidden until its tracks exist.
+    // A stream of its own, hidden until its tracks exist.
     let job = request.route(RouteOptions::hidden())?;
     let video = job.broadcast().create_track("video", info.clone()).context("video exists")?;
-    // Announces the exact path under that identity and answers the waiting request.
+    // Announces the exact path and releases the waiting request, which resolves the job.
     job.announce()?;
     spawn(run_job(video, job));
 }
@@ -205,38 +204,42 @@ while let Some(request) = claim.requested().await {
 JavaScript mirrors this with `request.route({ hidden: true })` and
 `job.announce()`; see [`@moq/net`](/lib/js/net) and [`moq-net`](/lib/rs/moq-net).
 A hidden job route is unannounced until it announces, and dropping it before
-then refuses the request. It takes the claim's identity when it announces, or
-earlier when its identity is first read, as a signer built from it does. Read
-first, the job announces under it or not at all: if another job under the claim
-ends in between, moving the claim to a fresh identity, `announce` fails with
-`Unroutable` and the request reaches the worker again. Ending a job's route withdraws its path, and the
-claim keeps answering later requests.
+then refuses the request. Its identity is minted when it is created, unless
+named, so a signer can be built from it at once. Ending a job's route withdraws
+its path, and the claim keeps its identity and keeps answering later requests.
+A job at the claim's own path, such as a claim of `room/alice` answering
+`room/alice`, may cost no more than the claim. Both rank at the same
+specificity, where cost comes first, so a pricier job would keep losing its
+path to the claim. Creating one fails as unroutable, and so does re-pricing
+either past the other.
 
 A lazy job's lifecycle, as a viewer of `transcode/alice` sees it through a relay:
 
 1. **Request.** The relay resolves the path through the claim, under the
    claim's identity, and forwards the request. The worker starts a job, whose
-   route takes the claim's identity and publishes `transcode/alice` under it.
-2. **Continue.** The job's exact route carries the identity the viewer
-   resolved, so on moq-lite 07 every relay keeps the viewer on it: it keeps
-   playing, and a Rust or JavaScript follower is handed nothing new. Older
-   wires mint an identity per announcement, so there the first subscription
-   through the claim is reset: a follower is handed the new broadcast, and a
-   holder's track ends with an error, and it requests again. The same happens
-   on any wire under a claim that names a stable identity, whose jobs each take
-   a fresh one, since a restarted job could not keep that promise.
+   route publishes `transcode/alice` under the job's own identity.
+2. **Restart onto the job.** The job's exact route carries another identity
+   than the one the viewer resolved, so its first subscription through the
+   claim is reset rather than spliced onto another stream: a follower is
+   handed the job's broadcast, and a holder's track ends with an error, and it
+   requests again. This happens on every wire.
 3. **Steady state.** Requests resolve the job by its exact route. Routes
    carrying its identity through other relays fail over without a seam.
-4. **Job restart.** The worker drops the job's route, and the claim moves to a
-   fresh identity at once, so readers see a restart. The next request starts a
-   new job under the claim's new identity, a new stream; a request pinned to
-   the old identity is refused as unroutable. Relays drop the old job's cached
-   groups, so a viewer returning within the cache window never gets them.
-   Other running jobs, such as `transcode/bob`, keep their identity, while
-   paths the claim answered with a held broadcast resolve afresh under its new
-   one.
+4. **Job restart.** The worker drops the job's route, and only that path ends,
+   so readers see a restart. The next request reaches the worker through the
+   claim and starts a new job under a fresh identity, a new stream; a request
+   pinned to the old job's identity is refused as unroutable. Relays drop the
+   old job's cached groups, so a viewer returning within the cache window
+   never gets them. The claim keeps its identity, so other running jobs, such
+   as `transcode/bob`, requests on their way through it, and paths it answered
+   with a held broadcast are untouched.
 5. **Done.** Closing the last job leaves only the claim, which serves the next
    request as in step 1.
+
+So a remote reader of a path a lazy job answers should use `follow(path)`: a
+remote `request(path)` resolves through the claim and is reset once the job's
+own route announces, as in step 2. A `request(path)` on the worker's own origin
+waits on the claim and resolves onto the job directly.
 
 ### Pools
 

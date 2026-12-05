@@ -1,5 +1,5 @@
 import { Duration as ClockDuration } from "@moq/clock";
-import { fromTransport, ProtocolViolation, StreamCode, StreamError } from "../error.ts";
+import { ProtocolViolation } from "../error.ts";
 import type * as Identity from "../identity.ts";
 import { type Hole, NO_MAX_DELAY } from "../internal.ts";
 import * as Path from "../path.ts";
@@ -21,7 +21,6 @@ import { decodeNode, decodePin, encodeNode, encodePin } from "./identity.ts";
 import * as Message from "./message.ts";
 import { fromWire, toWire } from "./priority.ts";
 import {
-	hasEndError,
 	hasFrameBounds,
 	hasGroupOrder,
 	hasGroupSpan,
@@ -370,8 +369,8 @@ async function encodeSpan(
 		return;
 	}
 
-	// A lite-07 range starts partway through a group as a Position, but ends only at one: a
-	// slice of a group is a FETCH.
+	// A lite-07 range starts partway through a group as a Position, but ends only at a group's
+	// start, so it asks no slice of a group.
 	if (span.endFrame !== undefined || (span.startFrame !== 0 && span.startGroup === undefined))
 		throw new Error("frame bounds not supported for this version");
 	await w.u53(1);
@@ -791,10 +790,10 @@ export function varintSize(value: number | bigint): number {
 
 /** The bytes a lite-07 range takes on the wire, whose varints count leading ones. */
 export function rangeSize(range: WireRange): number {
-	const size = varintSize;
 	const anchor = (anchor: WireAnchor | undefined, end: boolean): number => {
-		const [kind, ...values] = wireAnchor(anchor, end);
-		return values.reduce((total, value) => total + size(value), size(kind));
+		let total = 0;
+		for (const value of wireAnchor(anchor, end)) total += varintSize(value);
+		return total;
 	};
 	// Its priority and order, a byte each.
 	return 2 + anchor(range.start, false) + anchor(range.end, true);
@@ -1678,38 +1677,19 @@ export class SubscribeStart {
 export class SubscribeEnd {
 	/** The exclusive final group key: the first key that will never be produced. */
 	group: bigint;
-	/** The stream error code the track ended with, if it did not end cleanly. Draft-07+ only. */
-	error?: number;
 
-	constructor(group: bigint, error?: number) {
+	constructor(group: bigint) {
 		this.group = group;
-		this.error = error;
 	}
 
-	/** The error the track ended with, or `undefined` for a clean end. */
-	cause(): Error | undefined {
-		if (this.error === undefined) return undefined;
-		if (this.error > 0xffff_ffff)
-			return new StreamError(StreamCode.Internal, { message: `invalid end code: ${this.error}` });
-		return fromTransport({ source: "stream", streamErrorCode: this.error });
-	}
-
-	async encode(w: Writer, version: Version): Promise<void> {
+	async encode(w: Writer, _version: Version): Promise<void> {
 		return Message.encode(w, async (w) => {
 			await w.u62(this.group);
-			// The code + 1, so 0 is a clean end.
-			if (hasEndError(version)) await w.u53(this.error === undefined ? 0 : this.error + 1);
-			else if (this.error !== undefined) throw new Error("an errored end needs draft-07");
 		});
 	}
 
-	static async decode(r: Reader, version: Version): Promise<SubscribeEnd> {
-		return Message.decode(r, async (r) => {
-			const group = await r.u62();
-			if (!hasEndError(version)) return new SubscribeEnd(group);
-			const code = await r.u53();
-			return new SubscribeEnd(group, code === 0 ? undefined : code - 1);
-		});
+	static async decode(r: Reader, _version: Version): Promise<SubscribeEnd> {
+		return Message.decode(r, async (r) => new SubscribeEnd(await r.u62()));
 	}
 }
 

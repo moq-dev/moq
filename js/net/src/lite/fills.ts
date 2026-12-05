@@ -1,5 +1,5 @@
-// Fills a copy asks of its upstream through a subscription rather than FETCH: lite-07's own, or
-// before it, one of its own per run. Mirrors the Rust `lite/subscriber/fills.rs`.
+// Fills a copy asks of its upstream through a subscription: lite-07's own, or before it, one of its
+// own per run. Mirrors the Rust `lite/subscriber/fills.rs`.
 
 import { type Instant, now, sleepUntil } from "@moq/clock";
 import { type GetPromise, type Getter, race, Signal } from "@moq/signals";
@@ -121,9 +121,9 @@ export interface FillAsk {
 }
 
 /**
- * Fills a lite-07 upstream serves through the copy's subscription rather than FETCH: each held
- * fill's next owed run joins the subscription's ranges until its groups arrive or the publisher
- * names them given up, and the fill answers itself from the cache.
+ * Fills a lite-07 upstream serves through the copy's subscription: each held fill's next owed run
+ * joins the subscription's ranges until its groups arrive or the publisher names them given up,
+ * and the fill answers itself from the cache.
  *
  * A fill is judged against the subscription that asked for it alone. The track's arrivals still
  * account for a group an earlier subscription cut, which this one may still deliver, so only what
@@ -141,14 +141,14 @@ export interface FillAsk {
  *
  * Before lite-07 a subscription carries one range, so each run goes out on a recovery of its own
  * instead. Its publisher names no keys between two group starts (no GROUP_END or SUBSCRIBE_SKIP),
- * and the keys of a timed track are its media time, so FETCHing a run key by key would cost a
+ * and the keys of a timed track are its media time, so asking a run key by key would cost a
  * round trip per microsecond. A SUBSCRIBE from the run's first key answers in one round trip
  * instead: its start is the first group at or past that key, and nothing below it is delivered.
  */
 export class RangeFills {
 	readonly #copy: track.Producer;
-	// Whether each run goes out on its own subscription, before lite-07.
-	readonly #perRun: boolean;
+	// Each run goes on its own subscription before lite-07 or after the original feed ends.
+	#perRun: boolean;
 	readonly #recover: (groups: Run, priority: number) => RecoveryHandle;
 	#held: track.FillGroups[] = [];
 	/** What the subscription asks for the fills now. */
@@ -188,6 +188,17 @@ export class RangeFills {
 	/** Whether a recovery is still out. */
 	get recovering(): boolean {
 		return this.#recoveries.size > 0;
+	}
+
+	/** Close the feed's fill ranges, keeping held fills and their separate recoveries. */
+	finishFeed(): void {
+		if (this.#perRun) return;
+		this.#perRun = true;
+		this.ask = { groups: [], priority: NO_PRIORITY, order: "ascending" };
+		this.#reading.clear();
+		this.#draining = [];
+		this.#skipped = [];
+		this.#bump();
 	}
 
 	push(fill: track.FillGroups): void {
@@ -268,9 +279,8 @@ export class RangeFills {
 			for (const refused of done.refused) this.#setRefused(refused.start, refused.end, refused.refusal);
 		}
 		// What a recovery still out refused since the last poll answers the fills owing it now,
-		// rather than waiting on its other streams, including a fill handed to FETCH below. Taken
-		// once, so once those fills end, a later request for the same groups asks again rather than
-		// reading it back.
+		// rather than waiting on its other streams. Taken once, so once those fills end, a later
+		// request for the same groups asks again rather than reading it back.
 		for (const recovery of this.#recoveries) {
 			for (const refused of recovery.handle.takeRefused()) {
 				this.#setRefused(refused.start, refused.end, refused.refusal);
@@ -482,8 +492,6 @@ function nextRun(fill: track.FillGroups): Run | undefined {
 	return fill.order === "ascending" ? owed[0] : owed.at(-1);
 }
 
-// Answer `[start, end)` of `fill`: a lost group is named dropped, as a FETCH's miss is, and
-// anything else is refused for now, recorded nowhere.
 /**
  * TEMPORARY MIGRATION, delete at the next version cut, once no relay of the previous release is left:
  * how long a capped recovery may go without progress before what it still owes is refused. Mirrors
@@ -534,6 +542,8 @@ export class Stall {
 	}
 }
 
+// Answer `[start, end)` of `fill`: a lost group is named dropped, and anything else is refused for
+// now, recorded nowhere.
 function answer(refusal: Refusal, fill: track.FillGroups, start: bigint, end: bigint): void {
 	if (refusal.kind === "lost") fill.dropGroups(start, end);
 	else fill.refuseGroups(start, end, refusal.error);

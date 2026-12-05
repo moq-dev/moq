@@ -23,7 +23,7 @@ async function session(protocol: string, client: string | undefined, server: str
 }
 
 // The lite Setup Stream and the moq-transport uni SETUP each carry it on their own path.
-for (const protocol of [Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18]) {
+for (const protocol of [Lite.ALPN_07, Ietf.ALPN.DRAFT_18]) {
 	test(`each side reads the other's implementation over ${protocol}`, async () => {
 		expect(await session(protocol, "client/1", "server/2")).toEqual({ client: "server/2", server: "client/1" });
 	});

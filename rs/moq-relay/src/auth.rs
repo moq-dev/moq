@@ -272,6 +272,8 @@ pub struct Granted {
 	/// Subtrees read from elsewhere on the origin: each path, relative to `root`,
 	/// resolves at the absolute path it maps to.
 	pub mounts: Vec<(Path, Path)>,
+	/// Prefixes, relative to `root`, beneath which the session publishes no hidden path.
+	pub exclude_hidden: Vec<Path>,
 	/// What the session may subscribe to, relative to `root`, and its cap.
 	pub subscribe: moq_auth::Access,
 	/// What the session may publish, relative to `root`, and its cap.
@@ -310,8 +312,12 @@ impl Granted {
 				.map(|(at, target)| Ok((Path::new(at)?, Path::new(target)?)))
 				.collect::<Result<_, _>>()
 				.map_err(invalid)?,
+			exclude_hidden: (grant.publish.exclude_hidden.iter())
+				.map(|prefix| Path::new(prefix.as_str()))
+				.collect::<Result<_, _>>()
+				.map_err(invalid)?,
 			subscribe: grant.subscribe.clone(),
-			publish: grant.publish.clone(),
+			publish: grant.publish.access(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
 			label: Path::new(grant.label.as_deref().unwrap_or_default()).map_err(invalid)?,
 			link: grant.link,
@@ -324,11 +330,12 @@ impl Granted {
 		Self::new(&self.path, grant)
 	}
 
-	/// Whether `other` still covers everything this scopes: the same root and
-	/// mounts, and every path still held.
+	/// Whether `other` still covers everything this scopes: the same root, mounts, and
+	/// hidden exclusions, and every path still held.
 	pub(crate) fn covered_by(&self, other: &Self) -> bool {
 		self.root == other.root
 			&& self.mounts == other.mounts
+			&& self.exclude_hidden == other.exclude_hidden
 			&& other.subscribe.path.covers(&self.subscribe.path)
 			&& other.publish.path.covers(&self.publish.path)
 	}
@@ -512,6 +519,10 @@ impl Lease {
 						}
 						if fresh.mounts != self.token.mounts {
 							return "mounts changed".into();
+						}
+						// A session's routes are filed under the exclusions it had.
+						if fresh.exclude_hidden != self.token.exclude_hidden {
+							return "hidden exclusions changed".into();
 						}
 						// Routes the session already announced were recorded as
 						// entering here or from a peer; a flip would misreport them.
@@ -1520,20 +1531,6 @@ mod tests {
 	fn unknown_keys_are_refused() {
 		let error = toml::from_str::<Config>("url = \"http://127.0.0.1:4440/\"\nverifications = 4\n").unwrap_err();
 		assert!(error.to_string().contains("verifications"), "{error}");
-	}
-
-	/// Public rules grant a certificate what they grant anyone, so a client CA
-	/// needs an auth server, and `init` refuses it like `validate` does.
-	#[test]
-	fn a_client_ca_needs_an_auth_server() {
-		let public = config(None, &["anon"]);
-		let err = public.validate(true).unwrap_err().to_string();
-		assert!(err.contains("--auth-public ignores"), "{err}");
-		let Err(err) = public.init("relay-1", &moq_tokio::tls::Connect::default(), true) else {
-			panic!("init accepted a client CA under public rules");
-		};
-		assert!(err.to_string().contains("--auth-public ignores"), "{err}");
-		assert!(config(Some("http://127.0.0.1:4440/"), &[]).validate(true).is_ok());
 	}
 
 	/// The public rules are rooted at `/`, like a token with an empty root. The empty

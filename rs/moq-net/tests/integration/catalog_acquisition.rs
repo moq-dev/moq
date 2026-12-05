@@ -102,5 +102,5 @@ async fn minted_replacement_refuses_pending_catalog() {
 
 #[kio::test]
 async fn carried_replacement_acquires_pending_catalog() {
-	acquisition("moq-lite-07-wip", true).await;
+	acquisition("moq-lite-07", true).await;
 }

@@ -1,8 +1,8 @@
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type * as Video from "../video";
-import { captureDevice, Device, type DeviceProps } from "./device";
-import { Retry } from "./retry";
-import type { Media } from "./types";
+import type * as Video from "../video/index.ts";
+import { captureDevice, Device, type DeviceProps } from "./device.ts";
+import { Retry } from "./retry.ts";
+import type { Media } from "./types.ts";
 
 /** Signals the camera reads. */
 export type CameraInput = {
@@ -110,11 +110,11 @@ export class Camera {
 			// device list here and not while healthy, where a rerun would restart a working capture
 			// for unrelated device churn.
 			const spent = this.device.out.available.peek();
-			effect.subscribe(this.device.out.available, (available) => {
+			effect.watch(this.device.out.available, (available) => {
 				if (available !== spent) this.#retry.refund();
 			});
 			const permitted = this.device.out.permission.peek();
-			effect.subscribe(this.device.out.permission, (granted) => {
+			effect.watch(this.device.out.permission, (granted) => {
 				if (granted && !permitted) this.#retry.refund();
 			});
 			return;
@@ -145,7 +145,7 @@ export class Camera {
 
 			let stream: MediaStream | undefined;
 			try {
-				stream = await effect.race(media);
+				stream = await effect.race([media]);
 			} catch (error) {
 				if (effect.abort.aborted) return;
 				if (this.#retry.rejected(error)) return;

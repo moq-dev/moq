@@ -1,6 +1,6 @@
 import type { Effect } from "@moq/signals";
-import type MoqPublish from "../../element";
-import { Camera, Microphone } from "../../source";
+import type MoqPublish from "../../element.ts";
+import { Camera, Microphone } from "../../source/index.ts";
 
 type Variant = "live" | "audio-only" | "video-only" | "warning" | "connecting" | "error";
 

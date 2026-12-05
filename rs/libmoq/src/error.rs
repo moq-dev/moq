@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::ffi;
 
 // Keep these public constants as the single source for both Rust's return mapping and the
-// generated C header. -1, -11, -12, and -39 are retired and remain reserved.
+// generated C header. -1, -11, -12, -21 through -28, -32, and -39 are retired and remain reserved.
 /// The MoQ protocol operation failed.
 pub const MOQ_ERROR_MOQ: i32 = -2;
 /// The URL could not be parsed.
@@ -16,7 +16,7 @@ pub const MOQ_ERROR_CONNECT: i32 = -5;
 pub const MOQ_ERROR_INVALID_POINTER: i32 = -6;
 /// The resource handle is invalid.
 pub const MOQ_ERROR_INVALID_ID: i32 = -7;
-/// The requested resource was not found.
+/// The handle or requested resource was not found.
 pub const MOQ_ERROR_NOT_FOUND: i32 = -8;
 /// The media format is not recognized.
 pub const MOQ_ERROR_UNKNOWN_FORMAT: i32 = -9;
@@ -38,30 +38,12 @@ pub const MOQ_ERROR_HANG: i32 = -18;
 pub const MOQ_ERROR_NO_INDEX: i32 = -19;
 /// A string contains an unexpected NUL byte.
 pub const MOQ_ERROR_NUL: i32 = -20;
-/// The session handle was not found.
-pub const MOQ_ERROR_SESSION_NOT_FOUND: i32 = -21;
-/// The origin handle was not found.
-pub const MOQ_ERROR_ORIGIN_NOT_FOUND: i32 = -22;
-/// The announcement handle was not found.
-pub const MOQ_ERROR_ANNOUNCEMENT_NOT_FOUND: i32 = -23;
-/// The broadcast handle was not found.
-pub const MOQ_ERROR_BROADCAST_NOT_FOUND: i32 = -24;
-/// The catalog handle was not found.
-pub const MOQ_ERROR_CATALOG_NOT_FOUND: i32 = -25;
-/// The media handle was not found.
-pub const MOQ_ERROR_MEDIA_NOT_FOUND: i32 = -26;
-/// The track handle was not found.
-pub const MOQ_ERROR_TRACK_NOT_FOUND: i32 = -27;
-/// The frame handle was not found.
-pub const MOQ_ERROR_FRAME_NOT_FOUND: i32 = -28;
 /// Media could not be imported or exported.
 pub const MOQ_ERROR_MUX: i32 = -29;
 /// An audio codec operation failed.
 pub const MOQ_ERROR_AUDIO: i32 = -30;
 /// The importer did not consume the complete input buffer.
 pub const MOQ_ERROR_BUFFER_NOT_CONSUMED: i32 = -31;
-/// The group handle was not found.
-pub const MOQ_ERROR_GROUP_NOT_FOUND: i32 = -32;
 /// The native transport helper failed.
 pub const MOQ_ERROR_NATIVE: i32 = -33;
 /// Authorization is required or invalid.
@@ -569,7 +551,17 @@ impl ffi::ReturnCode for Error {
 			Error::Connect(_) => MOQ_ERROR_CONNECT,
 			Error::InvalidPointer => MOQ_ERROR_INVALID_POINTER,
 			Error::InvalidId => MOQ_ERROR_INVALID_ID,
-			Error::NotFound => MOQ_ERROR_NOT_FOUND,
+			// Every missing handle shares one code; the message names which.
+			Error::NotFound
+			| Error::SessionNotFound
+			| Error::OriginNotFound
+			| Error::AnnouncementNotFound
+			| Error::BroadcastNotFound
+			| Error::CatalogNotFound
+			| Error::MediaNotFound
+			| Error::TrackNotFound
+			| Error::GroupNotFound
+			| Error::FrameNotFound => MOQ_ERROR_NOT_FOUND,
 			Error::UnknownFormat(_) => MOQ_ERROR_UNKNOWN_FORMAT,
 			Error::InitFailed(_) => MOQ_ERROR_INIT_FAILED,
 			Error::TimestampOverflow(_) => MOQ_ERROR_TIMESTAMP_OVERFLOW,
@@ -583,19 +575,10 @@ impl ffi::ReturnCode for Error {
 			Error::Hang(_) => MOQ_ERROR_HANG,
 			Error::NoIndex => MOQ_ERROR_NO_INDEX,
 			Error::NulError(_) => MOQ_ERROR_NUL,
-			Error::SessionNotFound => MOQ_ERROR_SESSION_NOT_FOUND,
-			Error::OriginNotFound => MOQ_ERROR_ORIGIN_NOT_FOUND,
-			Error::AnnouncementNotFound => MOQ_ERROR_ANNOUNCEMENT_NOT_FOUND,
-			Error::BroadcastNotFound => MOQ_ERROR_BROADCAST_NOT_FOUND,
-			Error::CatalogNotFound => MOQ_ERROR_CATALOG_NOT_FOUND,
-			Error::MediaNotFound => MOQ_ERROR_MEDIA_NOT_FOUND,
-			Error::TrackNotFound => MOQ_ERROR_TRACK_NOT_FOUND,
-			Error::FrameNotFound => MOQ_ERROR_FRAME_NOT_FOUND,
 			Error::Mux(_) => MOQ_ERROR_MUX,
 			Error::Audio(_) => MOQ_ERROR_AUDIO,
 			Error::UnsupportedConfig(_) => MOQ_ERROR_UNSUPPORTED_CONFIG,
 			Error::BufferNotConsumed => MOQ_ERROR_BUFFER_NOT_CONSUMED,
-			Error::GroupNotFound => MOQ_ERROR_GROUP_NOT_FOUND,
 			Error::Native(moq_tokio::Error::Panic) => MOQ_ERROR_PANIC,
 			Error::Native(_) => MOQ_ERROR_NATIVE,
 			Error::Unauthorized => MOQ_ERROR_UNAUTHORIZED,

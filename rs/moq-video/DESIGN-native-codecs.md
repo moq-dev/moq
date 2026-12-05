@@ -3,7 +3,7 @@
 Status: **phases 2-6 implemented** (openh264, VideoToolbox, NVENC, VAAPI, capture
 swap + ffmpeg removal). Capture is now native on all three platforms (AVFoundation
 / ScreenCaptureKit on macOS, V4L2 on Linux, Media Foundation on Windows), so
-**nokhwa is fully removed**. VAAPI is back via moq-vaapi, which encodes DMA-BUFs
+**nokhwa is fully removed**. VAAPI is back via kodecs-vaapi, which encodes DMA-BUFs
 on the GPU and uploads CPU frames as NV12. See "As built" at the bottom for where
 the implementation diverged from this plan.
 
@@ -43,7 +43,7 @@ capture still pulls in `libav*`. This proposal replaces encode **and** capture.
 |---|---|---|---|
 | VideoToolbox (macOS, iOS) | [`objc2-video-toolbox`](https://docs.rs/objc2-video-toolbox/) + `objc2-core-media` / `objc2-core-video` | Raw FFI. We hand-write the `VTCompressionSession` glue. | System frameworks, always present. Zero external runtime deps. |
 | NVENC (NVIDIA) | `kodecs-nvenc` (moq-dev/kodecs; fork of [`nvidia-video-codec-sdk`](https://crates.io/crates/nvidia-video-codec-sdk) 0.4 trimmed to dlopen-only) | Safe `Encoder` wrapper. | NVENC API lives in the driver (`libnvidia-encode.so`), `dlopen`'d at runtime. No build-time SDK linking. |
-| VAAPI (Intel/AMD) | `moq-vaapi` (in-tree `rs/moq-vaapi`; fork of cros-libva + discord/cros-codecs) | VAAPI H.264/H.265 encoder and decoder (Google/ChromeOS, ships in crosvm). | libva `dlopen`'d at runtime, bindings checked in: no libva-dev or libclang at build, no `NEEDED libva.so.2`. |
+| VAAPI (Intel/AMD) | `kodecs-vaapi` (moq-dev/kodecs; fork of cros-libva + discord/cros-codecs) | VAAPI H.264/H.265 encoder and decoder (Google/ChromeOS, ships in crosvm). | libva `dlopen`'d at runtime, bindings checked in: no libva-dev or libclang at build, no `NEEDED libva.so.2`. |
 | Software fallback | [`openh264`](https://crates.io/crates/openh264) | Pure fallback when no GPU. | Vendored build -> static, zero runtime deps. |
 
 Decisions and rationale:
@@ -227,7 +227,7 @@ objc2-core-video = "..."
 # NVENC rides the default-on `nvidia` feature and VAAPI the default-on `vaapi`
 # feature. Both dlopen their drivers at runtime, so they link on a GPU-less builder.
 kodecs-nvenc = { workspace = true, optional = true }  # kodecs fork, dlopen-only
-moq-vaapi = { path = "../moq-vaapi", optional = true }  # in-tree fork of cros-libva + cros-codecs
+kodecs-vaapi = { workspace = true, optional = true }  # fork of cros-libva + cros-codecs from moq-dev/kodecs
 
 [dependencies]
 openh264 = { version = "...", optional = true } # default software fallback
@@ -403,7 +403,7 @@ build needs no git dependency or `[patch]`.
 links on a libva-less builder and loads on a libva-less machine, falling back to
 software (see `backend::open`).
 
-moq-vaapi dlopens libva and checks in bindings generated from vendored libva
+kodecs-vaapi dlopens libva and checks in bindings generated from vendored libva
 headers, so VAAPI costs the build nothing: no libva-dev, no libclang, no
 `NEEDED libva.so.2`, no entry in the nix devShell.
 
@@ -422,7 +422,7 @@ NV12-capable camera skip the upload too; it is not built.
 `encode/backend/vaapi.rs`: they encode CPU frames, VA-API decodes handed over as
 DMA-BUFs, and packed RGB buffers at and above the encoder's size, decode each
 stream with openh264, and compare pixels. They skip without a VA-API device.
-moq-vaapi opens the full encode entrypoint and falls back to the low-power one
+kodecs-vaapi opens the full encode entrypoint and falls back to the low-power one
 (`VAEntrypointEncSliceLP`) that some Intel parts expose alone; no part that
 needs the fallback has run it yet.
 

@@ -48,7 +48,7 @@ async fn budget(track: &mut track::Producer, millis: u64, version: Version) {
 /// moq-transport carries no subscriber budget, so only moq-lite forwards one.
 #[kio::test]
 async fn relay_forwards_the_most_tolerant_subscriber_max_age() {
-	for alpn in ["moq-lite-06", "moq-lite-07-wip"] {
+	for alpn in ["moq-lite-06", "moq-lite-07"] {
 		let version: Version = alpn.parse().unwrap();
 		let publisher = origin(1);
 		let relay = origin(2);

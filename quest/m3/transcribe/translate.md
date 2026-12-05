@@ -67,7 +67,7 @@ translated text, and record it in the crate's README.
 
 **Late text in watch.** Translated text lands after the source text by the
 model's round trip. Its times are the source segment's, so
-[the format](/quest/m3/transcribe/format.md)'s rule for late text applies
+[the format](/drafts/draft-lcurley-moq-hang.md)'s rule for late text applies
 unchanged. Watch shows a segment's newest revision as soon as it arrives,
 even after its `start`, and keeps one that arrives after its `end` up for its
 own duration from arrival. Each appended revision is a newer revision, so

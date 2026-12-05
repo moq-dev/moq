@@ -34,7 +34,7 @@
   > - `Status::Stopped` is gone, `Status::Failed` is `Failed(Error)`, and `Status::Cancelled` is new (the `Driver` or its `run` future was dropped). `State::failure()` is gone and `State::status()` returns `&Status`; `Status` is no longer `Copy` or `Eq`, so compare with `matches!`.
   > - `encode::Level` is `moq_audio::Level`.
   > - `Capture::retain` (default `true`) keeps the microphone open and encodes the retained past for each subscriber. Set it `false` to encode continuously. No mode closes the device between subscribers any more.
-  > - A capture failure is terminal: the driver sets `Status::Failed`, serves retained audio until it is served or expires, then returns the failure. There is no automatic reopen; open a new capture and publish again. Dropping the capture producer stops every consumer; dropping one consumer leaves the others running.
+  > - A capture failure is terminal: the driver sets `Status::Failed`, aborts the track at once (discarding retained audio), and returns the failure. There is no automatic reopen; open a new capture and publish again. Dropping the capture producer stops every consumer; dropping one consumer leaves the others running.
   > - Device channel counts above stereo are `Layout::Discrete`, since a microphone array declares no speaker positions. `publish_capture` refuses such a consumer under the default stereo config (and Opus in any config): request mono or stereo through `capture::Config::channels`, or set `encode.config.layout` to that same `Layout::Discrete` for a codec that carries it.
 - "`decode::Options` takes a `Delay` and `estimate` ([#7311](https://github.com/moq-dev/moq/pull/7311), [#7597](https://github.com/moq-dev/moq/pull/7597))": 0.1.24 had `Options::max_age`, not `max_delay`, and no playout `delay` field; `Delay` is `moq_mux::container::Delay` since [#9316](https://github.com/moq-dev/moq/pull/9316), and its `max` is an `Option`. Replace with (this also absorbs "Decoder staleness is `max_delay`"):
   > ### `decode::Options::max_age` is `delay`, with `estimate` ([#4917](https://github.com/moq-dev/moq/pull/4917), [#7311](https://github.com/moq-dev/moq/pull/7311))
@@ -373,38 +373,40 @@ None.
 
 - Covered by the Missing note above: #10052, #7459, #9366.
 
-## rs/moq-vaapi (moq-vaapi 0.2.1 -> 0.22.0)
+## rs/moq-vaapi (moq-vaapi 0.2.1: retired; now kodecs-vaapi 0.1.0)
 
-### Corrections to `## Unreleased`
-
-None.
+`rs/moq-vaapi` moved to moq-dev/kodecs as `kodecs-vaapi`
+([#10406](https://github.com/moq-dev/moq/pull/10406)), so this crate gets no
+0.22 release; its final patch (0.2.2, pending) only points at `kodecs-vaapi`. `kodecs-vaapi`'s
+`MIGRATE.md` covers only the rename and the encoder `Config` literal, not the
+breaks from #8235, #8921, or #9367. The note below has no guide in this
+repository to live in: put it in the cut's top-level release notes, where `doc/setup/upgrade.md`
+links `kodecs-vaapi`'s guide.
 
 ### Missing notes
 
-#### Only the drivers moq-video uses are public ([#8235](https://github.com/moq-dev/moq/pull/8235), [#8921](https://github.com/moq-dev/moq/pull/8921))
+#### moq-vaapi is now kodecs-vaapi ([#10406](https://github.com/moq-dev/moq/pull/10406), [#8235](https://github.com/moq-dev/moq/pull/8235), [#8921](https://github.com/moq-dev/moq/pull/8921), [#9367](https://github.com/moq-dev/moq/pull/9367))
 
-moq-vaapi now lives in the moq repository and exports only the H.264 and H.265 `encode`, `decode`, `vpp`, and `dmabuf` drivers and the types they take. Everything else leaves the public API; there is no replacement in this crate, so depend on a libva bindings crate directly for raw access:
+Replace `moq-vaapi = "0.2"` with `kodecs-vaapi = "0.1"` and `moq_vaapi::` with `kodecs_vaapi::`. Against `moq-vaapi` 0.2.1, `kodecs-vaapi` 0.1.0 also:
 
-- `moq_vaapi::color::{Color, Matrix}` is `moq_vaapi::{Color, Matrix}`, and `moq_vaapi::codec::Codec` is `moq_vaapi::Codec`.
-- The raw libva bindings (`VA*`, `_VA*`, and `VA_*` constants) are gone, except `VAEntrypoint`, `VAImage`, `VAImageFormat`, `VAProfile`, and the `VA_FOURCC_*`/`VA_RT_FORMAT_*` constants moq-video uses. Name `VAImage` and `VAImageFormat`, not `_VAImage` and `_VAImageFormat`.
-- `moq_vaapi::buffer`, `bitstream_utils`, `codec::{h264, h265}`, `Context`, `Config`, `Picture`, `GenericValue`, `MemoryType`, `SurfaceMemoryDescriptor`, `Resolution`, and the `dmabuf::drm` fourccs are gone, as are the AV1, VP8, VP9, MPEG-2, and JPEG buffer types.
-- `Display::{handle, get_config_attributes, create_context, create_config}` and `Surface::{id, as_id_vec, query_status, query_error}` are private.
-- The crate logs through `tracing` instead of `log`.
-
-#### Image borrows are checked ([#9367](https://github.com/moq-dev/moq/pull/9367))
-
-- `Image::derive_from` takes `&mut Surface`, and `Picture::derive_image` is gone: pass `&mut surface`, or use `Image::create_from` from a shared borrow.
-- `Image` no longer implements `AsMut<[u8]>`. To upload, write through `ImageMut`: `let mut image = ImageMut::create_uninitialized(&mut surface, format)?;`, write `image.as_mut()`, then `image.put()?`. Dropping it without `put` discards the writes, and its bytes start unspecified.
-- `encode::Config::gop` and `Config::new`'s `gop` are `NonZeroU32`.
-- `Encoder::new` fails for an odd or zero width or height.
+- Exports only the H.264 and H.265 `encode`, `decode`, `vpp`, and `dmabuf` drivers and the types they take. Everything else leaves the public API; there is no replacement in this crate, so depend on a libva bindings crate directly for raw access:
+  - `color::{Color, Matrix}` is `kodecs_vaapi::{Color, Matrix}`, and `codec::Codec` is `kodecs_vaapi::Codec`.
+  - The raw libva bindings (`VA*`, `_VA*`, and `VA_*` constants) are gone, except `VAEntrypoint`, `VAImage`, `VAImageFormat`, `VAProfile`, and the `VA_FOURCC_*`/`VA_RT_FORMAT_*` constants moq-video uses. Name `VAImage` and `VAImageFormat`, not `_VAImage` and `_VAImageFormat`.
+  - `buffer`, `bitstream_utils`, `codec::{h264, h265}`, `Context`, `Config`, `Picture`, `GenericValue`, `MemoryType`, `SurfaceMemoryDescriptor`, `Resolution`, and the `dmabuf::drm` fourccs are gone, as are the AV1, VP8, VP9, MPEG-2, and JPEG buffer types.
+  - `Display::{handle, get_config_attributes, create_context, create_config}` and `Surface::{id, as_id_vec, query_status, query_error}` are private.
+- Logs through `tracing` instead of `log`.
+- Takes `&mut Surface` in `Image::derive_from`, and drops `Picture::derive_image`: pass `&mut surface`, or use `Image::create_from` from a shared borrow.
+- No longer implements `AsMut<[u8]>` for `Image`. To upload, write through `ImageMut`: `let mut image = ImageMut::create_uninitialized(&mut surface, format)?;`, write `image.as_mut()`, then `image.put()?`. Dropping it without `put` discards the writes, and its bytes start unspecified.
+- Drops `encode::Config::new`: build `encode::Config` with named fields, setting `codec: Codec::H264`, `device: None`, and `color: Color::infer(height)` for the old constructor's defaults. `gop` is a `NonZeroU32`.
+- Fails `Encoder::new` for an odd or zero width or height.
 
 ### Auto-trait changes
 
-- `_VAImage` and `_VAImageFormat` "lost `Send`" (and `Sync`, `Unpin`, `Copy`, `Debug`, ...) only in the report: [#8921](https://github.com/moq-dev/moq/pull/8921) made the underscore structs unnameable, leaving them reachable only through the `VAImage` and `VAImageFormat` aliases, which cargo-semver-checks does not follow. On HEAD both are plain `#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]` structs of integers, so they are `Send` and `Sync`. Not a #9367 soundness change, as BREAKING.md section 3.10 says; no note beyond naming the aliases (in the #8921 note).
+- `_VAImage` and `_VAImageFormat` "lost `Send`" (and `Sync`, `Unpin`, `Copy`, `Debug`, ...) only in the report: [#8921](https://github.com/moq-dev/moq/pull/8921) made the underscore structs unnameable, leaving them reachable only through the `VAImage` and `VAImageFormat` aliases, which cargo-semver-checks does not follow. Both are plain `#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]` structs of integers, so they are `Send` and `Sync`. Not a #9367 soundness change, as BREAKING.md section 3.10 says; no note beyond naming the aliases (in the Missing note above).
 
 ### Disposition
 
-- Covered by the Missing notes above: #8235, #8921, #9367.
+- Covered by the Missing note above: #10406, #8235, #8921, #9367.
 
 ## js/signals (@moq/signals 0.2.6 -> 0.22.0)
 
@@ -431,6 +433,13 @@ moq-vaapi now lives in the moq repository and exports only the H.264 and H.265 `
 #### `Getter` requires `watch` ([#9921](https://github.com/moq-dev/moq/pull/9921))
 
 `Getter<T>` gains a required `watch(fn)`: it calls `fn` with the current value on a microtask, then on every change. A hand-written `Getter` must add it; `getter()` still accepts a readable by shape.
+
+#### Effect helpers take one shape, without DOM types ([#10695](https://github.com/moq-dev/moq/pull/10695))
+
+- `effect.race(a, b)` takes an array, like the free `race` and `Promise.race`: write `effect.race([a, b])`.
+- `effect.subscribe(signal, fn)` is `effect.watch(signal, fn)`.
+- `Once<T>` refuses a `T` that includes `undefined`, its pending value: use `null` or another sentinel.
+- `effect.event(target, type, listener)` takes any `EventTargetLike` and types the event from the target's `on<type>` handler, else as its generic `Event`; `window`'s `"error"` is an `Event`, not an `ErrorEvent`. Read the target from `event.currentTarget` or a closure instead of `this`, and pass a function, not a `{ handleEvent }` object. `effect.animate`'s callback takes a `number`.
 
 ### Auto-trait changes
 

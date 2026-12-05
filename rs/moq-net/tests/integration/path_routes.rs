@@ -25,7 +25,7 @@ pub(super) const DEBOUNCE: Duration = Duration::from_millis(800);
 
 /// The wip version the path rule runs on.
 pub(super) fn lite07() -> Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 /// One change a node showed at a path: how long after the cut, its kind, and whether a

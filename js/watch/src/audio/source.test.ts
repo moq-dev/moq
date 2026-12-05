@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
-import type { Broadcast } from "../broadcast";
-import { stubSupport } from "../webcodecs.test-util";
-import { Source } from "./source";
+import type { Broadcast } from "../broadcast.ts";
+import { waitFor } from "../wait-for.test-util.ts";
+import { stubSupport } from "../webcodecs.test-util.ts";
+import { Source } from "./source.ts";
 
 // What the stubbed WebCodecs decoder says about each config the source probes: every rendition plays
 // unless a test says otherwise.
@@ -31,26 +31,12 @@ function broadcast(renditions: Record<string, Catalog.AudioConfig>) {
 	return { catalog, broadcast: { out: { catalog } } as unknown as Broadcast };
 }
 
-// Wait out the probe, then a tick for the effects its result wakes. A probe served wholly from
-// the cache sets and clears `pending` in one run, which notifies nothing, so start with a tick
-// that lets the rerun happen rather than waiting on a change that may never come.
-async function settled(source: Source): Promise<void> {
-	await yieldNow();
-	while (source.pending.peek()) {
-		await source.pending.changed();
-		await yieldNow();
-	}
-}
-
 // Wait for the stubbed decoder to be asked. `pending` turns true before that: the probe first
 // awaits the libav polyfill, which takes longer once an earlier test file has loaded it. A probe
 // that settles without asking, such as one that rejects first, clears `pending` and fails the wait.
 async function probed(source: Source, asked: () => boolean): Promise<void> {
-	if (!source.pending.peek()) await source.pending.changed();
-	while (!asked()) {
-		expect(source.pending.peek()).toBe(true);
-		await yieldNow();
-	}
+	await waitFor(asked, Boolean);
+	expect(source.pending.peek()).toBe(true);
 }
 
 test("a rejected rendition probe preserves its supported siblings", async () => {
@@ -61,7 +47,7 @@ test("a rejected rendition probe preserves its supported siblings", async () => 
 	};
 	const source = new Source({ broadcast: state.broadcast });
 	try {
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "good");
 		expect(Object.keys(source.out.available.peek())).toEqual(["good", "other"]);
 		expect(source.out.track.peek()).toBe("good");
 	} finally {
@@ -77,15 +63,15 @@ test("a rejected replacement catalog clears previously available audio", async (
 	};
 	const source = new Source({ broadcast: state.broadcast });
 	try {
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "old");
 		expect(source.out.track.peek()).toBe("old");
 		state.catalog.set({ audio: { renditions: { bad: config("") } } });
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === undefined);
 		expect(source.out.available.peek()).toEqual({});
 		expect(source.out.track.peek()).toBeUndefined();
 		expect(source.out.config.peek()).toBeUndefined();
 		state.catalog.set({ audio: { renditions: { recovered: config("opus") } } });
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "recovered");
 		expect(source.out.track.peek()).toBe("recovered");
 	} finally {
 		source.close();
@@ -97,11 +83,11 @@ test("prefers a timestamped container, falling back to raw and then cts", async 
 	const state = broadcast({ cts: container("cts"), raw: container("raw"), loc: container("loc") });
 	const source = new Source({ broadcast: state.broadcast });
 	try {
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "loc");
 		expect(source.out.track.peek()).toBe("loc");
 
 		state.catalog.set({ audio: { renditions: { cts: container("cts"), raw: container("raw") } } });
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "raw");
 		expect(source.out.track.peek()).toBe("raw");
 	} finally {
 		source.close();
@@ -112,11 +98,11 @@ test("skips a disabled rendition on the initial selection", async () => {
 	const state = broadcast({ mic: config("opus", { enabled: false }) });
 	const source = new Source({ broadcast: state.broadcast });
 	try {
-		await settled(source);
+		await waitFor(source.out.available, (value) => value.mic !== undefined);
 		expect(source.out.track.peek()).toBeUndefined();
 
 		state.catalog.set({ audio: { renditions: { mic: config("opus") } } });
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "mic");
 		expect(source.out.track.peek()).toBe("mic");
 	} finally {
 		source.close();
@@ -127,16 +113,16 @@ test("deselects a rendition once it is disabled, and selects it again once re-en
 	const state = broadcast({ mic: config("opus") });
 	const source = new Source({ broadcast: state.broadcast });
 	try {
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "mic");
 		expect(source.out.track.peek()).toBe("mic");
 
 		state.catalog.set({ audio: { renditions: { mic: config("opus", { enabled: false }) } } });
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === undefined);
 		expect(source.out.track.peek()).toBeUndefined();
 		expect(source.out.config.peek()).toBeUndefined();
 
 		state.catalog.set({ audio: { renditions: { mic: config("opus") } } });
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "mic");
 		expect(source.out.track.peek()).toBe("mic");
 	} finally {
 		source.close();
@@ -147,13 +133,13 @@ test("an enabled alternative takes over from a disabled rendition", async () => 
 	const state = broadcast({ mic: config("opus") });
 	const source = new Source({ broadcast: state.broadcast });
 	try {
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "mic");
 		expect(source.out.track.peek()).toBe("mic");
 
 		state.catalog.set({
 			audio: { renditions: { mic: config("opus", { enabled: false }), backup: config("opus") } },
 		});
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "backup");
 		expect(source.out.track.peek()).toBe("backup");
 	} finally {
 		source.close();
@@ -176,12 +162,12 @@ test("reports NotSupportedError when no rendition is supported", () =>
 		answer = () => false;
 		const source = new Source({ broadcast: state.broadcast });
 		try {
-			await settled(source);
+			await waitFor(source.out.error, (value) => value?.name === "NotSupportedError");
 			expect(source.out.error.peek()?.name).toBe("NotSupportedError");
 			expect(source.out.available.peek()).toEqual({});
 
 			state.catalog.set({ audio: { renditions: {} } });
-			await settled(source);
+			await waitFor(source.out.error, (value) => value === undefined);
 			expect(source.out.error.peek()).toBeUndefined();
 		} finally {
 			source.close();
@@ -195,7 +181,7 @@ test("a rejecting probe alone is unsupported", () =>
 		};
 		const source = new Source({ broadcast: broadcast({ mic: config("opus") }).broadcast });
 		try {
-			await settled(source);
+			await waitFor(source.out.error, (value) => value?.name === "NotSupportedError");
 			expect(source.out.error.peek()?.name).toBe("NotSupportedError");
 			expect(source.out.track.peek()).toBeUndefined();
 		} finally {
@@ -219,7 +205,7 @@ test("does not wedge the effect when a support probe never settles", async () =>
 		// A catalog update reruns the effect, which has to tear the parked probe down first.
 		answer = () => true;
 		state.catalog.set({ audio: { renditions: { mic: config("opus", { numberOfChannels: 1 }) } } });
-		await settled(source);
+		await waitFor(source.out.config, (value) => value?.numberOfChannels === 1);
 		expect(source.out.track.peek()).toBe("mic");
 	} finally {
 		source.close();
@@ -241,7 +227,7 @@ test("a catalog replaced while its probe is pending publishes only the replaceme
 		// The torn-down probe settles late; its result must not land.
 		old?.(true);
 		probes.get("mp4a.40.2")?.(true);
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "next");
 		expect(Object.keys(source.out.available.peek())).toEqual(["next"]);
 		expect(source.out.track.peek()).toBe("next");
 	} finally {
@@ -258,11 +244,11 @@ test("serves unchanged configs from the cache when the catalog changes", async (
 	};
 	const source = new Source({ broadcast: state.broadcast });
 	try {
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "mic");
 		expect(probed).toEqual(["opus"]);
 
 		state.catalog.set({ audio: { renditions: { mic: config("opus"), backup: config("mp4a.40.2") } } });
-		await settled(source);
+		await waitFor(source.out.available, (value) => Object.keys(value).join(",") === "mic,backup");
 		expect(probed).toEqual(["opus", "mp4a.40.2"]);
 		expect(Object.keys(source.out.available.peek())).toEqual(["mic", "backup"]);
 	} finally {
@@ -280,12 +266,12 @@ test("a disable and re-enable reuse the decoder support verdict and publish the 
 	};
 	const source = new Source({ broadcast: state.broadcast });
 	try {
-		await settled(source);
+		await waitFor(source.out.track, (value) => value === "mic");
 		for (const enabled of [false, true, false, true]) {
 			state.catalog.set({
 				audio: { renditions: { mic: config("opus", { enabled, jitter: 20, bitrate: 96_000 }) } },
 			});
-			await settled(source);
+			await waitFor(source.out.track, (value) => value === (enabled ? "mic" : undefined));
 			expect(source.out.available.peek().mic.enabled).toBe(enabled);
 			expect(source.out.track.peek()).toBe(enabled ? "mic" : undefined);
 			expect(probes).toBe(1);
@@ -293,7 +279,7 @@ test("a disable and re-enable reuse the decoder support verdict and publish the 
 
 		// A field the decoder depends on still invalidates the verdict.
 		state.catalog.set({ audio: { renditions: { mic: config("opus", { numberOfChannels: 1 }) } } });
-		await settled(source);
+		await waitFor(source.out.config, (value) => value?.numberOfChannels === 1);
 		expect(probes).toBe(2);
 	} finally {
 		source.close();

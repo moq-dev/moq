@@ -712,7 +712,7 @@ impl State {
 		);
 		for (handle, watch) in &connections.watches {
 			if !connections.draining.contains(handle) {
-				tracing::warn!(handle = handle.0, "active: {}", watch.describe());
+				tracing::warn!(handle = %handle, "active: {}", watch.describe());
 			}
 		}
 	}

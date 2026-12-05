@@ -3,12 +3,12 @@ import * as Catalog from "@moq/hang/catalog";
 import type * as Moq from "@moq/net";
 import { Path } from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import * as Audio from "./audio";
-import { Broadcast, type CatalogFormat } from "./broadcast";
-import { type Delay, STRETCH, Sync } from "./sync";
-import * as Text from "./text";
-import * as Video from "./video";
-import { holdViewer } from "./viewer";
+import * as Audio from "./audio/index.ts";
+import { Broadcast, type CatalogFormat } from "./broadcast.ts";
+import { type Delay, STRETCH, Sync } from "./sync.ts";
+import * as Text from "./text/index.ts";
+import * as Video from "./video/index.ts";
+import { holdViewer } from "./viewer.ts";
 
 /** Inputs for a complete broadcast playback pipeline. */
 export type PlayerInput = {

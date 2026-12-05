@@ -71,10 +71,10 @@ async fn first_subscribe(version: &str, publish: bool) {
 		}
 	};
 	let (result, _route) = futures::join!(read, handler);
-	if publish && version != "moq-lite-07-wip".parse().unwrap() {
+	if publish {
 		assert!(
 			result.is_err(),
-			"{version}: publishing an exact route still resets the first subscribe"
+			"{version}: an exact route of its own identity did not reset the first subscribe"
 		);
 	} else {
 		assert_eq!(result.unwrap().as_ref(), b"held", "{version}");
@@ -95,9 +95,9 @@ cases! {
 	serve_ietf18: "moq-transport-18", false;
 	serve_ietf22: "moq-transport-22", false;
 	serve_lite06: "moq-lite-06", false;
-	serve_lite07: "moq-lite-07-wip", false;
+	serve_lite07: "moq-lite-07", false;
 	publish_ietf18: "moq-transport-18", true;
 	publish_ietf22: "moq-transport-22", true;
 	publish_lite06: "moq-lite-06", true;
-	publish_lite07: "moq-lite-07-wip", true;
+	publish_lite07: "moq-lite-07", true;
 }

@@ -92,7 +92,7 @@ async fn an_exact_boundary_catches_up_with_the_initial_set() {
 	for version in [
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	] {
@@ -118,7 +118,7 @@ async fn a_second_session_catches_up() {
 
 	let subscriber = produce_origin(2);
 	let connect = || {
-		let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+		let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 		options.server_publish = Some(publisher.consume());
 		options.client_subscribe = Some(subscriber.clone());
 		connect_mock(options)
@@ -148,7 +148,7 @@ async fn a_redial_syncs_once_its_claims_are_in() {
 
 	let subscriber = produce_origin(2);
 	let connect = || {
-		let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+		let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 		options.server_publish = Some(publisher.consume());
 		options.client_subscribe = Some(subscriber.clone());
 		connect_mock(options)
@@ -187,7 +187,7 @@ async fn a_redial_syncs_once_its_claims_are_in() {
 async fn a_cold_relay_syncs_then_forwards_upstream_routes_as_live() {
 	let relay = produce_origin(2);
 	let subscriber = produce_origin(3);
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let mut downstream = MockConnectOptions::new(version);
 	downstream.server_publish = Some(relay.consume());
 	downstream.client_subscribe = Some(subscriber.clone());
