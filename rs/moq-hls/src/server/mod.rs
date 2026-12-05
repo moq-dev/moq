@@ -482,7 +482,8 @@ impl Server {
 		// A request answers once the origin has synced with the relay, so a path with no route
 		// fails now rather than waiting out a publisher that has gone. The source resolves a
 		// rendition's sibling `broadcast` reference through the same origin.
-		let broadcast = match kio::clock::timeout(RESOLVE_TIMEOUT, self.inner.origin.request(name, None)).await {
+		let deadline = kio::clock::now().saturating_add(RESOLVE_TIMEOUT);
+		let broadcast = match kio::clock::timeout_at(deadline, self.inner.origin.request(name, None)).await {
 			Ok(Ok(broadcast)) => broadcast,
 			Ok(Err(moq_net::Error::Unroutable)) => return unserved(Unserved::NotLive),
 			Ok(Err(err)) => {
@@ -494,6 +495,14 @@ impl Server {
 				return unserved(Unserved::NotLive);
 			}
 		};
+		// A cold on-demand path resolves through a peer's claim, whose broadcast the job it starts
+		// supersedes: the catalog answering through a binding follows the claim onto the job. A
+		// catalog that fails is left to the broadcaster, which retries it on what the path holds.
+		let source = moq_mux::Source::new(self.inner.origin.consume(), broadcast);
+		if let Ok(binding) = source.bind(None) {
+			let _ = kio::clock::timeout_at(deadline, binding.track(hang::Catalog::DEFAULT_NAME)).await;
+		}
+		let broadcast = source.broadcast();
 		// A stream that ended as it resolved has nothing to serve but a tail.
 		if broadcast.is_closed() {
 			return unserved(Unserved::NotLive);

@@ -142,20 +142,51 @@ struct Media {
 
 struct Handle {
 	binding: Arc<moq_mux::Binding>,
-	/// The query pinning the track instance. Even an info query creates publisher demand,
-	/// so a lazy rendition holds it only while serving media.
-	track: Option<moq_net::track::Resolving>,
+	/// The query pinning the track instance, on the broadcast it asked. Even an info query
+	/// creates publisher demand, so a lazy rendition holds it only while serving media.
+	track: Option<Query>,
+}
+
+struct Query {
+	broadcast: moq_net::broadcast::Consumer,
+	resolving: moq_net::track::Resolving,
+	/// The track answered through the binding on this broadcast: a cold claim it may have
+	/// followed onto its job before can no longer move it.
+	answered: bool,
 }
 
 impl Handle {
-	fn capture(&mut self, broadcast: &moq_net::broadcast::Consumer, name: &str) {
-		if self.track.is_none()
-			&& let Ok(track) = broadcast.track(name)
-		{
+	/// Query track `name` on the bound broadcast, re-asking the broadcast the binding moves to if
+	/// the track answers there instead, as a cold claim's job does.
+	fn poll_capture(&mut self, name: &str, waiter: &kio::Waiter) -> Poll<()> {
+		if self.track.is_none() {
+			let Ok(broadcast) = ready!(self.binding.poll_broadcast(waiter)) else {
+				return Poll::Ready(());
+			};
 			// The lookup is lazy: the query installs the identity, and reads pin to it through
 			// the query, since End may refuse any lookup made after this one.
-			self.track = Some(track.info().into_inner());
+			let Ok(track) = broadcast.track(name) else {
+				return Poll::Ready(());
+			};
+			self.track = Some(Query {
+				resolving: track.info().into_inner(),
+				broadcast,
+				answered: false,
+			});
 		}
+		let query = self.track.as_mut().expect("queried above");
+		if query.answered {
+			return Poll::Ready(());
+		}
+		// A failure reads through the query as before; only an answer on another broadcast moves it.
+		if let Ok((broadcast, track)) = ready!(self.binding.poll_track(name, waiter))
+			&& !broadcast.is_clone(&query.broadcast)
+		{
+			query.resolving = track.info().into_inner();
+			query.broadcast = broadcast;
+		}
+		query.answered = true;
+		Poll::Ready(())
 	}
 }
 
@@ -171,8 +202,9 @@ impl Media {
 			binding: Arc::new(source.bind(rel)?),
 			track: None,
 		};
-		if !lazy && let Poll::Ready(Ok(broadcast)) = handle.binding.poll_broadcast(&kio::Waiter::noop()) {
-			handle.capture(&broadcast, track);
+		if !lazy {
+			// Ask for the track now: an eager rendition pins it as soon as it answers.
+			let _ = handle.poll_capture(track, &kio::Waiter::noop());
 		}
 		Ok(Self {
 			lazy,
@@ -200,7 +232,7 @@ impl Media {
 		let mut handle = self.handle.lock().expect("media lock poisoned");
 		if let Poll::Ready(Ok(broadcast)) = handle.binding.poll_broadcast(waiter) {
 			if !self.lazy {
-				handle.capture(&broadcast, &self.track);
+				let _ = handle.poll_capture(&self.track, waiter);
 			}
 			if self.sibling && broadcast.poll_closed(waiter).is_ready() {
 				// End and Restart both drain only the pinned identity. Looking its path up again
@@ -252,12 +284,17 @@ impl Media {
 		binding: &moq_mux::Binding,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<(moq_net::broadcast::Consumer, moq_net::track::Consumer)>> {
-		let Ok(broadcast) = std::task::ready!(binding.poll_broadcast(waiter)) else {
+		if std::task::ready!(binding.poll_broadcast(waiter)).is_err() {
 			return Poll::Ready(None);
-		};
+		}
 		let mut handle = self.handle.lock().expect("media lock poisoned");
-		handle.capture(&broadcast, &self.track);
-		Poll::Ready(handle.track.as_ref().map(|query| (broadcast, query.track())))
+		ready!(handle.poll_capture(&self.track, waiter));
+		Poll::Ready(
+			handle
+				.track
+				.as_ref()
+				.map(|query| (query.broadcast.clone(), query.resolving.track())),
+		)
 	}
 
 	/// Resolve the pinned track's addressing before constructing a media read.
@@ -3536,11 +3573,11 @@ mod tests {
 			binding: Arc::new(moq_mux::Binding::new(consumer.clone())),
 			track: None,
 		};
-		handle.capture(&consumer, "video");
+		assert!(handle.poll_capture("video", &kio::Waiter::noop()).is_ready());
 		assert!(serve.track.lock().unwrap().is_some(), "the query was served");
 		assert!(consumer.track("video").is_err(), "End refuses new lookups");
 
-		let query = handle.track.as_ref().expect("the queried track is kept");
+		let query = &handle.track.as_ref().expect("the queried track is kept").resolving;
 		let mut fetch = query.track().fetch_group(0, None).into_inner();
 		let Poll::Ready(group) = kio::Task::poll(&mut fetch, &kio::Waiter::noop()) else {
 			panic!("the retained group is cached");

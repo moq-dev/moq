@@ -569,6 +569,9 @@ struct WatchCatalog {
 )]
 enum Watch {
 	Start,
+	/// Waiting for the catalog track to answer through the source, which settles the broadcast
+	/// every rendition reads, following a cold claim onto its job first.
+	Resolving(Box<moq_mux::Binding>),
 	/// Waiting for the catalog subscription, or the failure it started with.
 	Subscribing(catalog::Subscribing<()>),
 	/// Waiting out a failed subscription's backoff, unless the broadcast closes first.
@@ -594,6 +597,18 @@ impl WatchCatalog {
 
 	fn broadcast(&self) -> &moq_net::broadcast::Consumer {
 		self.broadcast.as_ref().expect("taken on the first poll")
+	}
+
+	/// Wait for the catalog track to answer on the broadcast the source holds.
+	fn resolve(&self) -> Watch {
+		Watch::Resolving(Box::new(self.source.bind(None).expect("a source binds its own path")))
+	}
+
+	/// Wait out a backoff before asking for the catalog again.
+	fn backoff(&mut self) -> Watch {
+		let wait = self.delay.mul_f64(0.5 + kio::clock::rng().random::<f64>() / 2.0);
+		self.delay = (self.delay * 2).min(CATALOG_RETRY_MAX);
+		Watch::Backoff(kio::clock::sleep(wait))
 	}
 
 	/// Subscribe to the broadcast's hang catalog track.
@@ -659,16 +674,26 @@ impl kio::Task for WatchCatalog {
 			match &mut self.state {
 				Watch::Start => {
 					self.broadcast = Some(self.source.broadcast());
-					self.state = self.subscribe();
+					self.state = self.resolve();
+				}
+				Watch::Resolving(binding) => {
+					self.state = match ready!(binding.poll_track(hang::Catalog::DEFAULT_NAME, waiter)) {
+						Ok((broadcast, _)) => {
+							self.broadcast = Some(broadcast);
+							self.subscribe()
+						}
+						Err(err) => {
+							tracing::warn!(%err, "broadcast catalog unavailable, retrying");
+							self.backoff()
+						}
+					};
 				}
 				Watch::Subscribing(subscribing) => {
 					self.state = match ready!(subscribing.poll_ok(waiter)) {
 						Ok(consumer) => Watch::Reading { consumer, latest: None },
 						Err(err) => {
 							tracing::warn!(%err, "failed to subscribe to broadcast catalog, retrying");
-							let wait = self.delay.mul_f64(0.5 + kio::clock::rng().random::<f64>() / 2.0);
-							self.delay = (self.delay * 2).min(CATALOG_RETRY_MAX);
-							Watch::Backoff(kio::clock::sleep(wait))
+							self.backoff()
 						}
 					};
 				}
@@ -679,7 +704,7 @@ impl kio::Task for WatchCatalog {
 						return Poll::Ready(());
 					}
 					ready!(waiter.poll_future(std::pin::Pin::new(sleep)));
-					self.state = self.subscribe();
+					self.state = self.resolve();
 				}
 				Watch::Reading { .. } => match ready!(self.poll_catalog(waiter)) {
 					Ok(Some(catalog)) => self.sync(catalog),

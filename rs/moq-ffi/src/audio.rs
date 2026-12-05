@@ -734,7 +734,8 @@ impl MoqAudioConsumer {
 		// Decoder setup checks recognized codecs after resolution, without a second codec gate.
 		let reference = catalog_audio.broadcast.clone();
 		let cfg = audio_config(catalog_audio)?;
-		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
+		let track = hang::catalog::Reference::track(&cfg, &id).to_string();
+		let (resolved, _) = broadcast.resolve_inner(reference.as_deref(), &track).await?;
 
 		let mut config = moq_audio::decode::Options::default();
 		config.output.format = output.format.into();

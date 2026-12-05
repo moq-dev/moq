@@ -2010,7 +2010,7 @@ impl MoqMediaTrackConsumer {
 		// Parse the container before resolving or subscribing so we don't leave a dangling
 		// subscription if init parsing fails.
 		let media = media_container(container, kind)?;
-		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
+		let (_, track) = broadcast.resolve_inner(reference.as_deref(), &name).await?;
 		let (subscription, delay) = match subscription {
 			Some(subscription) => subscription.resolve()?,
 			None => (
@@ -2022,7 +2022,7 @@ impl MoqMediaTrackConsumer {
 		let subscription = playout.subscription(subscription);
 		let track = broadcast
 			.driver
-			.watch(async { Ok(resolved.track(&name)?.subscribe(subscription).await?) })
+			.watch(async { Ok(track.subscribe(subscription).await?) })
 			.await?;
 		let consumer = playout.consumer(track, media);
 		Ok(Arc::new(MoqMediaTrackConsumer {
@@ -2070,14 +2070,11 @@ impl MoqMediaGroupConsumer {
 		// Parse the container before fetching so invalid CMAF init data does not leave a
 		// dynamic group request waiting for a consumer that can never read it.
 		let media = media_container(container, kind)?;
-		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
+		let (_, track) = broadcast.resolve_inner(reference.as_deref(), &name).await?;
 		let options = options.map(moq_net::group::Fetch::from);
 		let group = broadcast
 			.driver
-			.watch(async {
-				let track = resolved.track(&name).map_err(map_fetch_error)?;
-				track.fetch_group(start, options).await.map_err(map_fetch_error)
-			})
+			.watch(async { track.fetch_group(start, options).await.map_err(map_fetch_error) })
 			.await?;
 		Ok(Arc::new(MoqMediaGroupConsumer::from_inner(
 			group,

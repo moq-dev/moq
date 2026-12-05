@@ -443,7 +443,7 @@ impl Source {
 pub struct Binding {
 	bound: Bound,
 	/// The track lookups waiting to answer, by name, kept across cancelled and concurrent reads.
-	tracks: Mutex<HashMap<String, Lookup<moq_net::track::Resolving>>>,
+	tracks: Mutex<HashMap<String, Lookup<(moq_net::track::Consumer, moq_net::track::Resolving)>>>,
 	/// The reference names another broadcast than the catalog's.
 	sibling: bool,
 }
@@ -518,11 +518,10 @@ impl Binding {
 	/// when another identity serves it. A reader resolving a cold on-demand path through a
 	/// session gets the claim's broadcast, whose tracks fail once the job the claim started
 	/// announces its own route; this follows it onto the job. When the same identity answers
-	/// again, or nothing does, the track's own failure is reported. A broadcast already settled,
-	/// or bound with [`Binding::new`], reports its failure at once.
+	/// again, which settles it, or nothing does, the track's own failure is reported. A broadcast
+	/// already settled, or bound with [`Binding::new`], reports its failure at once.
 	///
-	/// The track is the instance that answered: read it through this handle rather than looking
-	/// the name up again. Concurrent reads and cancelled waits of one track retain the same lookup.
+	/// Concurrent reads and cancelled waits of one track retain the same lookup.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_track(
 		&self,
@@ -535,10 +534,15 @@ impl Binding {
 			name,
 			&mut lookup,
 			waiter,
-			|track| track.info().into_inner(),
-			|resolving, waiter| {
+			|track| {
+				let resolving = track.info().into_inner();
+				(track, resolving)
+			},
+			// The handle made before the query keeps reading the track it answered with, even
+			// once its broadcast ends and refuses new lookups.
+			|(track, resolving), waiter| {
 				let info = ready!(resolving.poll_ok(waiter));
-				Poll::Ready(info.map(|_| resolving.track()).map_err(Into::into))
+				Poll::Ready(info.map(|_| track.clone()).map_err(Into::into))
 			},
 		);
 		if let Some(lookup) = lookup {
@@ -602,7 +606,12 @@ impl Binding {
 					Poll::Ready(Ok(next)) if next.info().identity != from.info().identity => {
 						self.supersede(&from, next)
 					}
-					Poll::Ready(_) => return Poll::Ready(Err(error)),
+					// The path's own identity answered again: hold it, so a failure reads as final.
+					Poll::Ready(Ok(_)) => {
+						self.settle(&from);
+						return Poll::Ready(Err(error));
+					}
+					Poll::Ready(Err(_)) => return Poll::Ready(Err(error)),
 				},
 			}
 		}

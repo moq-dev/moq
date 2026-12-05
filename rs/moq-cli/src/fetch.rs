@@ -133,14 +133,19 @@ async fn fetch_from<C>(
 
 		// Wait for a covering route rather than asking on the spot: the announcement
 		// is still in flight right after connecting.
-		let broadcast = origin
-			.consume()
+		let consumer = origin.consume();
+		let broadcast = consumer
 			.follow(path, None)?
 			.available()
 			.await
 			.with_context(|| format!("broadcast `{}` not found", crate::display_name(path)))?
 			.context("went offline before serving")?;
-		let track = broadcast.track(&args.track)?;
+		// The track answers through a binding, which follows a cold claim onto its job.
+		let (_broadcast, track) = moq_mux::Source::new(consumer, broadcast)
+			.bind(None)?
+			.track(&args.track)
+			.await
+			.with_context(|| format!("track `{}` not found", args.track))?;
 		let (mut group, _feed) = fetch_group(&track, args.group)
 			.await
 			.with_context(|| match args.group {

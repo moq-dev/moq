@@ -269,32 +269,45 @@ impl MoqBroadcastConsumer {
 		&self.inner
 	}
 
-	/// Resolve a catalog rendition's `broadcast` reference to the broadcast serving its track.
+	/// Resolve a catalog rendition's `broadcast` reference to the broadcast it names, without
+	/// waiting for any of its tracks.
+	async fn resolve_broadcast(&self, reference: Option<&str>) -> Result<moq_net::broadcast::Consumer, MoqError> {
+		self.driver
+			.watch(async { Ok(self.binding(reference)?.broadcast().await?) })
+			.await
+	}
+
+	/// The binding a catalog rendition's `broadcast` reference names.
+	fn binding(&self, reference: Option<&str>) -> Result<moq_mux::Binding, MoqError> {
+		// A caller-supplied string, refused unless it is spelled as a catalog's reference must be.
+		let reference = reference
+			.map(moq_net::path::Relative::new)
+			.transpose()
+			.map_err(moq_net::Error::from)?;
+		Ok(match self.origin.clone() {
+			Some(origin) => moq_mux::Source::new(origin, self.inner.clone()).bind(reference.as_ref())?,
+			// A standalone broadcast has no sibling to name: only its own broadcast resolves.
+			None => match reference.filter(|reference| !reference.is_empty()) {
+				None => moq_mux::Binding::new(self.inner.clone()),
+				Some(reference) => {
+					return Err(MoqError::UnresolvableBroadcast {
+						reason: reference.as_str().to_string(),
+					});
+				}
+			},
+		})
+	}
+
+	/// Resolve a catalog rendition's `broadcast` reference and track `name` to the broadcast
+	/// serving the track and the track, once it answers. A cold on-demand path is followed from
+	/// the claim it first resolves through onto the job the claim starts.
 	pub(crate) async fn resolve_inner(
 		&self,
 		reference: Option<&str>,
-	) -> Result<moq_net::broadcast::Consumer, MoqError> {
+		name: &str,
+	) -> Result<(moq_net::broadcast::Consumer, moq_net::track::Consumer), MoqError> {
 		self.driver
-			.watch(async {
-				// A caller-supplied string, refused unless it is spelled as a catalog's reference must be.
-				let reference = reference
-					.map(moq_net::path::Relative::new)
-					.transpose()
-					.map_err(moq_net::Error::from)?;
-
-				let Some(origin) = self.origin.clone() else {
-					// A standalone broadcast has no sibling to name: only its own broadcast resolves.
-					return match reference.filter(|reference| !reference.is_empty()) {
-						None => Ok(self.inner.clone()),
-						Some(reference) => Err(MoqError::UnresolvableBroadcast {
-							reason: reference.as_str().to_string(),
-						}),
-					};
-				};
-
-				let source = moq_mux::Source::new(origin, self.inner.clone());
-				Ok(source.resolve(reference.as_ref()).await?)
-			})
+			.watch(async { Ok(self.binding(reference)?.track(name).await?) })
 			.await
 	}
 }
@@ -318,7 +331,7 @@ impl MoqBroadcastConsumer {
 	/// so a late one resolves once it is announced; cancel the call to give up on it.
 	pub async fn resolve(&self, rendition: MoqRendition) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let (reference, _, _) = rendition.into_parts();
-		let broadcast = self.resolve_inner(reference.as_deref()).await?;
+		let broadcast = self.resolve_broadcast(reference.as_deref()).await?;
 		Ok(Arc::new(match self.origin.clone() {
 			Some(origin) => Self::routed(broadcast, origin, self.driver.clone()),
 			None => Self {

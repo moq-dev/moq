@@ -346,14 +346,15 @@ async fn subscribe_live(
 	rel: Option<&moq_net::path::Relative>,
 	name: &str,
 ) -> Result<moq_net::track::Subscriber> {
-	let broadcast = source.resolve(rel).await?;
+	// The track answers through the binding, which follows a cold claim onto its job.
+	let (_broadcast, track) = source.bind(rel)?.track(name).await?;
 	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 		moq_net::track::Start::Live {
 			min: Some(MAX_DELAY),
 			max: Some(MAX_DELAY),
 		},
 	)]);
-	Ok(broadcast.track(name)?.subscribe(subscription).await?)
+	Ok(track.subscribe(subscription).await?)
 }
 
 /// The best [enabled](hang::catalog::Audio::enabled) Opus rendition that `source` can reach.

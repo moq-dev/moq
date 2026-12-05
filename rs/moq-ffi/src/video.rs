@@ -1284,7 +1284,8 @@ impl MoqVideoConsumer {
 		let mut options = moq_video::decode::Options::default();
 		let backend = output.backend.map(Into::into).unwrap_or_default();
 		(options.decoder.output, options.decoder.backend) = decoder_output(output.surface, HAS_SURFACE, backend)?;
-		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
+		let track = hang::catalog::Reference::track(&cfg, &id).to_string();
+		let (resolved, _) = broadcast.resolve_inner(reference.as_deref(), &track).await?;
 
 		options.decoder.scale_hint = output.resize.map(|size| moq_video::Size::new(size.width, size.height));
 		options.delay = output.delay.map(Into::into).unwrap_or_default();
