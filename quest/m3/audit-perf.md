@@ -73,7 +73,7 @@ such as `relay_auth_refresh`, is not attributable this way.
 - Verified already fixed (2026-11-23 at `890ea4e531`): `moq-e2ee/src/protect.rs`
   now takes `&aead::Key` (no per-frame key expansion), and `Rendition::stage` is
   gone. Still open at `890ea4e531`: `Lines::make_room`, `Catalog::from_slice`,
-  `moq-archive` `Object::encode`, `moq-loc::encode`, `h264/h265/av1` keyframe
+  `moq-archive` `Object::encode`, `moq_mux::container::loc::encode`, `h264/h265/av1` keyframe
   copies, `js/hang/src/cmaf/decode.ts`, `js/qmux` `TransformStream` and
   `Array.shift()`, and `js/signals` `useValue` mount re-render. Pre-0.22 release
   re-measurement is tracked in [perf-recheck](/quest/m3/release/perf-recheck.md).
@@ -116,7 +116,7 @@ such as `relay_auth_refresh`, is not attributable this way.
     traverses catalog JSON four times.
   - `rs/moq-archive/src/layout.rs:194-219`: `Object::encode` copies every media
     payload twice.
-  - `rs/moq-loc/src/lib.rs:170-181`: `encode` performs two heap allocations per
+  - `rs/moq-mux/src/container/loc/frame.rs` (`encode`): `encode` performs two heap allocations per
     frame.
   - `js/qmux/src/web-socket-stream.ts:357-366` and
     `js/qmux/src/scheduler.ts:201,411`: redundant `TransformStream` pipe on

@@ -1,8 +1,6 @@
 # `@moq/publish`
 
 ```ts
-import { Canvas } from "@moq/video";
-
 export namespace Audio {
 	export type Aac = "aac" | Audio.AacConfig;
 	export type AacConfig = {
@@ -176,7 +174,8 @@ export * as Net from "@moq/net";
 export type OnDemand = "off" | "retain" | "all";
 
 export namespace Preview {
-	export { Backend } from "@moq/video";
+	export type Backend = "auto" | "webgpu" | "2d";
+	export type Canvas = HTMLCanvasElement | OffscreenCanvas;
 	export type Mode = "none" | "source" | "encoded";
 	export class Renderer {
 		constructor(props?: Preview.RendererProps);
@@ -186,7 +185,7 @@ export namespace Preview {
 	}
 	export type RendererInput = {
 		backend: Signals.Getter<Preview.Backend>;
-		canvas: Signals.Getter<Canvas | undefined>;
+		canvas: Signals.Getter<Preview.Canvas | undefined>;
 		display: Signals.Getter<{
 			height: number;
 			width: number;

@@ -155,7 +155,6 @@ impl Rung {
 		let mut config = self.transcode.encoder(self.info.size, framerate);
 		config.bitrate = Some(self.info.bitrate);
 		config.color = Some(color);
-		config.resize = Some(self.transcode.resize.clone());
 		// Every source group boundary is a cut; the join is only a backstop
 		// against pathologically long source groups.
 		config.join = std::time::Duration::from_secs(8);
@@ -1232,7 +1231,7 @@ struct Pipeline {
 impl Pipeline {
 	async fn new(rung: &Rung, session: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Self, Error> {
 		let mut decode = rung.transcode.decoder();
-		decode.scale_hint = scale_hint(rung.info.size, rung.transcode.resize.output);
+		decode.scale_hint = scale_hint(rung.info.size, rung.transcode.output);
 		// A `Sink` for the same reason as the encoder above: a fetch task holds this
 		// pipeline across a group read, so the codec must own its thread.
 		let decoder = moq_video::decode::Sink::open(&rung.config, &decode).await?;

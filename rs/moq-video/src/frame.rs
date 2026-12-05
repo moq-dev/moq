@@ -707,8 +707,8 @@ impl Surface {
 	///
 	/// Free for `Surface::PixelBuffer` (a retain, staying on the GPU);
 	/// a CPU frame is uploaded into a fresh buffer, so this always yields something
-	/// drawable rather than making you write the upload. Wrap it in a
-	/// `CVMetalTextureCache` to render it.
+	/// drawable rather than making you write the upload. Wrap its
+	/// [`buffer`](apple::PixelBuffer::buffer) in a `CVMetalTextureCache` to render it.
 	///
 	/// Check `CVPixelBufferGetPixelFormatType` before sampling: a hardware decode
 	/// gives NV12 (bi-planar), an uploaded CPU frame planar I420.
@@ -716,12 +716,14 @@ impl Surface {
 	/// A decoded buffer comes from the decoder's pool, so holding many frames holds
 	/// pool slots and eventually stalls decoding. Draw and drop.
 	#[cfg(apple)]
-	pub fn into_pixel_buffer(
-		self,
-	) -> Result<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>, Error> {
+	pub fn into_pixel_buffer(self) -> Result<apple::PixelBuffer, Error> {
 		match self {
-			Surface::PixelBuffer(pixels) => Ok(pixels.buffer),
-			Surface::I420(i420) => apple::upload_i420(&i420),
+			Surface::PixelBuffer(pixels) => Ok(pixels),
+			Surface::I420(i420) => {
+				let mut pixels = apple::PixelBuffer::new(apple::upload_i420(&i420)?, i420.width, i420.height);
+				pixels.color = i420.color;
+				Ok(pixels)
+			}
 		}
 	}
 
@@ -1663,10 +1665,12 @@ pub mod apple {
 	unsafe impl Sync for PixelBuffer {}
 
 	impl PixelBuffer {
-		/// The underlying CoreVideo buffer, to hand to Metal or another CoreVideo
-		/// consumer. Borrowing keeps it on the GPU.
-		pub fn buffer(&self) -> &CVPixelBuffer {
-			&self.buffer
+		/// The borrowed `CVPixelBufferRef`, to hand to Metal or another CoreVideo
+		/// consumer, valid while this is held. Borrowing keeps it on the GPU.
+		///
+		/// A raw pointer, so this crate's CoreVideo bindings are not part of its API.
+		pub fn buffer(&self) -> NonNull<c_void> {
+			NonNull::from(&*self.buffer).cast()
 		}
 
 		/// The buffer width in pixels.
@@ -2121,6 +2125,7 @@ pub mod d3d11 {
 
 	use std::ffi::c_void;
 	use std::ptr;
+	use std::ptr::NonNull;
 	use std::sync::{LazyLock, Mutex};
 
 	use windows::Win32::Foundation::{HMODULE, RECT};
@@ -2347,14 +2352,17 @@ pub mod d3d11 {
 		/// for the format: sampling in a shader, drawing into, and the hardware
 		/// encoder. This crate allocated it, so none of that is the producer's
 		/// choice leaking through.
-		pub fn texture(&self) -> &ID3D11Texture2D {
-			&self.texture
+		///
+		/// The borrowed `ID3D11Texture2D*`, valid while this is held: a raw pointer, so
+		/// this crate's Windows bindings are not part of its API.
+		pub fn texture(&self) -> NonNull<c_void> {
+			NonNull::new(self.texture.as_raw()).expect("a COM interface is never null")
 		}
 
-		/// The Direct3D11 device the texture belongs to. Anything reading the
-		/// texture has to run on this device.
-		pub fn device(&self) -> &ID3D11Device {
-			&self.device
+		/// The Direct3D11 device the texture belongs to, as a borrowed `ID3D11Device*`
+		/// valid while this is held. Anything reading the texture has to run on this device.
+		pub fn device(&self) -> NonNull<c_void> {
+			NonNull::new(self.device.as_raw()).expect("a COM interface is never null")
 		}
 
 		/// The frame width in pixels.
@@ -3452,8 +3460,8 @@ mod tests {
 		let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::I420(i420));
 
 		let buffer = frame.surface.into_pixel_buffer().expect("upload a CPU frame");
-		assert_eq!(CVPixelBufferGetWidth(&buffer), 64);
-		assert_eq!(CVPixelBufferGetHeight(&buffer), 32);
+		assert_eq!(CVPixelBufferGetWidth(&buffer.buffer), 64);
+		assert_eq!(CVPixelBufferGetHeight(&buffer.buffer), 32);
 	}
 
 	/// A gradient I420 frame with structure in every plane, so resize bugs

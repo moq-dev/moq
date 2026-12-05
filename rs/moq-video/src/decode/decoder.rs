@@ -1684,7 +1684,7 @@ mod tests {
 			return;
 		};
 		let Some(device) = decoded.iter().find_map(|frame| match &frame.surface {
-			Surface::Texture(texture) => Some(texture.device()),
+			Surface::Texture(texture) => Some(&texture.device),
 			_ => None,
 		}) else {
 			panic!("Media Foundation decode did not return a Direct3D11 texture");

@@ -257,6 +257,8 @@ extension Json {
         /// These records will never be delivered: they were pushed and dropped while this reader
         /// was behind, or fell outside the producer's checkpoint when it joined.
         case skip(Range<UInt64>)
+        /// A kind this version cannot name yet: read past it.
+        case unknown
     }
 
     /// Read side of a JSON window track. Iterating yields each change in order with its
@@ -282,6 +284,7 @@ extension Json {
             case .push(let index, let value): event = .push(index: index, value: try decodeJson(value))
             case .pop(let start, let end): event = .pop(start..<end)
             case .skip(let start, let end): event = .skip(start..<end)
+            case .unknown: event = .unknown
             }
             return Timed(value: event, timestamp: timed.timestamp)
         }

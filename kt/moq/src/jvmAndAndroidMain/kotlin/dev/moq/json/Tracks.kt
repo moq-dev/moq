@@ -63,7 +63,10 @@ typealias WindowConsumer = uniffi.moq.MoqJsonWindowConsumer
 /** Configures a JSON window producer. */
 typealias WindowConfig = uniffi.moq.MoqJsonWindowConfig
 
-/** One change to a window: [WindowEventPush], [WindowEventPop], or [WindowEventSkip]. */
+/**
+ * One change to a window: [WindowEventPush], [WindowEventPop], [WindowEventSkip], or
+ * [WindowEventUnknown].
+ */
 typealias WindowEvent = uniffi.moq.MoqJsonWindowEvent
 
 // Kotlin cannot reach a sealed class's subtypes through its typealias, so each
@@ -76,6 +79,9 @@ typealias WindowEventPop = uniffi.moq.MoqJsonWindowEvent.Pop
 
 /** The records in `start until end` will never be delivered to this reader. */
 typealias WindowEventSkip = uniffi.moq.MoqJsonWindowEvent.Skip
+
+/** A kind of change this version cannot name yet; skip it. */
+typealias WindowEventUnknown = uniffi.moq.MoqJsonWindowEvent.Unknown
 
 /** A [WindowEvent] and the timestamp of the frame that carried it. */
 typealias WindowTimed = uniffi.moq.MoqJsonWindowTimed

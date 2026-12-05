@@ -10,6 +10,7 @@ import dev.moq.audio.Producer as AudioProducer
 import dev.moq.audio.ProducerOptions as AudioProducerOptions
 import dev.moq.audio.ReadFrame as AudioReadFrame
 import dev.moq.audio.SampleFormat as AudioSampleFormat
+import dev.moq.audio.TrackConfig as AudioTrackConfig
 import dev.moq.json.SnapshotConfig
 import dev.moq.json.SnapshotConsumer
 import dev.moq.json.SnapshotProducer
@@ -38,7 +39,8 @@ import dev.moq.video.PixelFormat as VideoPixelFormat
 import dev.moq.video.Producer as VideoProducer
 import dev.moq.video.ProducerOptions as VideoProducerOptions
 import dev.moq.video.ReadFrame as VideoReadFrame
-import dev.moq.video.softwareEncoder
+import dev.moq.video.TrackConfig as VideoTrackConfig
+import dev.moq.video.softwareBackend
 import java.net.DatagramSocket
 import java.net.InetAddress
 import kotlin.test.Test
@@ -780,6 +782,14 @@ class SmokeTest {
         assertNull(AudioEncoderOutput(codec = AudioCodec.opus()).frameDuration)
     }
 
+    /** A sample format is a value: equal by layout and named the way WebCodecs names it. */
+    @Test
+    fun `audio sample formats compare by layout and carry their name`() {
+        assertEquals(AudioSampleFormat.f32Planar(), AudioSampleFormat.f32Planar())
+        assertNotEquals(AudioSampleFormat.f32(), AudioSampleFormat.f32Planar())
+        assertEquals("f32-planar", AudioSampleFormat.f32Planar().name())
+    }
+
     @Test
     fun `typed json snapshot round-trips a serializable value`() = runTest {
         BroadcastProducer().use { broadcast ->
@@ -826,7 +836,7 @@ class SmokeTest {
                     AudioProducerOptions(
                         input =
                             AudioEncoderInput(
-                                format = AudioSampleFormat.F32,
+                                format = AudioSampleFormat.f32(),
                                 sampleRate = 48_000u,
                                 channels = 1u,
                             ),
@@ -862,7 +872,7 @@ class SmokeTest {
                         output =
                             VideoEncoderOutput(
                                 codec = VideoCodec.h264(),
-                                backend = softwareEncoder,
+                                backend = softwareBackend,
                             ),
                     )
                 val (cameraRequest, cameraSubscribe) = requested(broadcast, requests, "camera")
@@ -1357,7 +1367,7 @@ class SmokeTest {
     @Test
     fun `encode audio honors the opus frame duration set`() {
         val input =
-            AudioEncoderInput(format = AudioSampleFormat.F32, sampleRate = 48_000u, channels = 1u)
+            AudioEncoderInput(format = AudioSampleFormat.f32(), sampleRate = 48_000u, channels = 1u)
 
         BroadcastProducer().use { broadcast ->
             val catalog = CatalogProducer(broadcast)
@@ -1576,7 +1586,7 @@ class SmokeTest {
                             AudioProducerOptions(
                                 input =
                                     AudioEncoderInput(
-                                        format = AudioSampleFormat.F32,
+                                        format = AudioSampleFormat.f32(),
                                         sampleRate = 48_000u,
                                         channels = 1u,
                                     ),
@@ -1595,19 +1605,30 @@ class SmokeTest {
                     // the native wall clock, so a read that starts late under load never returns.
                     val fixedOutput =
                         AudioDecoderOutput(
-                            format = AudioSampleFormat.F32,
+                            format = AudioSampleFormat.f32(),
                             delay = Delay(min = java.time.Duration.ofMillis(80), max = null),
                             estimate = false,
                         )
-                    val fixed = AudioConsumer.subscribe(consumer, "mic", rendition, fixedOutput)
+                    val fixed =
+                        AudioConsumer.subscribe(
+                            consumer,
+                            AudioTrackConfig(
+                                id = "mic",
+                                rendition = rendition,
+                                output = fixedOutput,
+                            ),
+                        )
                     val estimated =
                         AudioConsumer.subscribe(
                             consumer,
-                            "mic",
-                            rendition,
-                            AudioDecoderOutput(
-                                format = AudioSampleFormat.F32,
-                                delay = Delay(min = java.time.Duration.ZERO, max = null),
+                            AudioTrackConfig(
+                                id = "mic",
+                                rendition = rendition,
+                                output =
+                                    AudioDecoderOutput(
+                                        format = AudioSampleFormat.f32(),
+                                        delay = Delay(min = java.time.Duration.ZERO, max = null),
+                                    ),
                             ),
                         )
                     assertEquals(java.time.Duration.ofMillis(80), fixed.delay())
@@ -1659,7 +1680,7 @@ class SmokeTest {
                                 output =
                                     VideoEncoderOutput(
                                         codec = VideoCodec.h264(),
-                                        backend = softwareEncoder,
+                                        backend = softwareBackend,
                                     ),
                                 track = "camera",
                                 bandwidth = null,
@@ -1684,11 +1705,14 @@ class SmokeTest {
                     val decoder =
                         VideoConsumer.subscribe(
                             consumer,
-                            "camera",
-                            rendition,
-                            VideoDecoderOutput(
-                                delay = Delay(min = null, max = null),
-                                backend = dev.moq.video.softwareDecoder,
+                            VideoTrackConfig(
+                                id = "camera",
+                                rendition = rendition,
+                                output =
+                                    VideoDecoderOutput(
+                                        delay = Delay(min = null, max = null),
+                                        backend = softwareBackend,
+                                    ),
                             ),
                         )
 
@@ -1732,7 +1756,7 @@ class SmokeTest {
     @Test
     fun `encode audio with opus object`() {
         val input =
-            AudioEncoderInput(format = AudioSampleFormat.F32, sampleRate = 48_000u, channels = 1u)
+            AudioEncoderInput(format = AudioSampleFormat.f32(), sampleRate = 48_000u, channels = 1u)
         val silence = AudioFrame(timestamp = Timestamp(0uL, 48_000uL), data = ByteArray(960 * 4))
 
         // The producer retains the codec, so releasing the codec and the

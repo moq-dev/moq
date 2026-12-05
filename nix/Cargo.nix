@@ -290,26 +290,6 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-loc" = rec {
-      packageId = "moq-loc";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-loc";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
-    "moq-loc-fuzz" = rec {
-      packageId = "moq-loc-fuzz";
-      build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-loc-fuzz";
-      };
-
-      # Debug support which might change between releases.
-      # File a bug if you depend on any for non-debug work!
-      debug = internal.debugCrate { inherit packageId; };
-    };
     "moq-msf" = rec {
       packageId = "moq-msf";
       build = internal.buildRustCrateWithFeatures {
@@ -17163,10 +17143,6 @@ rec {
             features = [ "runtime" ];
           }
           {
-            name = "moq-loc";
-            packageId = "moq-loc";
-          }
-          {
             name = "moq-tokio";
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
@@ -20200,70 +20176,6 @@ rec {
           "default"
         ];
       };
-      "moq-loc" = rec {
-        crateName = "moq-loc";
-        version = "0.2.19";
-        edition = "2024";
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-loc;
-        };
-        libName = "moq_loc";
-        authors = [
-          "Luke Curley <kixelated@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "bytes";
-            packageId = "bytes";
-          }
-          {
-            name = "moq-net";
-            packageId = "moq-net";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "workspace-hack";
-            packageId = "workspace-hack";
-          }
-        ];
-        features = {
-        };
-        resolvedDefaultFeatures = [ "fuzz" ];
-      };
-      "moq-loc-fuzz" = rec {
-        crateName = "moq-loc-fuzz";
-        version = "0.0.0";
-        edition = "2024";
-        crateBin = [
-          {
-            name = "loc";
-            path = "fuzz_targets/loc.rs";
-            requiredFeatures = [ ];
-          }
-        ];
-        src = lib.cleanSourceWith {
-          filter = sourceFilter;
-          src = ../rs/moq-loc/fuzz;
-        };
-        dependencies = [
-          {
-            name = "libfuzzer-sys";
-            packageId = "libfuzzer-sys";
-          }
-          {
-            name = "moq-loc";
-            packageId = "moq-loc";
-            features = [ "fuzz" ];
-          }
-        ];
-
-      };
       "moq-msf" = rec {
         crateName = "moq-msf";
         version = "0.5.1";
@@ -20364,10 +20276,6 @@ rec {
           {
             name = "moq-json";
             packageId = "moq-json";
-          }
-          {
-            name = "moq-loc";
-            packageId = "moq-loc";
           }
           {
             name = "moq-msf";
@@ -20559,6 +20467,11 @@ rec {
           {
             name = "fmp4";
             path = "fuzz_targets/fmp4.rs";
+            requiredFeatures = [ ];
+          }
+          {
+            name = "loc";
+            path = "fuzz_targets/loc.rs";
             requiredFeatures = [ ];
           }
           {
@@ -21636,6 +21549,10 @@ rec {
             packageId = "moq-net";
           }
           {
+            name = "srt-protocol";
+            packageId = "srt-protocol";
+          }
+          {
             name = "srt-tokio";
             packageId = "srt-tokio";
           }
@@ -21663,10 +21580,6 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
-          }
-          {
-            name = "srt-protocol";
-            packageId = "srt-protocol";
           }
           {
             name = "tracing-subscriber";

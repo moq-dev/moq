@@ -112,7 +112,9 @@ broadcast when something serves it again. Drop what was read from the previous i
 on either: its tracks end when its session does.
 
 `MediaTrackConsumer` reads `MediaRead` records in decode order: `kFrame`, `kGap`, or
-`kEnd`, like the audio and video decoders. Match the variant before taking its frame.
+`kEnd`, like the audio and video decoders. Match the variant before taking its frame, and read
+past `kUnknown`, a kind this build cannot name yet that carries no media. Session phases, announce
+events, and JSON window events carry a `kUnknown` case for the same reason.
 A decoder reads everything the track still holds unless a live player sets `start` to
 `moq::DecodeStart::kLatest` in its decoder output, which joins at the group covering the live
 edge less the playout delay (plus an audio track's warmup), as far back as the max delay and the
@@ -216,7 +218,7 @@ Hold the owned `BandwidthConsumer` returned by `session->recv_bandwidth()` to re
 
 ## Viewers
 
-`session->viewers()` divides the receive estimate among the broadcasts you watch, max-min fair by each one's ceiling. `watch(max_bps)` returns a `Viewer` claiming up to a ceiling, the bitrate of the largest rendition you would switch to; its `rate()` reads that viewer's share in bits per second, `std::nullopt` while there is no estimate (keep the current rendition), and `update(max_bps)` changes the ceiling. Holding a viewer requests the estimate like `recv_bandwidth()`, and releasing it releases the claim. The session sends the summed ceilings as its PROBE target; `set_target(bps)` overrides that, `0` sends none, and `std::nullopt` follows the viewers again. `watch`, `update`, and `set_target` return `moq::Error::kOutOfRange` when the ceilings or the target would pass 2^53 - 1 bps, the most a PROBE target carries. Client viewers survive reconnects and read `std::nullopt` while disconnected.
+`session->viewers()` divides the receive estimate among the broadcasts you watch, max-min fair by each one's ceiling. `watch(max_bps)` returns a `Viewer` claiming up to a ceiling, the bitrate of the largest rendition you would switch to; its `rate()` reads that viewer's share in bits per second, `std::nullopt` while there is no estimate (keep the current rendition), and `update(max_bps)` changes the ceiling. Holding a viewer requests the estimate like `recv_bandwidth()`, and releasing it releases the claim; `cancel()` releases it at once, however many copies of the handle remain, after which `rate()` reads `std::nullopt` and `update` returns `moq::Error::kCancelled`. The session sends the summed ceilings as its PROBE target; `set_target(bps)` overrides that, `0` sends none, and `std::nullopt` follows the viewers again. `watch`, `update`, and `set_target` return `moq::Error::kOutOfRange` when the ceilings or the target would pass 2^53 - 1 bps, the most a PROBE target carries. Client viewers survive reconnects and read `std::nullopt` while disconnected.
 
 ```cpp
 auto viewers = session->viewers();
@@ -239,7 +241,7 @@ Start every subscription from `moq::subscription_defaults()` and change its fiel
 
 ## Track demand
 
-`demand()->wanted()` is whether anyone subscribes, and `wanted_changed()` waits for it to change. `demand()->refresh()` resolves once a subscriber asks for a new group: the first group of a track with none, or a join judged by `TrackInfo::refresh`. Write a group starting with a keyframe or snapshot, which answers it, then wait again. Set `refresh.ratio` to have a joining subscriber ask once the newest group has grown past that many times its first frame, and `refresh.interval` to have a request wait until the newest group is that old, which caps how often you make groups however many subscribers ask. A subscriber asks with `consumer->refresh()`, which resolves once the request is sent (forwarded upstream, or read by a local publisher); cancelling the future first withdraws it.
+`demand()->wanted()` is whether anyone subscribes, and `wanted_changed()` waits for it to change. `cancel()` ends every pending and future wait on that watcher. `demand()->refresh()` resolves once a subscriber asks for a new group: the first group of a track with none, or a join judged by `TrackInfo::refresh`. Write a group starting with a keyframe or snapshot, which answers it, then wait again. Set `refresh.ratio` to have a joining subscriber ask once the newest group has grown past that many times its first frame, and `refresh.interval` to have a request wait until the newest group is that old, which caps how often you make groups however many subscribers ask. A subscriber asks with `consumer->refresh()`, which resolves once the request is sent (forwarded upstream, or read by a local publisher); cancelling the future first withdraws it.
 
 Obtain a dynamic track request’s `demand()` before accepting it to watch subscribers through the handoff to its producer. The watch does not keep the track alive and ends when the track closes or the request is rejected.
 

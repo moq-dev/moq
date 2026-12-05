@@ -231,6 +231,11 @@ public final class TrackDemand: Sendable {
     public func refresh() async throws {
         try await ffi.refresh()
     }
+
+    /// Cancel all current and future `wantedChanged()` and `refresh()` calls. Terminal.
+    public func cancel() {
+        ffi.cancel()
+    }
 }
 
 /// Write side of a raw track.

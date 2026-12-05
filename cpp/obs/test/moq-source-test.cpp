@@ -868,6 +868,11 @@ int main()
 			auto inject = [&](moq::MediaRead read) {
 				moq_source_on_frame(ctx, conn, held, std::optional<moq::MediaRead>{std::move(read)});
 			};
+			// A read kind this build cannot name is read past, keeping the decoder's references.
+			inject(moq::MediaRead{moq::MediaRead::kUnknown{}});
+			CHECK(held->video_decoder->got_keyframe);
+			CHECK(state->held.size() == pending);
+			CHECK(g_output_frames == frames);
 			if (gap) {
 				inject(moq::MediaRead{
 					moq::MediaRead::kGap{Micros(123456), std::chrono::microseconds(78901)}});

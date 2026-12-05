@@ -132,6 +132,8 @@ class Server:
     relay what one session publishes to every other.
 
     ``quic`` tunes the transport (:class:`QuicConfig`); ``None`` keeps the library default.
+    ``implementation`` names the application to the peer, such as ``"my-app/1.2"``: its product
+    tokens go ahead of this package's own.
     """
 
     def __init__(
@@ -143,6 +145,7 @@ class Server:
         tls_generate: Sequence[str] = (),
         versions: Sequence[str] = (),
         quic: QuicConfig | None = None,
+        implementation: str | None = None,
         publish: OriginProducer | None = None,
         consume: OriginProducer | None = None,
     ) -> None:
@@ -156,7 +159,7 @@ class Server:
                 generate=_strs(tls_generate, "tls_generate"),
             ),
             quic=(quic or QuicConfig())._ffi(),
-            implementation=_implementation(),
+            implementation=_implementation(implementation),
             publish=None if publish is None else publish._inner,
             consume=None if consume is None else consume._inner,
         )

@@ -492,7 +492,7 @@ impl<S: Stream> Request<S> {
 	/// `play`. The handshake must finish in five seconds; wrap the call in
 	/// [`kio::clock::timeout`] to also bound the wait for a publish or play request.
 	pub async fn handshake(stream: S, peer: SocketAddr) -> Result<Option<Self>> {
-		Ok(accept_until_request(stream, peer).await?)
+		accept_until_request(stream, peer).await.map_err(crate::Error::session)
 	}
 
 	/// The RTMP app name (the path component of `rtmp://host/<app>/<key>`).
@@ -614,7 +614,7 @@ impl<S: Stream> Publish<S> {
 		let results = self
 			.session
 			.accept_request(self.request_id)
-			.map_err(|e| anyhow::anyhow!("rtmp accept publish: {e:?}"))?;
+			.map_err(|e| crate::Error::Session(format!("rtmp accept publish: {e:?}")))?;
 		self.work.extend(results);
 
 		tracing::info!(peer = %self.peer, %path, identity = %publisher.route.identity(), "rtmp publish accepted");
@@ -642,7 +642,7 @@ impl<S: Stream> Publish<S> {
 			Ok(End::Disconnected) => publisher.close()?,
 			// The pump failed (e.g. the client went silent): returning drops the publisher's
 			// tracks unfinished.
-			Err(err) => return Err(err.into()),
+			Err(err) => return Err(crate::Error::session(err)),
 		}
 		Ok(())
 	}
@@ -653,7 +653,7 @@ impl<S: Stream> Publish<S> {
 		let results = self
 			.session
 			.reject_request(self.request_id, "NetStream.Publish.Denied", reason)
-			.map_err(|e| anyhow::anyhow!("rtmp reject publish: {e:?}"))?;
+			.map_err(|e| crate::Error::Session(format!("rtmp reject publish: {e:?}")))?;
 
 		// Flush any pending writes plus the rejection so it reaches the client.
 		for result in self.work.drain(..).chain(results) {
@@ -744,7 +744,7 @@ impl<S: Stream> Play<S> {
 		let broadcast = tokio::select! {
 			biased;
 			res = feed_input(&mut self.stream, &mut self.session, &mut self.work) => {
-				res?;
+				res.map_err(crate::Error::session)?;
 				tracing::debug!(peer = %self.peer, %path, "viewer disconnected before play started");
 				return Ok(());
 			}
@@ -779,11 +779,11 @@ impl<S: Stream> Play<S> {
 		// codecs, before telling the viewer playback started.
 		let mut check = moq_mux::catalog::Consumer::new(&broadcast, CatalogFormat::default())
 			.await
-			.map_err(|e| anyhow::anyhow!("init catalog check: {e}"))?;
+			.map_err(|e| crate::Error::Session(format!("init catalog check: {e}")))?;
 		let catalog = tokio::select! {
 			biased;
 			res = feed_input(&mut self.stream, &mut self.session, &mut self.work) => {
-				res?;
+				res.map_err(crate::Error::session)?;
 				tracing::debug!(peer = %self.peer, %path, "viewer disconnected before play started");
 				return Ok(());
 			}
@@ -794,7 +794,7 @@ impl<S: Stream> Play<S> {
 						tracing::debug!(peer = %self.peer, %path, "play catalog ended before a snapshot");
 						return self.refuse("stream not available", moq_net::Error::Stream(moq_net::StreamError::NotFound).into()).await;
 					}
-					Ok(Err(e)) => return Err(anyhow::anyhow!("play catalog: {e}").into()),
+					Ok(Err(e)) => return Err(crate::Error::Session(format!("play catalog: {e}"))),
 					Err(_) => {
 						tracing::debug!(peer = %self.peer, %path, "play catalog resolve timed out");
 						return self.refuse("stream not available", moq_net::Error::Timeout.into()).await;
@@ -819,7 +819,7 @@ impl<S: Stream> Play<S> {
 		let stream = source
 			.catalog::<()>(CatalogFormat::default())
 			.await
-			.map_err(|e| anyhow::anyhow!("init FLV export: {e}"))?
+			.map_err(|e| crate::Error::Session(format!("init FLV export: {e}")))?
 			.select(select);
 		let mut export = FlvExport::new(source, stream)
 			.with_delay(moq_mux::container::Delay::default().with_min(delay).with_max(delay))
@@ -831,7 +831,7 @@ impl<S: Stream> Play<S> {
 		let first_chunk = tokio::select! {
 			biased;
 			res = feed_input(&mut self.stream, &mut self.session, &mut self.work) => {
-				res?;
+				res.map_err(crate::Error::session)?;
 				tracing::debug!(peer = %self.peer, %path, "viewer disconnected before play started");
 				return Ok(());
 			}
@@ -855,9 +855,11 @@ impl<S: Stream> Play<S> {
 		let results = self
 			.session
 			.accept_request(self.request_id)
-			.map_err(|e| anyhow::anyhow!("rtmp accept play: {e:?}"))?;
+			.map_err(|e| crate::Error::Session(format!("rtmp accept play: {e:?}")))?;
 		self.work.extend(results);
-		flush_outbound(&mut self.stream, &mut self.work).await?;
+		flush_outbound(&mut self.stream, &mut self.work)
+			.await
+			.map_err(crate::Error::session)?;
 
 		tracing::info!(peer = %self.peer, %path, "rtmp play accepted");
 
@@ -903,7 +905,7 @@ impl<S: Stream> Play<S> {
 		let results = self
 			.session
 			.reject_request(self.request_id, "NetStream.Play.Failed", reason)
-			.map_err(|e| anyhow::anyhow!("rtmp reject play: {e:?}"))?;
+			.map_err(|e| crate::Error::Session(format!("rtmp reject play: {e:?}")))?;
 
 		for result in self.work.drain(..).chain(results) {
 			if let ServerSessionResult::OutboundResponse(packet) = result {
@@ -1341,7 +1343,7 @@ async fn play_pump<S: Stream, C: CatalogStream>(
 				None => {
 					let packet = session
 						.finish_playing(stream_id)
-						.map_err(|e| anyhow::anyhow!("rtmp finish play: {e:?}"))?;
+						.map_err(|e| crate::Error::Session(format!("rtmp finish play: {e:?}")))?;
 					writer.write_all(&packet.bytes).await?;
 					return Ok(());
 				}
@@ -1354,7 +1356,7 @@ async fn play_pump<S: Stream, C: CatalogStream>(
 				}
 				let results = session
 					.handle_input(&buffer[..n])
-					.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
+					.map_err(|e| crate::Error::Session(format!("rtmp handle_input: {e:?}")))?;
 				work.extend(results);
 			}
 		}
@@ -1392,14 +1394,14 @@ async fn send_flv_chunk<W: AsyncWrite + Unpin>(
 	bytes: bytes::Bytes,
 ) -> Result<()> {
 	tags.push(&bytes);
-	while let Some(tag) = tags.next()? {
+	while let Some(tag) = tags.next().map_err(crate::Error::session)? {
 		let ts = RtmpTimestamp::new(tag.timestamp);
 		let packet = match tag.tag_type {
 			flv::TAG_VIDEO => session.send_video_data(stream_id, tag.body, ts, false),
 			flv::TAG_AUDIO => session.send_audio_data(stream_id, tag.body, ts, false),
 			_ => continue,
 		}
-		.map_err(|e| anyhow::anyhow!("rtmp send media: {e:?}"))?;
+		.map_err(|e| crate::Error::Session(format!("rtmp send media: {e:?}")))?;
 		writer.write_all(&packet.bytes).await?;
 	}
 	Ok(())

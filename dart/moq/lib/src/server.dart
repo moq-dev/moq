@@ -2,7 +2,7 @@ import 'package:moq_ffi/moq_ffi.dart';
 
 import 'aliases.dart';
 import 'stream.dart';
-import 'version.dart';
+import 'version.dart' as version;
 
 /// Everything [Server.listen] can be told.
 ///
@@ -32,6 +32,10 @@ final class ListenOptions {
   /// decrypting a capture. Off by default; on without `SSLKEYLOGFILE` fails.
   final bool keylog;
 
+  /// The caller's own product tokens, such as `my-app/1.2`, advertised in
+  /// SETUP ahead of this package's `moq-dart/<version>`.
+  final String? implementation;
+
   /// Origin whose broadcasts are served to incoming sessions. Null gives each
   /// accepted session a fresh one of its own.
   final OriginProducer? publish;
@@ -49,6 +53,7 @@ final class ListenOptions {
     this.versions,
     this.maxStreams,
     this.keylog = false,
+    this.implementation,
     this.publish,
     this.consume,
   });
@@ -93,7 +98,7 @@ final class Server {
           maxStreams: options.maxStreams,
           keylog: options.keylog,
         ),
-        implementation: implementation,
+        implementation: version.implementation(options.implementation),
         publish: options.publish,
         consume: options.consume,
       ),

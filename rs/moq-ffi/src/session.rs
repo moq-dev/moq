@@ -842,6 +842,8 @@ pub enum MoqConnectionPhase {
 		/// The terminal error, or none after a local close.
 		failure: Option<MoqError>,
 	},
+	/// A phase this version of the bindings cannot name yet.
+	Unknown,
 }
 
 /// One coherent connection lifecycle observation.

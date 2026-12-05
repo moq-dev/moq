@@ -1,3 +1,8 @@
+# A decoded frame's `close()` releases its surface, which Kotlin's own
+# AutoCloseable `close()` already does by releasing the only handle to it.
+[bindings.kotlin]
+exclude = ["MoqVideoDecodedFrame.close"]
+
 # Kotlin objects are AutoCloseable, and `close()` there releases the handle,
 # which a suspended call such as `priorityChanged` keeps alive, and which ends a
 # broadcast only once no `requests()` handle remains. The generated forced end is

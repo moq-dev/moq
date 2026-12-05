@@ -571,7 +571,7 @@ async def test_native_encoders_serve_a_renewal():
     consumer = broadcast.consume()
     catalog = moq.media.CatalogProducer(broadcast)
 
-    mic = moq.audio.EncoderInput(format=moq.audio.SampleFormat.F32, sample_rate=48_000, channels=1)
+    mic = moq.audio.EncoderInput(format=moq.audio.SampleFormat.f32(), sample_rate=48_000, channels=1)
     opus = moq.audio.EncoderOutput(codec=moq.audio.Codec.opus())
     request, subscribe = await requested(dynamic, consumer, "mic")
     audio = moq.audio.Producer.requested(catalog, request, mic, opus)
@@ -594,7 +594,7 @@ async def test_native_encoders_serve_a_renewal():
     )
     h264 = moq.video.EncoderOutput(
         codec=moq.video.Codec.h264(),
-        backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.SOFTWARE()),
+        backend=cast(moq.video.Backend, moq.video.Backend.SOFTWARE()),
     )
     request, subscribe = await requested(dynamic, consumer, "camera")
     video = await moq.video.Producer.requested(catalog, request, camera, h264)
@@ -709,7 +709,12 @@ async def test_demand_refresh_waits_for_a_group_request():
     pending = asyncio.ensure_future(demand.refresh())
     await polled()
     assert not pending.done(), "the group answered it"
-    pending.cancel()
+    # Cancelling the watcher ends the parked wait and every later one.
+    demand.cancel()
+    with pytest.raises(moq.Error.Cancelled):
+        await asyncio.wait_for(pending, timeout=5.0)
+    with pytest.raises(moq.Error.Cancelled):
+        await demand.refresh()
     del consumer
     track.finish()
 
@@ -803,6 +808,11 @@ async def test_fetch_group_and_serve_dynamic_miss():
 
     fetched = await asyncio.wait_for(pending, timeout=5.0)
     assert [frame.payload async for frame in fetched] == [b"archive"]
+
+    fill.cancel()
+    with pytest.raises(moq.Error.Cancelled):
+        fill.priority
+    assert fill.wanted() is None
 
 
 async def test_json_snapshot_roundtrip():
@@ -1744,18 +1754,22 @@ async def test_read_frame_returns_none_when_track_finished():
     assert await consumer.read_frame() is None
 
 
-def test_audio_encoder_returns_namespaced_records():
+async def test_audio_encoder_returns_namespaced_records():
     """The codec-only encoder's results are named under ``moq.audio``."""
-    encoder = moq.audio.Encoder(moq.audio.EncoderOutput(codec=moq.audio.Codec.opus(), sample_rate=48000, channels=1))
-    encoder.encode([0.0] * encoder.frame_size)
+    encoder = await moq.audio.Encoder.open(
+        moq.audio.EncoderOutput(codec=moq.audio.Codec.opus(), sample_rate=48000, channels=1)
+    )
+    await encoder.encode([0.0] * encoder.frame_size)
     packet = encoder.receive()
     assert isinstance(packet, moq.audio.Packet)
     assert packet.data
     assert encoder.receive() is None
-    encoder.flush()
+    await encoder.flush()
     assert encoder.receive() is None
-    finish = encoder.finish()
+    finish = await encoder.finish()
     assert isinstance(finish, moq.audio.EncoderFinish)
+    with pytest.raises(moq.Error.Closed):
+        await encoder.encode([0.0] * 480)
 
 
 async def test_video_encoder_submits_and_receives():
@@ -1769,7 +1783,7 @@ async def test_video_encoder_submits_and_receives():
         ),
         moq.video.EncoderOutput(
             codec=moq.video.Codec.h264(),
-            backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.SOFTWARE()),
+            backend=cast(moq.video.Backend, moq.video.Backend.SOFTWARE()),
         ),
     )
     packets: list[moq.video.Packet] = []
@@ -1787,23 +1801,23 @@ async def test_video_encoder_submits_and_receives():
     assert all(packet.data for packet in packets)
 
 
-def test_audio_encoder_frame_init_and_bitrate():
+async def test_audio_encoder_frame_init_and_bitrate():
     """A frame duration sets the frame size, the encoder reports its OpusHead, and the bitrate retunes live."""
     output = moq.audio.EncoderOutput(
         codec=moq.audio.Codec.opus(), sample_rate=48000, channels=1, frame_duration=timedelta(milliseconds=10)
     )
-    encoder = moq.audio.Encoder(output)
+    encoder = await moq.audio.Encoder.open(output)
     assert encoder.frame_size == 480
     init = encoder.track_init()
     assert init.format == moq.media.AudioFormat.opus()
     assert init.data[:8] == b"OpusHead"
-    encoder.set_bitrate(32_000)
-    encoder.encode([0.0] * encoder.frame_size)
+    await encoder.set_bitrate(32_000)
+    await encoder.encode([0.0] * encoder.frame_size)
     packet = encoder.receive()
     assert packet is not None and packet.data
 
     with pytest.raises(moq.Error.Audio):
-        moq.audio.Encoder(replace(output, frame_duration=timedelta(milliseconds=15)))
+        await moq.audio.Encoder.open(replace(output, frame_duration=timedelta(milliseconds=15)))
 
 
 def test_video_namespace_names_its_configuration_types():
@@ -1827,7 +1841,7 @@ def test_encode_audio_with_opus_object():
         )
         producer = moq.audio.Producer(
             moq.media.CatalogProducer(broadcast),
-            moq.audio.EncoderInput(format=moq.audio.SampleFormat.F32, sample_rate=48_000, channels=1),
+            moq.audio.EncoderInput(format=moq.audio.SampleFormat.f32(), sample_rate=48_000, channels=1),
             output,
             track="mic",
         )
@@ -1851,7 +1865,7 @@ async def test_audio_consumer_reports_its_playout_delay():
     broadcast = route.broadcast
     audio = moq.audio.Producer(
         moq.media.CatalogProducer(broadcast),
-        moq.audio.EncoderInput(format=moq.audio.SampleFormat.F32, sample_rate=48_000, channels=1),
+        moq.audio.EncoderInput(format=moq.audio.SampleFormat.f32(), sample_rate=48_000, channels=1),
         moq.audio.EncoderOutput(
             codec=moq.audio.Codec.opus(),
         ),
@@ -1868,9 +1882,9 @@ async def test_audio_consumer_reports_its_playout_delay():
     # left. This test reads every frame it wrote, however late.
     def output(delay: timedelta | None) -> moq.audio.DecoderOutput:
         if delay is None:
-            return moq.audio.DecoderOutput(format=moq.audio.SampleFormat.F32, delay=moq.Delay(max=None))
+            return moq.audio.DecoderOutput(format=moq.audio.SampleFormat.f32(), delay=moq.Delay(max=None))
         fixed = moq.Delay(min=delay, max=None)
-        return moq.audio.DecoderOutput(format=moq.audio.SampleFormat.F32, delay=fixed, estimate=False)
+        return moq.audio.DecoderOutput(format=moq.audio.SampleFormat.f32(), delay=fixed, estimate=False)
 
     fixed = await moq.audio.Consumer.subscribe(broadcast_consumer, "mic", rendition, output(timedelta(milliseconds=80)))
     estimated = await moq.audio.Consumer.subscribe(broadcast_consumer, "mic", rendition, output(None))
@@ -1910,7 +1924,7 @@ async def test_decode_video_frame():
         # what makes the variant typecheck.
         moq.video.EncoderOutput(
             codec=moq.video.Codec.h264(),
-            backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.SOFTWARE()),
+            backend=cast(moq.video.Backend, moq.video.Backend.SOFTWARE()),
         ),
         track="camera",
     )
@@ -1928,7 +1942,7 @@ async def test_decode_video_frame():
     rendition = catalog.video[track_name]
 
     delay = moq.Delay(max=None)
-    backend = cast(moq.video.DecoderBackend, moq.video.DecoderBackend.SOFTWARE())
+    backend = cast(moq.video.Backend, moq.video.Backend.SOFTWARE())
     output = moq.video.DecoderOutput(delay=delay, backend=backend)
     decoder = await moq.video.Consumer.subscribe(broadcast_consumer, track_name, rendition, output)
 
@@ -1949,6 +1963,13 @@ async def test_decode_video_frame():
     packed = frame.pixels(moq.video.PixelFormat.rgba())
     assert len(packed) == frame.width() * frame.height() * 4
     assert all(packed[i] == 0xFF for i in range(3, len(packed), 4)), "RGBA output should be opaque"
+
+    frame.close()
+    with pytest.raises(moq.Error.Closed):
+        frame.pixels(moq.video.PixelFormat.i420())
+    with pytest.raises(moq.Error.Closed):
+        frame.surface()
+    frame.close()
 
     await video.finish()
     broadcast.close()

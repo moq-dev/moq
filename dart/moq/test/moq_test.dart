@@ -674,8 +674,9 @@ void main() {
 
     final accepted = () async {
       final request = await server.requests().first.timeout(timeout);
-      // The wrapper names itself ahead of moq-ffi, so a server can tell bindings apart.
-      expect(request.peerImplementation(), startsWith('moq-dart/'));
+      // The caller's tokens, then the wrapper's, ahead of moq-ffi's, so a
+      // server can tell apps and bindings apart.
+      expect(request.peerImplementation(), startsWith('my-app/1.0 moq-dart/'));
       return request.accept().timeout(timeout);
     }();
 
@@ -704,6 +705,7 @@ void main() {
           timeout: const Duration(milliseconds: 3),
         ),
         websocket: WebSocketConfig(enabled: false, delay: Duration.zero),
+        implementation: 'my-app/1.0',
       ),
     );
     final serverSession = await accepted;
@@ -1147,7 +1149,7 @@ void main() {
 
     final mic = moq_audio.ProducerOptions(
       input: moq_audio.EncoderInput(
-        format: moq_audio.SampleFormat.f32,
+        format: moq_audio.SampleFormat.f32(),
         sampleRate: 48000,
         channels: 1,
       ),
@@ -1192,7 +1194,7 @@ void main() {
       ),
       output: moq_video.EncoderOutput(
         codec: moq_video.Codec.h264(),
-        backend: moq_video.SoftwareEncoder(),
+        backend: moq_video.Software(),
       ),
     );
     final (cameraRequest, cameraSubscribe) = await requested(
@@ -1323,8 +1325,7 @@ void main() {
         ),
         output: moq_video.EncoderOutput(
           codec: moq_video.Codec.h264(),
-
-          backend: moq_video.SoftwareEncoder(),
+          backend: moq_video.Software(),
         ),
         track: 'camera',
       ),
@@ -1350,11 +1351,13 @@ void main() {
     final catalog = await catalogs.next().timeout(timeout);
     final decoder = await moq_video.Consumer.subscribe(
       broadcast: consumer,
-      id: 'camera',
-      catalogVideo: catalog!.video['camera']!,
-      output: moq_video.DecoderOutput(
-        delay: Delay(max: null),
-        backend: moq_video.SoftwareDecoder(),
+      config: moq_video.TrackConfig(
+        id: 'camera',
+        rendition: catalog!.video['camera']!,
+        output: moq_video.DecoderOutput(
+          delay: Delay(max: null),
+          backend: moq_video.Software(),
+        ),
       ),
     ).timeout(timeout);
 
@@ -1383,6 +1386,14 @@ void main() {
       expect(packed[i], 0xFF);
     }
     expect(frame.surface(), isNull);
+    // Closing releases the picture before the handle goes.
+    frame.close();
+    frame.close();
+    expect(
+      () => frame.pixels(format: moq_video.PixelFormat.rgba()),
+      throwsA(isA<ClosedMoqException>()),
+    );
+    expect(frame.surface, throwsA(isA<ClosedMoqException>()));
     frame.dispose();
 
     await video.finish();
@@ -1405,7 +1416,7 @@ void main() {
         ),
         output: moq_video.EncoderOutput(
           codec: moq_video.Codec.h264(),
-          backend: moq_video.SoftwareEncoder(),
+          backend: moq_video.Software(),
         ),
         track: 'camera',
       ),
@@ -1435,7 +1446,7 @@ void main() {
       catalog: moq_media.CatalogProducer(broadcast: broadcast),
       options: moq_audio.ProducerOptions(
         input: moq_audio.EncoderInput(
-          format: moq_audio.SampleFormat.f32,
+          format: moq_audio.SampleFormat.f32(),
           sampleRate: 48000,
           channels: 1,
         ),
@@ -1454,23 +1465,27 @@ void main() {
     // No max delay: a zero one skips a group once its successor is a warmup old by the
     // native wall clock, so a read that starts late under load never returns.
     final fixedOutput = moq_audio.DecoderOutput(
-      format: moq_audio.SampleFormat.f32,
+      format: moq_audio.SampleFormat.f32(),
       delay: Delay(min: Duration(milliseconds: 80), max: null),
       estimate: false,
     );
     final fixed = await moq_audio.Consumer.subscribe(
       broadcast: consumer,
-      id: 'mic',
-      catalogAudio: rendition,
-      output: fixedOutput,
+      config: moq_audio.TrackConfig(
+        id: 'mic',
+        rendition: rendition,
+        output: fixedOutput,
+      ),
     ).timeout(timeout);
     final estimated = await moq_audio.Consumer.subscribe(
       broadcast: consumer,
-      id: 'mic',
-      catalogAudio: rendition,
-      output: moq_audio.DecoderOutput(
-        format: moq_audio.SampleFormat.f32,
-        delay: Delay(max: null),
+      config: moq_audio.TrackConfig(
+        id: 'mic',
+        rendition: rendition,
+        output: moq_audio.DecoderOutput(
+          format: moq_audio.SampleFormat.f32(),
+          delay: Delay(max: null),
+        ),
       ),
     ).timeout(timeout);
     expect(fixed.delay(), const Duration(milliseconds: 80));
@@ -1504,7 +1519,7 @@ void main() {
       catalog: moq_media.CatalogProducer(broadcast: broadcast),
       options: moq_audio.ProducerOptions(
         input: moq_audio.EncoderInput(
-          format: moq_audio.SampleFormat.f32,
+          format: moq_audio.SampleFormat.f32(),
           sampleRate: 48000,
           channels: 1,
         ),

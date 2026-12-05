@@ -127,12 +127,15 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - `moq-binary` / `@moq/binary`: Opaque byte streams are ordinary raw tracks with optional compression.
   - `moq-native`: Renamed to `moq-tokio` before this window; removed from workspace.
   - `moq-room` (Rust), `moq-wasm` / `@moq/wasm`: Unmaintained / replaced by native SDKs and pure-JS `@moq/net`.
+  - `moq-loc` / `@moq/loc`: Folded into `moq_mux::container::loc` (`Frame`, now `#[non_exhaustive]` with `Frame::new`, `encode`, `decode`, `Error`) and `@moq/hang/container`'s `Loc` (`Frame`, `encode`, `decode` beside `Format`); `moq-loc` gets a crates.io pointer release and `@moq/loc` an npm deprecation (`quest/m3/release/retired-names.md`).
+  - `@moq/hang/util`: Cut. `Aac`, `Opus`, and `Hex` (`toBytes`/`fromBytes`) move to `@moq/hang/catalog`; `Assets`, `Gesture`, `Hacks`, and `Libav` move to a private package bundled into `@moq/watch` and `@moq/publish`. `@moq/hang` drops its LGPL `@moq/libav` dependency and every browser global read at import.
+  - `@moq/video`, `@moq/stats`: Never published at `0.22.0`; private workspace packages, with the renderer bundled into `@moq/watch` and `@moq/publish` (which keep re-exporting its `Backend` and `Canvas` types).
   - `@moq/boy` (`#8446`): Moved to `demo/boy` (application demo, not a library).
   - `moq-sock`: Renamed in place to `kuic-sock`; `0.2.x` gets a final pointer release (`quest/m3/release/retired-names.md`).
   - `moq-e2ee`: Unpublished until the finished `moq-e2ee-01` format (`#10184`) lands, then publishes again on its own experimental `0.0.x` line; its `MIGRATE.md` already covers moving from crates.io's `0.0.26`.
 - **Newly published packages** (free shape until `0.22.0` ships):
   - Rust: `kongest`, `moq-crypto`, `kuic`, `kuic-sock`, `kodecs-opus` (from moq-dev/kodecs), `moq-rtsp`, `moq-webrtc`.
-  - JS: `@moq/clock`, `@moq/libav`, `@moq/obs`, `@moq/qmux`, `@moq/stats`, `@moq/video`, `@moq/hang/cmaf`, `@moq/net/prefix`.
+  - JS: `@moq/clock`, `@moq/libav`, `@moq/obs`, `@moq/qmux`, `@moq/hang/cmaf`, `@moq/net/prefix`.
 
 ### 3.2 Wire Protocol, Catalog (`hang-04`), Stats & Archive Formats
 
@@ -172,22 +175,20 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - Switched cryptography from `aws-lc-rs` to pure-Rust `rind` (`#7873`, `#8432`); dropped `iroh` (`#7345`); always compiles network stack + `qlog` (`#8852`, `#8853`); added default features `env-filter`, `watch`, `toml` for FFI size trimming (`#9900`); timeouts become `Option<cli::Bound>` refusing `0s` (`#9931`); `Request::reject` sync (`#9931`); `qmux` leaks hidden (`websocket::SocketStats`, `tcp::Listener` private); `kuic-sock` ICMP error queue removed (`#8957`). **Justification**: smaller native SDKs, pure-Rust TLS, explicit `none` vs zero timeouts, zero transport leaks.
   - `moq-sock` is renamed in place to `kuic-sock` (`kuic_sock`), kuic's socket layer on its own version line; every `moq-tokio` and `moq-uring` item that names one of its types now names `kuic_sock`: `moq_tokio::bind`, `server::{Admission, Admitted}`, and `quic::demux::{Counters, Discard, Pin, Transmit}` (re-exports), `server::Config::admission`, `websocket::Options::new`, `tcp::TlsAcceptor::accept`, `worker::Workers::{from_group, sockets}`, `worker::Group::sockets`, `moq_uring::quic::endpoint::Config::admission`, `moq_uring::udp::Bound::Member` and its `From<kuic_sock::shard::Socket>`, `moq_relay::shutdown::Observer::admission`, and, under moq-tokio's `test-support` feature, `quic::driver::endpoint::AsyncUdpSocket::{poll_recv, try_send}` (`kuic_sock::udp::{RecvMeta, Transmit}`). `just api-diff` looks up baselines by crate name, so the cut compares `kuic-sock` against `moq-sock` `0.2.0` by hand. **Justification**: groups the crate with `kuic` and never publishes a `moq-sock` `0.22.0`; `moq-sock` gets a pointer release instead.
 
-### 3.4 Auth & Stats (`moq-auth`, `@moq/auth`, `moq-stats`, `@moq/stats`)
+### 3.4 Auth & Stats (`moq-auth`, `@moq/auth`, `moq-stats`)
 
 - **`moq-auth` (`0.2.4` -> `0.22.0`) & `@moq/auth` (`0.2.3` -> `0.22.0`)**:
   - Pure-Rust `rind` signing/verification (`#7570`); mesh enrollment moved to `kixel.ai` (`#8756`); grants use `Prefixes` (`#9251`), unknown grant fields refused (`#8933`), typed `jti` (`#9001`), sub-second revalidate cadence refused (`#9354`).
   - From `#9919`: `Client::attach(&conn, Token)`, `Request::auth` moved into `Event` variants, `with_secret` returns `Result` (refuses empty secret), `Key::to_base64` / `KeySet::to_json`, `RsaAdditionalPrime` removed, `moq auth verify` prints JSON, JS `Key.generate` leaves `kid` unset, `ClaimsInput` optional `root`, JS CLI writes base64url keys only. **Justification**: fixes real foot-guns (empty secret, silent attach failure, invalid event/auth combos, Rust/JS CLI divergence).
 - **`moq-stats` (`0.2.26` -> `0.22.0`)**:
-  - Typed `Epoch` (`#7769`), per-root publication (`#9384`), fallible constructors (`#9874`); from `#9919`: `Config::prefix` is `moq_net::Prefix` (no panic on `*`), empty `consume::Config` dropped, `totals_track() -> &'static str`. **Justification**: eliminates panics and aligns Rust with `@moq/stats`.
+  - Typed `Epoch` (`#7769`), per-root publication (`#9384`), fallible constructors (`#9874`); from `#9919`: `Config::prefix` is `moq_net::Prefix` (no panic on `*`), empty `consume::Config` dropped, `totals_track() -> &'static str`. **Justification**: eliminates panics.
   - From `#9961`: `Error::ZeroInterval` becomes `Error::ShortInterval`, refusing any publish interval under 1 ms (relay `stats.interval` likewise). Presence and prefix tracks keep their plain names, keyed by wall-clock milliseconds, and drop the keys below each hold's first group. **Justification**: group keys are wall-clock milliseconds, so a shorter interval could reuse a key.
 
-### 3.5 Formats & Containers (`hang`, `@moq/hang`, `moq-loc`, `@moq/loc`, `moq-msf`, `@moq/msf`, `moq-json`, `@moq/json`, `moq-mux`, `moq-archive`)
+### 3.5 Formats & Containers (`hang`, `@moq/hang`, `moq-msf`, `@moq/msf`, `moq-json`, `@moq/json`, `moq-mux`, `moq-archive`)
 
 - **`hang` (`0.21.25` -> `0.22.0`) & `@moq/hang` (`0.5.4` -> `0.22.0`)**:
   - `hang-04` catalog reshape (`sync`, no `identity`, no `warmup`, `mpegts`, timestamped updates), raw/CTS decoders (`#9553`), CMAF on-demand chunk (`@moq/hang/cmaf`), `Timeline` removed.
   - From `#9924` (revised): `Catalog::subscribe` stays `async` and resolves track info after starting the consumer (mirroring `moq_mux::catalog::Subscribing`); `clock.wall()`; `bitrate` `Option`/`undefined` past `u64` (removes `u64::MAX` sentinel); `CatalogExt`/`Extra` moved in from `moq-mux`; JS `Catalog.track(config, id)` order aligned with Rust; dead `TrackSchema`/internal schema helpers removed; report durations typed as `@moq/clock` `Duration`/`Wall`. **Justification**: eliminates sentinels, dead schemas, silent subscribe errors, and Rust/JS mismatches.
-- **`moq-loc` (`0.2.33` -> `0.22.0`) & `@moq/loc` (`0.2.4` -> `0.22.0`)**:
-  - From `#9924`: `moq_loc::encode(&Frame)` with `Option<Timescale>`; `@moq/loc` becomes pure wire `encode`/`decode` and stateful `Format` moves to `@moq/hang`. **Justification**: clean layering and full Rust/JS parity.
 - **`moq-msf` (`0.5.2` -> `0.22.0`) & `@moq/msf` (`0.3.1` -> `0.22.0`)**:
   - Updated for draft changes (`#9553`, `enum_variant_added` / field cleanups).
 - **`moq-json` (`0.5.22` -> `0.22.0`) & `@moq/json` (`0.4.3` -> `0.22.0`)**:
@@ -217,11 +218,10 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - `tls-disable-verify` becomes `connect-tls-insecure` ([#9360](https://github.com/moq-dev/moq/pull/9360)), and the `encoder` request pad property is removed. `quic-keep-alive` becomes `quic-ping-interval`. A value of `0` now derives the PING interval from the idle timeout. `api-diff` checks Rust symbols, so these GObject property changes require a separate migration note.
   - `quic-idle-timeout` becomes `connect-idle-timeout` and takes a nullable duration string. Replace `0` with `none` and append a unit to explicit millisecond values. Null keeps the transport defaults. [#10412](https://github.com/moq-dev/moq/pull/10412)
 
-### 3.7 Browser Media & App Packages (`@moq/signals`, `@moq/video`, `@moq/publish`, `@moq/watch`, `@moq/room`, `@moq/obs`)
+### 3.7 Browser Media & App Packages (`@moq/signals`, `@moq/publish`, `@moq/watch`, `@moq/room`, `@moq/obs`)
 
 - **`@moq/signals` (`0.2.6` -> `0.22.0`)**:
   - Notifies on every change (`#8942`); `#9921`: `Getter.watch` required; framework-free package after removing `@moq/signals/solid` (`#8446`), `@moq/signals/dom` (`#9921`), and `@moq/signals/react` (`#9956`). **Justification**: trivial 20-50 line adapters belong in each app, leaving `@moq/signals` with zero framework peer dependencies.
-- **`@moq/video` (new)**: `RendererOutput` uses read-only `Getter`s, exports `Presentation` and `Dimensions` (`#9921`).
 - **`@moq/publish` (`0.5.6` -> `0.22.0`)**:
   - `announce="never"` removed, stats/feedback reporting (`#7222`), `#9921`: `Broadcast.net`/`join` -> `out.active`/`out.join`, `*Output` read-only `Getter`s, `readonly` knobs, `CatalogProducer.serve` and `Source.Device.capture` private, `OffscreenCanvas` support, `Preview.Transcode` hidden. **Justification**: aligns reactive `in`/`out`/knob contract with `@moq/watch`.
 - **`@moq/watch` (`0.6.6` -> `0.22.0`)**:
