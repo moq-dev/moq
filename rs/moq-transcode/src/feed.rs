@@ -488,8 +488,7 @@ mod tests {
 		let lost = media_group(&track, Open::Append, frames(60, 2));
 		assert_eq!(next_seen(&mut listener).await, Seen::Skip(1..60 * FRAME));
 		assert_eq!(next_seen(&mut listener).await, Seen::Group(60 * FRAME));
-		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		lost.abort();
 		assert_eq!(next_seen(&mut listener).await, Seen::Lost);
 
 		let last = media_group(&track, Open::Append, frames(150, 2));

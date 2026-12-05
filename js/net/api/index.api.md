@@ -143,7 +143,6 @@ export namespace Connection {
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
 		implementation?: string;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
 		timeout?: Clock.Duration | null;
@@ -167,7 +166,6 @@ export namespace Connection {
 		consume?: Origin.Producer;
 		cost?: Origin.Cost;
 		implementation?: string;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
 		timeout?: Clock.Duration | null;
@@ -200,10 +198,6 @@ export namespace Connection {
 		handover?: Clock.Duration;
 		redirect?: Connection.Redirect;
 	}
-	export interface KeepAlive {
-		hard: Clock.Duration;
-		soft: Clock.Duration;
-	}
 	export type Liveness = "live" | "stale";
 	export interface Probe {
 		estimatedRecvRate?: number;
@@ -215,7 +209,6 @@ export namespace Connection {
 		cost?: Origin.Cost;
 		enabled?: boolean | Signals.Signal<boolean>;
 		goaway?: Connection.Handover;
-		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		share?: boolean;
 		signal?: never;
@@ -229,6 +222,9 @@ export namespace Connection {
 		webtransport?: Connection.WebTransportProps;
 	}
 	export type Redirect = "follow" | "same-host" | "ignore";
+	export interface Sample extends Connection.Stats {
+		at: Clock.Instant;
+	}
 	export interface Session {
 		abort(): void;
 		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
@@ -292,6 +288,7 @@ export class Connection {
 	readonly liveness: Signals.Getter<Connection.Liveness | undefined>;
 	readonly origin: Signals.Getter<Origin.Table | undefined>;
 	readonly probe: Signals.Getter<Connection.Probe | undefined>;
+	readonly sample: Signals.Getter<Connection.Sample | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;
 	readonly status: Signals.Getter<Connection.Status>;
 	readonly transport: Signals.Getter<Connection.Transport | undefined>;
@@ -414,7 +411,7 @@ export namespace Frame {
 		timestamp: Time.Timestamp;
 	}
 	export class Producer {
-		abort(error: Error): void;
+		abort(): void;
 		finish(): Group.Producer;
 		get remaining(): number;
 		readonly size: number;
@@ -460,12 +457,13 @@ export namespace Group {
 	}
 	export class Producer {
 		constructor(start: bigint);
-		abort(error: Error): void;
+		abort(): void;
 		get closed(): Signals.GetPromise<Error | null>;
 		consume(): Group.Consumer;
 		createFrame(info: Frame.Info): Frame.Producer;
 		finish(): Group.Finished;
 		finishAt(end: bigint): Group.Finished;
+		skip(): void;
 		readonly start: bigint;
 		writeFrame(frame: Group.Frame): void;
 	}
@@ -496,6 +494,7 @@ export namespace Meta {
 	}
 	export class Group {
 		close(): void;
+		get end(): bigint | undefined;
 		get index(): number;
 		nextHeader(): Promise<Frame.Info | undefined>;
 		readonly start: bigint;
@@ -590,6 +589,7 @@ export namespace Origin {
 	export interface RouteInfo {
 		readonly available: boolean;
 		readonly cost: Origin.Cost;
+		readonly draining: boolean;
 		readonly identity?: Identity.Valid;
 	}
 	export interface RouteOptions {
@@ -673,6 +673,7 @@ export const StreamCode: Readonly<{
 	readonly TooFarBehind: StreamCode;
 	readonly Unauthorized: StreamCode;
 	readonly Unroutable: StreamCode;
+	readonly WrongSize: StreamCode;
 	readonly app: (code: number) => StreamCode;
 }>;
 
@@ -834,8 +835,6 @@ export namespace Track {
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
 		demand(): Track.Demand;
-		dropTo(end: bigint, error: Error): void;
-		fail(error: Error): Track.Finished;
 		finish(): Track.Finished;
 		finishAt(end: Track.Position): void;
 		info(): Promise<Track.Info>;
@@ -843,7 +842,6 @@ export namespace Track {
 		readonly name: string;
 		get priority(): number;
 		requests(): Track.Requests;
-		skipTo(end: bigint): void;
 		subscribe(options?: Track.Subscription): Track.Subscriber;
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		get timescale(): Time.Timescale | null | undefined;
@@ -867,7 +865,7 @@ export namespace Track {
 		close(): void;
 		createFrame(info: Frame.Info): Frame.Producer;
 		createGroup(frame: Group.Frame): Group.Producer;
-		dropGroups(start: bigint, end: bigint, error: Error): void;
+		dropGroups(start: bigint, end: bigint): void;
 		get name(): string;
 		requestedFill(): Promise<Track.FillGroups | undefined>;
 		skipGroups(start: bigint, end: bigint): void;

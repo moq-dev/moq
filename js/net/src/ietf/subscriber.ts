@@ -25,7 +25,7 @@ import {
 import { type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
 import type * as netGroup from "../group.ts";
 import { Cost, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
-import { finalKey, hiddenBelow, hooks } from "../internal.ts";
+import { dropHole, finalKey, hiddenBelow, hooks } from "../internal.ts";
 import type { Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
@@ -75,7 +75,7 @@ import { joinFilter, Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe
 import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDone } from "./subscribe_namespace.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
-import { hasTimestampObjectIds, isDraft23 } from "./version.ts";
+import { isDraft23 } from "./version.ts";
 
 /** A fetch stream the head cannot be stitched from, which costs only that head. */
 class JoinUnsupported extends Error {
@@ -98,10 +98,9 @@ type Subscription = {
 	// The join of SUBSCRIBE_OK's Largest group, whose head a draft-18 joining FETCH or a
 	// draft-22 fill brings.
 	join?: Join;
-	// The track's TIMESCALE, the units of its Group IDs, which time the head's fetch objects too.
+	// The track's ID_TIMESCALE, the units of its Group IDs and Object IDs (`DTS - Group ID`,
+	// sparse IDs + TIMESTAMP_TIE), which time the head's fetch objects too.
 	timescale?: Timescale;
-	// Whether Object IDs encode `DTS - Group ID` (ID_TIMESCALE, sparse IDs + TIMESTAMP_TIE).
-	timestampIds: boolean;
 	// The request IDs the head's fetch stream may name, registered until the subscription ends.
 	fetchIds: bigint[];
 };
@@ -212,9 +211,9 @@ export class Subscriber {
 	#aliases = new TrackAliases<Binding>();
 	#receiveYield?: Promise<void>;
 
-	// Units and Object ID timing mode for each track, from the TIMESCALE / ID_TIMESCALE
-	// Track Property in SUBSCRIBE_OK. A track missing from this map declared no timeline.
-	#timing = new Map<bigint, { timescale?: Timescale; timestampIds: boolean }>();
+	// Each track's ID_TIMESCALE Track Property from SUBSCRIBE_OK, the units of its Group IDs and
+	// Object IDs. A track missing from this map declared no timeline.
+	#timing = new Map<bigint, Timescale>();
 
 	// The requests a fetch stream may answer, mapped to the subscription whose head it brings:
 	// a draft-18 joining FETCH's own request ID, or a draft-22 SUBSCRIBE's, whose fill can
@@ -1324,7 +1323,6 @@ export class Subscriber {
 				first: start,
 				track: producer,
 				timescale: ok.properties.timescale ?? info.timescale ?? undefined,
-				timestampIds: info.timescale != null && hasTimestampObjectIds(version),
 				last: covered,
 				bound: bound === undefined ? undefined : Number(bound),
 				version,
@@ -1664,6 +1662,8 @@ export class Subscriber {
 		if (cancelled.aborted) throw new Error("subscribe cancelled before acceptance");
 		const maxCacheDuration = ok.properties.maxCacheDuration;
 		if (maxCacheDuration !== undefined && maxCacheDuration > BigInt(Number.MAX_SAFE_INTEGER)) {
+			// Its groups may have overtaken this answer; they are dropped rather than left waiting.
+			this.#aliases.refuse(ok.trackAlias, { broadcast, name: request.name });
 			throw new RangeError("max cache duration exceeds safe milliseconds");
 		}
 		// Staged until the answer is written in below, so no reader sees the track before its
@@ -1686,13 +1686,10 @@ export class Subscriber {
 		hooks.startsAtKeys(producer);
 		if (!known) state.requests = producer.requests();
 		const tail = new Tail();
-		// A draft-23 timed track's Object IDs encode timestamps; before it they are dense ordinals.
-		const timestampIds = ok.properties.timescale !== undefined && hasTimestampObjectIds(version);
 		const subscription: Subscription = {
 			track: producer,
 			tail,
 			timescale: ok.properties.timescale,
-			timestampIds,
 			fetchIds: [],
 		};
 		const binding = subscription;
@@ -1743,7 +1740,7 @@ export class Subscriber {
 			this.#aliases.set(ok.trackAlias, binding, { broadcast, name: request.name });
 			const timescale = ok.properties.timescale;
 			if (timescale !== undefined) {
-				this.#timing.set(ok.trackAlias, { timescale, timestampIds });
+				this.#timing.set(ok.trackAlias, timescale);
 			}
 		} catch (err) {
 			// Only one alias naming two different tracks is the session's problem. A publisher
@@ -1969,10 +1966,7 @@ export class Subscriber {
 			return producer;
 		};
 		// A group that will never arrive whole is dropped, so readers stop owing it.
-		const dropHeadless = () =>
-			hooks.dropTrackGroups(track, group.groupId, group.groupId + 1n, {
-				error: new StreamError(StreamCode.NotFound, { message: "the group's head was lost" }),
-			});
+		const dropHeadless = () => hooks.dropTrackGroups(track, group.groupId, group.groupId + 1n, dropHole());
 		// After an END_OF_GROUP or END_OF_TRACK status only the stream's end may follow: an
 		// object past the group's final one makes the track malformed.
 		const last = async () => {
@@ -1989,9 +1983,9 @@ export class Subscriber {
 			// header priority inherits it (draft-22 section 10.4).
 			if (!group.flags.hasPriority) group.publisherPriority = toWire((await track.info()).priority);
 
-			const timing = this.#timing.get(group.trackAlias);
-			const timescale = timing?.timescale;
-			const sparse = timing?.timestampIds ?? false;
+			const timescale = this.#timing.get(group.trackAlias);
+			// A timed track's Object IDs are timestamp offsets, which skip ticks.
+			const sparse = timescale !== undefined;
 			// A stream for the group a join is fetching the head of may start partway
 			// through it, at or past the Object ID the head ends before (see Join).
 			const join = subscription.join?.key === group.groupId ? subscription.join : undefined;
@@ -2078,7 +2072,7 @@ export class Subscriber {
 					// already held place: before the first frame at or past it. A group this copy
 					// can't place it in ends before the next group.
 					const placed =
-						sparse && wireObject > 0 && timescale !== undefined && !producer
+						timescale !== undefined && wireObject > 0 && !producer
 							? hooks.finishedTimedFrame(track, group.groupId, BigInt(wireObject), timescale)
 							: undefined;
 					const end =
@@ -2123,10 +2117,8 @@ export class Subscriber {
 				const objectId =
 					priorObject === undefined ? BigInt(frame.idDelta) : priorObject + 1n + BigInt(frame.idDelta);
 				priorObject = objectId;
-				const timestamp = sparse
-					? objectTime(timescale, group.groupId, objectId, frame.tie ?? 0n)
-					: objectTime(timescale, group.groupId);
-				// A draft-23 group starts at its first object's time: one this stream carries, by
+				const timestamp = objectTime(timescale, group.groupId, objectId, frame.tie ?? 0n);
+				// A timed group starts at its first object's time: one this stream carries, by
 				// FIRST_OBJECT or at Object ID 0, sits at the Group ID.
 				if (sparse && head && (group.flags.firstObject || objectId === 0n) && objectId !== (frame.tie ?? 0n)) {
 					throw new TimestampMismatch();
@@ -2167,13 +2159,13 @@ export class Subscriber {
 				(e instanceof StreamError && e.code === StreamCode.MalformedTrack)
 			) {
 				// The publisher broke the track's end or its content, which no later group can repair.
-				producer?.abort(e);
+				if (producer) hooks.abortGroup(producer, e);
 				track.abort(e);
 			} else {
 				// A stream that fails before its first object still names a group, which the
 				// reader sees fail rather than silently go missing.
 				try {
-					open().abort(e);
+					hooks.abortGroup(open(), e);
 				} catch {
 					// The track has already closed or ended below this group.
 				}
@@ -2216,7 +2208,7 @@ export class Subscriber {
 		const subscription = await this.#fetches.get(requestId);
 		// Nothing of ours asked: the publisher is answering a FETCH or fill we never sent.
 		if (!subscription?.join) throw new Error(`unexpected fetch stream: request=${requestId}`);
-		const { join, track, tail, timescale, timestampIds } = subscription;
+		const { join, track, tail, timescale } = subscription;
 		// A draft-22 fill is one of the subscription's own data streams, which PUBLISH_DONE
 		// counts. A draft-18 joining FETCH is a request of its own; the join holds the end for it.
 		const read = isDraft20(version) ? tail.open(join.key) : undefined;
@@ -2277,7 +2269,7 @@ export class Subscriber {
 					if (object.group !== join.key) {
 						throw new JoinUnsupported(`the head answered group ${object.group}, not ${join.key}`);
 					}
-					if (!timestampIds && object.object !== 0) {
+					if (timescale === undefined && object.object !== 0) {
 						throw new JoinUnsupported("the head does not start at object 0");
 					}
 					oid = BigInt(object.object ?? 0);
@@ -2287,7 +2279,7 @@ export class Subscriber {
 					oid = BigInt(next);
 				} else {
 					const step = object.object + objectDeltaBias(version);
-					if (!timestampIds && step !== 1) {
+					if (timescale === undefined && step !== 1) {
 						throw new JoinUnsupported("a gap in the head cannot be stitched");
 					}
 					if (step < 1) {
@@ -2296,12 +2288,9 @@ export class Subscriber {
 					oid = BigInt(next - 1 + step);
 				}
 
-				const timestamp = timestampIds
-					? objectTime(timescale, join.key, oid, object.tie ?? 0n)
-					: objectTime(timescale, join.key);
-				// The head starts the group, so on a draft-23 timed track its first object sits at
-				// the Group ID.
-				if (first && timestampIds && oid !== (object.tie ?? 0n)) throw new TimestampMismatch();
+				const timestamp = objectTime(timescale, join.key, oid, object.tie ?? 0n);
+				// The head starts the group, so on a timed track its first object sits at the Group ID.
+				if (first && timescale !== undefined && oid !== (object.tie ?? 0n)) throw new TimestampMismatch();
 				if (first) {
 					producer = join.open(() => hooks.receiveGroup(track, { start: join.key, offset: 0 }));
 					if (!producer) {
@@ -2397,7 +2386,6 @@ export class Subscriber {
 		const binding = alias?.datagrams && {
 			producer: alias.datagrams.producer,
 			timescale: alias.timescale,
-			timestampIds: alias.timestampIds,
 		};
 		if (!binding) {
 			console.debug(`dropping a datagram for an unknown alias: alias=${datagram.trackAlias}`);
@@ -2431,9 +2419,7 @@ export class Subscriber {
 		// Its time is its key (with optional tie), as a group's is its ID.
 		let timestamp: Timestamp;
 		try {
-			timestamp = binding.timestampIds
-				? objectTime(binding.timescale, datagram.groupId, 0n, tie)
-				: objectTime(binding.timescale, datagram.groupId);
+			timestamp = objectTime(binding.timescale, datagram.groupId, 0n, tie);
 		} catch {
 			console.debug(
 				`dropping a datagram whose key no timestamp holds: alias=${datagram.trackAlias} group=${datagram.groupId}`,

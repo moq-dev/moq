@@ -12,7 +12,7 @@
  * @module
  */
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
-import { NotFound, type Skipped, StreamCode, type TimestampMismatch, toStreamCode } from "./error.ts";
+import type { Skipped, TimestampMismatch } from "./error.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import type { Frame, Producer as GroupProducer } from "./group.ts";
 import { cutRun, hooks, insertRun, runGaps, runsFrom } from "./internal.ts";
@@ -33,11 +33,8 @@ export interface FillTrack {
 	readonly name: string;
 	/** Insert group `key` into the cache, committing `info` first if the track has none. */
 	accept(key: bigint, info: Info | undefined): GroupProducer;
-	/**
-	 * Record `[start, end)` as never to be delivered, with `error`. With `stale`, judged too old
-	 * under that budget in milliseconds: a verdict only on readers no more tolerant.
-	 */
-	drop(start: bigint, end: bigint, hole: { error: Error; stale?: number }): void;
+	/** Record `[start, end)` as never to be delivered: the source does not have them. */
+	drop(start: bigint, end: bigint): void;
 	/**
 	 * Whether the track still caches group `key`, not failed: `"headless"` for a copy missing
 	 * its first frames, which a fill from frame 0 replaces.
@@ -53,8 +50,8 @@ export interface FillTrack {
 	createGroup(frame: Frame): GroupProducer;
 	/** Create a group at any key with its first frame streamed, as {@link Requests.createFrame} does. */
 	createFrame(info: FrameInfo): FrameProducer;
-	/** Give up `[start, end)` with `error`, as {@link Requests.dropGroups} does. */
-	dropGroups(start: bigint, end: bigint, error: Error): void;
+	/** Give up `[start, end)` as not found, as {@link Requests.dropGroups} does. */
+	dropGroups(start: bigint, end: bigint): void;
 	/** Skip `[start, end)`, as {@link Requests.skipGroups} does. */
 	skipGroups(start: bigint, end: bigint): void;
 	/**
@@ -84,7 +81,7 @@ export interface Asker {
 let fillOps: {
 	accept(state: FillState, pending: Pending, key: bigint, info: Info | undefined): GroupProducer | undefined;
 	answerCached(state: FillState, pending: Pending, key: bigint): boolean;
-	drop(state: FillState, pending: Pending, start: bigint, end: bigint, hole?: { error: Error; stale?: number }): void;
+	drop(state: FillState, pending: Pending, start: bigint, end: bigint): void;
 	refuse(state: FillState, pending: Pending, start: bigint, end: bigint, error: Error): void;
 	settle(state: FillState, pending: Pending): void;
 	name(state: FillState): string;
@@ -416,7 +413,7 @@ export class FillState {
 	#settle(pending: Pending): void {
 		const owed = pending.owed();
 		if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
-		for (const run of owed) this.#track.drop(run.start, run.end, { error: new NotFound(`group ${run.start}`) });
+		for (const run of owed) this.#track.drop(run.start, run.end);
 		this.#finish(pending);
 	}
 
@@ -473,16 +470,13 @@ export class FillState {
 				} else state.#resolve(pending, key, key + 1n);
 				return true;
 			},
-			drop: (state, pending, start, end, hole) => {
+			drop: (state, pending, start, end) => {
 				const owed = pending.owed(start, end);
 				if (pending.exclusive && owed.length > 0) pending.answer ??= { kind: "dropped" };
 				for (const run of owed) {
-					state.#track.drop(run.start, run.end, hole ?? { error: new NotFound(`group ${run.start}`) });
+					state.#track.drop(run.start, run.end);
 				}
-				// A stale verdict settles only readers that read every group above it, so the readers
-				// waiting now are refused as well, as the Rust `Inner::drop_groups` does.
-				if (hole?.stale !== undefined) fillOps.refuse(state, pending, start, end, hole.error);
-				else state.#resolve(pending, start, end);
+				state.#resolve(pending, start, end);
 			},
 			refuse: (state, pending, start, end, error) => {
 				// A time start's refusal reaches its reader through the lookup, as the error its
@@ -547,23 +541,6 @@ export interface Lookup {
 	/** Stop waiting on it, withdrawing it once nobody does. */
 	leave(): void;
 }
-
-/**
- * Answer `[start, end)` of `fill` with its source's refusal of a request for them. An OLD one,
- * past the publisher's max age `bound` in milliseconds, says every older group of the fill is
- * stale too, since a timed track's starts never rewind: it binds every reader, so the track
- * records it as a stale verdict under that age, which a new upstream subscription or the drop
- * set's expiry window forgets. Any other refusal, or an OLD one with no max age known here,
- * answers only `[start, end)`, for now. Mirrors the Rust `Inner::reject`.
- * @internal
- */
-export let rejectGroups: (
-	fill: FillGroups,
-	start: bigint,
-	end: bigint,
-	error: Error,
-	bound: number | undefined,
-) => void;
 
 // Constructs the public handles from within this module; assigned in their static blocks.
 let makeGroups: (state: FillState, pending: Pending) => FillGroups;
@@ -663,25 +640,30 @@ export class Requests {
 	}
 
 	/**
-	 * Record that the publisher gave up `[start, end)` with `error`, at any key: none will arrive, so
-	 * a reader waiting on one moves past it, a group still arriving in them ends with `error`, the
-	 * declared end does not wait for them, and a relay serving this track forwards the drop. For a
-	 * producer that knows a group existed but cannot produce it, such as a replay whose copy was
-	 * pruned; one that never will produce it says so with {@link skipGroups}, as the reserved
-	 * `StreamCode.Skip` code does here. Mirrors the Rust `Requests::drop_groups`.
+	 * Record that the publisher does not have `[start, end)`, at any key: a reader waiting on one
+	 * moves past it as not found, the declared end does not wait for them, and a relay serving this
+	 * track forwards the drop. Unlike a skip it is not permanent: a group created there later is
+	 * served, but only to a reader that has not yet moved past it. A reader the drop already
+	 * settled, here or through a relay, never sees it: the same broadcast, track, and group key
+	 * always name the same content, so a publisher that re-creates a group it dropped breaks that
+	 * for its own broadcast alone. For a producer that knows a group existed but cannot produce it,
+	 * such as a replay whose copy was pruned; one that never will produce it says so with
+	 * {@link skipGroups}. Once the track declared its end, naming any key at or past it throws and
+	 * records nothing. Mirrors the Rust
+	 * `Requests::drop_groups`.
 	 */
-	dropGroups(start: bigint, end: bigint, error: Error): void {
+	dropGroups(start: bigint, end: bigint): void {
 		checkKey(start);
 		checkEnd(end);
 		this.#open();
-		fillOps.track(this.#state).dropGroups(start, end, error);
+		fillOps.track(this.#state).dropGroups(start, end);
 	}
 
 	/**
-	 * Declare that the track will never hold `[start, end)`, at any key; at the head,
-	 * {@link Producer.skipTo} says the same. A skip is final: creating a group there throws
-	 * {@link Skipped}. A group already cached keeps what it is, since it was produced after all.
-	 * Mirrors the Rust `Requests::skip_groups`.
+	 * Declare that the track will never hold `[start, end)`, at any key. A skip is final: creating a group there throws
+	 * {@link Skipped}. A group that finished here keeps what it is, since it was produced after all;
+	 * one still arriving, or aborted, ends for good, as `GroupProducer.skip` ends one. Mirrors the
+	 * Rust `Requests::skip_groups`.
 	 */
 	skipGroups(start: bigint, end: bigint): void {
 		checkKey(start);
@@ -767,10 +749,6 @@ export class FillGroups {
 		makeGroups = (state, pending) => new FillGroups(state, pending);
 		wantedRuns = (fill) => fill.#pending.owed();
 		fillChanged = (fill) => Signal.race(fill.#pending.revision);
-		rejectGroups = (fill, start, end, error, bound) => {
-			if (toStreamCode(error) !== StreamCode.Old || bound === undefined) fill.refuseGroups(start, end, error);
-			else fillOps.drop(fill.#state, fill.#pending, fill.start, end, { error, stale: bound });
-		};
 	}
 
 	/** The most urgent delivery priority among the readers waiting on it now. */

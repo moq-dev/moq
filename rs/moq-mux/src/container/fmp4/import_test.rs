@@ -1449,6 +1449,51 @@ async fn video_drops_the_samples_before_its_edit() {
 	}
 }
 
+/// The first kept picture spans the decode-time gap left by the discarded leading picture.
+#[kio::test]
+async fn a_passthrough_group_ends_at_the_rewritten_fragment_reach() {
+	let (_, (id, timescale), _) = bbb_init();
+	let tick = timescale.as_u64() / 24;
+	let init = bbb_init_with_edits(id, vec![media_edit(10 * tick)]);
+	let fragment = video_fragment(
+		id,
+		0,
+		tick,
+		&[
+			(10 * tick, 0, 0xA),
+			(0, 0x10000, 0xB),
+			(8 * tick + tick / 2, 0x10000, 0xC),
+		],
+	);
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve()).with_cmaf(true);
+	import.decode(&init).unwrap();
+	import.decode(&fragment).unwrap();
+	let _finished = import.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.video.renditions.keys().next().unwrap();
+	let mut track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut group = track.recv_group().await.unwrap().unwrap();
+	let frame = group.read_frame().await.unwrap().unwrap();
+	let kept = super::decode(
+		frame.payload,
+		Some(frame.timestamp),
+		super::Track::new(timescale, super::Kind::Video),
+	)
+	.unwrap();
+	assert_eq!(kept.len(), 2);
+	assert_eq!(kept[0].duration.unwrap().value(), 2 * tick);
+	let reach = kept
+		.iter()
+		.map(|sample| sample.timestamp.checked_add(sample.duration.unwrap()).unwrap().value())
+		.max()
+		.unwrap();
+	assert_eq!(group.end(), Some(reach));
+}
+
 /// A video track joined mid-GOP, at the start or after a `rejoin`, publishes nothing before its next
 /// sync sample, passthrough or unwrapped, even when that sample sits inside a fragment, so no group
 /// opens on a frame its decoder cannot use.
@@ -2131,11 +2176,11 @@ fn aac_rate_and_channels_come_from_the_esds() {
 }
 
 /// A synthesized sample entry refuses a zero rate or channel count, or one past its 16 bits,
-/// rather than wrapping it, and an Opus track without a head refuses more than stereo.
+/// rather than wrapping it.
 #[test]
 fn synthesized_audio_refuses_what_its_sample_entry_cannot_hold() {
 	let opus = |rate, channels| hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, rate, channels);
-	for config in [opus(0, 2), opus(48_000, 0), opus(48_000, 65_538), opus(48_000, 6)] {
+	for config in [opus(0, 2), opus(48_000, 0), opus(48_000, 65_538)] {
 		assert!(super::synthesize_audio_trak(1, 48_000, &config).is_err(), "{config:?}");
 	}
 }
@@ -3456,7 +3501,6 @@ fn malformed_webvtt_samples_are_refused() {
 		(subtitle_box(b"vttc", &[]), 1250),
 		(subtitle_box(b"vttc", &duplicate), 1250),
 		(subtitle_box(b"vttc", &subtitle_box(b"payl", b"\xff")), 1250),
-		(subtitle_box(b"vttc", &payl), 0),
 		// Inline timestamps need `ctim` to anchor them.
 		(subtitle_box(b"vttc", &subtitle_box(b"payl", b"a <00:01.000>b")), 1250),
 	] {
@@ -3868,6 +3912,271 @@ async fn ttml_body_begins_at_the_serialized_frame_timestamp() {
 	assert!(
 		payload.contains(r#"<body begin="00:01:40.000011" end="00:01:44.000011">"#),
 		"{payload}"
+	);
+}
+
+/// ffmpeg's document for a fragment that passes no subtitle time, plus an empty timed `div`.
+fn empty() -> Vec<u8> {
+	br#"<tt xmlns="http://www.w3.org/ns/ttml"><body><div>
+	</div><div begin="0s" end="1s"/></body></tt>"#
+		.to_vec()
+}
+
+/// A fragment's final sample may have no duration. Each such sample ends at its track's next
+/// `tfdt`. ffmpeg repeats an empty document at the same decode time for each fragment that passes
+/// no subtitle time, and at 25 fps writes a cue that the next fragment ends where it starts; both
+/// publish nothing.
+#[tokio::test(start_paused = true)]
+async fn durationless_ttml_samples_end_at_the_next_fragment() {
+	let doc = || TTML.as_bytes().to_vec();
+	let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
+	for (decode_time, sample, duration) in [
+		(100_000, doc(), 0),
+		(101_500, empty(), 0),
+		(101_500, empty(), 0),
+		(101_500, doc(), 0),
+		(102_000, doc(), 0),
+		(102_000, doc(), 250),
+	] {
+		input.extend(webvtt_fragment(decode_time, &[sample], duration));
+	}
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let _finished = importer.finish().unwrap();
+	let snapshot = catalog.snapshot();
+	let name = snapshot.text.renditions.keys().next().unwrap();
+	let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let mut spans = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		let start = frame.timestamp.as_millis().unwrap();
+		let payload = std::str::from_utf8(&frame.payload).unwrap();
+		let body = payload
+			.split("<body ")
+			.nth(1)
+			.unwrap()
+			.split('>')
+			.next()
+			.unwrap()
+			.to_string();
+		spans.push((start, body));
+	}
+	assert_eq!(
+		spans,
+		[
+			(100_000, r#"begin="00:01:40" end="00:01:41.5""#.to_string()),
+			(101_500, r#"begin="00:01:41.5" end="00:01:42""#.to_string()),
+			(102_000, r#"begin="00:01:42" end="00:01:42.25""#.to_string()),
+		]
+	);
+}
+
+/// At each cue start, ffmpeg's live TTML writes documents without cues that run past it, then
+/// rewinds the `tfdt` for the cue's document. Samples without cues are dropped, so only cues are
+/// checked for overlap, and a cue overlapping another is still refused.
+#[tokio::test(start_paused = true)]
+async fn ttml_samples_without_cues_are_dropped() {
+	let doc = || TTML.as_bytes().to_vec();
+	let bare = || br#"<tt xml:lang="" xmlns="http://www.w3.org/ns/ttml" />"#.to_vec();
+	let import = |fragments: &[(u64, Vec<u8>, u32)]| {
+		let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
+		for (decode_time, sample, duration) in fragments {
+			input.extend(webvtt_fragment(*decode_time, std::slice::from_ref(sample), *duration));
+		}
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = super::Import::new(broadcast, catalog.reserve());
+		let result = importer.decode(&input);
+		(result, importer, catalog, consumer)
+	};
+
+	let (result, importer, catalog, consumer) = import(&[
+		(0, bare(), 100),
+		(500, bare(), 67),
+		(500, doc(), 0),
+		(1500, empty(), 0),
+		(1500, empty(), 0),
+		(1500, bare(), 100),
+		(1550, doc(), 450),
+	]);
+	result.unwrap();
+	let _finished = importer.finish().unwrap();
+	let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+	let track = consumer.track(&name).unwrap().subscribe(replay()).await.unwrap();
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let mut spans = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		let payload = std::str::from_utf8(&frame.payload).unwrap();
+		let body = payload.split("<body ").nth(1).unwrap().split('>').next().unwrap();
+		spans.push(body.to_string());
+	}
+	assert_eq!(
+		spans,
+		[
+			r#"begin="00:00:00.5" end="00:00:01.5""#,
+			r#"begin="00:00:01.55" end="00:00:02""#
+		]
+	);
+
+	// Cues still may not overlap, whether the earlier one has a duration or the next tfdt ends it.
+	for fragments in [
+		[(0, doc(), 1000), (500, doc(), 1000)],
+		[(500, doc(), 0), (400, doc(), 1000)],
+	] {
+		let (result, ..) = import(&fragments);
+		assert!(
+			matches!(result, Err(crate::Error::Cmaf(super::Error::InvalidSubtitle(_)))),
+			"{result:?}"
+		);
+	}
+}
+
+/// A durationless text sample that no later fragment on its timeline ends, or one too large to
+/// hold until one does, fails with its own error.
+#[tokio::test(start_paused = true)]
+async fn unended_text_samples_are_refused() {
+	let doc = TTML.as_bytes().to_vec();
+	let import = || {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = super::Import::new(broadcast, catalog.reserve());
+		importer
+			.decode(&ttml_init("http://www.w3.org/ns/ttml", "", 1000))
+			.unwrap();
+		(importer, catalog)
+	};
+	// An unended cue fails only its own track, which finishing reports.
+	let unended = |importer: super::Import, catalog: &crate::catalog::Producer| {
+		let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+		assert_eq!(importer.finish().unwrap().failed(), [name]);
+	};
+
+	// Subscribers read the cues before it, then the failure instead of a clean end.
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
+	input.extend(webvtt_fragment(0, std::slice::from_ref(&doc), 1000));
+	input.extend(webvtt_fragment(1000, std::slice::from_ref(&doc), 0));
+	importer.decode(&input).unwrap();
+	let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+	let track = consumer.track(&name).unwrap().subscribe(replay()).await.unwrap();
+	unended(importer, &catalog);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	assert!(reader.read_frame().await.unwrap().is_some());
+	assert!(reader.read_frame().await.is_err());
+
+	// A moof refused before the held sample's bytes arrived reports only its own cause.
+	let fragment = webvtt_fragment(0, std::slice::from_ref(&doc), 0);
+	let mut cursor = std::io::Cursor::new(fragment.as_slice());
+	let mut moof = mp4_atom::Moof::decode(&mut cursor).unwrap();
+	let mut unknown = moof.traf[0].clone();
+	unknown.tfhd.track_id = 99;
+	moof.traf.push(unknown);
+	let mut input = Vec::new();
+	moof.encode(&mut input).unwrap();
+	input.extend_from_slice(&fragment[cursor.position() as usize..]);
+	let (mut importer, _catalog) = import();
+	let result = importer.decode(&input);
+	assert!(
+		matches!(result, Err(crate::Error::Cmaf(super::Error::UnknownTrack(99)))),
+		"{result:?}"
+	);
+	assert!(importer.finish().unwrap().failed().is_empty());
+
+	// A dropped importer fails the track the same way.
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
+	input.extend(webvtt_fragment(0, std::slice::from_ref(&doc), 0));
+	importer.decode(&input).unwrap();
+	let name = catalog.snapshot().text.renditions.keys().next().unwrap().clone();
+	let track = consumer.track(&name).unwrap().subscribe(replay()).await.unwrap();
+	drop(importer);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	assert!(reader.read_frame().await.is_err());
+
+	// An ended cue that fails to publish is not lost silently either.
+	let (mut importer, catalog) = import();
+	importer
+		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 1000))
+		.unwrap();
+	importer
+		.decode(&webvtt_fragment(500, std::slice::from_ref(&doc), 0))
+		.unwrap();
+	let result = importer.decode(&webvtt_fragment(900, std::slice::from_ref(&doc), 1000));
+	assert!(
+		matches!(result, Err(crate::Error::Cmaf(super::Error::InvalidSubtitle(_)))),
+		"{result:?}"
+	);
+	unended(importer, &catalog);
+
+	// A moof that ends the held cue but refuses a later track never publishes it, so finishing
+	// fails the track rather than ending it cleanly without the cue, even when that moof ends the
+	// cue where it starts.
+	for decode_time in [1000, 0] {
+		let fragment = webvtt_fragment(decode_time, std::slice::from_ref(&doc), 1000);
+		let mut cursor = std::io::Cursor::new(fragment.as_slice());
+		let mut moof = mp4_atom::Moof::decode(&mut cursor).unwrap();
+		let mut unknown = moof.traf[0].clone();
+		unknown.tfhd.track_id = 99;
+		moof.traf.push(unknown);
+		let mut input = Vec::new();
+		moof.encode(&mut input).unwrap();
+		input.extend_from_slice(&fragment[cursor.position() as usize..]);
+		let (mut importer, catalog) = import();
+		importer
+			.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
+			.unwrap();
+		let result = importer.decode(&input);
+		assert!(
+			matches!(result, Err(crate::Error::Cmaf(super::Error::UnknownTrack(99)))),
+			"{result:?}"
+		);
+		unended(importer, &catalog);
+	}
+
+	let (mut importer, _catalog) = import();
+	importer
+		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
+		.unwrap();
+	importer.discontinuity().unwrap();
+	// A discontinuity moved to another timeline, so the input itself is refused.
+	let result = importer.decode(&webvtt_fragment(1000, std::slice::from_ref(&doc), 1000));
+	assert!(
+		matches!(result, Err(crate::Error::Cmaf(super::Error::UnendedTextSample))),
+		"{result:?}"
+	);
+
+	// A rejoin lost what came between, so the held sample is dropped rather than stretched.
+	let (mut importer, _catalog) = import();
+	importer
+		.decode(&webvtt_fragment(0, std::slice::from_ref(&doc), 0))
+		.unwrap();
+	importer.rejoin().unwrap();
+	importer
+		.decode(&webvtt_fragment(1000, std::slice::from_ref(&doc), 1000))
+		.unwrap();
+	assert!(importer.finish().unwrap().failed().is_empty());
+
+	let size = super::MAX_HELD_BYTES / super::MAX_TRACKS + 1;
+	let (mut importer, _catalog) = import();
+	let result = importer.decode(&webvtt_fragment(0, &[vec![b' '; size]], 0));
+	assert!(
+		matches!(result, Err(crate::Error::Cmaf(super::Error::UnendedTextSampleTooLarge(len))) if len == size),
+		"{result:?}"
 	);
 }
 

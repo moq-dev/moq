@@ -2,15 +2,7 @@ import type * as Moq from "@moq/net";
 import { Errors as NetError } from "@moq/net";
 
 import { frameTime } from "../time.ts";
-import { type Config as CodecConfig, Encoder, type Pending } from "./encoder.ts";
-
-/**
- * A log its producer finished: it takes no more records. {@link Producer.finish} returns it,
- * mirroring the Rust `stream::Finished`; the producer itself still refuses an append after the
- * finish.
- */
-// biome-ignore lint/suspicious/noEmptyInterface: nothing is left to call once the track is released.
-export interface Finished {}
+import { type Config as CodecConfig, Encoder } from "./encoder.ts";
 
 /**
  * Publishes an ordered log of JSON records to a track, one record per frame in a single group.
@@ -48,11 +40,10 @@ export class Producer<T> {
 	 * group there, and every record carries that group's key.
 	 */
 	append(value: T, at: Moq.Time.Timestamp): void {
-		// Encode first: the group opens with its first record, and the record stays uncommitted until
-		// the write lands.
-		let record: Pending;
+		// Encode first, so a record that cannot be encoded never opens the group.
+		let payload: Uint8Array;
 		try {
-			record = this.#encoder.encode(value);
+			payload = this.#encoder.encode(value);
 		} catch (err) {
 			if (err instanceof NetError.FrameTooLarge) throw err;
 			// A record that can't be encoded is as lost as one the group rejects: the log is missing it
@@ -63,9 +54,9 @@ export class Producer<T> {
 
 		try {
 			if (this.#group) {
-				this.#group.writeFrame({ payload: record.payload, timestamp: frameTime(this.#group, at) });
+				this.#group.writeFrame({ payload, timestamp: frameTime(this.#group, at) });
 			} else {
-				this.#group = this.#track.appendGroup({ payload: record.payload, timestamp: at });
+				this.#group = this.#track.appendGroup({ payload, timestamp: at });
 			}
 		} catch (err) {
 			// The group is live, so the record is a hole in the log and a second group would hand
@@ -73,8 +64,6 @@ export class Producer<T> {
 			this.#abort(err);
 			throw err;
 		}
-
-		record.commit();
 	}
 
 	/**
@@ -90,25 +79,23 @@ export class Producer<T> {
 		if (this.#closed) return;
 		const abort = err instanceof Error ? err : new Error(String(err));
 
-		// Close the group with the same error first. A consumer that already pulled it holds its own
-		// handle, which the track's close no longer reaches, so dropping ours would leave a reader
-		// sitting in the group with a generic error instead of the failure that ended the log.
-		this.#group?.abort(abort);
-		this.#group = undefined;
+		// The track's abort ends the open group with `abort`, so its readers see the cause; the
+		// group's own abort after it only covers a copy the track no longer reaches.
 		this.#track.abort(abort);
+		this.#group?.abort();
+		this.#group = undefined;
 		this.#closed = true;
 	}
 
-	/** Finish the track, closing the group, and return it as {@link Finished}. */
-	finish(): Finished {
-		if (this.#closed) return this;
+	/** Finish the track, closing the group. Idempotent; a later append throws. */
+	finish(): void {
+		if (this.#closed) return;
 		this.#group?.finish();
 		this.#group = undefined;
 		this.#track.finish();
 		this.#track.close();
 		// Terminal only once the track ended, so an abort after a failed finish still reaches readers.
 		this.#closed = true;
-		return this;
 	}
 }
 

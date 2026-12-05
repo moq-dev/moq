@@ -80,21 +80,21 @@ final class SmokeTests: XCTestCase {
         try other.close()
     }
 
-    func testStreamAbortPreservesProtocolDetails() async throws {
+    func testGroupAbortReachesAReaderAsAStreamCancel() async throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "errors")
         let producer = try track.appendGroup(Data(), timestamp: .unscaled(0))
         let consumer = try broadcast.consume()
         let group = try await consumer.fetchGroup(name: "errors", start: 0)
-        try producer.abort(errorCode: 404)
+        try producer.abort()
         do {
             _ = try await group.readFrame()
             XCTFail("expected a protocol error")
         } catch let error as MoqError {
             let details = try XCTUnwrap(error.protocolError)
             XCTAssertEqual(details.scope, .stream)
-            XCTAssertEqual(details.code, 468)
-            XCTAssertEqual(details.kind, .app)
+            XCTAssertEqual(details.code, 1)
+            XCTAssertEqual(details.kind, .cancel)
         }
     }
 
@@ -247,7 +247,7 @@ final class SmokeTests: XCTestCase {
     /// Both sides read the grant their peer gave them, and a peer that verifies no
     /// tokens of its own refuses another one as unsupported.
     func testSessionAuthReadsTheGrant() async throws {
-        let version = ["moq-lite-07-wip"]
+        let version = ["moq-lite-07"]
         let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
         defer { server.cancel() }
         let addr = try await server.listen()
@@ -294,7 +294,7 @@ final class SmokeTests: XCTestCase {
 
     /// A credential is answered by the peer, names a route and a claim, and cancels.
     func testSessionCredentialLifecycle() async throws {
-        let version = ["moq-lite-07-wip"]
+        let version = ["moq-lite-07"]
         let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
         defer { server.cancel() }
         let addr = try await server.listen()
@@ -540,7 +540,7 @@ final class SmokeTests: XCTestCase {
         XCTAssertNotNil(firstBroadcast)
 
         let camera = try Identity.parse(text: "camera")
-        let second = try origin.route(path: "identity", identity: camera, epoch: 1)
+        let second = try origin.route(path: "identity", identity: StableIdentity(id: camera, epoch: 1))
         let takeover = try await following.available()
         XCTAssertNotNil(takeover)
 
@@ -592,7 +592,7 @@ final class SmokeTests: XCTestCase {
         let request = try XCTUnwrap(requested)
         XCTAssertEqual(try request.path, "live/cam")
         let served = try request.route(hidden: true)
-        XCTAssertEqual(served.identity, dynamic.identity)
+        XCTAssertNotEqual(served.identity, dynamic.identity)
         let broadcast = served.broadcast
         XCTAssertTrue(broadcast === served.broadcast)
         // Only announcing answers the requester.
@@ -1247,7 +1247,10 @@ final class SmokeTests: XCTestCase {
         let catalog = try XCTUnwrap(nextCatalog)
         let rendition = try XCTUnwrap(catalog.video["camera"])
 
-        let decoder = try await Video.Consumer.subscribe(broadcast: consumer, id: "camera", rendition: rendition)
+        let delay = Delay(min: nil, max: nil)
+        let output = Video.DecoderOutput(delay: delay, backend: .software)
+        let decoder = try await Video.Consumer.subscribe(
+            broadcast: consumer, id: "camera", rendition: rendition, output: output)
 
         // Keep the encoder fed so the decoder sees frames after it joined.
         for i in 10..<40 {

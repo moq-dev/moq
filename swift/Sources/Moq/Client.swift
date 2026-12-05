@@ -98,6 +98,12 @@ public func versions() -> [String] {
     moqVersions()
 }
 
+/// The default idle timeouts for QUIC and QMux (including WebSocket), for display while
+/// `QuicConfig.idleTimeout` is unset.
+public func idleTimeoutDefaults() -> IdleTimeouts {
+    moqIdleTimeoutDefaults()
+}
+
 /// A MoQ session, established by `Client.connect(to:)` or `Request.accept`.
 public final class Session: Sendable {
     let ffi: MoqSession

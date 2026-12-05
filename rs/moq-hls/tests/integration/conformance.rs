@@ -74,7 +74,7 @@ async fn segments_match_their_manifests() {
 
 	let mut config = moq_hls::export::Config::default();
 	config.window = WINDOW;
-	let server = Server::new(pair.subscriber.consume(), config);
+	let server = Server::new(pair.subscriber.consume(), config.into());
 	let app = server.router();
 	let mut seen = Seen::default();
 
@@ -469,6 +469,12 @@ impl Seen {
 				number += 1;
 			}
 		}
+
+		// An ended playlist stops on its last segment, with no gap after it.
+		assert!(
+			!body.contains("#EXT-X-ENDLIST") || listed.last().is_none_or(|(_, segment)| !segment.gap),
+			"{uri} ends on a gap:\n{body}"
+		);
 
 		let playlist = self.playlists.entry(uri.to_string()).or_default();
 		if let (Some((first, _)), Some((&last, _))) = (listed.first(), playlist.last_key_value()) {

@@ -537,7 +537,7 @@ impl Track {
 		if let Some(previous) = self.group.take()
 			&& let Err(err) = previous.finish()
 		{
-			let _ = group.abort(err.clone());
+			group.abort();
 			return Err(err.into());
 		}
 
@@ -630,15 +630,10 @@ mod tests {
 				}
 			};
 			read += 1;
-			// The first group finished; the one the failed write published carries the abort.
-			match read {
-				1 => assert!(matches!(ended, Poll::Ready(Ok(None))), "{ended:?}"),
-				_ => assert!(
-					matches!(ended, Poll::Ready(Err(moq_net::Error::GroupTooLarge))),
-					"{ended:?}"
-				),
-			}
+			assert!(matches!(ended, Poll::Ready(Ok(None))), "{ended:?}");
 		}
-		assert_eq!(read, 2);
+		// The first group finished; the one the failed write published was given up before the
+		// reader took it, so it is never handed out.
+		assert_eq!(read, 1);
 	}
 }

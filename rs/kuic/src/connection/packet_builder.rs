@@ -205,11 +205,11 @@ impl PacketBuilder {
 			cap.charge(size.into());
 		}
 		let congestion = (size != 0).then(|| {
-			conn.path.congestion.on_sent(congestion::Sent {
+			conn.path.congestion.on_sent(congestion::Sent::new(
 				now,
-				bytes: size,
-				in_flight: conn.path.in_flight.bytes + u64::from(size),
-			})
+				size,
+				conn.path.in_flight.bytes + u64::from(size),
+			))
 		});
 
 		let packet = SentPacket {
@@ -227,7 +227,6 @@ impl PacketBuilder {
 
 		conn.path.sent(exact_number, packet, &mut conn.spaces[space_id]);
 		conn.stats.path.sent_packets += 1;
-		conn.reset_keep_alive(now);
 		if size != 0 {
 			if ack_eliciting {
 				conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);

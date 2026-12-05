@@ -51,7 +51,7 @@ pub fn client_tls(alpn: &[&str]) -> std::sync::Arc<rustls::ClientConfig> {
 /// Open a WebTransport session to `request` from tokio, through the driver's
 /// own `connect`, trusting whatever certificate the server presents.
 pub async fn web_connect(
-	request: web_transport_proto::ConnectRequest,
+	request: moq_tokio::quic::web::ConnectRequest,
 	transport: moq_tokio::quic::driver::transport::Config,
 ) -> Result<moq_tokio::quic::web::Session, moq_tokio::quic::web::Error> {
 	use moq_tokio::quic::{driver, web};
@@ -79,4 +79,32 @@ pub async fn web_connect(
 	let endpoint = driver::endpoint::Endpoint::new(Default::default(), socket).expect("endpoint");
 	let conn = endpoint.connect(&config, addr, &host).expect("dial").await?;
 	web::Session::connect(conn, request).await
+}
+
+/// A default worker, or `None` after a note when the kernel lacks io_uring and
+/// `CI_STRICT` is unset, so `name`'s test skips loudly.
+pub fn worker(name: &str) -> Option<moq_uring::Worker> {
+	match moq_uring::Worker::new(moq_uring::Config::default()) {
+		Ok(worker) => Some(worker),
+		Err(moq_uring::Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
+			eprintln!("skipping io_uring {name} test: {reason}");
+			None
+		}
+		Err(err) => panic!("worker setup failed: {err}"),
+	}
+}
+
+/// Await `future` on `handle`'s timer, panicking if `what` takes over ten seconds.
+pub async fn within<T>(handle: &moq_uring::Handle, what: &str, future: impl Future<Output = T>) -> T {
+	let mut deadline = moq_uring::Timer::after(handle, std::time::Duration::from_secs(10));
+	let mut future = std::pin::pin!(future);
+	kio::wait(|waiter| {
+		let mut cx = waiter.context();
+		if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+			return std::task::Poll::Ready(Some(value));
+		}
+		deadline.poll(waiter).map(|()| None)
+	})
+	.await
+	.unwrap_or_else(|| panic!("timed out waiting for {what}"))
 }

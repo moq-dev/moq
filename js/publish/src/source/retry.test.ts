@@ -2,11 +2,11 @@ import { expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
-import { Camera } from "./camera";
-import { Microphone } from "./microphone";
-import { Retry } from "./retry";
-import { Screen } from "./screen";
-import type { Media } from "./types";
+import { Camera } from "./camera.ts";
+import { Microphone } from "./microphone.ts";
+import { Retry } from "./retry.ts";
+import { Screen } from "./screen.ts";
+import type { Media } from "./types.ts";
 
 // A MediaStreamTrack ends on its own when the device disappears or the OS revokes it. Only the bits
 // the sources touch, plus end() to fire it.

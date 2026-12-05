@@ -1,8 +1,8 @@
 import * as Catalog from "@moq/hang/catalog";
 import * as Util from "@moq/hang/util";
-import { hosted } from "../assets";
-import { base64ToBytes } from "../base64";
-import { decoderDescription } from "./config";
+import { hosted } from "../assets.ts";
+import { base64ToBytes } from "../base64.ts";
+import { decoderDescription } from "./config.ts";
 
 /** Whether the WebCodecs audio decoder can play this config. */
 export async function supported(config: Catalog.AudioConfig): Promise<boolean> {

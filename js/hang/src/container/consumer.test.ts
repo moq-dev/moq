@@ -936,7 +936,7 @@ test("Consumer keeps frames decoded before a group reset (truncated GoP)", async
 		});
 	}
 	await decoded;
-	g0.abort(new NetError.Stream(StreamCode.Cancel));
+	hooks.abortGroup(g0, new NetError.Stream(StreamCode.Cancel));
 
 	writeGroupWithLegacyFrames(track, 1n, [4]);
 	track.finish();
@@ -1548,7 +1548,7 @@ test("Consumer reads a gap when retiring a truncated group", async () => {
 	await flush();
 	expect(frameOf(await consumer.next()).timestamp.asMicros()).toBe(0);
 
-	group.abort(new NetError.Stream(StreamCode.Cancel));
+	hooks.abortGroup(group, new NetError.Stream(StreamCode.Cancel));
 	writeGroupWithLegacyFrames(track, 1n, [100_000]);
 	writeGroupWithLegacyFrames(track, 2n, [200_000]);
 	await flush();
@@ -2273,7 +2273,7 @@ for (const code of [StreamCode.Cancel, StreamCode.Internal, StreamCode.Old, Stre
 				timestamp: Time.Timestamp.fromMicros(0),
 			});
 			await flush();
-			group.abort(new NetError.Stream(code));
+			hooks.abortGroup(group, new NetError.Stream(code));
 			await flush();
 			expect(frameOf(await nextFrame(consumer)).payload).toEqual(new Uint8Array([1]));
 			const next = hooks.appendEmpty(track, Time.Timestamp.fromMicros(1));
@@ -2331,7 +2331,7 @@ test("a group reset does not hide a later container decode failure", async () =>
 	try {
 		const reset = hooks.appendEmpty(track, Time.Timestamp.fromMicros(0));
 		await flush();
-		reset.abort(new NetError.Stream(StreamCode.Cancel));
+		hooks.abortGroup(reset, new NetError.Stream(StreamCode.Cancel));
 		await flush();
 		const malformed = hooks.appendEmpty(track, Time.Timestamp.fromMicros(1));
 		// A truncated timestamp varint.

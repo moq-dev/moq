@@ -28,13 +28,19 @@ impl HmacKey {
 	}
 }
 
+/// HMAC-SHA256's output
+const SIGNATURE_LEN: usize = 32;
+// A reset token is signed into a buffer of the longest signature a key may have, and is the
+// signature's prefix
+const _: () = assert!(crate::RESET_TOKEN_SIZE <= SIGNATURE_LEN && SIGNATURE_LEN <= crypto::MAX_HMAC_LEN);
+
 impl crypto::HmacKey for HmacKey {
 	fn sign(&self, data: &[u8], out: &mut [u8]) {
 		out.copy_from_slice(&self.sha.hmac(&self.key, data));
 	}
 
 	fn signature_len(&self) -> usize {
-		32
+		SIGNATURE_LEN
 	}
 }
 

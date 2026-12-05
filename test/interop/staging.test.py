@@ -199,6 +199,9 @@ prepare_gst
 
     def test_wire_compat_adapters_and_current_binaries_are_owned(self):
         executable(self.tools / "gh", "exit 1\n")
+        # The checkout's dependency install is outside this fixture. A stub installer keeps a
+        # fresh worktree from installing, or stamping, its real node_modules.
+        executable(self.tools / "uv", "exit 0\n")
         executable(
             self.tools / "bun",
             """

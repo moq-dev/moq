@@ -266,24 +266,6 @@ public final class TrackProducer: Sendable {
         GroupProducer(try ffi.appendGroup(frame: Frame(payload: payload, timestamp: timestamp)))
     }
 
-    /// Declare that no group below `end` the track has not already produced ever will be: a gap
-    /// appended at the head, as `appendGroup` at `end` would leave. Readers move past it, and
-    /// creating a group there then throws. An `end` at or below an earlier append or skip skips
-    /// nothing. To skip groups below the newest one, use `TrackRequests.skipGroups`.
-    public func skip(to end: UInt64) throws {
-        try ffi.skipTo(end: end)
-    }
-
-    /// Declare that this track has no group below `end` it has not already produced: each drops
-    /// as not found at the head, the counterpart of `skip(to:)`, so readers move past it. Unlike a
-    /// skip it says nothing of whether a group ever existed, so a relay still caching one keeps
-    /// serving it, and a drop is not final: `TrackRequests.createGroup` may create one again.
-    /// Appends then skip only from `end`. A group already skipped or dropped keeps its verdict,
-    /// and an `end` at or below an earlier append, skip, or drop drops nothing.
-    public func drop(to end: UInt64) throws {
-        try ffi.dropTo(end: end)
-    }
-
     /// Write a single-frame group with a presentation timestamp. A scale-less track has no time,
     /// so there the timestamp is `Timestamp.unscaled(key)`, naming the new group's key.
     public func writeFrame(_ payload: Data, timestamp: Timestamp) throws {
@@ -300,13 +282,14 @@ public final class TrackProducer: Sendable {
         try ffi.abort(errorCode: errorCode)
     }
 
-    /// Finish the track. No more groups can be appended.
+    /// Finish the track at the live edge, or past the highest group a requests drop gave up
+    /// above it. No more groups can be appended.
     public func finish() throws {
         try ffi.finish()
     }
 
-    /// Declare the exclusive final group start ahead of the live edge.
-    /// The producer remains open for groups below the boundary.
+    /// Declare the exclusive final group start ahead of the live edge, failing at or below a
+    /// group a requests drop gave up. The producer remains open for groups below the boundary.
     public func finish(at finalStart: UInt64) throws {
         try ffi.finishAt(finalStart: finalStart)
     }
@@ -359,8 +342,16 @@ public final class GroupProducer: Sendable {
         try ffi.finishAt(end: end)
     }
 
-    /// Abort the group with an application error code.
-    public func abort(errorCode: UInt16) throws {
-        try ffi.abort(errorCode: errorCode)
+    /// Give up this copy of the group for now: its readers end with a cancel, and a reader still
+    /// owed it asks the track's requests for it again. A finished group only releases this
+    /// handle. Use `skip()` for a group that will never exist.
+    public func abort() throws {
+        try ffi.abort()
+    }
+
+    /// Give up the group for good: it will never be produced. Its readers end with a skip, and
+    /// creating it again throws. A finished group was produced after all, so it throws `closed`.
+    public func skip() throws {
+        try ffi.skip()
     }
 }

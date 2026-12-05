@@ -251,17 +251,16 @@ impl Track {
 	/// cache and the consumer still reads a clean end, which is exactly what a completed log looks
 	/// like, so a truncated log would be indistinguishable from a whole one.
 	fn abort(&mut self, err: moq_net::Error) {
-		// Abort the group with the same error first. `track::Producer::abort` deliberately leaves an
-		// already-pulled `group::Consumer` independent, so dropping our handle would hand a reader
-		// sitting in the group a generic `Dropped` instead of the failure that ended the log.
-		if let Some(group) = self.group.take() {
-			let _ = group.abort(err.clone());
-		}
+		// The group is held through the track's abort, which ends it with the same error: dropping
+		// our handle first would hand a reader sitting in the group a retryable cancel instead of
+		// the failure that ended the log.
+		let group = self.group.take();
 
 		// Abort through a clone, since aborting consumes a handle and the state is shared. Keeping
 		// ours means `consume` still hands back a subscriber, which is how a reader learns the log
 		// ended badly rather than cleanly.
 		let _ = self.inner.clone().abort(err);
+		drop(group);
 	}
 
 	fn finish(&mut self) -> std::result::Result<(), moq_net::Error> {

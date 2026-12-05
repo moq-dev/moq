@@ -740,7 +740,7 @@ test("a fetch of a failed group leaves its unread frames to the pool's expiry", 
 		failed.writeFrame(textFrame("unread"));
 		const group = await wireOf(broadcast).fetchGroup("video", 0n);
 		// The publisher cuts the live group before the caller reads it.
-		failed.abort(new Error("cut"));
+		hooks.abortGroup(failed, new Error("cut"));
 		await yieldNow();
 		expect(group.closed.peek()).toBeInstanceOf(Error);
 

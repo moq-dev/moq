@@ -20,7 +20,6 @@ mod follow;
 // tested without a runtime.
 mod front;
 
-mod aborts;
 mod bytes;
 mod clock;
 mod delivered;
@@ -35,6 +34,9 @@ mod skips;
 pub(crate) mod pace;
 // The DEFLATE codec behind compressed tracks.
 mod flate;
+// A received lite-07 copy's proven gaps checked exhaustively.
+#[cfg(all(test, feature = "async"))]
+mod gaps_model;
 pub(crate) mod object;
 mod request_queue;
 mod resume;

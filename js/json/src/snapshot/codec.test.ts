@@ -1,6 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import * as z from "zod/mini";
-import { MissingSnapshot } from "../error.ts";
+import { DuplicateKey, MissingSnapshot } from "../error.ts";
 import { key, resetKeys } from "../key.test-util.ts";
 import { Decoder } from "./decoder.ts";
 import { type Config, Encoder } from "./encoder.ts";
@@ -368,6 +368,24 @@ test("the frame cap forces a keyframe", () => {
 test("delta before snapshot has a typed error", () => {
 	const decoder = new Decoder<Doc>();
 	expect(() => decoder.delta(new TextEncoder().encode("{}"))).toThrow(MissingSnapshot);
+});
+
+// A refused frame leaves no trustworthy base, so later deltas fail until the next snapshot.
+test("a refused frame clears the value until the next snapshot", () => {
+	const bytes = (text: string) => new TextEncoder().encode(text);
+	const decoder = new Decoder<Doc>();
+	decoder.snapshot(bytes('{"a":1}'));
+	expect(() => decoder.delta(bytes('{"b":'))).toThrow(SyntaxError);
+	expect(decoder.value).toBeUndefined();
+	expect(() => decoder.delta(bytes('{"b":2}'))).toThrow(MissingSnapshot);
+
+	decoder.snapshot(bytes('{"a":1}'));
+	expect(() => decoder.snapshot(bytes('{"a":1,"a":2}'))).toThrow(DuplicateKey);
+	expect(() => decoder.delta(bytes('{"b":2}'))).toThrow(MissingSnapshot);
+
+	decoder.snapshot(bytes('{"a":3}'));
+	decoder.delta(bytes('{"b":4}'));
+	expect(decoder.decode()).toEqual({ a: 3, b: 4 });
 });
 
 test("a schema-decoded value shares nothing with the decoder", () => {

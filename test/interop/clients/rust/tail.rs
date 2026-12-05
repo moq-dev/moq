@@ -51,7 +51,7 @@ fn write(track: &mut moq_net::track::Producer, mode: Option<&str>) -> anyhow::Re
 				timestamp: at(sequence),
 				size,
 			})?;
-			frame.abort(moq_net::Error::App(1))?;
+			frame.abort();
 			continue;
 		}
 		append(track, sequence, frames(sequence, mode))?.finish()?;
@@ -318,7 +318,7 @@ async fn main() -> anyhow::Result<()> {
 			if compress {
 				ensure!(
 					(track.info().compression == moq_net::track::Compression::Deflate)
-						== args.get(4).is_some_and(|version| version == "moq-lite-07-wip"),
+						== args.get(4).is_some_and(|version| version == "moq-lite-07"),
 					"wrong compression metadata"
 				);
 			}

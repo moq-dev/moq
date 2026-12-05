@@ -6,6 +6,7 @@ Base: published versions on `origin/release` (merge base d0b086e71b). Candidate:
 
 ### Corrections to `## Unreleased`
 
+- "A client certificate alone lists no hidden routes (#6509)": lite-07 was finalized as `moq-lite-07` (https://github.com/moq-dev/moq/pull/10595). Replace "a peer below moq-lite-07-wip" with "a peer below moq-lite-07".
 - "`Lease::new` validates its grant": release's `Lease::new` returned `Lease`; the entry never says it is now fallible, and it misses the capped-grant refusal. Replace with:
   > `auth::Lease::new` returns `Result<Lease, auth::Error>` and refuses a grant `Grant::validate` refuses, as an auth server's answer already was: one that grants nothing, marks a non-peer upstream, revalidates without a bound, names an invalid tier or label, has expired (refused as `Refusal` reason `expired`), or caps a bitrate, which a lease built this way cannot enforce. Add `?` and fix the grant an embedder builds.
 - "Shutdown reports deadline cuts separately from end reports": `session::View`, `shutdown::Tally`, and `shutdown::Drained` are `#[non_exhaustive]` since [#8268](https://github.com/moq-dev/moq/pull/8268), so "add it to struct literals" is wrong. Replace the second paragraph with:
@@ -97,7 +98,11 @@ In Rust, `cluster::Config::{connect_api, connect_api_tls_root}` are `cluster::Co
 
 #### Timeouts say `none` instead of zero ([#9931](https://github.com/moq-dev/moq/pull/9931), [#9876](https://github.com/moq-dev/moq/pull/9876))
 
-`listen.timeout`, `connect.timeout`, and `quic.idle_timeout` (and their `--listen-timeout`, `--connect-timeout`, `--quic-idle-timeout` flags) refuse `0`/`0s` at startup: write `none` to turn one off. `quic.ping_interval` refuses zero, and unset derives the PING interval from the negotiated idle timeout (3 s against the 10 s default). Release's `quic.keep_alive = "0s"` disabled keep-alives, which nothing replaces: leave `ping_interval` unset.
+`listen.timeout`, `connect.timeout`, and `quic.idle_timeout` (and their `--listen-timeout`, `--connect-timeout`, `--quic-idle-timeout` flags) refuse `0`/`0s` at startup: write `none` to turn one off. `quic.ping_interval` refuses zero, and unset derives the PING interval from the effective idle timeout (3 s against the 10 s default). Release's `quic.keep_alive = "0s"` disabled keep-alives, which nothing replaces: leave `ping_interval` unset.
+
+#### WebSocket and TCP sessions take `quic.idle_timeout` ([#10130](https://github.com/moq-dev/moq/pull/10130))
+
+A set `quic.idle_timeout` and `quic.ping_interval` now also govern WebSocket, `tcp://`, `tls://`, and `unix://` sessions. Unset, those keep a 30 s idle timeout, since their probes wait behind TCP's retransmit backoff, and probe a quiet peer every 9 s instead of WebSocket's former 5 s ping. A relay with `quic.idle_timeout` set below 30 s now closes a silent WebSocket peer sooner; raise it, or leave it unset, if WebSocket clients ride through longer outages. With `quic.idle_timeout = "none"` on both ends and `quic.ping_interval` unset, a quiet QMux session sends nothing, not even its RTT probe; behind a proxy with its own idle limit (Cloudflare's is about 100 s), expect the proxy to close it.
 
 #### Reconnect bounds of zero ([#8954](https://github.com/moq-dev/moq/pull/8954))
 
@@ -168,7 +173,7 @@ Add to the Rust API note (decided 2026-12-01: document these, don't restore them
 ### Disposition
 
 - Covered by `## Unreleased` (as corrected above): #9329, #9251, #9055, #8933, #8853, #8852, #8221, #7858, #7873, #7776, #7673, #7345, #7624, #7626, #7535, #6648, #6843, #6778, #6633, #6655, #6448, #5878, #5910, #6060, #5996, #5907, #5872, #5871, #5688, #5223, #5114, #5006, #4912, #4818
-- Covered by the Missing notes above: #9930, #9931, #9876, #9800, #9387, #8944, #8919, #8924, #8954, #8927, #8638, #8265, #8268, #8224, #8088, #8023, #7752, #7347, #6753, #6754, #6774, #6529, #6522, #6535, #6245, #5312
+- Covered by the Missing notes above: #9930, #9931, #9876, #9800, #9387, #8944, #8919, #8924, #8954, #8927, #8638, #8265, #8268, #8224, #8088, #8023, #7752, #7347, #6753, #6754, #6774, #6529, #6522, #6535, #6245, #5312, #10130
 - No note needed:
   - tests or benches only: #9954, #9130, #8910, #8962, #8618, #8276, #8167, #7597, #6996, #7472, #6464, #6171, #6168, #6020, #4917, #4942, #4152
   - internal, or the relay followed a moq-net, moq-tokio, kuic, qmux, or moq-auth API change those guides cover: #9967, #9979, #9996, #9848, #8432, #9770, #9720, #9490, #9467, #9409, #9362, #9386, #9398, #9328, #9150, #9053, #9038, #8987, #8959, #8928, #8912, #8957, #8961, #8731, #8747, #8614, #8375, #8220, #8369, #8371, #8370, #8293, #8300, #8292, #8266, #8247, #8271, #8063, #8229, #8082, #8054, #8007, #8003, #7806, #7678, #7906, #7855, #7729, #7771, #7028, #7489, #7539, #7494, #7360, #7027, #6994, #6950, #7037, #7172, #7046, #7045, #7042, #6956, #6751, #6855, #6744, #6749, #6454, #6498, #6470, #6298, #6482, #6467, #6528, #5926, #5725, #5681, #5664, #5562, #5350, #5083, #5087, #4904, #4982, #4709, #4916, #4180, #4384
@@ -347,7 +352,13 @@ api-diff reports `unchanged` because the plugin's Rust surface is only its regis
 
 #### `quic-keep-alive` is `quic-ping-interval` ([#9876](https://github.com/moq-dev/moq/pull/9876), [#7449](https://github.com/moq-dev/moq/pull/7449), [#7347](https://github.com/moq-dev/moq/pull/7347))
 
-`moqsink` and `moqsrc` replace `quic-keep-alive` (milliseconds, default 3000, `0` disabled keep-alives) with `quic-ping-interval` (milliseconds). Its default, and `0`, derive the interval from the idle timeout (3 s against the 10 s default), so keep-alives can no longer be turned off. Rename the property, or drop a `quic-keep-alive=0`.
+`moqsink` and `moqsrc` replace `quic-keep-alive` (milliseconds, default 3000, `0` disabled keep-alives) with `quic-ping-interval` (milliseconds). Its default, and `0`, derive the interval from the idle timeout (3 s against the 10 s default), so QUIC keep-alives can no longer be turned off. Over the WebSocket fallback, `connect-idle-timeout=none` and `quic-ping-interval=0` send nothing to a relay that also has no idle timeout and leaves `quic.ping_interval` unset. Rename the property, or drop a `quic-keep-alive=0`.
+
+#### `quic-idle-timeout` becomes `connect-idle-timeout` ([#10412](https://github.com/moq-dev/moq/pull/10412))
+
+Replace `quic-idle-timeout=15000` with `connect-idle-timeout=15000ms` or `connect-idle-timeout=15s`. Replace `quic-idle-timeout=0` with `connect-idle-timeout=none` to disable the local timeout. Omit the property to keep the transport defaults (10 s for QUIC, 30 s for WebSocket). An explicit duration applies to both transports.
+
+GObject applications must use the new name and read and write it as a nullable string. In C, use a `gchar *` result with `g_object_get()`, free it with `g_free()`, and pass a string or null to `g_object_set()`. GLib rejects the old name before reading the argument.
 
 #### The `encoder` pad property is removed ([#6595](https://github.com/moq-dev/moq/pull/6595))
 
@@ -368,7 +379,7 @@ None.
 ### Disposition
 
 - Covered by `## Unreleased` (as corrected above): #7942, #5907
-- Covered by the Missing notes above: #9876, #9360, #8478, #7449, #7347, #6636, #6595
+- Covered by the Missing notes above: #10412, #9876, #9360, #8478, #7449, #7347, #6636, #6595
 - No note needed:
   - internal; element and pad properties unchanged: #9967, #9979, #9923, #9924, #9931, #9848, #9875, #9800, #9719, #9794, #9807, #9770, #9714, #9720, #9633, #9529, #9490, #9409, #9316, #9281, #9251, #9130, #9150, #9129, #9054, #9038, #8984, #8955, #8946, #8910, #8977, #8961, #8954, #8960, #8638, #8618, #8588, #8395, #8375, #8220, #8369, #8276, #8371, #8292, #8298, #8247, #8270, #8063, #7806, #7678, #7736, #7864, #7729, #7652, #7345, #7597, #7489, #7360, #7027, #6994, #7172, #6937, #6843, #6752, #6464, #6496, #6612, #6298, #6526, #6482, #5678, #5930, #5725, #5681, #5664, #5562, #5311, #5288, #5350, #4822, #4917, #4708, #4242
   - manifest, docs, or build files only: #9996, #9900, #8852, #7607, #4032
@@ -425,8 +436,7 @@ Depend on `axum` directly, at the version moq-hls uses, to name the `Router` tha
 
 ### Auto-trait changes
 
-- `import::Import` lost `Sync`: it holds `moq_mux::container::fmp4::Import`, which lost `Sync` itself (dispositioned with moq-mux). Follows that decision; if moq-mux keeps it, add:
-  > `import::Import` is `Send` but no longer `Sync`. It is driven through `&mut self`, so share it behind a `Mutex` if needed.
+- `import::Import` lost `Sync`: it holds `moq_mux::container::fmp4::Import`, which lost `Sync` itself. [#10183](https://github.com/moq-dev/moq/pull/10183) restored both; no note ships.
 
 ### Disposition
 
@@ -594,7 +604,7 @@ None.
 Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/migrate-audit.md) records each.
 
 - The moq-relay `Sync` losses (`Cache`, `cluster::Options`, `auth::Lease`) and `Auth`'s unwind-safety loss are documented, not restored, with the note above. Rejected: folding them into restore-sync.
-- moq-hls `import::Import` follows moq-mux: [restore-sync](/quest/m3/release/restore-sync.md) restores its `Sync`.
+- moq-hls `import::Import` follows moq-mux: [#10183](https://github.com/moq-dev/moq/pull/10183) restored its `Sync`.
 
 ## Notes for the cut
 

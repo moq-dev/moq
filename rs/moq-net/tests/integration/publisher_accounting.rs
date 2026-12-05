@@ -26,6 +26,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// arrival grace (one second), so a pending key is not merely still within it.
 const SETTLE: Duration = Duration::from_secs(3);
 
+/// How long an expiring pool keeps a group nobody touched: past every wait but [`Step::Expire`].
+const EXPIRY: Duration = Duration::from_secs(60);
+
 fn origin(hop: u64, pool: cache::Pool) -> origin::Producer {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
 	config.pool = pool;
@@ -40,13 +43,11 @@ fn at(key: u64) -> Timestamp {
 }
 
 /// What a publisher does: before any reader looks, then once the readers parked.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Step {
 	/// Create a group through the publisher's held `Requests` handle, below the head or not.
 	Create(u64),
 	Append(u64),
-	/// Drop at the head every key below this one the publisher never produced, as not found.
-	DropTo(u64),
 	/// Drop these keys as not found through the publisher's held `Requests` handle.
 	DropGroups(u64, u64),
 	/// Drop the `Requests` handle `Create` holds, the last one in cases with no handler.
@@ -58,20 +59,47 @@ enum Step {
 	Refuse,
 	/// Keep a `Requests` handle that lets every fill go unanswered.
 	Ignore,
+	/// Wait out the pool's expiry, which evicts every group but the live edge nobody touched.
+	Expire,
 }
 
-struct Case {
+struct Case<'a> {
 	name: &'static str,
 	/// The publisher's pool, so a small one evicts.
 	pool: fn() -> cache::Pool,
 	/// The time both readers start from, or the oldest key.
 	time: Option<u64>,
-	before: &'static [Step],
-	after: &'static [Step],
+	/// The time both readers stop at, including its group, or none.
+	until: Option<u64>,
+	before: &'a [Step],
+	after: &'a [Step],
 	/// Everything the ordered reader reads before `after` runs.
-	early: &'static [&'static str],
+	early: &'a [&'a str],
 	/// Everything the ordered reader reads, ending with `end`.
-	ordered: &'static [&'static str],
+	ordered: &'a [&'a str],
+	/// A live join with its own budget instead of reading every group, widened before `after`.
+	join: Option<Join>,
+}
+
+/// A live join from the oldest group whose readers widen its budget once `early` is read.
+struct Join {
+	max: Duration,
+	widened: Duration,
+	/// Everything the arrival reader reads: the groups the widened budget still reaches, which
+	/// the ordered reader already passed as old.
+	arrived: &'static [&'static str],
+}
+
+impl Join {
+	fn subscription(max: Duration) -> Subscription {
+		let start = track::Start::Live {
+			min: None,
+			max: Some(max),
+		};
+		Subscription::default()
+			.with_ranges([track::Range::from(start)])
+			.ordered(Order::Ascending)
+	}
 }
 
 struct Publisher {
@@ -82,56 +110,64 @@ struct Publisher {
 }
 
 impl Publisher {
-	fn writer(&mut self) -> &track::Requests {
-		self.writer
-			.get_or_insert_with(|| match (&self.producer, &self.finished) {
+	fn writer(&mut self) -> moq_net::Result<&track::Requests> {
+		if self.writer.is_none() {
+			self.writer = Some(match (&self.producer, &self.finished) {
 				(Some(producer), _) => producer.requests(),
 				(None, Some(finished)) => finished.requests(),
-				(None, None) => unreachable!(),
-			})
+				(None, None) => return Err(moq_net::Error::Closed),
+			});
+		}
+		Ok(self.writer.as_ref().expect("just set"))
 	}
 
-	fn run(&mut self, steps: &[Step]) {
+	async fn run(&mut self, steps: &[Step]) {
 		for step in steps {
-			match *step {
-				Step::Create(key) => {
-					let group = self.writer().create_group(Frame::new(at(key), vec![0u8; 64]));
-					group.unwrap().finish().unwrap();
-				}
-				Step::DropTo(end) => self
-					.producer
-					.as_ref()
-					.unwrap()
-					.drop_to(end, moq_net::StreamError::NotFound),
-				Step::DropGroups(start, end) => self.writer().drop_groups(start..end, moq_net::StreamError::NotFound),
-				Step::Append(key) => {
-					let producer = self.producer.as_ref().unwrap();
-					producer
-						.append_group(Frame::new(at(key), vec![0u8; 64]))
-						.unwrap()
-						.finish()
-						.unwrap();
-				}
-				Step::Release => drop(self.writer.take()),
-				Step::Finish => self.finished = Some(self.producer.take().unwrap().finish().unwrap()),
-				Step::Drop | Step::Refuse | Step::Ignore => {
-					let step = *step;
-					let requests = self.producer.as_ref().unwrap().requests();
-					self.requests.push(kio::clock::sim::spawn(async move {
-						while let Ok(fill) = requests.requested_fill().await {
-							let groups = fill.start().group..fill.end();
-							match step {
-								Step::Drop => fill.drop_groups(groups),
-								Step::Refuse => {
-									fill.refuse_groups(groups, moq_net::Error::Stream(moq_net::StreamError::NotFound))
-								}
-								_ => drop(fill),
-							}
-						}
-					}));
-				}
+			match step {
+				// A pool polled on schedule keeps an idle group up to twice its window.
+				Step::Expire => kio::clock::sleep(2 * EXPIRY + SETTLE).await,
+				step => self.apply(*step).unwrap_or_else(|err| panic!("{step:?}: {err}")),
 			}
 		}
+	}
+
+	/// Take one step, or the error the publisher refused it with. [`Step::Expire`] waits
+	/// nothing out here.
+	fn apply(&mut self, step: Step) -> moq_net::Result<()> {
+		match step {
+			Step::Create(key) => {
+				self.writer()?
+					.create_group(Frame::new(at(key), vec![0u8; 64]))?
+					.finish()?;
+			}
+			Step::DropGroups(start, end) => self.writer()?.drop_groups(start..end)?,
+			Step::Append(key) => {
+				let producer = self.producer.as_ref().ok_or(moq_net::Error::Closed)?;
+				producer.append_group(Frame::new(at(key), vec![0u8; 64]))?.finish()?;
+			}
+			Step::Release => drop(self.writer.take()),
+			Step::Finish => {
+				let producer = self.producer.take().ok_or(moq_net::Error::Closed)?;
+				self.finished = Some(producer.finish()?);
+			}
+			Step::Drop | Step::Refuse | Step::Ignore => {
+				let requests = self.producer.as_ref().ok_or(moq_net::Error::Closed)?.requests();
+				self.requests.push(kio::clock::sim::spawn(async move {
+					while let Ok(fill) = requests.requested_fill().await {
+						let groups = fill.start().group..fill.end();
+						match step {
+							Step::Drop => fill.drop_groups(groups),
+							Step::Refuse => {
+								fill.refuse_groups(groups, moq_net::Error::Stream(moq_net::StreamError::NotFound))
+							}
+							_ => drop(fill),
+						}
+					}
+				}));
+			}
+			Step::Expire => {}
+		}
+		Ok(())
 	}
 }
 
@@ -171,11 +207,16 @@ async fn remote(reader: &origin::Producer) -> moq_net::broadcast::Consumer {
 	remote.unwrap().expect("the broadcast resolves")
 }
 
-fn oldest(time: Option<u64>) -> Subscription {
-	let range = match time {
+fn oldest(case: &Case) -> Subscription {
+	if let Some(join) = &case.join {
+		return Join::subscription(join.max);
+	}
+	let (time, until) = (case.time, case.until);
+	let mut range = match time {
 		Some(time) => track::Range::from(track::Start::Time(time)),
 		None => keys(0..),
 	};
+	range.end = until;
 	Subscription::default()
 		.with_ranges([range])
 		.with_max(Duration::from_secs(3600))
@@ -183,13 +224,18 @@ fn oldest(time: Option<u64>) -> Subscription {
 }
 
 /// The ordered reads before and after `after`, and the arrival reader's groups.
-async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+async fn read(
+	case: &Case<'_>,
+	links: u64,
+	warm: bool,
+	relay: fn() -> cache::Pool,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = origin(1, (case.pool)());
 	let mut hops = vec![publisher.clone()];
 	let mut pairs = Vec::new();
 	for hop in 1..=links {
-		let next = origin(hop + 1, cache::Pool::unbounded());
+		let next = origin(hop + 1, relay());
 		pairs.push(peer(version, hops.last().unwrap(), &next).await);
 		hops.push(next);
 	}
@@ -207,7 +253,7 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 		writer: None,
 		requests: Vec::new(),
 	};
-	source.run(case.before);
+	source.run(case.before).await;
 
 	let broadcast = kio::clock::timeout(TIMEOUT, remote(&reader)).await.expect("resolves");
 	if warm {
@@ -230,10 +276,11 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 	let ordered = broadcast
 		.track("text")
 		.unwrap()
-		.subscribe(oldest(case.time))
+		.subscribe(oldest(case))
 		.await
 		.unwrap()
 		.ordered();
+	let mut controls = vec![ordered.control()];
 	let ordered_task = {
 		let items = items.clone();
 		let mut ordered = ordered;
@@ -253,12 +300,8 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 		})
 	};
 	let arrivals = Arc::new(Mutex::new(Vec::new()));
-	let mut arrival = broadcast
-		.track("text")
-		.unwrap()
-		.subscribe(oldest(case.time))
-		.await
-		.unwrap();
+	let mut arrival = broadcast.track("text").unwrap().subscribe(oldest(case)).await.unwrap();
+	controls.push(arrival.control());
 	let arrival_task = {
 		let arrivals = arrivals.clone();
 		kio::clock::sim::spawn(async move {
@@ -279,7 +322,13 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 
 	kio::clock::sleep(SETTLE).await;
 	let early = items.lock().unwrap().clone();
-	source.run(case.after);
+	if let Some(join) = &case.join {
+		for control in &controls {
+			control.update(Join::subscription(join.widened)).unwrap();
+		}
+		kio::clock::sleep(SETTLE).await;
+	}
+	source.run(case.after).await;
 	let finished = kio::clock::timeout(TIMEOUT, async {
 		ordered_task.await.unwrap();
 		arrival_task.await.unwrap();
@@ -297,11 +346,11 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 	(coalesce(early), coalesce(ordered), arrived)
 }
 
-async fn check(case: Case) {
+async fn check(case: Case<'_>) {
 	let mut wrong = Vec::new();
 	let want_arrived: Vec<String> = {
-		let mut groups: Vec<String> = case
-			.ordered
+		let read = case.join.as_ref().map_or(case.ordered, |join| join.arrived);
+		let mut groups: Vec<String> = read
 			.iter()
 			.filter(|item| item.starts_with("group") || **item == "end")
 			.map(|item| item.to_string())
@@ -309,9 +358,14 @@ async fn check(case: Case) {
 		groups.sort();
 		groups
 	};
+	// The warm reader reads the newest group, so it needs one.
+	let grouped = (case.before.iter()).any(|step| matches!(step, Step::Append(_) | Step::Create(_)));
 	for links in [0, 1, 2] {
 		for warm in [false, true] {
-			let (early, ordered, arrived) = read(&case, links, warm).await;
+			if warm && !grouped {
+				continue;
+			}
+			let (early, ordered, arrived) = read(&case, links, warm, unbounded).await;
 			if early != case.early || ordered != case.ordered || arrived != want_arrived {
 				wrong.push(format!(
 					"{links} links, warm {warm}: early {early:?}, ordered {ordered:?}, arrived {arrived:?}"
@@ -340,10 +394,12 @@ async fn a_created_first_group() {
 		name: "created first",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Create(1000), Step::Release, Step::Finish],
 		after: &[],
 		early: &["group 1000", "end"],
 		ordered: &["group 1000", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -356,10 +412,12 @@ async fn an_append_after_a_created_group_skips_from_zero() {
 		name: "created then appended",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Create(5), Step::Append(7)],
 		after: &[Step::Finish],
 		early: &["group 5", "group 7"],
 		ordered: &["group 5", "group 7", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -372,10 +430,12 @@ async fn out_of_order_creates_stay_owed_until_the_handle_drops() {
 		name: "out of order",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Create(2), Step::Create(5)],
 		after: &[Step::Create(4), Step::Release, Step::Finish],
 		early: &[],
 		ordered: &["group 2", "group 4", "group 5", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -388,10 +448,12 @@ async fn a_handle_dropped_after_the_finish_skips_its_keys() {
 		name: "released after finish",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Create(2), Step::Create(5)],
 		after: &[Step::Create(4), Step::Finish, Step::Release],
 		early: &[],
 		ordered: &["group 2", "group 4", "group 5", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -405,10 +467,17 @@ async fn a_drop_before_the_first_append() {
 		name: "drop before first append",
 		pool: unbounded,
 		time: None,
-		before: &[Step::DropTo(10), Step::Append(12), Step::Append(13)],
+		until: None,
+		before: &[
+			Step::DropGroups(0, 10),
+			Step::Release,
+			Step::Append(12),
+			Step::Append(13),
+		],
 		after: &[Step::Finish],
 		early: &["gap 0..10 not found", "group 12", "group 13"],
 		ordered: &["gap 0..10 not found", "group 12", "group 13", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -420,10 +489,66 @@ async fn a_drop_between_appends() {
 		name: "drop between appends",
 		pool: unbounded,
 		time: None,
-		before: &[Step::Append(1), Step::DropTo(5), Step::Append(7)],
+		until: None,
+		before: &[Step::Append(1), Step::DropGroups(2, 5), Step::Release, Step::Append(7)],
 		after: &[Step::Finish],
 		early: &["group 1", "gap 2..5 not found", "group 7"],
 		ordered: &["group 1", "gap 2..5 not found", "group 7", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A finish ends past the publisher's own drop above its newest group, skipping the keys
+/// between them it never produced, so the drop is a gap before the end on every path while the
+/// `Requests` handle that gave it is still held.
+#[kio::test]
+async fn a_finish_ends_past_its_own_drop() {
+	check(Case {
+		name: "finish past own drop",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::Append(1), Step::DropGroups(4, 6)],
+		after: &[Step::Finish],
+		early: &["group 1"],
+		ordered: &["group 1", "gap 4..6 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A finish on a track that only dropped groups ends past them, skipping the keys below them.
+#[kio::test]
+async fn a_finish_ends_past_drops_alone() {
+	check(Case {
+		name: "finish past drops alone",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[Step::DropGroups(1, 3)],
+		after: &[Step::Finish],
+		early: &[],
+		ordered: &["gap 1..3 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A finish after dropping only key 0 ends at 1. The drop comes once the readers parked: one
+/// before them reaches a relay's reader only at the end (moq-dev/moq#10214).
+#[kio::test]
+async fn a_finish_ends_past_a_dropped_first_key() {
+	check(Case {
+		name: "finish past dropped key 0",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[],
+		after: &[Step::DropGroups(0, 1), Step::Finish],
+		early: &[],
+		ordered: &["gap 0..1 not found", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -435,10 +560,12 @@ async fn an_append_keeps_a_drop_below_it() {
 		name: "append keeps a drop",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::DropGroups(2, 4), Step::Append(6)],
 		after: &[Step::Release, Step::Finish],
 		early: &["gap 2..4 not found", "group 6"],
 		ordered: &["gap 2..4 not found", "group 6", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -450,10 +577,12 @@ async fn a_dropping_handler_reports_not_found() {
 		name: "dropping handler",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Drop, Step::Create(3), Step::Create(5)],
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -466,10 +595,12 @@ async fn a_refusing_handler_reports_not_found() {
 		name: "refusing handler",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Refuse, Step::Create(3), Step::Create(5)],
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -481,10 +612,12 @@ async fn an_unanswering_handler_reports_not_found() {
 		name: "unanswering handler",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Ignore, Step::Create(3), Step::Create(5)],
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -496,10 +629,12 @@ async fn a_range_before_every_group() {
 		name: "before every group",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Append(10), Step::Append(11), Step::Finish],
 		after: &[],
 		early: &["group 10", "group 11", "end"],
 		ordered: &["group 10", "group 11", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -507,6 +642,24 @@ async fn a_range_before_every_group() {
 /// A pool that holds only the newest of these groups.
 fn small() -> cache::Pool {
 	cache::Pool::new(cache::Config::default().with_capacity(3 * 64))
+}
+
+/// A group the publisher's pool expired, with no fill handler to bring it back, is a gap on
+/// every path, before and after a finish, cold or through warmed copies.
+#[kio::test]
+async fn expired_groups_read_as_the_source() {
+	check(Case {
+		name: "expired",
+		pool: expiring,
+		time: None,
+		until: None,
+		before: &[Step::Append(1), Step::Append(3), Step::Expire],
+		after: &[Step::Finish],
+		early: &["gap 0..3 not found", "group 3"],
+		ordered: &["gap 0..3 not found", "group 3", "end"],
+		join: None,
+	})
+	.await;
 }
 
 /// Groups the publisher's cache evicted, with no fill handler to bring them back, are gaps at
@@ -517,6 +670,7 @@ async fn evicted_groups_without_a_handler_are_not_found() {
 		name: "evicted",
 		pool: small,
 		time: None,
+		until: None,
 		before: &[
 			Step::Append(0),
 			Step::Append(1),
@@ -527,6 +681,7 @@ async fn evicted_groups_without_a_handler_are_not_found() {
 		after: &[Step::Finish],
 		early: &["gap 0..4 not found", "group 4"],
 		ordered: &["gap 0..4 not found", "group 4", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -539,10 +694,12 @@ async fn in_order_creates_on_an_open_track() {
 		name: "in order",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Create(0), Step::Create(1000), Step::Create(2000)],
 		after: &[Step::Release, Step::Finish],
 		early: &["group 0"],
 		ordered: &["group 0", "group 1000", "group 2000", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -554,10 +711,12 @@ async fn in_order_appends_on_an_open_track() {
 		name: "appended in order",
 		pool: unbounded,
 		time: None,
+		until: None,
 		before: &[Step::Append(0), Step::Append(1000), Step::Append(2000)],
 		after: &[Step::Finish],
 		early: &["group 0", "group 1000", "group 2000"],
 		ordered: &["group 0", "group 1000", "group 2000", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -570,10 +729,12 @@ async fn a_time_start_between_created_groups() {
 		name: "time between created",
 		pool: unbounded,
 		time: Some(1000),
+		until: None,
 		before: &[Step::Create(0), Step::Create(2000)],
 		after: &[Step::Release, Step::Finish],
 		early: &[],
 		ordered: &["group 0", "group 2000", "end"],
+		join: None,
 	})
 	.await;
 }
@@ -585,10 +746,487 @@ async fn a_time_start_between_appended_groups() {
 		name: "time between appended",
 		pool: unbounded,
 		time: Some(1000),
+		until: None,
 		before: &[Step::Append(0), Step::Append(2000)],
 		after: &[Step::Finish],
 		early: &["group 0", "group 2000"],
 		ordered: &["group 0", "group 2000", "end"],
+		join: None,
 	})
 	.await;
+}
+
+/// A pool that holds only the newest two of these groups.
+fn two() -> cache::Pool {
+	cache::Pool::new(cache::Config::default().with_capacity(5000))
+}
+
+/// A time start inside a group the publisher's cache evicted, with no fill handler to bring it
+/// back: every path names the keys from the time to the next group held not found, and a relay
+/// starts the range there rather than at that group, which would pass over them.
+#[kio::test]
+async fn a_time_start_in_an_evicted_group() {
+	check(Case {
+		name: "time in evicted",
+		pool: two,
+		time: Some(2500),
+		until: None,
+		before: &[
+			Step::Append(0),
+			Step::Append(1000),
+			Step::Append(2000),
+			Step::Append(3000),
+			Step::Append(4000),
+		],
+		after: &[Step::Finish],
+		early: &["gap 2500..3000 not found", "group 3000", "group 4000"],
+		ordered: &["gap 2500..3000 not found", "group 3000", "group 4000", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A time start before every group starts at the first group.
+#[kio::test]
+async fn a_time_start_before_every_group() {
+	check(Case {
+		name: "time before every group",
+		pool: unbounded,
+		time: Some(5),
+		until: None,
+		before: &[Step::Append(10), Step::Append(11)],
+		after: &[Step::Finish],
+		early: &["group 10", "group 11"],
+		ordered: &["group 10", "group 11", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A time range ending before the first group the publisher holds: empty on every path, never
+/// started below its time.
+#[kio::test]
+async fn a_bounded_time_range_before_every_group() {
+	check(Case {
+		name: "bounded time before every group",
+		pool: unbounded,
+		time: Some(5),
+		until: Some(8),
+		before: &[Step::Append(10), Step::Append(11)],
+		after: &[Step::Finish],
+		early: &["end"],
+		ordered: &["end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A time start inside a recorded drop names only the portion at and beyond the time.
+#[kio::test]
+async fn a_time_start_in_a_recorded_drop() {
+	check(Case {
+		name: "time in a recorded drop",
+		pool: unbounded,
+		time: Some(2500),
+		until: None,
+		before: &[
+			Step::DropGroups(0, 3000),
+			Step::Release,
+			Step::Append(4000),
+			Step::Append(5000),
+		],
+		after: &[Step::Finish],
+		early: &["gap 2500..3000 not found", "group 4000", "group 5000"],
+		ordered: &["gap 2500..3000 not found", "group 4000", "group 5000", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A time start before the first group held names the drops recorded between them.
+#[kio::test]
+async fn a_time_start_before_a_recorded_drop() {
+	check(Case {
+		name: "time before a recorded drop",
+		pool: unbounded,
+		time: Some(2500),
+		until: None,
+		before: &[
+			Step::DropGroups(3000, 3500),
+			Step::Release,
+			Step::Append(4000),
+			Step::Append(5000),
+		],
+		after: &[Step::Finish],
+		early: &["gap 3000..3500 not found", "group 4000", "group 5000"],
+		ordered: &["gap 3000..3500 not found", "group 4000", "group 5000", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A time start inside a held group starts at that group, past a drop recorded above it.
+#[kio::test]
+async fn a_time_start_in_a_group_below_a_recorded_drop() {
+	check(Case {
+		name: "time in a group below a recorded drop",
+		pool: unbounded,
+		time: Some(2500),
+		until: None,
+		before: &[
+			Step::DropGroups(0, 3000),
+			Step::Release,
+			Step::Append(2000),
+			Step::Append(4000),
+		],
+		after: &[Step::Finish],
+		early: &["group 2000", "gap 2001..3000 not found", "group 4000"],
+		ordered: &["group 2000", "gap 2001..3000 not found", "group 4000", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A bounded range can be answered wholly by drops, with no group reaching the copy.
+#[kio::test]
+async fn a_bounded_time_range_in_evicted_groups() {
+	// A warmed copy of a finished track still has to ask upstream to place the time.
+	check(Case {
+		name: "bounded time in evicted groups",
+		pool: two,
+		time: Some(2500),
+		until: Some(2900),
+		before: &[
+			Step::Append(0),
+			Step::Append(1000),
+			Step::Append(2000),
+			Step::Append(3000),
+			Step::Append(4000),
+			Step::Finish,
+		],
+		after: &[],
+		early: &["gap 2500..2901 not found", "end"],
+		ordered: &["gap 2500..2901 not found", "end"],
+		join: None,
+	})
+	.await;
+}
+
+/// A live join reaching back past every group skips none: the groups its max already expired
+/// are old gaps on every path, and once the readers widen the max, the arrival reader gets
+/// those the wider budget reaches.
+#[kio::test]
+async fn a_live_join_reports_the_groups_its_max_expired() {
+	check(Case {
+		name: "join past expired groups",
+		pool: unbounded,
+		time: None,
+		until: None,
+		before: &[
+			Step::Append(0),
+			Step::Append(1000),
+			Step::Append(2000),
+			Step::Append(3000),
+			Step::Append(4000),
+		],
+		after: &[Step::Finish],
+		early: &[
+			"gap 0..1 old",
+			"gap 1000..1001 old",
+			"group 2000",
+			"group 3000",
+			"group 4000",
+		],
+		ordered: &[
+			"gap 0..1 old",
+			"gap 1000..1001 old",
+			"group 2000",
+			"group 3000",
+			"group 4000",
+			"end",
+		],
+		join: Some(Join {
+			max: Duration::from_millis(1500),
+			widened: Duration::from_millis(3500),
+			arrived: &["group 0", "group 1000", "group 2000", "group 3000", "group 4000", "end"],
+		}),
+	})
+	.await;
+}
+
+/// A pool whose groups expire once nobody touched them for [`EXPIRY`].
+fn expiring() -> cache::Pool {
+	cache::Pool::new(cache::Config::default().with_expiry(EXPIRY))
+}
+
+/// Every publisher history over a few keys, read directly and through relay copies cold,
+/// warmed, and evicting, checked with [`kio::model`]: each copy reads what the publisher does.
+///
+/// A history is publisher steps with the readers subscribing somewhere among them. Each is
+/// read from the publisher's own track, then through one hop with an unbounded pool and two
+/// hops whose pools hold two groups, so a copy evicts what its readers have yet to take. A
+/// relay pool with no room for one held group beside the live edges is left out: it gives up
+/// what it cannot hold for a reader rather than fetch it forever (`held.rs`).
+mod parity {
+	use kio::model::{self, Disabled, Explore, Machine};
+
+	use super::*;
+
+	/// What happens next: a publisher step, or the readers subscribing.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+	enum Event {
+		Step(Step),
+		Read,
+	}
+
+	/// The publisher's pool. One evicting under byte pressure is left out: the source has no
+	/// upstream to ask again, so which groups it loses depends on who read what when, which a
+	/// relay changes by design. Expiry evicts only at [`Step::Expire`], whoever reads.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+	enum Source {
+		Unbounded,
+		Expiring,
+	}
+
+	impl Source {
+		fn pool(self) -> fn() -> cache::Pool {
+			match self {
+				Self::Unbounded => unbounded,
+				Self::Expiring => expiring,
+			}
+		}
+	}
+
+	/// The events a history accepted, up to `depth` of them, from `alphabet`.
+	#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+	struct History {
+		events: Vec<Event>,
+		depth: usize,
+		source: Source,
+		alphabet: &'static [Step],
+		/// Whether copies are read cold, warmed by a latest-group reader first, or both.
+		warms: &'static [bool],
+	}
+
+	impl History {
+		fn new(source: Source, depth: usize, alphabet: &'static [Step], warms: &'static [bool]) -> Self {
+			Self {
+				events: Vec::new(),
+				depth,
+				source,
+				alphabet,
+				warms,
+			}
+		}
+
+		/// The steps before and after the readers subscribe, once they have.
+		fn split(&self) -> Option<(Vec<Step>, Vec<Step>)> {
+			let read = self.events.iter().position(|event| *event == Event::Read)?;
+			let steps = |events: &[Event]| {
+				(events.iter())
+					.filter_map(|event| match event {
+						Event::Step(step) => Some(*step),
+						Event::Read => None,
+					})
+					.collect()
+			};
+			Some((steps(&self.events[..read]), steps(&self.events[read + 1..])))
+		}
+
+		/// Whether the history may have dropped `key` already, by a drop or a fill handler: a group
+		/// created after its drop reaches only the readers the drop has not settled yet, which on
+		/// the publisher's own track may include one a relay's drop already settled, as
+		/// `Requests::drop_groups` documents (moq-dev/moq#10454).
+		fn recreates(&self, key: u64) -> bool {
+			let below = (self.events.iter())
+				.any(|event| matches!(event, Event::Step(Step::Append(held) | Step::Create(held)) if *held > key));
+			(self.events.iter()).any(|event| match event {
+				Event::Step(Step::DropGroups(start, end)) => (*start..*end).contains(&key),
+				// A handler drops whatever a fill asks below the newest group.
+				Event::Step(Step::Drop | Step::Refuse | Step::Ignore) => below,
+				_ => false,
+			})
+		}
+
+		/// Whether the publisher accepts every step, applied to a bare track.
+		fn accepted(&self) -> bool {
+			let steps: Vec<Step> = (self.events.iter())
+				.filter_map(|event| match event {
+					Event::Step(step) => Some(*step),
+					Event::Read => None,
+				})
+				.collect();
+			kio::clock::sim::run_seeded(0, async move {
+				let broadcast = moq_net::broadcast::Info::new().produce();
+				let info = track::Info::default()
+					.with_timescale(Timescale::MILLI)
+					.with_max_age(Some(Duration::from_secs(3600)));
+				let producer = broadcast.create_track("text", info).unwrap();
+				let mut source = Publisher {
+					producer: Some(producer),
+					finished: None,
+					writer: None,
+					requests: Vec::new(),
+				};
+				steps.into_iter().all(|step| source.apply(step).is_ok())
+			})
+		}
+
+		/// Every read that differs from the publisher's own.
+		fn differing(&self) -> Vec<String> {
+			let Some((before, after)) = self.split() else {
+				return Vec::new();
+			};
+			let case = Case {
+				name: "parity",
+				pool: self.source.pool(),
+				time: None,
+				until: None,
+				before: &before,
+				after: &after,
+				early: &[],
+				ordered: &[],
+				join: None,
+			};
+			let grouped = (before.iter()).any(|step| matches!(step, Step::Append(_) | Step::Create(_)));
+			let warms = self.warms;
+			kio::clock::sim::run_seeded(0, async move {
+				let mut wrong = Vec::new();
+				for &warm in warms {
+					// The warm reader reads the newest group, so it needs one.
+					if warm && !grouped {
+						continue;
+					}
+					// Warming the publisher's own track is a read there too, which its pool
+					// charges, so a warmed copy reads as a warmed publisher does.
+					let direct = read(&case, 0, warm, unbounded).await;
+					for (links, relay) in [(1, unbounded as fn() -> cache::Pool), (2, two)] {
+						let relayed = read(&case, links, warm, relay).await;
+						if relayed != direct {
+							wrong.push(format!(
+								"{links} links, warm {warm}, relay pool {:?}: {relayed:?}, direct {direct:?}",
+								relay().capacity()
+							));
+						}
+					}
+				}
+				wrong
+			})
+		}
+	}
+
+	impl Machine for History {
+		type Event = Event;
+		type Output = ();
+
+		fn step(&mut self, event: Event, _: &mut Vec<()>) -> Result<(), Disabled> {
+			if event == Event::Read && self.events.contains(&Event::Read) {
+				return Err(Disabled);
+			}
+			// Known divergences: a group created after its drop, which reaches only the readers the
+			// drop has not settled, as documented (moq-dev/moq#10454), and one created below a
+			// finished track's end, which an arrival reader of the publisher's own track holds back
+			// (moq-dev/moq#10455).
+			if let Event::Step(Step::Append(key) | Step::Create(key)) = event
+				&& self.recreates(key)
+			{
+				return Err(Disabled);
+			}
+			if let Event::Step(Step::Create(_)) = event
+				&& self.events.contains(&Event::Step(Step::Finish))
+			{
+				return Err(Disabled);
+			}
+			self.events.push(event);
+			if let Event::Step(_) = event
+				&& !self.accepted()
+			{
+				self.events.pop();
+				return Err(Disabled);
+			}
+			Ok(())
+		}
+
+		fn invariant(&self) -> Result<(), &'static str> {
+			match self.differing().is_empty() {
+				true => Ok(()),
+				false => Err("CopiesReadAsTheSource"),
+			}
+		}
+	}
+
+	impl Explore for History {
+		fn events(&self, out: &mut Vec<Event>) {
+			if self.events.len() >= self.depth {
+				return;
+			}
+			out.push(Event::Read);
+			out.extend(self.alphabet.iter().map(|step| Event::Step(*step)));
+		}
+	}
+
+	/// Check every history, printing the shortest one any copy reads differently.
+	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warms: &'static [bool]) -> model::Stats {
+		match model::check(History::new(source, depth, alphabet, warms)) {
+			Ok(stats) => stats,
+			Err(violation) => {
+				let history = &violation.trace.steps.last().expect("the empty history reads nothing").1;
+				panic!("{:?}: {:#?}", history.events, history.differing());
+			}
+		}
+	}
+
+	/// Every publisher step over keys 0 to 3, with a dropping fill handler and expiry.
+	const STEPS: &[Step] = &[
+		Step::Append(1),
+		Step::Append(3),
+		Step::Create(0),
+		Step::Create(2),
+		Step::DropGroups(1, 2),
+		Step::Release,
+		Step::Finish,
+		Step::Drop,
+		Step::Expire,
+	];
+
+	/// Appends, expiry, and a finish over two groups, deep enough that a read can follow or precede
+	/// the expiry of a superseded group.
+	const EXPIRING: &[Step] = &[Step::Append(1), Step::Append(3), Step::Expire, Step::Finish];
+
+	/// Every history of up to five [`EXPIRING`] steps, read cold and warm from a publisher whose
+	/// superseded groups expire: [`STEPS`] at depth 3 has no room for two appends, an expiry, and a
+	/// read.
+	#[test]
+	fn copies_read_as_the_source_after_expiry() {
+		let stats = explore(Source::Expiring, 5, EXPIRING, &[false, true]);
+		assert!(stats.distinct > 50, "{stats:?}");
+	}
+
+	/// Every history of up to three steps, read through cold relays as from the publisher.
+	#[test]
+	fn cold_copies_read_as_the_source() {
+		let stats = explore(Source::Unbounded, 3, STEPS, &[false]);
+		assert!(stats.distinct > 500, "{stats:?}");
+	}
+
+	/// [`cold_copies_read_as_the_source`] through copies a latest-group reader warmed first.
+	#[test]
+	fn warm_copies_read_as_the_source() {
+		let stats = explore(Source::Unbounded, 3, STEPS, &[true]);
+		assert!(stats.distinct > 500, "{stats:?}");
+	}
+
+	/// [`cold_copies_read_as_the_source`] from a publisher whose groups expire.
+	#[test]
+	fn cold_copies_read_as_an_expiring_source() {
+		let stats = explore(Source::Expiring, 3, STEPS, &[false]);
+		assert!(stats.distinct > 500, "{stats:?}");
+	}
+
+	/// [`warm_copies_read_as_the_source`] from a publisher whose groups expire.
+	#[test]
+	fn warm_copies_read_as_an_expiring_source() {
+		let stats = explore(Source::Expiring, 3, STEPS, &[true]);
+		assert!(stats.distinct > 500, "{stats:?}");
+	}
 }

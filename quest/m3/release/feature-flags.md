@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every Cargo feature m2 added or changed since the first pass (2026-11-14) has
+Every Cargo feature added or changed since the first pass (2026-11-14) has
 been judged before the release ships, by the same rules: defaults build
 nothing expensive or system-dependent; each feature that remains is a vendor
 integration or a system dependency and lives in the crate that owns that
@@ -10,9 +10,11 @@ integration, forwarded by dependents under the same name; a feature that only
 trims compile time is removed in favor of always-compiled code. The scope
 covers the defaults and `full` sets of shipped binaries, and the feature lists
 the bindings and packaging builds pass. Each change the maintainer approves is
-a quest that lands before the cut. A feature that matches a reason the Plan's
-Kept list records (the poll-first `async` design, a test or harness hook, an
-optional `serde`, or a layering split) also stays.
+filed by kind for the first cut whose phase permits it to land (deferring wire
+or combined API+wire changes found during an optional mid-cycle API cut to the
+wire/cycle cut unless the maintainer converts that cut). A feature that matches
+a reason the Plan's Kept list records (the poll-first `async` design, a test or
+harness hook, an optional `serde`, or a layering split) also stays.
 
 ## Plan
 
@@ -23,10 +25,20 @@ run adds no successor. Record what this run learned in the cut's PR notes or a
 follow-up quest. Only `/quest-delete` ends the recurrence.
 
 Decided 2026-11-12 (maintainer, /quest-audit): a first pass on `main` as it
-stood, then this delta pass after m2. Like the [API shape
+stood, then this delta pass, interim now and re-checked after m2. Like the [API shape
 review](/quest/m3/release/api-review.md), it changes no code: it proposes
 each change with a recommendation and files each approved change as a quest
-in m2.
+(in m2 before the `0.22.0` cut; after `0.22.0`, filed by kind in m1 internal,
+m2 additive public API, or m3 breaking API/wire per
+[quest/README.md](/quest/README.md)) targeting the first cut whose phase
+permits it to land (so during an optional mid-cycle API cut, a wire-changing or
+combined API+wire change defers to the wire/cycle cut unless the maintainer
+converts that cut). Reserve `Required` links on a cut for follow-ups in the
+same or an earlier milestone (as [quest/README.md](/quest/README.md) requires);
+for an on-demand `m1` API cut whose approved API breaks sit in `m3`, record a
+`## Waiting` / readiness check on the active review or `/quest/m1/release/cut.md`
+verifying those named `m3` follow-ups have landed before cutting, never an
+`m1 -> m3` `Required` link.
 
 What the first pass ([moq-dev/moq#8765](https://github.com/moq-dev/moq/pull/8765))
 judged, so this pass reads only the difference:
@@ -39,7 +51,7 @@ judged, so this pass reads only the difference:
   feature's cost with `cargo tree -e normal --prefix none` with and without
   it, inside the shipped binary rather than the crate alone: most features
   that look heavy on their crate add one or two crates to moq-relay or moq-cli.
-  Diff this pass's inventory against the first pass's to find what m2 added.
+  Diff this pass's inventory against the first pass's to find what has been added.
 - Filed: network stack (landed in
   [moq-dev/moq#8852](https://github.com/moq-dev/moq/pull/8852)), qlog (landed
   in [moq-dev/moq#8853](https://github.com/moq-dev/moq/pull/8853)), and the
@@ -70,7 +82,7 @@ judged, so this pass reads only the difference:
   - moq-cli's `capture`, `play`, and `transcode`: [Ship capture and
     playback](/quest/m3/cli-packaging.md) owns them and the `full` set.
   - Test and harness hooks, off by default and never in a shipped build:
-    `fuzz` (moq-net, moq-mux, kuic, moq-rtmp, kuic-sock, moq-uring),
+    `fuzz` (moq-net, moq-mux, kuic, kuic-sock, moq-uring),
     `sim` (kuic, moq-tokio), `test-support` (moq-relay, moq-rtsp),
     `testing` (moq-ffi), `test` (moq-shaper), `bench` (moq-json, moq-stats),
     `_manual` and `_probe` (moq-uring), and uniffi-bindgen's `cli`. Cross-crate
@@ -90,9 +102,7 @@ What to check first in this pass:
   moq-audio's `capture` and `playback` no longer need a system library to
   build, and their premise needs re-judging.
 
-## Required
-
-- [m2](/quest/m2/README.md) - the delta pass judges what m2 added
+Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on m2: it runs now as an interim delta pass over what has landed, so findings surface while the lite-07 proofs (cache-gap-soundness (finished in [moq-dev/moq#10446](https://github.com/moq-dev/moq/pull/10446)), range-accounting (settled in [moq-dev/moq#10447](https://github.com/moq-dev/moq/pull/10447))) still gate the freeze. Its PR stays draft with a `## Waiting` item on m2 and the cut's other code-changing Required quests finishing, then re-checks everything in scope that landed after this pass (the interim `main` SHA recorded in its PR), whichever milestone it is in, before the cut (rejected: waiting for all of m2 before starting; dropping the post-m2 re-check).
 
 ## Related
 

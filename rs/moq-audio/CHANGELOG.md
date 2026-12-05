@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
 - [**breaking**] `Frame::new` takes `(timestamp, data)`, in field order.
 - [**breaking**] `decode::Read::Gap::duration` is a `std::time::Duration`.
@@ -14,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `decode::Consumer` conceals lost SILK and hybrid Opus packets (speech, the
   `Voice` encoder kind, low bitrates) as it already did CELT ones, instead of
   reading the loss as a `Read::Gap`. Opus now encodes and decodes through
-  `kopus`, our fork of `unsafe-libopus` 0.2.0, whose SILK concealment
+  `kodecs-opus`, our fork of `unsafe-libopus` 0.2.0, whose SILK concealment
   saturated to full scale. The same fix stops every SILK or hybrid DTX packet,
   such as one forwarded from WebRTC with DTX on, from decoding to full-scale
   noise.
@@ -54,11 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [**breaking**] open one `capture::Producer` and pass its independent consumers
   to the bus and encoder. Samples, timestamps, source gaps, and terminal failures
   are shared; slow readers lose only their own expired buffers. See `MIGRATE.md`.
-- Retained (on-demand) audio stays on the track after `encode::Control::stop` and
-  after a source failure: a subscriber still encodes it on demand, and it
-  expires on the track's `max_age`. After a failure, the driver returns the
-  error once that history is served or expired, and the track ends with the
-  error while keeping what it published.
+- Retained (on-demand) audio stays on the track after `encode::Control::stop`: a
+  subscriber still encodes it on demand, and it expires on the track's `max_age`.
+  A source failure aborts the track at once, discarding retained audio, and the
+  driver returns the error.
 - The `pulseaudio` feature compiles on every platform and does nothing off
   Linux and the BSDs, so a dependent can enable the sound-server features
   unconditionally.

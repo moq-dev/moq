@@ -70,7 +70,7 @@ impl crate::listen::Config {
 		let mut server = moq_net::Server::new()
 			.with_timeout(self.resolved_timeout()?)
 			.with_versions(self.versions());
-		#[cfg(feature = "relay")]
+		#[cfg(feature = "_relay")]
 		{
 			server = server.with_ietf(self.ietf);
 		}
@@ -400,7 +400,6 @@ impl Server {
 		if let Some(addr) = config.tcp.bind.filter(|_| build_streams) {
 			let tls = match config.tcp.tls == Some(true) {
 				true => Some(TcpTls::new(
-					&config,
 					&versions,
 					tls.clone().expect("TLS stream needs an identity"),
 				)?),
@@ -423,7 +422,7 @@ impl Server {
 			unix_allow,
 		);
 
-		let tls_stream = tls.map(|tls| TcpTls::new(&config, &versions, tls)).transpose()?;
+		let tls_stream = tls.map(|tls| TcpTls::new(&versions, tls)).transpose()?;
 
 		let mut moq = config.server()?.with_stats(stats);
 		if let Some(window) = window {
@@ -447,39 +446,6 @@ impl Server {
 			quic,
 			websocket,
 		})
-	}
-
-	/// Accept sessions until the listener stops, serving `origin` to each subscriber.
-	///
-	/// Spawns a task per session and logs (rather than propagates) per-session
-	/// errors, so one bad peer never tears down the listener. Only fails: on a bind
-	/// failure, or with the error [`Listener::accept`] reports once a listener dies.
-	/// No process signal ends it, so race it against your own ctrl-C future to stop
-	/// on one. For per-session
-	/// auth or routing, [`listen`](Self::listen) and drive [`Listener::accept`]
-	/// yourself instead.
-	pub async fn serve_publish(self, origin: moq_net::origin::Consumer) -> crate::Result<()> {
-		let mut server = self;
-		server.moq = server.moq.with_publisher(origin);
-		server.serve().await
-	}
-
-	/// Shared accept loop for the `serve_*` entry points; the origin is already
-	/// attached. Private so a server can't be served with no direction at all, which
-	/// would accept and handshake sessions that carry nothing.
-	async fn serve(self) -> crate::Result<()> {
-		let mut listener = self.listen().await?;
-		if let Some(addr) = listener.local_addr() {
-			tracing::info!(%addr, "listening");
-		}
-		loop {
-			let request = listener.accept().await?;
-			crate::runtime::Spawner::current().spawn(crate::panic::isolate(async move {
-				if let Err(err) = serve_session(request).await {
-					tracing::warn!(%err, "session ended with error");
-				}
-			}));
-		}
 	}
 
 	/// Serve `tls://` on connections another listener accepts, such as an HTTPS
@@ -820,12 +786,6 @@ impl Drop for Listener {
 	}
 }
 
-/// Complete one accepted [`Request`] and wait for the session to close.
-async fn serve_session(request: Request) -> crate::Result<()> {
-	let session = request.ok().await?;
-	Err(session.closed().await.into())
-}
-
 /// The MoQ server an accepted connection handshakes against.
 #[derive(Clone)]
 struct Setup {
@@ -913,11 +873,7 @@ struct TcpTls {
 impl TcpTls {
 	// The same certificate resolver and client-certificate policy as the QUIC
 	// listeners, so CA roots mean the same on `tls://`.
-	fn new(
-		_config: &crate::listen::Config,
-		versions: &moq_net::Versions,
-		serve: crate::tls::Serve,
-	) -> crate::Result<Self> {
+	fn new(versions: &moq_net::Versions, serve: crate::tls::Serve) -> crate::Result<Self> {
 		let alpn = stream_versions(versions)
 			.alpns()
 			.iter()
@@ -932,9 +888,10 @@ impl TcpTls {
 
 /// A bound stream listener, before its accept loop is spawned.
 enum BoundListener {
-	Tcp(crate::tcp::Listener),
+	// Boxed, as each carries a whole session config and the two differ by a TLS one.
+	Tcp(Box<crate::tcp::Listener>),
 	#[cfg(unix)]
-	Unix(crate::unix::Listener),
+	Unix(Box<crate::unix::Listener>),
 }
 
 impl StreamBind {
@@ -1037,7 +994,7 @@ impl StreamListeners {
 					let local = listener.local_addr()?;
 					tracing::info!(addr = %local, tls = encrypted, "listening (tcp)");
 					self.tcp_local_addr = Some(local);
-					pending.push(BoundListener::Tcp(listener));
+					pending.push(BoundListener::Tcp(Box::new(listener)));
 				}
 				#[cfg(unix)]
 				StreamBind::Unix(path, prebound) => {
@@ -1053,7 +1010,7 @@ impl StreamListeners {
 					// directory or uid/gid/pid allowlist is the access gate.
 					listener.set_mode(0o666)?;
 					tracing::info!(path = %path.display(), allow = ?self.unix_allow, "listening (unix)");
-					pending.push(BoundListener::Unix(listener));
+					pending.push(BoundListener::Unix(Box::new(listener)));
 				}
 			}
 		}
@@ -1078,9 +1035,9 @@ impl StreamListeners {
 		let (tx, rx) = tokio::sync::mpsc::channel(16);
 		for listener in self.pending.drain(..) {
 			let task = match listener {
-				BoundListener::Tcp(listener) => spawn_tcp_loop(listener, setup.clone(), tx.clone()),
+				BoundListener::Tcp(listener) => spawn_tcp_loop(*listener, setup.clone(), tx.clone()),
 				#[cfg(unix)]
-				BoundListener::Unix(listener) => spawn_unix_loop(listener, setup.clone(), self.unix_allow.clone(), tx.clone()),
+				BoundListener::Unix(listener) => spawn_unix_loop(*listener, setup.clone(), self.unix_allow.clone(), tx.clone()),
 			};
 			self.tasks.push(task);
 		}
@@ -1450,7 +1407,7 @@ impl Request {
 	/// Assign the Node ID this peer's routes are attributed to; see
 	/// [`moq_net::server::Handshake::with_peer_node`]. Derive it from [`Self::peer_identity`],
 	/// never from something coarser.
-	pub fn with_peer_node(mut self, node: std::num::NonZeroU64) -> Self {
+	pub fn with_peer_node(mut self, node: moq_net::NodeId) -> Self {
 		*self.handshake = (*self.handshake).with_peer_node(node);
 		self
 	}
@@ -1647,16 +1604,18 @@ impl Request {
 		self.handshake.requests()
 	}
 
-	/// The identity the peer declared in its SETUP (moq-lite-05+).
+	/// Returns the Node ID the peer declared for itself; see
+	/// [`moq_net::server::Handshake::declared_node`].
 	///
 	/// A peer declares this when it attaches a publish or subscribe origin:
 	/// its Hop ID, or from moq-lite-07 its Node ID.
-	/// Older versions and peers without one return `None`.
+	/// Older versions and peers without one return `None`. It is not the id the session
+	/// assigns the peer ([`moq_net::Session::peer_node`]).
 	///
 	/// Self-declared, so treat it as a correlation hint rather than an
 	/// authenticated identity: authorize on the token or client certificate.
-	pub fn peer_node(&self) -> Option<std::num::NonZeroU64> {
-		self.handshake.peer_node()
+	pub fn declared_node(&self) -> Option<moq_net::NodeId> {
+		self.handshake.declared_node()
 	}
 
 	/// The implementation the client advertised in its SETUP, such as
@@ -2629,14 +2588,13 @@ mod tests {
 	}
 
 	/// The stream listeners must hand accepted sessions to the *configured*
-	/// [`moq_net::Server`]. [`Server::serve_publish`] sets the publisher there
-	/// rather than on the request, so a session that handshakes against any other
-	/// server accepts and then serves nothing.
+	/// [`moq_net::Server`]. [`Config::publisher`] sets the publisher there rather
+	/// than on the request, so a session that handshakes against any other server
+	/// accepts and then serves nothing.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn unix_listener_serves_the_configured_publisher() {
 		kio::clock::host_time(); // a real Unix socket
-		use rand::RngExt;
 
 		// macOS caps AF_UNIX paths near 104 bytes and the system temp dir is long,
 		// so bind under /tmp with a name unique to this process.
@@ -2659,26 +2617,21 @@ mod tests {
 			.expect("append group");
 		group.finish().expect("finish group");
 
-		let mut config = crate::listen::Config::default();
-		config.unix.bind = Some(path.clone());
-		let server = config.init(Default::default()).expect("server init");
-
+		let mut listen = crate::listen::Config::default();
+		listen.unix.bind = Some(path.clone());
 		// The publisher lives on the server, never on the accepted request.
-		let serve = tokio::spawn(server.serve_publish(origin.consume()));
-
-		// `serve` binds the socket; wait for it. Keep the last error, since a bind
-		// failure is the only clue to why it never showed up.
-		const MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
-		let deadline = kio::clock::now().saturating_add(std::time::Duration::from_secs(5));
-		let mut delay = std::time::Duration::from_millis(1);
-		while let Err(err) = tokio::net::UnixStream::connect(&path).await {
-			assert!(kio::clock::now() < deadline, "unix listener never bound: {err}");
-			// Bound to its own statement so the (non-Send) rng doesn't live across the
-			// await, which would make this future unspawnable.
-			let wait = delay.mul_f64(0.5 + rand::rng().random::<f64>() / 2.0);
-			kio::clock::sleep(wait).await;
-			delay = (delay * 2).min(MAX_DELAY);
+		let server = Config {
+			listen,
+			publisher: Some(origin.consume()),
+			..Default::default()
 		}
+		.init_streams()
+		.expect("server init");
+		let mut listener = server.listen().await.expect("listen");
+		let serve = tokio::spawn(async move {
+			let session = listener.accept().await.expect("accept").ok().await.expect("handshake");
+			session.closed().await
+		});
 
 		const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -2888,15 +2841,13 @@ mod tests {
 		assert!(matches!(err, Error::Accept(Transport::Quic)), "{err}");
 	}
 
-	/// A server with nothing to accept from fails `serve_*` at once rather than
-	/// returning as if it had served and stopped.
+	/// A server with nothing to accept from fails its first accept at once rather than
+	/// waiting for a session that can never come.
 	#[tokio::test]
 	async fn serving_nothing_is_an_error() {
 		let server = Config::default().init_streams().expect("server");
-		let err = server
-			.serve_publish(crate::origin::spawn().consume())
-			.await
-			.unwrap_err();
+		let mut listener = server.listen().await.expect("listen");
+		let err = listener.accept().await.err().expect("nothing to accept from");
 		assert!(matches!(err, Error::NoBackend(_)), "{err}");
 	}
 

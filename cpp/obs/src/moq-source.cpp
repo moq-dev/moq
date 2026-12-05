@@ -9,6 +9,7 @@
 #include <moq/moq.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -32,11 +33,17 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "moq-dial.h"
 #include "moq-implementation.h"
 #include "moq-source.h"
 #include "moq-url.h"
 #include "moq-worker.h"
 #include "logger.h"
+
+// moq-mux's DELAY_MAX, in nanoseconds: the cap on a playout delay and on a catalog warmup.
+static constexpr uint64_t kDelayMax = 10'000'000'000;
+// The furthest any Latest join reaches back: the longest playout delay plus the longest warmup.
+static constexpr uint64_t kResumeReach = 2 * kDelayMax;
 
 // Map a catalog video codec string to an FFmpeg codec ID
 static AVCodecID codec_string_to_id(const char *codec, size_t len)
@@ -146,6 +153,16 @@ struct Track {
 	std::unique_ptr<VideoDecoder> video_decoder;
 	AudioLayout audio_layout;
 	uint64_t audio_frames = 0;
+	// A candidate that decoded a frame, which the audio it replaces holds its output for.
+	bool decoding = false;
+	// Where the audio the rendition this one replaces output ends, in OBS nanoseconds, until a
+	// frame passes it.
+	std::optional<uint64_t> resume;
+	// Where the newest frame this track read starts, in OBS nanoseconds.
+	uint64_t latest = 0;
+	// For a decoding candidate, how far the audio it replaces may read on without it decoding
+	// another frame before it counts as stalled, in OBS nanoseconds.
+	uint64_t deadline = 0;
 
 	// Video reads encoded frames to decode here; audio reads PCM moq-audio decoded.
 	std::shared_ptr<moq::MediaTrackConsumer> consumer;
@@ -182,6 +199,16 @@ struct Connection {
 	std::shared_ptr<Track> audio;
 	std::shared_ptr<Track> pending_video;
 	std::shared_ptr<Track> pending_audio;
+	// Where the audio output so far ends, which a replacement on the same timeline resumes at,
+	// even once the track that output it has failed. Set only by a rendition on the catalog's
+	// own broadcast: a sibling's publisher can restart unseen while the catalog stays online.
+	struct AudioEnd {
+		// In OBS nanoseconds.
+		uint64_t at;
+		// The publisher identity that output it.
+		uint64_t identity;
+	};
+	std::optional<AudioEnd> audio_end;
 };
 
 struct moq_source {
@@ -194,6 +221,7 @@ struct moq_source {
 	// Settings - current active connection settings
 	std::string url;
 	std::string broadcast;
+	std::string token;
 	bool keylog = false;
 
 	// The current connection, or null while disconnected. A continuation for any
@@ -323,14 +351,23 @@ static void moq_source_update(void *data, obs_data_t *settings)
 	const char *broadcast_value = obs_data_get_string(settings, "broadcast");
 	const std::string url = url_value ? url_value : "";
 	const std::string broadcast = broadcast_value ? broadcast_value : "";
+	const char *token_value = obs_data_get_string(settings, "bearer_token");
+	// Trimmed like the publish dock's token, since a pasted token often carries a stray newline.
+	std::string token = token_value ? token_value : "";
+	const auto token_start = token.find_first_not_of(" \t\r\n");
+	token = token_start == std::string::npos
+			? std::string()
+			: token.substr(token_start, token.find_last_not_of(" \t\r\n") - token_start + 1);
 	const bool keylog = obs_data_get_bool(settings, "quic_keylog");
 
 	bool settings_changed;
 	{
 		std::lock_guard<std::mutex> lock(ctx->mutex);
-		settings_changed = url != ctx->url || broadcast != ctx->broadcast || keylog != ctx->keylog;
+		settings_changed = url != ctx->url || broadcast != ctx->broadcast || token != ctx->token ||
+				   keylog != ctx->keylog;
 		ctx->url = url;
 		ctx->broadcast = broadcast;
+		ctx->token = token;
 		ctx->keylog = keylog;
 	}
 
@@ -355,6 +392,7 @@ static void moq_source_update(void *data, obs_data_t *settings)
 static void moq_source_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "url", "http://localhost:4443");
+	obs_data_set_default_string(settings, "bearer_token", "");
 	obs_data_set_default_string(settings, "broadcast", "obs/test");
 	obs_data_set_default_bool(settings, "quic_keylog", false);
 }
@@ -366,6 +404,7 @@ static obs_properties_t *moq_source_properties(void *data)
 	obs_properties_t *props = obs_properties_create();
 
 	obs_properties_add_text(props, "url", "URL", OBS_TEXT_DEFAULT);
+	obs_properties_add_text(props, "bearer_token", "Bearer token", OBS_TEXT_PASSWORD);
 	obs_properties_add_text(props, "broadcast", "Broadcast", OBS_TEXT_DEFAULT);
 	// Writes TLS session secrets to the file SSLKEYLOGFILE names, to decrypt a packet
 	// capture; without SSLKEYLOGFILE the dial fails.
@@ -384,11 +423,12 @@ static void moq_source_fail_locked(struct moq_source *ctx)
 	moq_source_blank_video(ctx);
 }
 
-// The source dials with the defaults, plus the TLS key log when the user opts in.
-static moq::ClientConfig moq_source_client_config(bool keylog)
+static moq::ClientConfig moq_source_client_config(const moq_source &ctx)
 {
 	moq::ClientConfig config;
-	config.quic.keylog = keylog;
+	config.quic.keylog = ctx.keylog;
+	if (!ctx.token.empty())
+		config.tokens = {ctx.token};
 	config.implementation = MoQImplementation();
 	return config;
 }
@@ -401,12 +441,32 @@ static void moq_source_reconnect(struct moq_source *ctx)
 	// Blank video while reconnecting to avoid showing stale frames
 	moq_source_blank_video(ctx);
 
+	if (!ctx->token.empty()) {
+		const auto scheme = ctx->url.substr(0, ctx->url.find(':'));
+		if (scheme.empty() ||
+		    scheme.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") !=
+			    std::string::npos ||
+		    MoQDial::IsCleartext(scheme)) {
+			LOG_ERROR("Bearer token requires a secure relay URL");
+			return;
+		}
+		// Unix dials carry the request target in the URL's path query parameter.
+		const bool unix_socket = strncasecmp(scheme.c_str(), "unix", 5) == 0;
+		auto target = ctx->url.substr(0, ctx->url.find('#'));
+		if (unix_socket)
+			target = MoQQueryValue(target, "path").value_or("");
+		if (MoQQueryValue(target, "jwt")) {
+			LOG_ERROR("Remove the URL's jwt parameter before setting a bearer token");
+			return;
+		}
+	}
+
 	auto conn = std::make_shared<Connection>();
 	conn->url = ctx->url;
 	conn->broadcast = ctx->broadcast;
 	// Neither origin side is wired, so the session's consume side carries the
 	// remote's announcements.
-	auto client = moq::Client::init(moq_source_client_config(ctx->keylog));
+	auto client = moq::Client::init(moq_source_client_config(*ctx));
 	if (!client) {
 		// Already disconnected and blanked above.
 		LOG_ERROR("Failed to create MoQ client: %s", client.error().to_string().c_str());
@@ -806,6 +866,27 @@ static void moq_source_stop_audio(const std::shared_ptr<Connection> &conn, const
 static void moq_source_read_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				  const std::shared_ptr<Track> &track);
 
+// An audio track's current playout delay, in OBS nanoseconds.
+static uint64_t moq_source_audio_delay(const Track &track)
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(track.audio_consumer->delay()).count();
+}
+
+// Whether an audio track is served by the catalog's own broadcast rather than a sibling.
+static bool moq_source_audio_own_broadcast(const Track &track)
+{
+	return !track.audio_config->broadcast || track.audio_config->broadcast->empty();
+}
+
+// An audio track's catalog warmup, capped as moq-audio caps it, in OBS nanoseconds.
+static uint64_t moq_source_audio_warmup(const Track &track)
+{
+	if (!track.audio_config || !track.audio_config->warmup)
+		return 0;
+	const auto warmup = std::chrono::duration_cast<std::chrono::nanoseconds>(*track.audio_config->warmup);
+	return std::min(static_cast<uint64_t>(warmup.count()), kDelayMax);
+}
+
 // Takes one decoded read under the source lock. A candidate's first frame commits it, and
 // any failure stops the track. On a frame `audio` points into it, for output once the lock
 // is released. A gap or encoder end needs nothing here: OBS buffers by timestamp, so the
@@ -842,14 +923,62 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 		moq_source_stop_audio(conn, track);
 		return false;
 	}
+	const uint64_t frames = plane / sizeof(float);
+	// The same broadcast timeline video stamps, in the nanoseconds OBS expects.
+	const uint64_t timestamp = moq_source_nanoseconds(frame.timestamp);
+	// A candidate's Latest join reaches back over audio the rendition it replaces already
+	// output, so it resumes where that ended, fixed at its first decoded frame: the old one holds
+	// its output from then, or a candidate trailing it would never catch up. Only the same
+	// publisher identity's own broadcast provably continues that timeline. A sibling broadcast's
+	// publisher can restart without a new identity, so a sibling rendition plays whole and may
+	// replay up to its delay plus warmup rather than drop fresh audio.
+	const bool own = moq_source_audio_own_broadcast(*track);
+	if (track == conn->pending_audio) {
+		if (!track->decoding && own && conn->audio_end && conn->audio_end->identity == track->identity)
+			track->resume = conn->audio_end->at;
+		track->decoding = true;
+		// Each frame of a healthy candidate lands within its playout delay of the last, and the
+		// old one's within its own, so a candidate silent for both plus its warmup has stalled.
+		if (conn->audio)
+			track->deadline = conn->audio->latest + moq_source_audio_delay(*track) +
+					  moq_source_audio_warmup(*track) + moq_source_audio_delay(*conn->audio);
+	}
+	track->latest = timestamp;
+	// It still reads, so it plays on if the candidate fails or stalls before its first output.
+	if (track == conn->audio && conn->pending_audio && conn->pending_audio->decoding) {
+		if (timestamp <= conn->pending_audio->deadline) {
+			moq_source_read_audio(ctx, conn, track);
+			return false;
+		}
+		LOG_WARNING("Replacement audio track stalled, keeping the current one");
+		moq_source_discard_candidate(conn, conn->pending_audio);
+	}
+	// A frame further back than any join reaches is on a timeline that does not continue the
+	// old one, so it plays whole.
+	uint64_t skip = 0;
+	if (track->resume) {
+		const uint64_t at = *track->resume;
+		if (timestamp < at && at - timestamp <= kResumeReach) {
+			skip = std::min(frames, ((at - timestamp) * layout.sample_rate + 500'000'000) / 1'000'000'000);
+			if (skip == frames) {
+				moq_source_read_audio(ctx, conn, track);
+				return false;
+			}
+		}
+		track->resume.reset();
+	}
 	for (uint32_t i = 0; i < layout.channels; i++)
-		audio.data[i] = frame.data.data() + i * plane;
-	audio.frames = static_cast<uint32_t>(plane / sizeof(float));
+		audio.data[i] = frame.data.data() + i * plane + skip * sizeof(float);
+	audio.frames = static_cast<uint32_t>(frames - skip);
 	audio.speakers = layout.speakers;
 	audio.format = AUDIO_FORMAT_FLOAT_PLANAR;
 	audio.samples_per_sec = layout.sample_rate;
-	// The same broadcast timeline video stamps, in the nanoseconds OBS expects.
-	audio.timestamp = moq_source_nanoseconds(frame.timestamp);
+	audio.timestamp = timestamp + skip * 1'000'000'000 / layout.sample_rate;
+	if (own)
+		conn->audio_end = Connection::AudioEnd{
+			audio.timestamp + uint64_t(audio.frames) * 1'000'000'000 / layout.sample_rate, track->identity};
+	else
+		conn->audio_end.reset();
 
 	if (track == conn->pending_audio)
 		conn->audio = std::move(conn->pending_audio);
@@ -1085,6 +1214,10 @@ static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<C
 		output.format = moq::AudioSampleFormat::kF32Planar;
 		output.sample_rate = layout->sample_rate;
 		output.channels = layout->channels;
+		// A live player joins the playout delay plus the warmup behind the live edge instead of
+		// replaying the track's backlog. A switch's replacement reaches back over audio the
+		// rendition it replaces already output, which it drops (see moq_source_on_audio_read).
+		output.start = moq::DecodeStart::kLatest;
 		// Follows the rendition's broadcast and track itself, like moq_source_subscribe_track.
 		track->call =
 			moq::AudioConsumer::subscribe(conn->consumer, id, config, output)

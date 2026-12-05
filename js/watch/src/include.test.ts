@@ -6,24 +6,21 @@ import { Identity, Origin, Path, Time, type Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { key } from "../../json/src/key.test-util.ts";
 import { wireOf } from "../../net/src/wire.ts";
-import { Broadcast } from "./broadcast";
+import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
-import { Source } from "./video/source";
-import { stubSupport } from "./webcodecs.test-util";
+import { Source } from "./video/source.ts";
+import { waitFor } from "./wait-for.test-util.ts";
+import { stubSupport } from "./webcodecs.test-util.ts";
 
 function publish(origin: Origin.Producer, path: string, identity?: Identity.Valid) {
 	const publication = origin.route(Path.from(path), { identity: identity && { id: identity, epoch: 0n } });
 	return publication.broadcast;
 }
 
-const settle = async (): Promise<void> => {
-	for (let i = 0; i < 5; i++) await yieldNow();
-};
-
 // Resolves once nobody subscribes to the track.
 async function unwanted(track: Track.Producer): Promise<void> {
 	const { wanted } = track.demand();
-	while (wanted.peek()) await wanted.changed();
+	await waitFor(wanted, (value) => !value);
 }
 
 const video = (codec: string) => ({ codec, container: { kind: "legacy" as const } });
@@ -59,7 +56,7 @@ it("reads a listed include's catalog but no media, keeping its rendition IDs its
 	const selection = new Effect();
 	try {
 		catalog.update({ video: { renditions: { video: video("vp8") } } }, key());
-		await settle();
+		await waitFor(source.out.catalog, (value) => Object.hasOwn(value?.video?.renditions ?? {}, "video/video"));
 		expect(source.out.catalog.peek()?.include).toEqual(root.include);
 		// The root selects every include it lists: it reads the catalog, but subscribes no media.
 		expect(includeCatalog.demand().wanted.peek()).toBe(true);
@@ -71,12 +68,12 @@ it("reads a listed include's catalog but no media, keeping its rendition IDs its
 		});
 
 		const child = source.include(selection, "video");
-		await settle();
+		await waitFor(child.out.catalog, (value) => value?.video?.renditions.video?.codec === "vp8");
 		expect(child.out.catalog.peek()?.video?.renditions.video?.codec).toBe("vp8");
 
 		const media = new Source({ broadcast: child, target: { name: "video" } });
 		selection.cleanup(() => media.close());
-		await settle();
+		await waitFor(media.out.track, (value) => value === "video");
 		expect(media.out.track.peek()).toBe("video");
 		const frames = child
 			.relativeBroadcast(selection, media.out.config.peek()?.broadcast)
@@ -127,12 +124,12 @@ it("reads an unavailable include as offline without touching the parent", async 
 	});
 	const selection = new Effect();
 	try {
-		await settle();
 		const missing = source.include(selection, "missing");
 		const { value: request } = await requests.next();
 		expect(request?.path).toBe(Path.from("room/absent.hang"));
 		request?.reject(new Error("include unavailable"));
-		await settle();
+		await waitFor(missing.out.status, (value) => value === "offline");
+		await waitFor(source.out.status, (value) => value === "live");
 		// Like a rendition's reference, an unavailable include is offline, not an error.
 		expect(missing.out.active.peek()).toBeUndefined();
 		expect(missing.out.error.peek()).toBeUndefined();
@@ -161,7 +158,8 @@ it("reports an include outside the origin's scope as an error, leaving the paren
 	const owner = new Effect();
 	try {
 		const child = parent.include(owner, "outside");
-		await settle();
+		await waitFor(child.out.status, (value) => value === "error");
+		await waitFor(parent.out.status, (value) => value === "live");
 		expect(child.out.active.peek()).toBeUndefined();
 		expect(child.out.error.peek()?.message).toContain("outside the origin scope");
 		expect(parent.out.status.peek()).toBe("live");
@@ -176,6 +174,7 @@ it("tracks the include entry without reopening it on unrelated catalog updates",
 	const origin = new Origin.Producer();
 	publish(origin, "room/main.hang");
 	const firstCatalog = defined(publish(origin, "room/first.hang").createTrack(Catalog.TRACK));
+	new Json.Snapshot.Producer<Catalog.Root>({ track: firstCatalog, deltas: false }).update({}, key());
 	publish(origin, "room/second.hang");
 	const catalog = new Signal(Catalog.RootSchema.parse({ include: { extra: { broadcast: "./first.hang" } } }));
 	const parent = new Broadcast({
@@ -188,7 +187,8 @@ it("tracks the include entry without reopening it on unrelated catalog updates",
 	const owner = new Effect();
 	try {
 		const child = parent.include(owner, "extra");
-		await settle();
+		await waitFor(child.out.status, (value) => value === "live");
+		await waitFor(parent.out.status, (value) => value === "live");
 		const active = child.out.active.peek();
 		expect(active?.path).toBe(Path.from("room/first.hang"));
 
@@ -206,18 +206,19 @@ it("tracks the include entry without reopening it on unrelated catalog updates",
 				metadata: "changed",
 			}),
 		);
-		await settle();
+		// An unrelated catalog update should leave the child handle and demand unchanged.
+		await yieldNow();
 		expect(child.out.active.peek()).toBe(active);
 		expect(withdrawals).toBe(0);
 
 		// A changed path is a different reference, so the child follows it.
 		catalog.set(Catalog.RootSchema.parse({ include: { extra: { broadcast: "./second.hang" } } }));
-		await settle();
+		await waitFor(child.out.active, (value) => value?.path === Path.from("room/second.hang"));
 		expect(child.out.active.peek()?.path).toBe(Path.from("room/second.hang"));
 
 		// Removing the entry disables the child.
 		catalog.set(Catalog.RootSchema.parse({}));
-		await settle();
+		await waitFor(child.out.active, (value) => value === undefined);
 		expect(child.in.enabled.peek()).toBe(false);
 		expect(child.out.active.peek()).toBeUndefined();
 	} finally {
@@ -245,12 +246,12 @@ it("follows a restarted contributor", async () => {
 	const owner = new Effect();
 	try {
 		const following = parent.include(owner, "following");
-		await settle();
+		await waitFor(following.out.active, (value) => value?.identity === oldIdentity);
 		expect(following.out.active.peek()?.identity).toBe(oldIdentity);
 
 		// The announcement is the online signal: the entry follows the restart.
 		const replacement = publish(origin, "room/extra.hang", newIdentity);
-		await settle();
+		await waitFor(following.out.active, (value) => value?.identity === newIdentity);
 		expect(following.out.active.peek()?.identity).toBe(newIdentity);
 		replacement.close();
 	} finally {
@@ -275,13 +276,13 @@ it("pins the first identity of an include when not following announcements", asy
 	const owner = new Effect();
 	try {
 		const child = parent.include(owner, "extra");
-		await settle();
+		await waitFor(child.out.active, (value) => value?.path === Path.from("room/extra.hang"));
 		const pinned = child.out.active.peek();
 		expect(pinned?.path).toBe(Path.from("room/extra.hang"));
 
 		// A restart ends the pinned identity without moving the child to the new one.
 		const second = publish(origin, "room/extra.hang", Identity.random());
-		await settle();
+		await waitFor(child.out.active, (value) => value === undefined);
 		expect(child.out.active.peek()).toBeUndefined();
 		expect(child.out.error.peek()).toBeUndefined();
 		second.close();
@@ -318,14 +319,15 @@ it("shares the parent's resolution across catalog updates", async () => {
 	try {
 		const sibling = parent.include(owner, "sibling");
 		const self = parent.include(owner, "self");
-		await settle();
+		await waitFor(sibling.out.active, (value) => value?.identity === served);
+		await waitFor(self.out.active, (value) => value !== undefined && value === parent.out.active.peek());
 		const held = sibling.out.active.peek();
 		expect(held?.identity).toBe(served);
 		// A self-reference is the parent's own handle, not a request of its own. An empty one is
 		// too, and is named like the parent, so its own references resolve against the same base.
 		expect(self.out.active.peek()).toBe(parent.out.active.peek());
 		const empty = parent.include(owner, "empty");
-		await settle();
+		await waitFor(empty.out.active, (value) => value !== undefined && value === parent.out.active.peek());
 		expect(empty.in.name.peek()).toBe(Path.from("room/main.hang"));
 		expect(empty.in.enabled.peek()).toBe(true);
 
@@ -340,7 +342,8 @@ it("shares the parent's resolution across catalog updates", async () => {
 		// An update keeps the same handle rather than resolving the path again. Forced, since an
 		// equal catalog would not notify.
 		catalog.set(entries(), true);
-		await settle();
+		// Re-emitting the same entries should leave the handles and demand unchanged.
+		await yieldNow();
 		expect(sibling.out.active.peek()).toBe(held);
 		expect(self.out.active.peek()).toBe(parent.out.active.peek());
 		expect(withdrawals).toBe(0);
@@ -409,7 +412,7 @@ it("offers every include's renditions to selection, subscribing only the selecte
 	const source = new Source({ broadcast, rate });
 	const selection = new Effect();
 	try {
-		await settle();
+		await waitFor(broadcast.out.catalog, (value) => Object.hasOwn(value?.video?.renditions ?? {}, "ladder/remote"));
 		const ref = { broadcast: "ladder.hang" as Path.Relative };
 		expect(broadcast.out.catalog.peek()?.video?.renditions).toEqual({
 			hd: sized(1920, 1080, 5_000_000),
@@ -429,12 +432,13 @@ it("offers every include's renditions to selection, subscribing only the selecte
 		for (const track of [parentHd, high, low, ladderHd, remote]) expect(track.demand().wanted.peek()).toBe(false);
 
 		// One selection spans the root and its include, and the config says where the media lives.
+		await waitFor(source.out.track, (value) => value === "ladder/360p");
 		expect(source.out.track.peek()).toBe("ladder/360p");
 		rate.set(10_000_000);
-		await settle();
+		await waitFor(source.out.track, (value) => value === "hd");
 		expect(source.out.track.peek()).toBe("hd");
 		rate.set(3_000_000);
-		await settle();
+		await waitFor(source.out.track, (value) => value === "ladder/720p");
 		const selected = source.out.config.peek();
 		expect(source.out.track.peek()).toBe("ladder/720p");
 		expect(selected?.broadcast).toBe(ref.broadcast);
@@ -454,12 +458,17 @@ it("offers every include's renditions to selection, subscribing only the selecte
 
 		// The root's own ID always wins over an include's.
 		catalog.set(root({ hd: sized(1920, 1080, 5_000_000), "ladder/360p": sized(640, 360, 500_000) }));
-		await settle();
+		await waitFor(
+			broadcast.out.catalog,
+			(value) =>
+				value?.video?.renditions["ladder/360p"]?.broadcast === undefined &&
+				value?.video?.renditions["ladder/360p"] !== undefined,
+		);
 		expect(broadcast.out.catalog.peek()?.video?.renditions["ladder/360p"]).toEqual(sized(640, 360, 500_000));
 
 		// Dropping the entry drops its renditions and releases its catalog.
 		catalog.set(Catalog.RootSchema.parse({ video: { renditions: { hd: sized(1920, 1080, 5_000_000) } } }));
-		await settle();
+		await waitFor(broadcast.out.catalog, (value) => Object.keys(value?.video?.renditions ?? {}).join(",") === "hd");
 		expect(Object.keys(broadcast.out.catalog.peek()?.video?.renditions ?? {})).toEqual(["hd"]);
 		expect(broadcast.out.catalog.peek()?.audio).toBeUndefined();
 		await unwanted(ladderTrack);
@@ -489,7 +498,7 @@ it("dedupes an include's rendition against the root's", async () => {
 		}),
 	});
 	try {
-		await settle();
+		await waitFor(parent.out.catalog, (value) => Object.hasOwn(value?.video?.renditions ?? {}, "v"));
 		// The root already lists the include's media, so it is listed once.
 		expect(Object.keys(parent.out.catalog.peek()?.video?.renditions ?? {})).toEqual(["v"]);
 	} finally {
@@ -530,7 +539,7 @@ it("takes a missing section's display settings from the include whose renditions
 		}),
 	});
 	try {
-		await settle();
+		await waitFor(parent.out.catalog, (value) => value?.video?.rotation === 180);
 		const section = parent.out.catalog.peek()?.video;
 		expect(Object.keys(section?.renditions ?? {})).toEqual(["b/v"]);
 		expect(section?.rotation).toBe(180);

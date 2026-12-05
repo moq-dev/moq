@@ -77,8 +77,23 @@ moq-transport the subscription starts after Largest Object, so the relay does no
 the group on it: a subscriber, Rust or JS, and the relay toward its publisher, recover the
 head with a joining FETCH before draft 22 and a fill from it.
 
-`--tail` runs the FETCH round, the late joins, and the five finite-tail lanes. The
+`--tail` runs the FETCH round, the late joins, the lite-07 delivery lane, and the five finite-tail lanes. The
 wire-compat lanes, which swap in released relays and clients, skip them.
+
+A lite-07 delivery lane runs Rust-to-Rust and Rust/Node/Bun in both directions, one
+subscriber session through the relay. The publisher serves a millisecond track whose groups
+start every second and end at the next (`GROUP_END`), four frames each whose payload is its own
+timestamp, with one group retracted and the newest declaring no end, so no wall clock ages it
+out before the latest join reads it, beside an untimed compressed track and a datagram track.
+The subscriber checks, in order: the TRACKS listing and every listed info field; a `Time` range
+naming the groups containing both ends; two ranges of their own priority and order; one group
+fetched by its exact start; a bounded range across the retracted group, which ends only once
+`SUBSCRIBE_SKIP` accounts for it; the latest group; a live join two seconds behind the live
+edge; a `SUBSCRIBE_UPDATE` retuning it and adding a history range; an explicit refresh, which
+the publisher answers with a new group; the listing's removal and finishes; and the declared
+end. Every frame's timestamp and payload is checked. The subscriber's `live`, `tracks`, and
+`end` lines step the publisher, so no step races a timer. See
+[`clients/rust/lite07.rs`](clients/rust/lite07.rs).
 
 On lite-07, Node and Bun also replace tracks in a claimed broadcast through the
 relay over WebSocket and WebTransport. Pre-connected readers subscribe immediately
@@ -129,7 +144,10 @@ every connection the round opened, and fails the round for any connection the re
 timed out instead. A client that stalls and reconnects therefore fails, rather than
 passing as a slow cell, even when the idle-out lands after its cell finished. The
 check covers runs built from this checkout; the wire-compat lanes, which swap in
-released relays and clients, skip it.
+released relays and clients, skip it. The same runs also fail for a publisher still
+up 10 s after its stop (the CLI imports with `--linger 0s`, so it closes on EOF),
+and for any log line saying a `track::Producer` was dropped without `finish()` or
+`abort()`.
 
 Whenever the browser subscriber is in the run, the matrix ends with a close-code
 case: Chromium dials the relay with a token its public rules refuse, and
@@ -206,7 +224,7 @@ Go, and C++ clients (read through moq-ffi before they start), and the native
 JS subscribers. A cell whose grant is missing or wrong fails even when media
 flowed. libmoq's frozen ABI and GStreamer expose no grant, and the browser's
 shared connection keeps its session private, so their cells check media alone. AUTH is only on the work-in-progress
-moq-lite-07, so the printing clients dial `moq-lite-07-wip` alone and a printing
+moq-lite-07, so the printing clients dial `moq-lite-07` alone and a printing
 client that reports nothing never got its grant. The native JS subscribers dial
 WebTransport alone and offer it there. The rest keep
 their defaults, so the matrix also crosses versions through the relay, which
@@ -604,10 +622,8 @@ clients/
 
 ## CI
 
-`.github/workflows/interop.yml` runs the full matrix nightly (and on demand, and on
-release PRs that touch `test/interop/`), then again with `--versions ietf`. A
-release PR's moq-transport step runs only drafts 18 and 22 between Rust and native
-JS. A red cell means a real interop break in the current tree.
+`.github/workflows/interop.yml` runs the full matrix nightly (and on demand), then
+again with `--versions ietf`. A red cell means a real interop break in the current tree.
 
 The scheduled run on `main` publishes its report to <https://git.moq.dev/interop/>;
 every other run keeps it as the `interop-report` artifact. The report is a pass/fail

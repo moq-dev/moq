@@ -110,16 +110,20 @@ final class ConnectOptions {
   );
 }
 
-/// QUIC transport tuning for [ConnectOptions.quic]; the WebSocket fallback
-/// ignores it. Null fields keep the library or backend default.
+/// QUIC transport tuning for [ConnectOptions.quic]. The WebSocket fallback
+/// takes only [maxStreams], [idleTimeout], [idleTimeoutUnlimited], and
+/// [pingInterval], with a 30s idle timeout when [idleTimeout] is null and
+/// [idleTimeoutUnlimited] is false. Null fields keep the library or backend
+/// default.
 final class QuicConfig {
   /// Cap on the concurrent QUIC streams the peer may open toward this
   /// connection. MoQ opens one stream per group, so a subscriber to many
   /// tracks may want this raised.
   final int? maxStreams;
 
-  /// How long an idle QUIC connection survives before it is dropped. Null uses
-  /// 10s, and zero is refused.
+  /// How long an idle connection survives before it is dropped. Null keeps each
+  /// transport's own default, which [idleTimeoutDefaults] reports; set, it
+  /// governs the WebSocket fallback too. Zero is refused.
   final Duration? idleTimeout;
 
   /// Never drop an idle connection locally; the peer's idle timeout still
@@ -127,7 +131,7 @@ final class QuicConfig {
   final bool idleTimeoutUnlimited;
 
   /// How often an idle QUIC connection sends a PING; null derives it from the
-  /// idle timeout both ends settle on, and zero is refused.
+  /// effective idle timeout, and zero is refused.
   final Duration? pingInterval;
 
   /// UDP generic segmentation offload; null leaves the choice to the backend.
@@ -191,6 +195,10 @@ final class WebSocketConfig {
 /// The protocol versions offered by default, most preferred first, spelled the
 /// way [ConnectOptions.versions] takes them.
 List<String> versions() => moqVersions();
+
+/// The default idle timeouts for QUIC and QMux (including WebSocket), for
+/// display while [QuicConfig.idleTimeout] is unset.
+IdleTimeouts idleTimeoutDefaults() => moqIdleTimeoutDefaults();
 
 /// Start native logging at `error`, `warn`, `info`, `debug`, or `trace` (empty
 /// for `info`); a set `RUST_LOG` overrides it. Throws on a second call.

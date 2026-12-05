@@ -117,7 +117,7 @@ test("a cut compressed group preserves its committed frames before returning its
 	const reader = group.mirror();
 	group.writeFrame({ payload, timestamp: Timestamp.unscaled(group.start) });
 	const cut = new Error("cut");
-	group.abort(cut);
+	hooks.abortGroup(group, cut);
 	expect((await reader.readFrame())?.payload).toEqual(payload);
 	await expect(reader.readFrame()).rejects.toThrow(cut);
 	track.finish();

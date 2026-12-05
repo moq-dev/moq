@@ -491,11 +491,11 @@ impl Model {
 				}
 				let parts = copy.groups.get_mut(&group).map(Vec::as_mut_slice).unwrap_or_default();
 				for writer in parts.iter_mut().filter_map(|part| part.writer.take()) {
-					let _ = writer.abort(Error::Stream(GIVE_UP));
+					let _ = writer.handle().abort(Error::Stream(GIVE_UP));
 				}
 				// A fetched tail is not the live feed's: the feed reports the group dropped.
 				if !parts.iter().any(|part| part.from == 0) {
-					copy.track.drop_groups(group..group + 1, GIVE_UP);
+					copy.track.drop_groups(group..group + 1);
 				}
 				publisher.given_up.insert(group);
 			}
@@ -597,7 +597,7 @@ impl Model {
 		copy.serving.abort();
 		for part in copy.groups.into_values().flatten() {
 			if let Some(writer) = part.writer {
-				let _ = writer.abort(route_failure());
+				let _ = writer.handle().abort(route_failure());
 			}
 		}
 		let _ = copy.track.abort(route_failure());
@@ -845,6 +845,10 @@ impl Model {
 							index,
 							format!("group {key} out of order after {:?}", reader.handed),
 						));
+					}
+					// A gap is a group the reader will not return.
+					if matches!(reader.cursor, Some(Cursor::Ordered(_))) && reader.dropped.contains(&key) {
+						return Err(fail(index, format!("group {key} handed out after its gap")));
 					}
 					// Only an arrival cursor says where its range resolved.
 					let resolved = match reader.cursor.as_mut().unwrap() {
@@ -1107,6 +1111,8 @@ impl Model {
 			.collect();
 		if reader.spec.ordered {
 			owed.retain(|group| before.is_none_or(|before| *group > before));
+			// What it returned as a gap it never returns, even once a later route carries it.
+			owed.retain(|group| !reader.dropped.contains(group));
 		}
 		match reader.end {
 			Some(Ok(())) => owed.retain(|group| reader.carried.contains(group)),
@@ -1233,6 +1239,30 @@ fn regressions() {
 		drops,
 	};
 	let cases = [
+		// An ordered read that returned group 0 as a gap, once its only route gave it up,
+		// never returns it, though a route that comes up later carries it.
+		Case {
+			ops: vec![
+				Op::Join {
+					reader: 0,
+					spec: spec(true, Budget::Hour, None, false),
+				},
+				Op::GiveUp {
+					identity: 0,
+					slot: 0,
+					group: 0,
+				},
+				Op::Up { identity: 0, slot: 1 },
+				Op::Write {
+					identity: 0,
+					slot: 1,
+					group: None,
+					frames: 1,
+				},
+				Op::Down { identity: 0, slot: 0 },
+			],
+			finish: false,
+		},
 		// Draining the replaced copies once the track finishes leaves the serving copy's
 		// budget alone, so a short-budget read ends after its route flaps back.
 		Case {

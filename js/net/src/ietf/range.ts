@@ -8,7 +8,6 @@ import type { Cursor, Reader } from "../stream.ts";
 import type { Timescale } from "../time.ts";
 import type * as track from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
-import { isDraft20 } from "./filter.ts";
 import { decodeFetchObject, EndOfRange, hasGroupEnd, objectDeltaBias, objectTime } from "./object.ts";
 import type { IetfVersion } from "./version.ts";
 
@@ -24,7 +23,6 @@ export class RangeFetch {
 	readonly bound?: number;
 	readonly #track: track.Producer;
 	readonly #timescale?: Timescale;
-	readonly #timestampIds: boolean;
 	readonly #version: IetfVersion;
 	readonly #changed = new Signal(0);
 	readonly #stop = new AbortController();
@@ -39,7 +37,6 @@ export class RangeFetch {
 		first: bigint;
 		track: track.Producer;
 		timescale?: Timescale;
-		timestampIds?: boolean;
 		last: bigint;
 		bound?: number;
 		version: IetfVersion;
@@ -50,7 +47,6 @@ export class RangeFetch {
 		this.bound = options.bound;
 		this.#track = options.track;
 		this.#timescale = options.timescale;
-		this.#timestampIds = options.timestampIds ?? false;
 		this.#version = options.version;
 	}
 
@@ -76,7 +72,8 @@ export class RangeFetch {
 	/** Abort only this stream's unfinished group and refuse what it still owes. Complete history stays cached. */
 	cancel(err: Error): void {
 		if (this.#finished) return;
-		this.#current?.producer?.abort(err);
+		const producer = this.#current?.producer;
+		if (producer) hooks.abortGroup(producer, err);
 		this.fill.refuseGroups(this.#next, this.last + 1n, err);
 		this.#finish(err);
 	}
@@ -206,14 +203,14 @@ export class RangeFetch {
 						: object.object;
 				if (id === undefined || !Number.isSafeInteger(id) || id < next)
 					throw new ProtocolViolation("FETCH object ID decreased");
-				if (!this.#timestampIds && id !== next) throw new Error("FETCH object gap is unsupported");
+				// A timed track's Object IDs are timestamp offsets, which skip ticks; an untimed
+				// track's are dense.
+				if (this.#timescale === undefined && id !== next) throw new Error("FETCH object gap is unsupported");
 				if (key === this.last && this.bound !== undefined && id >= this.bound)
 					throw new ProtocolViolation("FETCH continued past FETCH_OK's End Location");
 				const producer = this.#current?.producer;
 				if (producer) {
-					const timestamp = this.#timestampIds
-						? objectTime(this.#timescale, producer.start, BigInt(id), object.tie ?? 0n)
-						: objectTime(this.#timescale, producer.start);
+					const timestamp = objectTime(this.#timescale, producer.start, BigInt(id), object.tie ?? 0n);
 					if (object.payload) producer.writeFrame({ payload: object.payload, timestamp });
 					else if (
 						!(await untilAborted(
@@ -227,14 +224,15 @@ export class RangeFetch {
 				next = id + 1;
 				first = false;
 			}
-			if (
-				!isDraft20(version) &&
-				this.bound !== undefined &&
-				(this.#current?.key !== this.last || next < this.bound)
-			)
-				throw new ProtocolViolation("FETCH ended before FETCH_OK's End Location");
+			// End Location is the range covered, not the last object sent, on every draft: objects
+			// missing before it do not exist, as timestamp Object IDs skip ticks. A group bounded
+			// inside that the stream never reached is refused for now instead, since objects past
+			// the bound may still be written. Mirrors the Rust `RangeWriter::settle`.
 			this.#closeGroup();
-			this.fill.dropGroups(this.#next, this.last + 1n);
+			if (this.bound !== undefined && this.#next <= this.last) {
+				this.fill.dropGroups(this.#next, this.last);
+				this.fill.refuseGroups(this.last, this.last + 1n, new NotFound("FETCH ended before its bounded group"));
+			} else this.fill.dropGroups(this.#next, this.last + 1n);
 			this.#finish();
 		} catch (cause) {
 			const err = error(cause);

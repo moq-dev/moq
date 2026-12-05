@@ -1,17 +1,18 @@
 /**
- * A typed failure code from draft-lcurley-moq-e2ee. `duplicate` is a datagram event, never thrown.
+ * A typed failure code from draft-lcurley-moq-e2ee.
  *
  * - `invalid_secret`: the secret is not 32 bytes, or not a nonextractable HKDF key with `deriveBits`.
- * - `identity`: an integer is outside the profile bounds, a `bytes` field exceeds 65535, an epoch is
- *   not canonical UUIDv7 text, or a physical name does not parse.
- * - `exhausted`: the next AEAD operation would exceed `2^24` uses of that key or `2^36` plaintext bytes.
- * - `reuse`: encrypting at a timestamp or group this generation already allocated, or producing a track it already claimed.
+ * - `profile`: the credential names a profile this package does not implement.
+ * - `identity`: an integer is outside the profile bounds, a `bytes` field exceeds 65535, an
+ *   instance is not a named identity, or a physical name does not parse.
+ * - `reuse`: encrypting at a group start or datagram timestamp this generation already allocated
+ *   for that name.
  * - `oversize`: plaintext plus tag exceeds the transport payload limit, or a ciphertext is shorter
  *   than the tag or larger than that limit.
  * - `authentication`: AEAD open failed, including relocation across any identity field, or a
  *   physical name does not open under its generation.
  */
-export type Code = "invalid_secret" | "identity" | "exhausted" | "reuse" | "oversize" | "authentication";
+export type Code = "invalid_secret" | "profile" | "identity" | "reuse" | "oversize" | "authentication";
 
 /** A profile failure; the message is the {@link Code}, and never carries secrets, keys, or plaintext. */
 export class Failure extends Error {

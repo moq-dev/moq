@@ -3,8 +3,7 @@ name: OSS Scanner
 # Builds .oss-scanner/ with Anthropic's own tools/check, so the image the
 # scanner builds from main keeps working. Nightly, because a new native
 # dependency in any in-scope crate or a rule change upstream breaks it without
-# touching these files; on release pull requests only when the files themselves
-# change.
+# touching these files.
 #
 # Outside Nix, like android.yml: the dev shell's store would compete for the
 # disk the ~20 GB scanner image needs, and the image brings its own toolchain.
@@ -31,14 +30,13 @@ jobs:
 
       - uses: ./.github/actions/just
 
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: uv
 
-      # tools/check clones the repository anonymously, so point it at the pushed
-      # head: the PR's own repository and branch, or this branch on a schedule.
+      # tools/check clones the repository anonymously, so point it at this branch.
       - name: tools/check
         run: just oss-scanner "$REF" "$REPO"
         env:
-          REF: ${{ github.head_ref || github.ref_name }}
-          REPO: ${{ github.event.pull_request.head.repo.html_url || format('{0}/{1}', github.server_url, github.repository) }}
+          REF: ${{ github.ref_name }}
+          REPO: ${{ github.server_url }}/${{ github.repository }}

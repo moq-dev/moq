@@ -1,6 +1,6 @@
 import type { Effect } from "@moq/signals";
-import type MoqWatch from "../../element";
-import { icon, mute, volumeHigh, volumeLow, volumeMedium } from "../icons";
+import type MoqWatch from "../../element.ts";
+import { icon, mute, volumeHigh, volumeLow, volumeMedium } from "../icons.ts";
 
 function volumeIcon(volumePct: number, muted: boolean): string {
 	if (muted || volumePct === 0) return mute;

@@ -104,8 +104,8 @@ For a QMux version without a Record layer (such as draft-ietf-quic-qmux-00), eac
 
 # Keep-Alive and Idle Timeout {#keepalive}
 WebSocket has no built-in idle timeout.
-An endpoint SHOULD send periodic WebSocket Ping frames {{RFC6455}} and close the connection if no WebSocket frame (binary, Ping, or Pong) arrives within a local timeout (for example, 5-second pings and a 30-second timeout).
-This operates independently of QMux's `max_idle_timeout` and `QX_PING`, either of which MAY also be used.
+For a QMux version that negotiates `max_idle_timeout` and carries `QX_PING` (draft-ietf-quic-qmux-01 and later), those bound a silent peer, and an endpoint need not send WebSocket Ping frames.
+For a QMux version without them (such as draft-ietf-quic-qmux-00), an endpoint SHOULD send periodic WebSocket Ping frames {{RFC6455}} and close the connection if no WebSocket frame (binary, Ping, or Pong) arrives within a local timeout (for example, 9-second pings and a 30-second timeout).
 
 
 # Connection Close {#close}

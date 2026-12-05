@@ -23,6 +23,7 @@ pub enum KeyOperation {
 /// <https://datatracker.ietf.org/doc/html/rfc7518#section-6>
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kty")]
+#[non_exhaustive]
 pub enum KeyMaterial {
 	/// <https://datatracker.ietf.org/doc/html/rfc7518#section-6.2>
 	EC {
@@ -598,7 +599,7 @@ impl Key {
 	pub(crate) fn verify_claims(&self, token: &str) -> crate::Result<Claims> {
 		self.check_kid(token)?;
 
-		let mut validation = jsonwebtoken::Validation::new(self.algorithm.into());
+		let mut validation = jsonwebtoken::Validation::new(self.algorithm.jwt());
 		validation.required_spec_claims = Default::default();
 		validation.validate_exp = false;
 		validation.validate_nbf = false;
@@ -639,7 +640,7 @@ impl Key {
 
 		let encode = self.to_encoding_key()?;
 
-		let mut header = Header::new(self.algorithm.into());
+		let mut header = Header::new(self.algorithm.jwt());
 		header.kid = self.kid.as_ref().map(|k| k.to_string());
 		let token = jsonwebtoken::encode(&header, &payload, encode)?;
 		Ok(token)
@@ -773,7 +774,7 @@ mod tests {
 	#[test]
 	fn verify_refuses_custom_payloads_and_checks_kid_and_algorithm() {
 		let key = create_test_key();
-		let mut header = Header::new(Algorithm::HS256.into());
+		let mut header = Header::new(Algorithm::HS256.jwt());
 		header.kid = key.kid.as_ref().map(ToString::to_string);
 		let payload = serde_json::json!({"custom": "accepted", "exp": 1, "aud": "other-service"});
 		let token = jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap();
@@ -1105,7 +1106,7 @@ mod tests {
 
 	/// Sign an arbitrary payload with `key`, bypassing [`Claims`], as another issuer might.
 	fn sign_raw(key: &Key, payload: serde_json::Value) -> String {
-		let mut header = Header::new(key.algorithm.into());
+		let mut header = Header::new(key.algorithm.jwt());
 		header.kid = key.kid.as_ref().map(ToString::to_string);
 		jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap()
 	}

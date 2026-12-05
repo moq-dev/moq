@@ -53,7 +53,12 @@ pub(crate) fn host_wall() -> Option<Wall> {
 fn set(now: Wall) -> Option<Wall> {
 	#[cfg(test)]
 	let now = HOST_WALL.get().unwrap_or(now);
-	(moq_micros(now) >= 0).then_some(now)
+	encodable(now).then_some(now)
+}
+
+/// Whether `wall` is at or after the moq epoch (2020), so the wire can carry it.
+pub(crate) fn encodable(wall: Wall) -> bool {
+	moq_micros(wall) >= 0
 }
 
 #[cfg(test)]

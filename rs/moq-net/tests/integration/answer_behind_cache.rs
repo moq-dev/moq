@@ -173,7 +173,7 @@ async fn a_reset_newest_group_answers_the_group_before(version: &str) {
 			.unwrap()
 			.unwrap();
 		assert_eq!(kept.start, 1);
-		g1.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
+		g1.abort();
 		// The upper relay's copy stays live with group 1 reset and group 0 held.
 		loop {
 			match kio::clock::timeout(TIMEOUT, kept.read_frame()).await.unwrap() {

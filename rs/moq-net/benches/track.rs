@@ -141,7 +141,7 @@ use moq_net::clock::Instant;
 
 use bytes::Bytes;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use moq_net::{Error, Timestamp, broadcast, cache, group, track};
+use moq_net::{Timestamp, broadcast, cache, group, track};
 
 /// A millisecond track: the frames written here carry timestamps.
 fn timed() -> track::Info {
@@ -471,7 +471,7 @@ impl AbortedScan {
 			.finish()
 			.unwrap();
 		for group in stale {
-			group.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
+			group.abort();
 		}
 
 		Self {
@@ -1499,15 +1499,26 @@ fn bench_sparse_poll(c: &mut Criterion) {
 		("timed", timed()),
 	] {
 		for gaps in [16u64, 256, 4096] {
+			let mut fixture = None;
 			group.bench_function(BenchmarkId::new(name, gaps), |b| {
-				b.iter_custom(|iterations| {
+				let waiter = kio::Waiter::noop();
+				let sparse = fixture.get_or_insert_with(|| {
 					let mut sparse = Sparse::new(info.clone(), gaps);
-					let waiter = kio::Waiter::noop();
+					// Only repeats of the parked read belong in the timed loop.
+					assert!(sparse.sub.poll_recv_group(&waiter).is_pending());
+					sparse
+				});
+				// Quick mode may request just one iteration after building a large fixture.
+				// Time a batch so even that sample resolves the cost of one poll.
+				const POLLS: u32 = 256;
+				b.iter_custom(|iterations| {
 					let start = WallInstant::now();
 					for _ in 0..iterations {
-						assert!(black_box(sparse.sub.poll_recv_group(&waiter)).is_pending());
+						for _ in 0..POLLS {
+							assert!(black_box(sparse.sub.poll_recv_group(&waiter)).is_pending());
+						}
 					}
-					start.elapsed()
+					start.elapsed() / POLLS
 				});
 			});
 		}
@@ -1693,7 +1704,7 @@ impl GapFlush {
 		let handed: Vec<_> = (0..gaps).map(|gap| hand_out(gap * 2)).collect();
 		hand_out(gaps * 2).finish().unwrap();
 		for group in handed {
-			group.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
+			group.abort();
 		}
 		Self {
 			_broadcast: broadcast,

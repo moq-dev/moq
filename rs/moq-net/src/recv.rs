@@ -69,13 +69,12 @@ impl Group {
 		self.handle.set_end_object(fields)
 	}
 
-	/// Move the writer and cancellation cleanup into its next frame.
+	/// Move the writer into its next frame.
 	pub fn create_object(&mut self, frame: frame::Header) -> Result<frame::Producer, Error> {
 		self.writer
 			.take()
 			.expect("group writer is available between frames")
 			.create_object(frame)
-			.map(frame::Producer::cancel_on_drop)
 	}
 
 	/// Poll until the writer may admit the frame `header` opens, its payload and metadata,

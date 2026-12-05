@@ -2,15 +2,16 @@
 
 Coverage-guided fuzzing of the media parsers an untrusted publisher reaches: the fMP4,
 Matroska, MPEG-TS, and FLV importers (fMP4, HLS, SRT, and RTMP ingest), the Annex-B and
-AV1 OBU splitters, the CMAF fragment decoder, and the hang and MSF catalog consumers
-(catalog subscription).
+AV1 OBU splitters, the CMAF fragment decoder, the hang and MSF catalog consumers
+(catalog subscription), and the repair of a crashed MP4 recording (`moq repair`).
 
 ```bash
 cargo install --locked cargo-fuzz
 just rs fuzz fmp4
 ```
 
-The targets are `fmp4`, `mkv`, `ts`, `flv`, `cmaf`, `annexb`, and `catalog`. Extra
+The targets are `fmp4`, `mkv`, `ts`, `flv`, `cmaf`, `annexb`, `catalog`, and
+`mp4_repair`. Extra
 arguments pass through to libFuzzer, so `just rs fuzz fmp4 -- -max_total_time=300`
 bounds a run.
 
@@ -46,6 +47,7 @@ symbol stripping. Prefix direct calls with
   frame.
 - `catalog`: a selector byte whose low bit picks the hang (0) or MSF (1) catalog track,
   then that track's frames, separated by NUL.
+- `mp4_repair`: a selector byte whose low bit finishes with chapters, then the file.
 
 ## What the targets assert
 
@@ -55,6 +57,9 @@ per input byte. Every allocation counts, not just what stays live, so the bound 
 work that grows faster than the input, such as rebuffering or reparsing on each write,
 as well as memory that does. The constants and what sets them are documented in
 `src/fuzz.rs`.
+
+`mp4_repair` also checks that a file it finishes repairs as already finished, and that
+every box of it decodes, ending with the `moov` the repair appended.
 
 ## When something fails
 

@@ -73,7 +73,7 @@ impl Fixture {
 		}
 
 		let copy = origin(2, None);
-		let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+		let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 		options.server_publish = Some(publisher.consume());
 		options.client_subscribe = Some(copy.clone());
 		let pair = connect_mock(options).await;
@@ -227,7 +227,7 @@ async fn a_recovery_outlives_the_track_finishing() {
 async fn a_recovery_takes_a_skip_inside_it() {
 	kio::clock::timeout(TIMEOUT + cache::DEFAULT_EXPIRY * 3, async {
 		let fixture = Fixture::new(2).await;
-		fixture.track.skip_to(3);
+		fixture.track.requests().skip_groups(2..3);
 		for start in 3..6 {
 			let group = fixture
 				.track

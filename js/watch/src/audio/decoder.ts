@@ -4,12 +4,12 @@ import * as Container from "@moq/hang/container";
 import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
 import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import { hosted } from "../assets";
-import { base64ToBytes } from "../base64";
-import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback";
-import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media";
-import { DELAY_MAX, type Sync, type Track } from "../sync";
-import { AudioBuffer, holeWait } from "./buffer";
+import { hosted } from "../assets.ts";
+import { base64ToBytes } from "../base64.ts";
+import { arrivedAt, type Counter, type Key, type Received, Tally } from "../feedback.ts";
+import { type Failure, failureMoved, nextMedia, subscribeMedia } from "../media.ts";
+import { DELAY_MAX, type Sync, type Track } from "../sync.ts";
+import { AudioBuffer, holeWait } from "./buffer.ts";
 import {
 	type DecoderConfig,
 	decoderDescription,
@@ -17,14 +17,14 @@ import {
 	type PlaybackIdentity,
 	packetDuration,
 	playbackIdentity,
-} from "./config";
-import { Handover } from "./handover";
-import { bound, maxDelay, ringHold, target } from "./latency";
-import { Order } from "./order";
+} from "./config.ts";
+import { Handover } from "./handover.ts";
+import { bound, maxDelay, ringHold, target } from "./latency.ts";
+import { Order } from "./order.ts";
 // A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
 import RenderWorklet from "./render-worklet.ts?worklet";
-import type { Source } from "./source";
-import { Terminal } from "./terminal";
+import type { Source } from "./source.ts";
+import { Terminal } from "./terminal.ts";
 
 type FrameRead = Extract<Container.Read, { kind: "frame" }>;
 
@@ -449,12 +449,12 @@ export class Decoder {
 			// abandoned, so building against its name would throw. Gate on the race result, not
 			// `context.state`, because `AudioContext.close()` only flips `.state` to "closed" synchronously
 			// on Chrome (Firefox/Safari report "suspended").
-			const loaded = await effect.race(
+			const loaded = await effect.race([
 				RenderWorklet(hosted.url).then(async (url) => {
 					await context.audioWorklet.addModule(url);
 					return true;
 				}),
-			);
+			]);
 			if (!loaded) return;
 
 			// Create the worklet node. outputChannelCount must be set explicitly
@@ -746,7 +746,7 @@ export class Decoder {
 			const order = this.#order();
 			const play = (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
-				return this.#play(effect, decoder, decoderConfig, order, reads);
+				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
 			};
 			for (;;) {
 				const next = await nextMedia(consumer, effect.abort);
@@ -758,7 +758,7 @@ export class Decoder {
 						await this.#onFinish(effect, decoder, () => written);
 						break;
 					}
-					if (!(await this.#apply(effect, decoder, decoderConfig, order, next))) return;
+					if (!(await this.#apply(effect, decoder, decoderConfig, order, ordered, next))) return;
 					continue;
 				}
 				const { frame } = next;
@@ -837,7 +837,7 @@ export class Decoder {
 			const order = this.#order();
 			const play = (reads: FrameRead[]) => {
 				read.set({ newest: order.newest(reads), buffered: queuedRanges(reads, config) });
-				return this.#play(effect, decoder, decoderConfig, order, reads);
+				return this.#play(effect, decoder, decoderConfig, order, ordered, reads);
 			};
 			for (;;) {
 				const next = await nextMedia(consumer, effect.abort);
@@ -849,7 +849,7 @@ export class Decoder {
 						await this.#onFinish(effect, decoder, () => written);
 						break;
 					}
-					if (!(await this.#apply(effect, decoder, decoderConfig, order, next))) return;
+					if (!(await this.#apply(effect, decoder, decoderConfig, order, ordered, next))) return;
 					continue;
 				}
 				const { frame } = next;
@@ -879,10 +879,11 @@ export class Decoder {
 		decoder: AudioDecoder,
 		config: AudioDecoderConfig,
 		order: Order<FrameRead>,
+		ordered: Moq.Track.Ordered,
 		reads: FrameRead[],
 	): Promise<boolean> {
 		for (const read of reads) {
-			if (!(await this.#apply(effect, decoder, config, order, read))) return false;
+			if (!(await this.#apply(effect, decoder, config, order, ordered, read))) return false;
 			if (!order.admit(read)) continue;
 			// A frame stating no duration, such as AAC's, runs the codec's frame length, as queuedRanges
 			// counts it.
@@ -900,13 +901,14 @@ export class Decoder {
 		decoder: AudioDecoder,
 		config: AudioDecoderConfig,
 		order: Order<FrameRead>,
+		ordered: Moq.Track.Ordered,
 		read: Container.Read,
 	): Promise<boolean> {
 		if (this.#terminal.ends(read) && decoder.state === "configured") {
 			await decoder.flush();
 			if (effect.abort.aborted) return false;
 		}
-		if (this.#onRead(read)) this.#reprime(decoder, config, order);
+		if (this.#onRead(read, ordered)) this.#reprime(decoder, config, order);
 		return true;
 	}
 
@@ -1060,7 +1062,7 @@ export class Decoder {
 		for (;;) {
 			const ring = this.#ring.peek();
 			if (ring) return ring;
-			await effect.race(Signal.race(this.#ring));
+			await effect.race([Signal.race(this.#ring)]);
 			if (effect.abort.aborted) return undefined;
 		}
 	}
@@ -1233,11 +1235,11 @@ export class Decoder {
 	// Apply an ordered container read before handling it, reporting whether a codec epoch ended: a
 	// gap, or a later group after a declared end. The ring learns where a declared silence starts and
 	// that the next utterance follows it; the timeline and the shared clock carry on through both.
-	#onRead(read: Container.Read): boolean {
+	#onRead(read: Container.Read, ordered: Moq.Track.Ordered): boolean {
 		// Decoded audio stops a pre-skip short of a declared end when the publisher left its codec's
 		// lookahead unflushed, so the ring takes the end that early.
 		if (read.kind === "end") this.#declare(read.end.asMicros() - this.#terminal.delay);
-		if (!this.#terminal.update(read)) return false;
+		if (!this.#terminal.update(read, ordered)) return false;
 		if (read.kind === "frame") {
 			this.#ring.peek()?.next();
 			this.#handover.declared(undefined);

@@ -72,8 +72,7 @@ export class Track {
 
 /**
  * TRACK_INFO reply: the publisher's sole message on a Track Stream, carrying the
- * track's immutable properties. Fetched once and reused across every SUBSCRIBE and
- * FETCH for the track.
+ * track's immutable properties. Fetched once and reused across every SUBSCRIBE for the track.
  */
 export class TrackInfo {
 	/** Refresh byte ratio on lite-07. */

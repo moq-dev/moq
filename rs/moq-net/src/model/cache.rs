@@ -19,10 +19,11 @@
 //! old entries and inserting new ones both advance the mean, so the eviction
 //! frontier moves with cache turnover on its own.
 //!
-//! The pool also owns the wall-clock LRU window ([`Pool::expiry`]): a group that
-//! nobody has read or written for that long is reclaimed, no matter what retention
-//! its track advertises. Only a live track's latest group is exempt: once a track
-//! ends, a stale consumer can't pin any of it. Track retention
+//! The pool also owns the [wall-clock LRU window](Config::with_expiry): it reclaims
+//! idle groups independently of what retention their tracks advertise.
+//! The latest group of a live track and groups reserved for pending fills
+//! within the byte budget are exempt. Once a track ends, a stale consumer can't
+//! pin any of it. Track retention
 //! ([`max_age`](crate::track::Info::max_age)) decides which groups readers skip as
 //! stale; the pool's expiry is the orthogonal bound that frees the bytes of content
 //! nobody touches.
@@ -54,7 +55,7 @@ use std::task::{Poll, ready};
 use std::time::Duration;
 
 use super::track::{self, Position, TrackState};
-use super::{aborts, expiry, flate, group};
+use super::{expiry, flate, group};
 
 /// Fixed bookkeeping charged per cached group on top of its frame payload bytes.
 ///
@@ -112,15 +113,18 @@ impl Config {
 
 	/// Set the wall-clock LRU window. `None` disables idle reclamation.
 	///
-	/// A cached group (other than a live track's latest) that nobody reads or writes
-	/// for this long is reclaimed, surfacing to any remaining reader as
-	/// `Error::Stream(StreamError::Old)`. This is independent of track retention:
-	/// [`max_age`](crate::track::Info::max_age) decides what readers skip, while this
-	/// window keeps idle content from pinning memory. Reclaiming without a write behind
-	/// it needs [`Pool::poll`] called periodically (origins do this automatically).
-	/// The value is fixed when the
-	/// pool is created. Values are rounded up to the pool's 100 ms clock tick, with
-	/// 100 ms as the minimum effective window.
+	/// A cached group idle past this window is eligible for reclamation, which
+	/// surfaces to remaining readers as `Error::Stream(StreamError::Old)`. The
+	/// latest group of a live track and groups reserved for pending fills within
+	/// the byte budget are exempt. Track [`max_age`](crate::track::Info::max_age)
+	/// separately decides what readers skip.
+	///
+	/// The pool fixes the window at creation, rounding whole milliseconds up to
+	/// 100 ms ticks with a 100 ms minimum. When [`Pool::poll`] runs on schedule
+	/// (as driven by origins), a group can remain cached for up to twice the
+	/// effective window after its last read or write. At the 100 ms minimum,
+	/// it can stay for up to 250 ms because two passes can share a tick.
+	/// Delayed polls can extend retention.
 	pub fn with_expiry(mut self, expiry: impl Into<Option<Duration>>) -> Self {
 		self.expiry = expiry.into();
 		self
@@ -371,8 +375,8 @@ impl Pool {
 
 	/// Sample recency periodically while either cache policy is enabled.
 	///
-	/// Expiry is approximate: activity is dated on the following cleanup pass,
-	/// and passes run at half the idle window.
+	/// Activity is dated on the following cleanup pass. See [`Config::with_expiry`]
+	/// for the retention bound when passes run every half window.
 	pub(super) fn sweep_interval(&self) -> Option<Duration> {
 		self.expiry()
 			.or_else(|| self.capacity().map(|_| DEFAULT_EXPIRY))
@@ -446,9 +450,8 @@ impl Pool {
 	///
 	/// Call at the returned deadline, and again whenever `waiter` wakes, including when
 	/// idle. Calls before that deadline only advance the pool's sampled clock. A due
-	/// pass visits every cached group, dating accesses since the last pass and
-	/// reclaiming idle groups except each live track's latest. Delayed calls extend
-	/// retention. Shared pools use the latest supplied instant.
+	/// pass dates accesses since the last pass and reclaims eligible idle groups.
+	/// Delayed calls extend retention. Shared pools use the latest supplied instant.
 	///
 	/// `None` means both cache policies are disabled and no read waits on a wall-clock
 	/// deadline. After enabling a capacity
@@ -1134,8 +1137,6 @@ pub(super) struct Track {
 	// The track's reads parked on their drift budget. Here because this account is the
 	// link every group's frame writes already follow back to the track.
 	wakes: expiry::Wakes,
-	// Allocated only when a subscriber parks groups behind a serving cap.
-	aborts: OnceLock<Arc<aborts::Aborts>>,
 
 	// Here rather than on the track state so a frame write advances it without the track
 	// lock, and wakes only the readers following it.
@@ -1195,11 +1196,28 @@ struct Readers {
 #[derive(Default)]
 struct Largest {
 	position: Option<Position>,
-	// The largest group's content may still grow: no copy of the whole group finished. An
-	// aborted one stays open, since it can be recreated or fetched.
-	open: bool,
+	status: LargestGroup,
 	// The track ended, so no newer position can follow.
 	ended: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum LargestGroup {
+	// An aborted copy stays open, since the group can be recreated or fetched.
+	#[default]
+	Open,
+	Finished,
+	Skipped,
+}
+
+impl Largest {
+	fn advance(&mut self, position: Position) {
+		// A later report about a skipped group cannot reopen it.
+		if self.status != LargestGroup::Skipped || self.position.is_none_or(|current| current.group != position.group) {
+			self.status = LargestGroup::Open;
+		}
+		self.position = Some(position);
+	}
 }
 
 impl Track {
@@ -1207,8 +1225,7 @@ impl Track {
 	pub(super) fn advance_largest(&self, position: Position) {
 		let mut largest = self.largest.lock();
 		if largest.position.is_none_or(|current| position > current) {
-			largest.position = Some(position);
-			largest.open = true;
+			largest.advance(position);
 		}
 	}
 
@@ -1216,8 +1233,20 @@ impl Track {
 	/// fixes its content, so no legal write raises the largest past it.
 	pub(super) fn finish_largest(&self, key: u64) {
 		let mut largest = self.largest.lock();
-		if largest.position.is_some_and(|position| position.group == key) {
-			largest.open = false;
+		if largest.status == LargestGroup::Open && largest.position.is_some_and(|position| position.group == key) {
+			largest.status = LargestGroup::Finished;
+		}
+	}
+
+	/// Permanently settle a skipped largest group while keeping Largest Ended clear on the wire.
+	pub(super) fn skip_largest(&self, groups: &std::ops::Range<u64>) {
+		let mut largest = self.largest.lock();
+		if largest.status == LargestGroup::Open
+			&& largest
+				.position
+				.is_some_and(|position| groups.contains(&position.group))
+		{
+			largest.status = LargestGroup::Skipped;
 		}
 	}
 
@@ -1226,26 +1255,30 @@ impl Track {
 		self.largest.read().position
 	}
 
-	/// Whether the largest group's content may still grow; see [`Self::finish_largest`].
+	/// Whether the largest group's content may still grow.
 	pub(super) fn largest_open(&self) -> bool {
-		self.largest.read().open
+		let largest = self.largest.read();
+		largest.position.is_some() && largest.status == LargestGroup::Open
 	}
 
 	/// Whether `position` is the largest and its group ended there; see [`Self::finish_largest`].
 	pub(super) fn largest_finished(&self, position: Position) -> bool {
 		let largest = self.largest.read();
-		largest.position == Some(position) && !largest.open
+		largest.position == Some(position) && largest.status == LargestGroup::Finished
 	}
 
 	/// The source reported `position` as its largest, its group ended there when `finished`.
-	pub(super) fn report_largest(&self, position: Position, finished: bool) {
+	pub(super) fn report_largest(&self, position: Position, finished: bool, skipped: bool) {
 		let mut largest = self.largest.lock();
 		if largest.position.is_none_or(|current| position > current) {
-			largest.position = Some(position);
-			largest.open = true;
+			largest.advance(position);
 		}
-		if finished && largest.position == Some(position) {
-			largest.open = false;
+		if largest.position == Some(position) && largest.status == LargestGroup::Open {
+			if skipped {
+				largest.status = LargestGroup::Skipped;
+			} else if finished {
+				largest.status = LargestGroup::Finished;
+			}
 		}
 	}
 
@@ -1325,7 +1358,6 @@ impl Track {
 			state,
 			sweep: OnceLock::new(),
 			wakes: Default::default(),
-			aborts: OnceLock::new(),
 			largest: Default::default(),
 			declared: AtomicBool::new(false),
 			encoder: Mutex::default(),
@@ -1471,18 +1503,6 @@ impl Track {
 	/// Whether the track ever declared an end, so the end may be worth the track lock.
 	pub(super) fn end_declared(&self) -> bool {
 		self.declared.load(Ordering::Acquire)
-	}
-
-	/// Watch every group the publisher cuts, rather than chosen keys.
-	pub(super) fn watch_cuts(&self) -> aborts::Watch {
-		self.aborts.get_or_init(Arc::default).watch_cuts()
-	}
-
-	/// Notify watchers that group `key` aborted, if the publisher cut it.
-	pub(super) fn aborted(&self, key: u64, cut: bool) {
-		if cut && let Some(aborts) = self.aborts.get() {
-			aborts.notify(key);
-		}
 	}
 
 	/// Park `waiter` until the pool's wall clock reaches `at`. While no driver collects the
@@ -3042,6 +3062,44 @@ mod test {
 		assert_eq!(Pool::unbounded().sweep_interval(), None);
 		let pool = Pool::new(Config::default().with_expiry(Duration::from_secs(4)));
 		assert_eq!(pool.sweep_interval(), Some(Duration::from_secs(2)));
+	}
+
+	#[test]
+	fn cache_gc_idle_bound_at_the_scheduled_cadence() {
+		// A read just after a sweep waits nearly an extra half-window to be dated.
+		// At the 100 ms minimum, 50 ms sweeps share a tick, which can delay expiry
+		// by one more sweep.
+		for (window_ms, read_ms, expires_ms) in [(30_000, 14_999, 60_000), (30_000, 15_001, 75_000), (100, 51, 300)] {
+			let pool = Pool::new(Config::default().with_expiry(Duration::from_millis(window_ms)));
+			let broadcast = Arc::new(crate::broadcast::Info {
+				pool: pool.clone(),
+				..Default::default()
+			});
+			let producer = track::Producer::new(broadcast, "test", track::Info::timed());
+			let mut group = producer.append_next().unwrap();
+			group
+				.write_frame(crate::frame::Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
+			let _live = producer.append_next().unwrap();
+			let mut reader = group.consume();
+			let waiter = kio::Waiter::noop();
+			let at = |ms| crate::clock::Instant::ZERO.saturating_add(Duration::from_millis(ms));
+			let interval_ms = window_ms / 2;
+			assert_eq!(pool.poll(at(0), &waiter), Some(at(interval_ms)));
+
+			for sweep_ms in (interval_ms..=expires_ms).step_by(interval_ms as usize) {
+				if (sweep_ms - interval_ms..sweep_ms).contains(&read_ms) {
+					pool.poll(at(read_ms), &waiter);
+					assert!(matches!(reader.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
+				}
+				assert_eq!(pool.poll(at(sweep_ms), &waiter), Some(at(sweep_ms + interval_ms)));
+				assert_eq!(
+					group.handle().is_released(),
+					sweep_ms == expires_ms,
+					"window {window_ms} ms, last read {read_ms} ms, sweep {sweep_ms} ms"
+				);
+			}
+		}
 	}
 
 	#[test]

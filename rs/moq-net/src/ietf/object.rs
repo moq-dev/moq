@@ -334,8 +334,8 @@ pub(crate) fn write(properties: &Properties, source: Option<Version>, version: V
 	Ok(out)
 }
 
-/// Like [`write`], additionally rewriting or stripping `TIMESTAMP_TIE` (`0x40B72`) when relaying
-/// across dense and `moq-timestamp` Object ID schemes.
+/// Like [`write`], additionally rewriting or stripping `TIMESTAMP_TIE` (`0x40B72`) for an object
+/// whose Object ID this node derived rather than relayed, so the source's tie may not hold.
 ///
 /// `tie = None` keeps the block as [`write`] does; `tie = Some(new_tie)` strips any existing
 /// mutable `TIMESTAMP_TIE` (refusing if sealed in `0x0b`) and inserts `new_tie` if `Some`.

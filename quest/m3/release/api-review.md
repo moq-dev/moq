@@ -4,7 +4,10 @@
 
 Every public API added or changed since the last release, in Rust, JS, the
 FFI, and every binding, has been reviewed for a better shape, and each change
-the maintainer approves is a quest that lands before the cut.
+the maintainer approves is filed by kind for the first cut whose phase permits
+it to land (deferring wire or combined API+wire changes found during an
+optional mid-cycle API cut to the wire/cycle cut unless the maintainer converts
+that cut).
 
 ## Plan
 
@@ -16,16 +19,27 @@ Record what this run learned (inventory method, findings, what to check first)
 in the cut's PR notes or a follow-up quest, so the next run starts from it.
 Only `/quest-delete` ends the recurrence.
 
-Starts once m2 lands, so the APIs it reviews are the ones that ship; the cut
+Starts now as an interim pass and is re-checked once m2 lands (decided
+2026-12-02, below), so the APIs it reviews are the ones that ship; the cut
 waits for it. API shape is the maintainer's call (decided 2026-10-19), so this
 run changes no code. Inventory the diff against the last published version
 by running `just api-diff`
-locally against `main`, since its CI report only appears on the cut PR, and
+locally against `main`, and
 hand diff the surfaces it cannot see. For each export that is awkward, judge it
 against AGENTS.md's Public API rules: names mirrored across languages, no
 callbacks or 4+ args, misuse unrepresentable, private until a consumer needs
 it; and REVIEW.md's "Return what callers use" for every returned enum. Propose 2-3 shapes with a recommendation, ask the maintainer, and file
-each approved change as a quest in m2, which holds the cut until it lands.
+each approved change as a quest (in m2 before the `0.22.0` cut; after `0.22.0`,
+filed by kind in m1 internal, m2 additive public API, or m3 breaking API/wire
+per [quest/README.md](/quest/README.md)) targeting the first cut whose phase
+permits it to land (so during an optional mid-cycle API cut, a wire-changing or
+combined API+wire change defers to the wire/cycle cut unless the maintainer
+converts that cut). Reserve `Required` links on a cut for follow-ups in the
+same or an earlier milestone (as [quest/README.md](/quest/README.md) requires);
+for an on-demand `m1` API cut whose approved API breaks sit in `m3`, record a
+`## Waiting` / readiness check on the active review or `/quest/m1/release/cut.md`
+verifying those named `m3` follow-ups have landed before cutting, never an
+`m1 -> m3` `Required` link.
 Model items only the built-in sessions use stay private
 ([moq-dev/moq#6747](https://github.com/moq-dev/moq/pull/6747)); this review judges the shape of what ships.
 
@@ -52,7 +66,7 @@ this comparison only after both web-transport publishers are frozen
 ([qmux-js-retire](/quest/m3/release/qmux-js-retire.md),
 [qmux-rs-retire](/quest/m3/release/qmux-rs-retire.md)), so the newest is
 the last; if a freeze lands later, repeat it.
-This review still runs after m2 lands, over what changed since.
+This comparison belongs to the post-m2 re-check, over what changed since.
 
 The [feature review](/quest/m3/release/feature-review.md)'s first pass
 (2026-11-14) found exports whose consumer never came or whose premise was
@@ -96,6 +110,4 @@ What that audit learned, for the run after m2 and the next cut's:
   when added later (a listing with no kind, a catalog with one version for
   every entry) is cheaper now than a removal is later.
 
-## Required
-
-- [Breaking release readiness](/quest/m2/README.md) - the release's code is final before it is reviewed
+Decided 2026-12-02 (maintainer, /quest-run): ✅ this review no longer waits on m2: it runs now as an interim delta pass over what has landed, so findings surface while the lite-07 proofs (cache-gap-soundness (finished in [moq-dev/moq#10446](https://github.com/moq-dev/moq/pull/10446)), range-accounting (settled in [moq-dev/moq#10447](https://github.com/moq-dev/moq/pull/10447))) still gate the freeze. Its PR stays draft with a `## Waiting` item on m2 and the cut's other code-changing Required quests finishing, then re-checks everything in scope that landed after this pass (the interim `main` SHA recorded in its PR), whichever milestone it is in, before the cut (rejected: waiting for all of m2 before starting; dropping the post-m2 re-check).

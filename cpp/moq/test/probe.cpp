@@ -404,8 +404,10 @@ int main()
 	auto origin = moq::OriginProducer::init({});
 	moq::RouteOptions hidden;
 	hidden.hidden = true;
+	auto stable = ok(moq::Identity::parse("probe"), "parse probe identity");
+	hidden.identity = moq::StableIdentity{stable, 1};
 	auto route = ok(origin->route("probe", hidden), "route");
-	CHECK(route->identity() && !route->identity()->is_minted());
+	CHECK(route->identity()->eq(stable));
 	auto broadcast = route->broadcast();
 	moq::TrackInfo info;
 	info.max_age = std::chrono::nanoseconds::zero();
@@ -422,7 +424,7 @@ int main()
 
 	moq::ServerConfig server_config;
 	server_config.bind = "127.0.0.1:0";
-	server_config.versions = {"moq-lite-07-wip"};
+	server_config.versions = {"moq-lite-07"};
 	server_config.tls.generate = {"localhost"};
 	server_config.publish = origin;
 	auto server = ok(moq::Server::init(server_config), "server init");

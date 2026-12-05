@@ -17,7 +17,7 @@ import { webTransportDialed } from "./browser.ts";
 import { parse, show } from "./endpoint.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
 import { checkCost, connectTimeout, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
-import * as KeepAlive from "./keep_alive.ts";
+import * as Liveness from "./liveness.ts";
 import type { Session } from "./session.ts";
 import { inspect } from "./stats.ts";
 import { credential, fallback, hold, type Presentation } from "./tokens.ts";
@@ -82,10 +82,13 @@ export interface WebSocketProps {
 
 	/**
 	 * How long the session may go without a frame before it closes, like `moq-tokio`'s
-	 * `connect.websocket.idle_timeout` (default: 30 s). It keeps a quiet session alive with a ping
-	 * every third of it. `null` turns it off when the server's is off too, so a quiet session sends
-	 * nothing and a dead link surfaces only as the WebSocket closing. Only QMux drafts 01 and later
-	 * negotiate it: a `qmux-00` session runs no idle timer. Must be positive.
+	 * `quic.idle_timeout` on its QMux sessions (default: 30 s, longer than QUIC's 10 s because
+	 * TCP's retransmit backoff delays probes after an outage). A quiet session probes its peer
+	 * every 3/10 of it, and the session's `liveness` turns `stale` after two of those unheard.
+	 * `null` turns it off: when the server's is off too and it sets no PING interval, a quiet session then sends nothing, so a
+	 * server that sleeps between messages stays asleep, but a proxy with its own idle limit
+	 * (Cloudflare's is about 100 s) closes it. Only QMux drafts 01 and later negotiate it: a
+	 * `qmux-00` session runs no idle timer and never probes. Must be positive.
 	 */
 	idleTimeout?: Duration | null;
 }
@@ -109,7 +112,7 @@ export interface CertificateHash {
 export interface WebTransportProps extends Omit<WebTransportOptions, "serverCertificateHashes" | "protocols"> {
 	/**
 	 * Race WebTransport where the runtime supports it. Defaults to `true`; `false` dials only the
-	 * WebSocket fallback, which can carry a {@link ConnectProps.keepAlive}.
+	 * WebSocket fallback, which probes its peer and so reports the session's `liveness`.
 	 */
 	enabled?: boolean;
 
@@ -131,7 +134,7 @@ export interface WebTransportProps extends Omit<WebTransportOptions, "serverCert
 // version code offered in SETUP, used when the transport negotiated `moql` or no ALPN at all;
 // moq-transport has no version list in SETUP.
 const VERSIONS: Record<string, { alpn: string; setup?: Lite.Version }> = {
-	"moq-lite-07-wip": { alpn: Lite.ALPN_07_WIP, setup: Lite.Version.DRAFT_07 },
+	"moq-lite-07": { alpn: Lite.ALPN_07, setup: Lite.Version.DRAFT_07 },
 	"moq-lite-06": { alpn: Lite.ALPN_06, setup: Lite.Version.DRAFT_06 },
 	"moq-lite-05": { alpn: Lite.ALPN_05, setup: Lite.Version.DRAFT_05 },
 	"moq-lite-04": { alpn: Lite.ALPN_04, setup: Lite.Version.DRAFT_04 },
@@ -144,8 +147,8 @@ const VERSIONS: Record<string, { alpn: string; setup?: Lite.Version }> = {
 	"moq-transport-18": { alpn: Ietf.ALPN.DRAFT_18 },
 };
 
-// Experimental lite-07 and the partial draft-23 port are offered only when named.
-const OPT_IN = new Set(["moq-lite-07-wip", "moq-transport-23"]);
+// The partial draft-23 port is offered only when named.
+const OPT_IN = new Set(["moq-transport-23"]);
 const DEFAULT_VERSIONS = Object.keys(VERSIONS).filter((name) => !OPT_IN.has(name));
 
 // moq-transport is pinned to qmux-01. Every other ALPN is currently
@@ -170,7 +173,7 @@ interface Offer {
 
 // moq-lite gained the SETUP token in lite-07; every moq-transport draft has one.
 function hasSetupToken(name: string): boolean {
-	return !name.startsWith("moq-lite-") || name === "moq-lite-07-wip";
+	return !name.startsWith("moq-lite-") || name === "moq-lite-07";
 }
 
 function offer(versions?: readonly string[]): Offer {
@@ -230,8 +233,8 @@ export interface ConnectProps {
 
 	/**
 	 * Protocol versions to offer on every transport, most preferred first, spelled like
-	 * `moq-lite-06`. Defaults to every supported version except the work-in-progress
-	 * `moq-lite-07-wip`; list every fallback you still want. With a peer that negotiates no
+	 * `moq-lite-07`. Defaults to every supported version except the partial
+	 * `moq-transport-23`; list every fallback you still want. With a peer that negotiates no
 	 * subprotocol (such as WebTransport in Firefox before 155), the version is negotiated in
 	 * SETUP instead, which moq-transport cannot do.
 	 */
@@ -334,14 +337,6 @@ export interface ConnectProps {
 	viewers?: Viewers;
 
 	/**
-	 * Probe a quiet peer and report it through the session's `liveness` before closing on it.
-	 * WebTransport cannot probe, so the connect throws wherever it would dial WebTransport (any
-	 * browser that supports it, unless `webtransport.enabled` is `false`) or is handed one as
-	 * `transport`. See {@link KeepAlive.KeepAlive}.
-	 */
-	keepAlive?: KeepAlive.KeepAlive;
-
-	/**
 	 * Maximum time for one connect, covering the dial and the MoQ handshake, which has no
 	 * deadline of its own (default: 30 s). `null` waits forever. Past it, the connect rejects
 	 * with {@link ConnectTimeout} and closes whatever it had opened.
@@ -369,8 +364,8 @@ type SessionProps = {
 	implementation: string;
 	/** The PROBE target to send a peer that advertised `Increase`. */
 	probeTarget?: Getter<number>;
-	/** The peer's liveness, under a keep-alive. */
-	liveness?: Getter<KeepAlive.Liveness>;
+	/** The peer's liveness, on a transport that probes it. */
+	liveness?: Getter<Liveness.Liveness>;
 } & Link;
 
 /**
@@ -419,7 +414,6 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 	// Fail before dialing; the session checks again when it attaches.
 	if (props.auth) vacant(props.auth);
 	checkCost(props.cost);
-	KeepAlive.check(props);
 	const limit = connectTimeout(props.timeout);
 
 	// Resolves on abort or timeout so every in-flight transport tears itself down.
@@ -541,9 +535,9 @@ async function connectInner(
 	if (props.transport) {
 		const transport = props.transport;
 		void abort.then(() => transport.close());
-		let liveness: Getter<KeepAlive.Liveness> | undefined;
+		let liveness: Getter<Liveness.Liveness> | undefined;
 		try {
-			liveness = props.keepAlive && (await KeepAlive.start(transport, props.keepAlive));
+			liveness = await Liveness.watch(transport);
 		} catch (err) {
 			transport.close();
 			throw err;
@@ -583,9 +577,9 @@ async function connectInner(
 		throw new Error("server negotiated no protocol, and no offered version negotiates in SETUP");
 	}
 	const won = websocket && fallbackDial ? fallbackDial : dial;
-	let liveness: Getter<KeepAlive.Liveness> | undefined;
+	let liveness: Getter<Liveness.Liveness> | undefined;
 	try {
-		liveness = props.keepAlive && (await KeepAlive.start(session as WebTransport, props.keepAlive));
+		liveness = await Liveness.watch(session as WebTransport);
 	} catch (err) {
 		session.close();
 		throw err;
@@ -624,7 +618,6 @@ async function dialRace(
 	// to this server. NOTE that QUIC should be faster because it involves 1/2 fewer RTTs.
 	const headstart =
 		!webtransport || websocketWon.has(server) ? Duration.ZERO : (props.websocket?.delay ?? DEFAULT_WEBSOCKET_DELAY);
-	const maxStreams = BigInt(props.websocket?.maxStreams ?? DEFAULT_MAX_STREAMS);
 	const websocket =
 		props.websocket?.enabled !== false
 			? connectWebSocket(websocketUrl, headstart, cancel, {
@@ -634,11 +627,9 @@ async function dialRace(
 					protocols: offered.alpns,
 					versions: Object.fromEntries(offered.alpns.map((alpn) => [alpn, QMUX[alpn] ?? null])),
 					config: {
-						maxStreams,
-						receiveWindow: BigInt(props.websocket?.receiveWindow ?? DEFAULT_RECEIVE_WINDOW),
-						streamReceiveWindow: BigInt(
-							props.websocket?.streamReceiveWindow ?? DEFAULT_STREAM_RECEIVE_WINDOW,
-						),
+						maxStreams: props.websocket?.maxStreams ?? DEFAULT_MAX_STREAMS,
+						receiveWindow: props.websocket?.receiveWindow ?? DEFAULT_RECEIVE_WINDOW,
+						streamReceiveWindow: props.websocket?.streamReceiveWindow ?? DEFAULT_STREAM_RECEIVE_WINDOW,
 						idleTimeout: props.websocket?.idleTimeout,
 					},
 				})
@@ -729,7 +720,7 @@ async function negotiate(
 						: undefined;
 	if (ietf !== undefined) {
 		return await handshakeAlpn(url, session, ietf, wiring);
-	} else if (protocol === Lite.ALPN_07_WIP) {
+	} else if (protocol === Lite.ALPN_07) {
 		return new Lite.Connection({ url, quic: session, version: Lite.Version.DRAFT_07, ...wiring });
 	} else if (protocol === Lite.ALPN_06) {
 		return new Lite.Connection({ url, quic: session, version: Lite.Version.DRAFT_06, ...wiring });

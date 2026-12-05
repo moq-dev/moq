@@ -5,9 +5,9 @@ import * as Container from "@moq/hang/container";
 import { Time, Track, Varint } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { hooks } from "../../../net/src/internal.ts";
-import { STRETCH } from "../sync";
-import { maxDelay, target } from "./latency";
-import { AudioRingBuffer } from "./ring-buffer";
+import { STRETCH } from "../sync.ts";
+import { maxDelay, target } from "./latency.ts";
+import { AudioRingBuffer } from "./ring-buffer.ts";
 
 // Replay recorded-shape arrival traces through the ring and count what a listener would hear:
 // quanta rendered short (an underrun) and samples the ring threw away (a skip). The ring is sized
@@ -114,8 +114,8 @@ async function measure(t: Arrival[], budget: (target: Duration) => Duration): Pr
 				group.finish();
 			}
 
-			// A macrotask boundary, so the group readers have observed everything written above.
-			await new Promise((resolve) => setImmediate(resolve));
+			// Drain readers at the group's recorded arrival time before measuring its effect.
+			await clock.advance(Duration.ZERO);
 
 			const current = target({ measured: consumer.spread.peek(), frame: Duration.millis(CHUNK_MS) });
 			result.targets.push(current.asMillis());

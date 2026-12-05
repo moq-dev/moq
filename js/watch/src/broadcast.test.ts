@@ -8,8 +8,11 @@ import { Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { key } from "../../json/src/key.test-util.ts";
 import { wireOf } from "../../net/src/wire.ts";
-import { Broadcast } from "./broadcast";
+import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
+import { Source as VideoSource } from "./video/source.ts";
+import { waitFor } from "./wait-for.test-util.ts";
+import { stubSupport } from "./webcodecs.test-util.ts";
 
 function publish(origin: Origin.Producer, path: Path.Valid) {
 	return origin.route(path).broadcast;
@@ -55,10 +58,6 @@ function withoutWarnings<T>(fn: () => T): T {
 	}
 }
 
-const settle = async (): Promise<void> => {
-	for (let i = 0; i < 5; i++) await yieldNow();
-};
-
 const videoRenditions = (source: Broadcast): string[] =>
 	Object.keys(source.out.catalog.peek()?.video?.renditions ?? {}).sort();
 
@@ -77,7 +76,7 @@ describe("unsupported catalog", () => {
 		const enabled = new Signal(true);
 		const source = new Broadcast({ catalogFormat: "manual", catalog, enabled });
 		try {
-			await Promise.resolve();
+			await waitFor(source.out.status, (value) => value === "unsupported");
 			expect(source.out.status.peek()).toBe("unsupported");
 			expect(source.out.catalog.peek()).toBeUndefined();
 			expect(source.out.error.peek()).toBeUndefined();
@@ -175,22 +174,28 @@ for (const driven of [true, false]) {
 
 			// A live broadcast stays live whatever the tail says.
 			tail.set(false);
-			await settle();
+			// Tail availability should leave a live broadcast live.
+			await yieldNow();
 			expect(source.out.status.peek()).toBe("live");
 			tail.set(true);
 
 			producer.finish();
-			await settle();
+			// A finished catalog should leave a playing tail and the last renditions intact.
+			await yieldNow();
 			expect(source.out.status.peek()).toBe("live");
 			expect(videoRenditions(source)).toEqual(["hd"]);
 
 			tail.set(false);
-			await settle();
+			if (driven) await waitFor(source.out.status, (value) => value === "offline");
+			else {
+				// Without a tail input, the catalog finish leaves playback live.
+				await yieldNow();
+			}
 			expect(source.out.status.peek()).toBe(driven ? "offline" : "live");
 			expect(videoRenditions(source)).toEqual(["hd"]);
 
 			published.close();
-			await settle();
+			await waitFor(source.out.active, (value) => value === undefined);
 			expect(source.out.status.peek()).toBe("offline");
 			expect(source.out.catalog.peek()).toBeUndefined();
 		} finally {
@@ -212,9 +217,9 @@ it("reports a catalog that ends empty as offline", async () => {
 	});
 	const source = new Broadcast({ origin: owner, name, catalogFormat: "hang", enabled: true });
 	try {
-		await settle();
+		await waitFor(source.out.status, (value) => value === "loading");
 		producer.finish();
-		await settle();
+		await waitFor(source.out.status, (value) => value === "offline");
 		expect(source.out.status.peek()).toBe("offline");
 		expect(source.out.catalog.peek()).toBeUndefined();
 	} finally {
@@ -287,8 +292,10 @@ describe("relativeBroadcast", () => {
 			logged = args.at(-1);
 		};
 		try {
-			// The catalog is validated by an effect, which settles a microtask later.
-			await Promise.resolve();
+			await waitFor(
+				() => logged,
+				(value) => value !== undefined,
+			);
 			expect(source.out.catalog.peek()).toBeUndefined();
 			expect(source.out.status.peek()).toBe(
 				logged instanceof Catalog.UnsupportedVersion ? "unsupported" : "loading",
@@ -349,7 +356,13 @@ describe("relativeBroadcast", () => {
 		});
 
 		try {
-			await Promise.resolve();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "good,root,sibling",
+			);
 			const renditions = source.out.catalog.peek()?.video?.renditions ?? {};
 			expect(Object.keys(renditions).sort()).toEqual(["good", "root", "sibling"]);
 		} finally {
@@ -377,13 +390,19 @@ describe("relativeBroadcast", () => {
 			following = source.relativeBroadcast(nested, rel);
 		});
 		try {
-			await settle();
+			await waitFor(
+				() => following,
+				(value) => value?.identity === oldIdentity,
+			);
 			expect(following?.identity).toBe(oldIdentity);
 
 			// The announcement is the online signal: the reference follows the restart.
 			const replacementRoute = owner.route(Path.from("a/source"), { identity: { id: newIdentity, epoch: 0n } });
 			const replacement = replacementRoute.broadcast;
-			await settle();
+			await waitFor(
+				() => following,
+				(value) => value?.identity === newIdentity,
+			);
 			expect(following?.identity).toBe(newIdentity);
 			replacement.close();
 		} finally {
@@ -399,8 +418,7 @@ describe("relativeBroadcast", () => {
 		const { source, owner } = broadcast("a/b");
 		const effect = new Effect();
 		try {
-			// The catalog broadcast is consumed by an effect, which settles a few microtasks later.
-			await settle();
+			await waitFor(source.out.active, (value) => value !== undefined);
 			const own = source.out.active.peek();
 			expect(own).toBeDefined();
 			expect(source.relativeBroadcast(effect, undefined)).toBe(own);
@@ -428,8 +446,6 @@ describe("blind resolution", () => {
 			catalogFormat: "manual",
 		});
 
-		await settle();
-
 		// Stand in for a claim answering the request.
 		const route = owner.claim(Path.from("blind.hang"));
 		const requests = route.requested();
@@ -437,13 +453,12 @@ describe("blind resolution", () => {
 		if (!next.value) throw new Error("expected a request");
 		const upstream = next.value.route().broadcast;
 
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined);
 		const active = source.out.active.peek();
 		expect(active).toBeDefined();
 
-		// Several tick boundaries later the same front is still held and the answer was
-		// never withdrawn; a flap would close the upstream and vacate the request.
-		for (let i = 0; i < 5; i++) await settle();
+		// A later host task would see a request withdrawn by a flap.
+		await yieldNow();
 		expect(source.out.active.peek()).toBe(active);
 		expect(upstream.closed.peek()).toBeUndefined();
 
@@ -451,7 +466,6 @@ describe("blind resolution", () => {
 		upstream.close();
 		route.close();
 		owner.close();
-		await settle();
 	});
 });
 
@@ -460,9 +474,9 @@ it("a blind broadcast does not follow another publisher identity", async () => {
 	const name = Path.from("blind.hang");
 	const first = publish(owner, name);
 	const source = new Broadcast({ origin: owner, name, follow: false, catalogFormat: "manual" });
-	await settle();
+	await waitFor(source.out.active, (value) => value !== undefined);
 	const second = publish(owner, name);
-	await settle();
+	await waitFor(source.out.active, (value) => value === undefined);
 	expect(source.out.active.peek()).toBeUndefined();
 	expect(source.out.error.peek()).toBeUndefined();
 	source.close();
@@ -477,14 +491,14 @@ describe("restart", () => {
 		const name = Path.from("live.hang");
 		const first = publish(owner, name);
 		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined);
 		const old = source.out.active.peek();
 		expect(old).toBeDefined();
 
 		// A republish replaces the old identity, which ends the request on it; the restart
 		// announcement is what requests the new one.
 		const second = publish(owner, name);
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined && value !== old);
 		const restarted = source.out.active.peek();
 		expect(restarted).toBeDefined();
 		expect(restarted).not.toBe(old);
@@ -493,12 +507,12 @@ describe("restart", () => {
 		// The publisher goes offline: offline, not an error, until it is announced again.
 		second.close();
 		first.close();
-		await settle();
+		await waitFor(source.out.active, (value) => value === undefined);
 		expect(source.out.active.peek()).toBeUndefined();
 		expect(source.out.error.peek()).toBeUndefined();
 
 		const third = publish(owner, name);
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined && value !== restarted);
 		const resumed = source.out.active.peek();
 		expect(resumed).toBeDefined();
 		expect(resumed).not.toBe(restarted);
@@ -506,7 +520,6 @@ describe("restart", () => {
 		third.close();
 		source.close();
 		owner.close();
-		await settle();
 	});
 
 	it("opens no request after teardown races a start", async () => {
@@ -533,7 +546,8 @@ describe("restart", () => {
 		// The initial start settles just before teardown, so its continuation runs after it.
 		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
 		queueMicrotask(() => queueMicrotask(() => source.close()));
-		await settle();
+		// Give the queued teardown and any attempted request time to run before checking that none opened.
+		await yieldNow();
 		expect(open).toBe(0);
 
 		published.close();
@@ -546,21 +560,22 @@ describe("restart", () => {
 		const pool = owner.claim(Path.from("pool"));
 		const answers = serve(pool);
 		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined);
 		const old = source.out.active.peek();
 		expect(old).toBeDefined();
 
 		// A newer publisher announces the path, which now serves the name: a restart.
 		const exactRoute = owner.route(name);
 		const exact = exactRoute.broadcast;
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined && value !== old);
 		const moved = source.out.active.peek();
 		expect(moved).toBeDefined();
 		expect(moved).not.toBe(old);
 
 		// The pool going leaves playback on the newer publisher.
 		pool.close();
-		await settle();
+		// Closing the previous publisher should leave the replacement active.
+		await yieldNow();
 		expect(source.out.active.peek()).toBe(moved);
 		expect(source.out.error.peek()).toBeUndefined();
 
@@ -568,10 +583,9 @@ describe("restart", () => {
 		for (const answer of answers) answer.close();
 		source.close();
 		owner.close();
-		await settle();
 	});
 
-	it("plays a claim's job on the identity it resolved", async () => {
+	it("plays a claim's job on the job's own identity", async () => {
 		const owner = new Origin.Producer();
 		const name = Path.from("pool/job.hang");
 		const pool = owner.claim(Path.from("pool"));
@@ -581,12 +595,13 @@ describe("restart", () => {
 		const stop = source.out.active.subscribe((active) => {
 			if (active) handed.push(active);
 		});
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined);
 		const active = source.out.active.peek();
-		expect(active?.identity).toBe(pool.identity);
+		expect(active).toBeDefined();
+		expect(active?.identity).not.toBe(pool.identity);
 
-		// The job's exact route carries the pool's identity, so the player never restarts.
-		for (let i = 0; i < 5; i++) await settle();
+		// Check the claim does not hand the player another identity on a later turn.
+		await yieldNow();
 		expect(handed).toEqual([active]);
 		expect(source.out.error.peek()).toBeUndefined();
 
@@ -595,7 +610,6 @@ describe("restart", () => {
 		pool.close();
 		source.close();
 		owner.close();
-		await settle();
 	});
 
 	it("resumes on a covering prefix after a gap", async () => {
@@ -604,7 +618,7 @@ describe("restart", () => {
 		const exactRoute = owner.route(name);
 		const exact = exactRoute.broadcast;
 		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined);
 		const old = source.out.active.peek();
 		expect(old).toBeDefined();
 
@@ -613,7 +627,7 @@ describe("restart", () => {
 		exact.close();
 		const pool = owner.claim(Path.from("pool"));
 		const answers = serve(pool);
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined && value !== old);
 		const resumed = source.out.active.peek();
 		expect(resumed).toBeDefined();
 		expect(resumed).not.toBe(old);
@@ -623,7 +637,6 @@ describe("restart", () => {
 		pool.close();
 		source.close();
 		owner.close();
-		await settle();
 	});
 
 	it("falls back to a covering prefix when the exact route ends", async () => {
@@ -633,13 +646,13 @@ describe("restart", () => {
 		const answers = serve(pool);
 		const exact = publish(owner, name);
 		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined);
 		const old = source.out.active.peek();
 		expect(old).toBeDefined();
 
 		// The exact route goes while the prefix still covers the name: a restart onto the prefix.
 		exact.close();
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined && value !== old);
 		const fallback = source.out.active.peek();
 		expect(fallback).toBeDefined();
 		expect(fallback).not.toBe(old);
@@ -648,13 +661,12 @@ describe("restart", () => {
 		// Nothing covers the name any more: offline, not an error.
 		pool.close();
 		for (const answer of answers) answer.close();
-		await settle();
+		await waitFor(source.out.active, (value) => value === undefined);
 		expect(source.out.active.peek()).toBeUndefined();
 		expect(source.out.error.peek()).toBeUndefined();
 
 		source.close();
 		owner.close();
-		await settle();
 	});
 });
 
@@ -665,7 +677,7 @@ describe("refusal", () => {
 		const first = owner.claim(Path.from("room"));
 		const answers = serve(first);
 		const source = new Broadcast({ origin: owner, name, enabled: true, follow: true, catalogFormat: "manual" });
-		await settle();
+		await waitFor(source.out.active, (value) => value !== undefined);
 		expect(source.out.active.peek()).toBeDefined();
 
 		// The publisher restarts, and refuses with the same code an ended identity reports.
@@ -674,14 +686,13 @@ describe("refusal", () => {
 		const second = owner.claim(Path.from("room"));
 		const refused = await second.requested().next();
 		refused.value?.reject(new Moq.Errors.Stream(Moq.StreamCode.Unroutable, { message: "refused" }));
-		await settle();
+		await waitFor(source.out.status, (value) => value === "error");
 		expect(source.out.error.peek()?.message).toBe("refused");
 		expect(source.out.status.peek()).toBe("error");
 
 		second.close();
 		source.close();
 		owner.close();
-		await settle();
 	});
 
 	it("refuses a name outside the origin's scope", async () => {
@@ -694,14 +705,13 @@ describe("refusal", () => {
 			follow: true,
 			catalogFormat: "manual",
 		});
-		await settle();
+		await waitFor(source.out.status, (value) => value === "error");
 
 		expect(source.out.error.peek()?.message).toBe("path is outside the origin scope");
 		expect(source.out.status.peek()).toBe("error");
 
 		source.close();
 		owner.close();
-		await settle();
 	});
 
 	for (const follow of [true, false]) {
@@ -717,7 +727,7 @@ describe("refusal", () => {
 			const first = await requests.next();
 			expect(first.value?.path).toBe(Path.from("room/refused.hang"));
 			first.value?.reject(new Error("not allowed"));
-			await settle();
+			await waitFor(source.out.status, (value) => value === "error");
 
 			expect(source.out.error.peek()?.message).toBe("not allowed");
 			expect(source.out.active.peek()).toBeUndefined();
@@ -729,7 +739,8 @@ describe("refusal", () => {
 			void again.then(() => {
 				asked = true;
 			});
-			for (let i = 0; i < 5; i++) await settle();
+			// An unrelated announcement should not restart the refused request.
+			await yieldNow();
 			expect(asked).toBe(false);
 			expect(source.out.error.peek()?.message).toBe("not allowed");
 			expect(source.out.status.peek()).toBe("error");
@@ -738,18 +749,18 @@ describe("refusal", () => {
 			name.set(Path.from("room/other.hang"));
 			const second = await again;
 			expect(second.value?.path).toBe(Path.from("room/other.hang"));
-			await settle();
+			await waitFor(source.out.status, (value) => value === "offline");
 			expect(source.out.error.peek()).toBeUndefined();
 			expect(source.out.status.peek()).toBe("offline");
 
 			second.value?.reject(new Error("still not allowed"));
-			await settle();
+			await waitFor(source.out.status, (value) => value === "error");
 			expect(source.out.status.peek()).toBe("error");
 
 			// So is re-enabling.
 			again = requests.next();
 			enabled.set(false);
-			await settle();
+			await waitFor(source.out.status, (value) => value === "offline");
 			expect(source.out.error.peek()).toBeUndefined();
 			expect(source.out.status.peek()).toBe("offline");
 			enabled.set(true);
@@ -759,12 +770,69 @@ describe("refusal", () => {
 			source.close();
 			route.close();
 			owner.close();
-			await settle();
 		});
 	}
 });
 
 describe("cross-broadcast renditions", () => {
+	it("isolates a refused rendition from playable media", async () => {
+		using _support = stubSupport({ video: () => true });
+		const owner = new Origin.Producer();
+		const scoped = owner.scope(Path.empty(), Path.Prefixes.parse(["room"]));
+		const origin = new Signal<Moq.Origin.Reader>(scoped);
+		const name = Path.from("room/main.hang");
+		const local = defined(publish(scoped, name).createTrack("local", { timescale: Moq.Time.Timescale.MILLI }));
+		local.writeFrame({ payload: new TextEncoder().encode("frame"), timestamp: Moq.Time.Timestamp.now() });
+		const source = new Broadcast({
+			origin,
+			name,
+			follow: false,
+			catalogFormat: "manual",
+			catalog: { video: { renditions: { local: video("vp8"), outside: video("vp8", "../outside") } } },
+		});
+		const effect = new Effect();
+		const selection = new VideoSource({ broadcast: source, target: { name: "outside" } });
+		const warning = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const media = new Signal<Moq.Broadcast.Consumer | undefined>(undefined);
+			effect.run((run) => {
+				const config = run.get(selection.out.config);
+				if (config) run.set(media, source.relativeBroadcast(run, config.broadcast), undefined);
+			});
+			const active = defined(await waitFor(source.out.active, (value) => value !== undefined));
+			await waitFor(selection.out.track, (value) => value === "local");
+			expect(videoRenditions(source)).toEqual(["local"]);
+			expect(warning).toHaveBeenCalledWith(
+				"broadcast reference refused",
+				Path.from("outside"),
+				expect.any(Error),
+			);
+
+			const playable = defined(await waitFor(media, (value) => value !== undefined));
+			const track = playable.track("local").subscribe().ordered();
+			try {
+				expect(await track.readString()).toBe("frame");
+				expect(source.out.active.peek()).toBe(active);
+				expect(source.out.error.peek()).toBeUndefined();
+				expect(source.out.status.peek()).toBe("live");
+			} finally {
+				track.close();
+			}
+
+			expect(warning).toHaveBeenCalledTimes(1);
+			publish(owner, Path.from("outside"));
+			origin.set(owner);
+			await waitFor(selection.out.track, (value) => value === "outside");
+			expect(videoRenditions(source)).toEqual(["local", "outside"]);
+		} finally {
+			warning.mockRestore();
+			effect.close();
+			selection.close();
+			source.close();
+			owner.close();
+		}
+	});
+
 	it("hides a rendition until its broadcast is announced", async () => {
 		// A transcoder under `public/` referencing a source under `private/`: a viewer scoped to
 		// `public/` is never told the source exists, and selecting it would render nothing.
@@ -785,17 +853,35 @@ describe("cross-broadcast renditions", () => {
 		});
 
 		try {
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "local",
+			);
 			expect(videoRenditions(source)).toEqual(["local"]);
 
 			// The source is announced, so it becomes usable without a new catalog.
 			const published = publish(owner, Path.from("private/source"));
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "local,remote",
+			);
 			expect(videoRenditions(source)).toEqual(["local", "remote"]);
 
 			// ...and withdrawn again when it goes away.
 			published.close();
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "local",
+			);
 			expect(videoRenditions(source)).toEqual(["local"]);
 		} finally {
 			source.close();
@@ -823,7 +909,7 @@ describe("cross-broadcast renditions", () => {
 		});
 
 		try {
-			await settle();
+			await waitFor(source.out.status, (value) => value === "loading");
 			expect(videoRenditions(source)).toEqual([]);
 		} finally {
 			source.close();
@@ -850,14 +936,23 @@ describe("cross-broadcast renditions", () => {
 		});
 
 		try {
-			await settle();
+			await waitFor(
+				() => scopes.length > 0,
+				(value) => value,
+			);
 			// `../x` from `a/b/main.hang` is `a/x`: watched exactly, so the origin's session asks
 			// its relay about that broadcast alone rather than everything the token allows.
 			expect(scopes).toEqual(["a/x"]);
 			expect(videoRenditions(source)).toEqual([]);
 
 			publish(owner, Path.from("a/x"));
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "remote",
+			);
 			expect(videoRenditions(source)).toEqual(["remote"]);
 			expect(scopes).toEqual(["a/x"]);
 		} finally {
@@ -883,13 +978,19 @@ describe("cross-broadcast renditions", () => {
 
 		try {
 			const first = publish(owner, Path.from("private/source"));
-			await settle();
+			await waitFor(
+				() => resolved.at(-1),
+				(value) => value !== undefined,
+			);
 			const old = resolved.at(-1);
 			expect(old).toBeDefined();
 
 			// The republish ends the request on the old identity; its restart requests the new one.
 			publish(owner, Path.from("private/source"));
-			await settle();
+			await waitFor(
+				() => resolved.at(-1),
+				(value) => value !== undefined && value !== old,
+			);
 			const restarted = resolved.at(-1);
 			expect(restarted).toBeDefined();
 			expect(restarted).not.toBe(old);
@@ -918,14 +1019,20 @@ describe("cross-broadcast renditions", () => {
 
 		try {
 			const first = publish(owner, Path.from("private/source"));
-			await settle();
+			await waitFor(
+				() => resolved.at(-1),
+				(value) => value !== undefined,
+			);
 			const old = resolved.at(-1);
 			expect(old).toBeDefined();
 
 			// An end then a start, delivered back to back: a new identity all the same.
 			first.close();
 			const second = publish(owner, Path.from("private/source"));
-			await settle();
+			await waitFor(
+				() => resolved.at(-1),
+				(value) => value !== undefined && value !== old,
+			);
 			const restarted = resolved.at(-1);
 			expect(restarted).toBeDefined();
 			expect(restarted).not.toBe(old);
@@ -962,17 +1069,17 @@ describe("cross-broadcast renditions", () => {
 			Object.keys(source.out.catalog.peek()?.[section]?.tracks ?? {}).sort();
 
 		try {
-			await settle();
+			await waitFor(source.out.catalog, (value) => Object.hasOwn(value?.json?.tracks ?? {}, "local"));
 			expect(tracks("json")).toEqual(["local"]);
 			expect(tracks("binary")).toEqual([]);
 
 			const published = publish(owner, Path.from("private/source"));
-			await settle();
+			await waitFor(source.out.catalog, (value) => Object.hasOwn(value?.binary?.tracks ?? {}, "blob"));
 			expect(tracks("json")).toEqual(["local", "remote"]);
 			expect(tracks("binary")).toEqual(["blob"]);
 
 			published.close();
-			await settle();
+			await waitFor(source.out.catalog, (value) => !Object.hasOwn(value?.json?.tracks ?? {}, "remote"));
 			expect(tracks("json")).toEqual(["local"]);
 			expect(tracks("binary")).toEqual([]);
 		} finally {
@@ -1015,12 +1122,24 @@ describe("wildcard renditions", () => {
 		const effect = new Effect();
 
 		try {
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "source",
+			);
 			expect(videoRenditions(source)).toEqual(["source"]);
 
 			const worker = owner.claim(Path.from(".pro/transcode"));
 			const requests = worker.requested();
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "source,transcode",
+			);
 			expect(videoRenditions(source)).toEqual(["source", "transcode"]);
 
 			// Selecting the rendition is what asks the worker to start, before anything announces it.
@@ -1039,7 +1158,10 @@ describe("wildcard renditions", () => {
 				.writeFrame({ payload: new TextEncoder().encode("frame"), timestamp: Moq.Time.Timestamp.now() });
 			job.announce();
 			const produced = job.broadcast;
-			await settle();
+			await waitFor(
+				() => active,
+				(value) => value !== undefined,
+			);
 			expect(active).toBeDefined();
 			const track = active?.track("video").subscribe().ordered();
 			expect(await track?.readString()).toBe("frame");
@@ -1067,15 +1189,28 @@ describe("wildcard renditions", () => {
 			// A catch-all (an archive) and a narrower pool both cover the derived path.
 			const archive = owner.claim(Path.empty());
 			const worker = owner.claim(Path.from(".pro/transcode"));
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "source,transcode",
+			);
 			expect(videoRenditions(source)).toEqual(["source", "transcode"]);
 
 			worker.close();
-			await settle();
+			// Closing one covering claim should leave the rendition listed.
+			await yieldNow();
 			expect(videoRenditions(source)).toEqual(["source", "transcode"]);
 
 			archive.close();
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "source",
+			);
 			expect(videoRenditions(source)).toEqual(["source"]);
 		} finally {
 			source.close();
@@ -1094,14 +1229,26 @@ describe("manual catalog", () => {
 		const source = new Broadcast({ origin: owner, enabled: true, catalogFormat: "manual", catalog });
 
 		try {
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "one",
+			);
 			expect(videoRenditions(source)).toEqual(["one"]);
 
 			// The input is a signal the caller owns, so it can be updated in place.
 			catalog.mutate((c) => {
 				if (c.video) c.video.renditions.two = video("avc1.640028");
 			});
-			await settle();
+			await waitFor(
+				source.out.catalog,
+				(value) =>
+					Object.keys(value?.video?.renditions ?? {})
+						.sort()
+						.join(",") === "one,two",
+			);
 			expect(videoRenditions(source)).toEqual(["one", "two"]);
 		} finally {
 			source.close();
@@ -1144,14 +1291,17 @@ it("subscribes a cross-broadcast MSF rendition on its namespace", async () => {
 	});
 	const effect = new Effect();
 	try {
-		await settle();
+		await waitFor(source.out.catalog, (value) => value?.video?.renditions.video !== undefined);
 		const config = source.out.catalog.peek()?.video?.renditions.video;
 		if (!config) throw new Error("MSF rendition missing");
 		let active: Moq.Broadcast.Consumer | undefined;
 		effect.run((inner) => {
 			active = source.relativeBroadcast(inner, config.broadcast);
 		});
-		await settle();
+		await waitFor(
+			() => active,
+			(value) => value !== undefined,
+		);
 		if (!active) throw new Error("referenced broadcast did not resolve");
 		const track = active.track("video").subscribe();
 		try {

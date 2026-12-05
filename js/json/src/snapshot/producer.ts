@@ -6,14 +6,6 @@ import { frameTime, startsPast } from "../time.ts";
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
 /**
- * A value its producer finished: it takes no more updates. {@link Producer.finish} returns it,
- * mirroring the Rust `snapshot::Finished`; the producer itself still refuses an update after the
- * finish.
- */
-// biome-ignore lint/suspicious/noEmptyInterface: nothing is left to call once the track is released.
-export interface Finished {}
-
-/**
  * Publishes a JSON value over a track, choosing snapshots and deltas automatically.
  *
  * An {@link Encoder} that owns its track: it writes each encoded frame and rolls a group whenever
@@ -203,10 +195,9 @@ export class Producer<T> {
 		this.update(value, at);
 	}
 
-	/** Finish the track, closing any open group, and return it as {@link Finished}. */
-	finish(): Finished {
+	/** Finish the track, closing any open group. Idempotent; a later update throws. */
+	finish(): void {
 		this.#close();
-		return this;
 	}
 
 	/**
@@ -221,19 +212,20 @@ export class Producer<T> {
 		if (this.#closed) return;
 		this.#unwatch?.();
 		this.#unwatch = undefined;
-		if (abort) this.#group?.abort(abort);
-		else this.#group?.finish();
-		this.#group = undefined;
-
 		// The open group goes with the track, so the encoder must not keep emitting deltas into it.
 		// Any further update fails on the closed track, but it has to fail as a track error rather
 		// than as a delta with nowhere to put it.
 		this.#encoder.reset();
-		if (abort) this.#track.abort(abort);
-		else {
+		if (abort) {
+			// The track's abort ends the open group with `abort` first, so its readers see the cause.
+			this.#track.abort(abort);
+			this.#group?.abort();
+		} else {
+			this.#group?.finish();
 			this.#track.finish();
 			this.#track.close();
 		}
+		this.#group = undefined;
 		// Terminal only once the track ended, so an abort after a failed finish still reaches readers.
 		this.#closed = true;
 	}

@@ -1,5 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
-import { Duration, Instant, Wall, yieldNow } from "@moq/clock";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { Duration, type Installed, Instant, Wall, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { race } from "@moq/signals";
 import fc from "fast-check";
@@ -9,6 +9,7 @@ import { joinTick } from "./demand.ts";
 import { Runs } from "./drops.ts";
 import {
 	FrameTooLarge,
+	NotFound,
 	ProtocolViolation,
 	Skipped,
 	StreamCode,
@@ -57,6 +58,12 @@ test("a cached transport tail covers only positions it actually holds", async ()
 	producer.close();
 });
 
+// Clocks a test installed, closed after it in reverse order.
+const installs: Installed[] = [];
+afterEach(() => {
+	for (const installed of installs.splice(0).reverse()) installed.close();
+});
+
 /** Let every pending microtask and timer callback run, so a parked read gets a turn. */
 function settle(): Promise<void> {
 	return yieldNow();
@@ -68,6 +75,7 @@ function settle(): Promise<void> {
 function manualTime(initial: number) {
 	const clock = new Manual();
 	const installed = clock.install();
+	installs.push(installed);
 	const to = (ms: number) => {
 		const at = Instant.ZERO.saturatingAdd(Duration.millis(ms));
 		if (at.lt(clock.now())) throw new Error(`clock is past ${ms} ms`);
@@ -135,22 +143,18 @@ function drainOrdered(reader: import("./track.ts").Ordered) {
 }
 
 test("ordered reads wait only for subscription-owed groups", () => {
-	const clock = manualTime(0);
-	try {
-		for (const received of [false, true]) {
-			const producer = received ? receivedTrack() : new TrackProducer("test");
-			const reader = producer.subscribe(latest(Duration.millis(1000))).ordered();
-			putGroup(producer, 0n);
-			putGroup(producer, 2n);
-			expect(drainOrdered(reader)).toEqual(received ? [0n] : [0n, 2n]);
-			putGroup(producer, 1n);
-			expect(drainOrdered(reader)).toEqual(received ? [1n, 2n] : []);
-			reader.close();
-			producer.finish();
-			producer.close();
-		}
-	} finally {
-		clock.installed.close();
+	manualTime(0);
+	for (const received of [false, true]) {
+		const producer = received ? receivedTrack() : new TrackProducer("test");
+		const reader = producer.subscribe(latest(Duration.millis(1000))).ordered();
+		putGroup(producer, 0n);
+		putGroup(producer, 2n);
+		expect(drainOrdered(reader)).toEqual(received ? [0n] : [0n, 2n]);
+		putGroup(producer, 1n);
+		expect(drainOrdered(reader)).toEqual(received ? [1n, 2n] : []);
+		reader.close();
+		producer.finish();
+		producer.close();
 	}
 });
 
@@ -190,7 +194,6 @@ test("an ordered read judges each budget of a gap on its own", () => {
 		reader.close();
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -214,7 +217,6 @@ test("an ordered read skipping a stale group keeps waiting on a hole a wider bud
 		reader.close();
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -239,37 +241,6 @@ test("a stale group forgets no gap a wider budget owes", () => {
 		reader.close();
 		producer.finish();
 		producer.close();
-		clock.installed.close();
-	}
-});
-
-test("an ordered owed hole wakes exactly at its wall budget", async () => {
-	const clock = manualTime(0);
-	const producer = receivedTrack();
-	const reader = producer.subscribe(latest(Duration.millis(50))).ordered();
-	try {
-		putGroup(producer, 0n);
-		expect(drainOrdered(reader)).toEqual([0n]);
-		putGroup(producer, 2n);
-		let resolved = false;
-		const pending = reader.nextGroup().then((group) => {
-			resolved = true;
-			return group;
-		});
-		await clock.advanceTo(49);
-		expect(resolved).toBe(false);
-		await clock.advanceTo(50);
-		expect(resolved).toBe(true);
-		expect((await pending)?.start).toBe(2n);
-		for (let key = 3n; key < 10n; key++) {
-			putGroup(producer, key);
-			expect(drainOrdered(reader)).toEqual([key]);
-		}
-	} finally {
-		reader.close();
-		producer.finish();
-		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -296,12 +267,11 @@ test("an ordered read skipping a stale group stops waiting on holes below it", (
 		wide.close();
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
 test("an ordered owed hole follows media time and a lower successor", async () => {
-	const clock = manualTime(0);
+	manualTime(0);
 	const producer = receivedTrack({ timescale: Timescale.MILLI });
 	const reader = producer.subscribe(latest(Duration.millis(1000))).ordered();
 	try {
@@ -332,7 +302,6 @@ test("an ordered owed hole follows media time and a lower successor", async () =
 		reader.close();
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -358,7 +327,6 @@ test("an ordered reader owes the groups below a restated START", async () => {
 		reader.close();
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -372,7 +340,7 @@ test("an ordered owed hole wakes when its ledger gap folds", async () => {
 		const opener = hooks.createEmpty(producer, 2n);
 		await clock.advanceTo(40);
 		putGroup(producer, 3n);
-		opener.abort(new StreamError(StreamCode.Cancel));
+		hooks.abortGroup(opener, new StreamError(StreamCode.Cancel));
 		let resolved = false;
 		const pending = reader.nextGroup().then((group) => {
 			resolved = true;
@@ -388,64 +356,59 @@ test("an ordered owed hole wakes when its ledger gap folds", async () => {
 		reader.close();
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
 test("ordered owed holes follow zero, narrowed, unlimited, and publisher budgets", async () => {
 	const clock = manualTime(0);
-	try {
-		for (const maxDelay of [Duration.ZERO, Duration.millis(1000), null]) {
-			const producer = receivedTrack();
-			const reader = producer.subscribe(latest(maxDelay)).ordered();
-			putGroup(producer, 0n);
-			expect(drainOrdered(reader)).toEqual([0n]);
-			putGroup(producer, 2n);
-			expect(drainOrdered(reader)).toEqual(maxDelay?.isZero() ? [2n] : []);
-			if (maxDelay === null) {
-				// A wire that never names a start gives a hole up a grace after it is late, however
-				// unbounded the budget. Mirrors the Rust `next_group_waits_on_an_owed_group_within_the_budget`.
-				const pending = reader.nextGroup();
-				await clock.advanceTo(GRACE.asMillis());
-				expect((await pending)?.start).toBe(2n);
-			} else if (!maxDelay.isZero()) {
-				const pending = reader.nextGroup();
-				reader.update(latest(Duration.ZERO));
-				expect((await pending)?.start).toBe(2n);
-			}
-			reader.close();
-			producer.finish();
-			producer.close();
+	for (const maxDelay of [Duration.ZERO, Duration.millis(1000), null]) {
+		const producer = receivedTrack();
+		const reader = producer.subscribe(latest(maxDelay)).ordered();
+		putGroup(producer, 0n);
+		expect(drainOrdered(reader)).toEqual([0n]);
+		putGroup(producer, 2n);
+		expect(drainOrdered(reader)).toEqual(maxDelay?.isZero() ? [2n] : []);
+		if (maxDelay === null) {
+			// A wire that never names a start gives a hole up a grace after it is late, however
+			// unbounded the budget. Mirrors the Rust `next_group_waits_on_an_owed_group_within_the_budget`.
+			const pending = reader.nextGroup();
+			await clock.advanceTo(GRACE.asMillis());
+			expect((await pending)?.start).toBe(2n);
+		} else if (!maxDelay.isZero()) {
+			const pending = reader.nextGroup();
+			reader.update(latest(Duration.ZERO));
+			expect((await pending)?.start).toBe(2n);
 		}
-		{
-			// A wire that names every start waits for the hole however long it takes.
-			const producer = receivedTrack();
-			hooks.proveTrack(producer);
-			const reader = producer.subscribe(latest(null)).ordered();
-			putGroup(producer, 0n);
-			putGroup(producer, 2n);
-			expect(drainOrdered(reader)).toEqual([0n]);
-			await clock.advanceTo(3_600_000);
-			expect(drainOrdered(reader)).toEqual([]);
-			putGroup(producer, 1n);
-			expect(drainOrdered(reader)).toEqual([1n, 2n]);
-			reader.close();
-			producer.close();
-		}
-		const producer = receivedTrack({ maxAge: Duration.millis(50) });
+		reader.close();
+		producer.finish();
+		producer.close();
+	}
+	{
+		// A wire that names every start waits for the hole however long it takes.
+		const producer = receivedTrack();
+		hooks.proveTrack(producer);
 		const reader = producer.subscribe(latest(null)).ordered();
 		putGroup(producer, 0n);
 		putGroup(producer, 2n);
 		expect(drainOrdered(reader)).toEqual([0n]);
-		const pending = reader.nextGroup();
-		await clock.advanceTo(3_600_050);
-		expect((await pending)?.start).toBe(2n);
+		await clock.advanceTo(3_600_000);
+		expect(drainOrdered(reader)).toEqual([]);
+		putGroup(producer, 1n);
+		expect(drainOrdered(reader)).toEqual([1n, 2n]);
 		reader.close();
-		producer.finish();
 		producer.close();
-	} finally {
-		clock.installed.close();
 	}
+	const producer = receivedTrack({ maxAge: Duration.millis(50) });
+	const reader = producer.subscribe(latest(null)).ordered();
+	putGroup(producer, 0n);
+	putGroup(producer, 2n);
+	expect(drainOrdered(reader)).toEqual([0n]);
+	const pending = reader.nextGroup();
+	await clock.advanceTo(3_600_050);
+	expect((await pending)?.start).toBe(2n);
+	reader.close();
+	producer.finish();
+	producer.close();
 });
 
 // The budget dates the hole from when its successor arrived, not from when the reader began
@@ -644,18 +607,14 @@ test("a refresh without an interval is judged by the ratio", () => {
 
 test("a refresh without opting in asks nothing", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const producer = new TrackProducer("test").accept({});
-		const subscriber = producer.subscribe();
-		refreshGroup(producer, 0);
-		void subscriber.refresh();
-		await clock.advance(Duration.secs(3600));
-		expect(refreshing(producer)).toBe(false);
-		subscriber.close();
-	} finally {
-		installed.close();
-	}
+	installs.push(clock.install());
+	const producer = new TrackProducer("test").accept({});
+	const subscriber = producer.subscribe();
+	refreshGroup(producer, 0);
+	void subscriber.refresh();
+	await clock.advance(Duration.secs(3600));
+	expect(refreshing(producer)).toBe(false);
+	subscriber.close();
 });
 
 // The interval caps how often a one-frame track makes groups: a request asks at once when the
@@ -663,91 +622,79 @@ test("a refresh without opting in asks nothing", async () => {
 // readers asked meanwhile. A group landing first answers it.
 test("an interval defers a refresh until the newest group is old enough", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const interval = Duration.secs(5);
-		const producer = new TrackProducer("test").accept({ refresh: { interval } });
-		const subscriber = producer.subscribe();
-		expect(refreshing(producer)).toBe(true);
-		refreshGroup(producer, 0);
-		expect(refreshing(producer)).toBe(false);
+	installs.push(clock.install());
+	const interval = Duration.secs(5);
+	const producer = new TrackProducer("test").accept({ refresh: { interval } });
+	const subscriber = producer.subscribe();
+	expect(refreshing(producer)).toBe(true);
+	refreshGroup(producer, 0);
+	expect(refreshing(producer)).toBe(false);
 
-		await clock.advance(Duration.secs(2));
-		void subscriber.refresh();
-		const late = producer.subscribe();
-		expect(refreshing(producer)).toBe(false);
-		await clock.advance(Duration.secs(2));
-		expect(refreshing(producer)).toBe(false);
-		await clock.advance(Duration.secs(1));
-		expect(refreshing(producer)).toBe(true);
-		expect(asked(producer)).toBe(1n);
-		refreshGroup(producer, 0);
-		expect(refreshing(producer)).toBe(false);
+	await clock.advance(Duration.secs(2));
+	void subscriber.refresh();
+	const late = producer.subscribe();
+	expect(refreshing(producer)).toBe(false);
+	await clock.advance(Duration.secs(2));
+	expect(refreshing(producer)).toBe(false);
+	await clock.advance(Duration.secs(1));
+	expect(refreshing(producer)).toBe(true);
+	expect(asked(producer)).toBe(1n);
+	refreshGroup(producer, 0);
+	expect(refreshing(producer)).toBe(false);
 
-		// A request made long after the newest group asks at once.
-		await clock.advance(Duration.secs(60));
-		void late.refresh();
-		expect(refreshing(producer)).toBe(true);
-		refreshGroup(producer, 0);
+	// A request made long after the newest group asks at once.
+	await clock.advance(Duration.secs(60));
+	void late.refresh();
+	expect(refreshing(producer)).toBe(true);
+	refreshGroup(producer, 0);
 
-		// A group landing while a request waits answers it.
-		void subscriber.refresh();
-		refreshGroup(producer, 0);
-		await clock.advance(interval);
-		expect(refreshing(producer)).toBe(false);
+	// A group landing while a request waits answers it.
+	void subscriber.refresh();
+	refreshGroup(producer, 0);
+	await clock.advance(interval);
+	expect(refreshing(producer)).toBe(false);
 
-		late.close();
-		subscriber.close();
-	} finally {
-		installed.close();
-	}
+	late.close();
+	subscriber.close();
 });
 
 test("a deferred refresh wakes the publisher", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const producer = new TrackProducer("test").accept({ refresh: { interval: Duration.secs(5) } });
-		const subscriber = producer.subscribe();
-		refreshGroup(producer, 0);
-		void subscriber.refresh();
+	installs.push(clock.install());
+	const producer = new TrackProducer("test").accept({ refresh: { interval: Duration.secs(5) } });
+	const subscriber = producer.subscribe();
+	refreshGroup(producer, 0);
+	void subscriber.refresh();
 
-		let woken = 0;
-		const dispose = producer.demand().refresh.subscribe((refresh) => {
-			if (refresh) woken++;
-		});
-		await clock.advance(Duration.secs(4));
-		expect(woken).toBe(0);
-		await clock.advance(Duration.secs(1));
-		expect(woken).toBe(1);
-		expect(refreshing(producer)).toBe(true);
+	let woken = 0;
+	const dispose = producer.demand().refresh.subscribe((refresh) => {
+		if (refresh) woken++;
+	});
+	await clock.advance(Duration.secs(4));
+	expect(woken).toBe(0);
+	await clock.advance(Duration.secs(1));
+	expect(woken).toBe(1);
+	expect(refreshing(producer)).toBe(true);
 
-		dispose();
-		subscriber.close();
-	} finally {
-		installed.close();
-	}
+	dispose();
+	subscriber.close();
 });
 
 // With both, a join must outweigh the ratio, while a refresh needs only the interval.
 test("a refresh skips the ratio when an interval is declared", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const producer = new TrackProducer("test").accept({ refresh: { ratio: 1, interval: Duration.secs(1) } });
-		const subscriber = producer.subscribe();
-		refreshGroup(producer, 0);
-		await clock.advance(Duration.secs(1));
-		const join = producer.subscribe();
-		expect(refreshing(producer)).toBe(false);
-		void subscriber.refresh();
-		expect(refreshing(producer)).toBe(true);
+	installs.push(clock.install());
+	const producer = new TrackProducer("test").accept({ refresh: { ratio: 1, interval: Duration.secs(1) } });
+	const subscriber = producer.subscribe();
+	refreshGroup(producer, 0);
+	await clock.advance(Duration.secs(1));
+	const join = producer.subscribe();
+	expect(refreshing(producer)).toBe(false);
+	void subscriber.refresh();
+	expect(refreshing(producer)).toBe(true);
 
-		join.close();
-		subscriber.close();
-	} finally {
-		installed.close();
-	}
+	join.close();
+	subscriber.close();
 });
 
 // How a refresh promise settled so far, without waiting on it.
@@ -782,33 +729,29 @@ function intervalTrack(): { producer: TrackProducer; subscriber: ReturnType<Trac
 // caller in one interval window shares the one request and resolves with it.
 test("concurrent refreshes resolve once the request is sent", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const { producer, subscriber } = intervalTrack();
-		const first = watch(subscriber.refresh());
-		await clock.advance(Duration.secs(2));
-		const second = watch(subscriber.refresh());
-		const other = producer.subscribe().ordered();
-		const third = watch(other.refresh());
-		await flush();
-		expect([first.done, second.done, third.done]).toEqual([false, false, false]);
+	installs.push(clock.install());
+	const { producer, subscriber } = intervalTrack();
+	const first = watch(subscriber.refresh());
+	await clock.advance(Duration.secs(2));
+	const second = watch(subscriber.refresh());
+	const other = producer.subscribe().ordered();
+	const third = watch(other.refresh());
+	await flush();
+	expect([first.done, second.done, third.done]).toEqual([false, false, false]);
 
-		await clock.advance(Duration.secs(3));
-		await flush();
-		expect(first.done).toBe(false);
-		expect(refreshing(producer)).toBe(true);
-		await flush();
-		expect([first.done, second.done, third.done]).toEqual([true, true, true]);
-		const later = watch(subscriber.refresh());
-		await flush();
-		expect(later.done).toBe(true);
-		expect(asked(producer)).toBe(1n);
+	await clock.advance(Duration.secs(3));
+	await flush();
+	expect(first.done).toBe(false);
+	expect(refreshing(producer)).toBe(true);
+	await flush();
+	expect([first.done, second.done, third.done]).toEqual([true, true, true]);
+	const later = watch(subscriber.refresh());
+	await flush();
+	expect(later.done).toBe(true);
+	expect(asked(producer)).toBe(1n);
 
-		other.close();
-		subscriber.close();
-	} finally {
-		installed.close();
-	}
+	other.close();
+	subscriber.close();
 });
 
 // A publisher that answers each request as it reads it, within the same batch, still sees the next
@@ -839,88 +782,80 @@ test("a refresh made right after one is answered still reaches the publisher", a
 // caller still waits on, one a join also made, or one already sent.
 test("aborting a refresh withdraws an unsent request", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const { producer, subscriber } = intervalTrack();
-		const deferred = new AbortController();
-		const withdrawn = watch(subscriber.refresh({ signal: deferred.signal }));
-		deferred.abort(new Error("gave up"));
-		await flush();
-		expect(withdrawn.error).toEqual(new Error("gave up"));
-		await clock.advance(Duration.secs(5));
-		expect(refreshing(producer)).toBe(false);
+	installs.push(clock.install());
+	const { producer, subscriber } = intervalTrack();
+	const deferred = new AbortController();
+	const withdrawn = watch(subscriber.refresh({ signal: deferred.signal }));
+	deferred.abort(new Error("gave up"));
+	await flush();
+	expect(withdrawn.error).toEqual(new Error("gave up"));
+	await clock.advance(Duration.secs(5));
+	expect(refreshing(producer)).toBe(false);
 
-		// Due, but not yet read.
-		const due = new AbortController();
-		const dueWithdrawn = watch(subscriber.refresh({ signal: due.signal }));
-		due.abort();
-		await flush();
-		expect(dueWithdrawn.done).toBe(true);
-		expect(refreshing(producer)).toBe(false);
+	// Due, but not yet read.
+	const due = new AbortController();
+	const dueWithdrawn = watch(subscriber.refresh({ signal: due.signal }));
+	due.abort();
+	await flush();
+	expect(dueWithdrawn.done).toBe(true);
+	expect(refreshing(producer)).toBe(false);
 
-		const kept = new AbortController();
-		const keptRefresh = watch(subscriber.refresh({ signal: kept.signal }));
-		const dropped = new AbortController();
-		void subscriber.refresh({ signal: dropped.signal }).catch(() => {});
-		dropped.abort();
-		expect(refreshing(producer)).toBe(true);
-		await flush();
-		expect(keptRefresh.done).toBe(true);
-		kept.abort();
-		expect(refreshing(producer)).toBe(true);
-		refreshGroup(producer, 0);
+	const kept = new AbortController();
+	const keptRefresh = watch(subscriber.refresh({ signal: kept.signal }));
+	const dropped = new AbortController();
+	void subscriber.refresh({ signal: dropped.signal }).catch(() => {});
+	dropped.abort();
+	expect(refreshing(producer)).toBe(true);
+	await flush();
+	expect(keptRefresh.done).toBe(true);
+	kept.abort();
+	expect(refreshing(producer)).toBe(true);
+	refreshGroup(producer, 0);
 
-		const join = new AbortController();
-		void subscriber.refresh({ signal: join.signal }).catch(() => {});
-		const joiner = producer.subscribe();
-		join.abort();
-		await clock.advance(Duration.secs(5));
-		expect(refreshing(producer)).toBe(true);
+	const join = new AbortController();
+	void subscriber.refresh({ signal: join.signal }).catch(() => {});
+	const joiner = producer.subscribe();
+	join.abort();
+	await clock.advance(Duration.secs(5));
+	expect(refreshing(producer)).toBe(true);
 
-		const aborted = new AbortController();
-		aborted.abort(new Error("before"));
-		await expect(subscriber.refresh({ signal: aborted.signal })).rejects.toThrow("before");
+	const aborted = new AbortController();
+	aborted.abort(new Error("before"));
+	await expect(subscriber.refresh({ signal: aborted.signal })).rejects.toThrow("before");
 
-		joiner.close();
-		subscriber.close();
-	} finally {
-		installed.close();
-	}
+	joiner.close();
+	subscriber.close();
 });
 
 // A refresh resolves without sending anything when there is nothing to send or a group answers it
 // first, and rejects when the track closes first.
 test("a refresh ends with the group or the track", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const plain = new TrackProducer("plain").accept({});
-		const reader = plain.subscribe();
-		refreshGroup(plain, 0);
-		await reader.refresh();
-		reader.close();
+	installs.push(clock.install());
+	const plain = new TrackProducer("plain").accept({});
+	const reader = plain.subscribe();
+	refreshGroup(plain, 0);
+	await reader.refresh();
+	reader.close();
 
-		const { producer, subscriber } = intervalTrack();
-		const answered = watch(subscriber.refresh());
-		refreshGroup(producer, 0);
-		await flush();
-		expect(answered).toEqual({ done: true, error: undefined });
+	const { producer, subscriber } = intervalTrack();
+	const answered = watch(subscriber.refresh());
+	refreshGroup(producer, 0);
+	await flush();
+	expect(answered).toEqual({ done: true, error: undefined });
 
-		const closed = watch(subscriber.refresh());
-		producer.abort(new Error("gone"));
-		await flush();
-		expect(closed.error).toEqual(new Error("gone"));
-		// A refresh asked after the close rejects too rather than waiting forever.
-		await expect(subscriber.refresh()).rejects.toThrow("gone");
-		const finished = intervalTrack();
-		finished.producer.finish();
-		finished.producer.close();
-		await expect(finished.subscriber.refresh()).rejects.toThrow("closed before the refresh was sent");
-		finished.subscriber.close();
-		subscriber.close();
-	} finally {
-		installed.close();
-	}
+	const closed = watch(subscriber.refresh());
+	producer.abort(new Error("gone"));
+	await flush();
+	expect(closed.error).toEqual(new Error("gone"));
+	// A refresh asked after the close rejects too rather than waiting forever.
+	await expect(subscriber.refresh()).rejects.toThrow("gone");
+	const finished = intervalTrack();
+	finished.producer.finish();
+	finished.producer.close();
+	await expect(finished.subscriber.refresh()).rejects.toThrow("closed before the refresh was sent");
+	finished.subscriber.close();
+	subscriber.close();
 });
 
 test("refresh validates its ratio and rounds its interval up to a millisecond", () => {
@@ -1165,7 +1100,6 @@ test("a sole snapshot stays readable to a late joiner at the zero default max ag
 		late.close();
 	} finally {
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -1276,7 +1210,7 @@ test("a bounded read ends once its window is read, unless a cap or a wire publis
 	// Groups 3 and 4 may still arrive.
 	expect(hooks.tryRecvGroup(reader, false)).toEqual({ kind: "idle" });
 
-	hooks.dropTrackGroups(producer, 3n, 4n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 3n, 4n, { reason: "drop" });
 	hooks.createEmpty(producer, 4n).finish();
 	expect(read(reader)).toEqual([4n]);
 	expect(hooks.tryRecvGroup(reader, false)).toEqual({ kind: "done" });
@@ -1306,26 +1240,22 @@ test("a bounded read ends once its window is read, unless a cap or a wire publis
 // A subscribed copy owes a hole until its feed gives up on it, as Rust's bounded wait does.
 test("a bounded read on a subscribed copy ends once its feed stops owing a hole", async () => {
 	const clock = manualTime(0);
-	try {
-		const producer = receivedTrack();
-		const reader = producer.subscribe(
-			everyRange(
-				{ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(1000) } }, end: 2n }] },
-				{ order: "ascending" },
-			),
-		);
-		putGroup(producer, 0n);
-		putGroup(producer, 2n);
-		expect(reader.tryRecvGroup()?.start).toBe(0n);
-		expect(reader.tryRecvGroup()?.start).toBe(2n);
-		const ended = reader.recvGroup();
-		await clock.advanceTo(999);
-		expect(await Promise.race([ended, Promise.resolve("waiting")])).toBe("waiting");
-		await clock.advanceTo(1000);
-		expect(await ended).toBeUndefined();
-	} finally {
-		clock.installed.close();
-	}
+	const producer = receivedTrack();
+	const reader = producer.subscribe(
+		everyRange(
+			{ ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.millis(1000) } }, end: 2n }] },
+			{ order: "ascending" },
+		),
+	);
+	putGroup(producer, 0n);
+	putGroup(producer, 2n);
+	expect(reader.tryRecvGroup()?.start).toBe(0n);
+	expect(reader.tryRecvGroup()?.start).toBe(2n);
+	const ended = reader.recvGroup();
+	await clock.advanceTo(999);
+	expect(await Promise.race([ended, Promise.resolve("waiting")])).toBe("waiting");
+	await clock.advanceTo(1000);
+	expect(await ended).toBeUndefined();
 });
 
 test("an ordered reader keeps a group between its ranges until the cursor passes it", () => {
@@ -1535,27 +1465,23 @@ test("a live join measures timestamps between ticks, floored", () => {
 
 test("a scale-less join reaches back by arrival", () => {
 	const clock = manualTime(0);
-	try {
-		const producer = new TrackProducer("test");
-		producer.accept({ maxAge: null });
-		// Group N arrives N seconds in, and the join comes at 5 s.
-		for (let key = 0n; key < 5n; key++) {
-			const group = hooks.createEmpty(producer, key);
-			group.writeFrame(textFrame(`${key}`, Timestamp.unscaled(key)));
-			group.finish();
-			clock.set(Number(key + 1n) * 1000);
-		}
-		const reader = producer.subscribe(
-			withMax({
-				delay: { max: Duration.secs(30) },
-				ranges: [{ start: { live: { min: Duration.millis(2500), max: Duration.ZERO } } }],
-			}),
-		);
-		expect(readable(reader)).toEqual([4n, 3n, 2n]);
-		producer.close();
-	} finally {
-		clock.installed.close();
+	const producer = new TrackProducer("test");
+	producer.accept({ maxAge: null });
+	// Group N arrives N seconds in, and the join comes at 5 s.
+	for (let key = 0n; key < 5n; key++) {
+		const group = hooks.createEmpty(producer, key);
+		group.writeFrame(textFrame(`${key}`, Timestamp.unscaled(key)));
+		group.finish();
+		clock.set(Number(key + 1n) * 1000);
 	}
+	const reader = producer.subscribe(
+		withMax({
+			delay: { max: Duration.secs(30) },
+			ranges: [{ start: { live: { min: Duration.millis(2500), max: Duration.ZERO } } }],
+		}),
+	);
+	expect(readable(reader)).toEqual([4n, 3n, 2n]);
+	producer.close();
 });
 
 // A scale-less track's starts and ends are bare numbers, never milliseconds, so groups whose
@@ -1564,23 +1490,19 @@ test("a scale-less join reaches back by arrival", () => {
 // Mirrors the Rust `a_scale_less_track_ages_by_arrival_alone`.
 test("a scale-less track ages by arrival alone", () => {
 	const clock = manualTime(0);
-	try {
-		for (const [i, base] of [0n, 1n << 61n, 2n ** 64n - 30_001n].entries()) {
-			clock.set(i * 1000);
-			const producer = new TrackProducer("test").accept({ maxAge: null });
-			for (const offset of [0n, 10_000n, 20_000n]) {
-				hooks.createEmpty(producer, base + offset).finishAt(base + offset + 1n);
-			}
-			const subscribe = () => producer.subscribe(withMax({ delay: { max: Duration.millis(5) } }));
-			// All three arrived at once, so however far apart their starts, none is stale yet.
-			expect(readable(subscribe())).toEqual([base + 20_000n, base + 10_000n, base]);
-			// Their successors arrived a full budget ago, and the newest has none to age it.
-			clock.set(i * 1000 + 10);
-			expect(readable(subscribe())).toEqual([base + 20_000n]);
-			producer.close();
+	for (const [i, base] of [0n, 1n << 61n, 2n ** 64n - 30_001n].entries()) {
+		clock.set(i * 1000);
+		const producer = new TrackProducer("test").accept({ maxAge: null });
+		for (const offset of [0n, 10_000n, 20_000n]) {
+			hooks.createEmpty(producer, base + offset).finishAt(base + offset + 1n);
 		}
-	} finally {
-		clock.installed.close();
+		const subscribe = () => producer.subscribe(withMax({ delay: { max: Duration.millis(5) } }));
+		// All three arrived at once, so however far apart their starts, none is stale yet.
+		expect(readable(subscribe())).toEqual([base + 20_000n, base + 10_000n, base]);
+		// Their successors arrived a full budget ago, and the newest has none to age it.
+		clock.set(i * 1000 + 10);
+		expect(readable(subscribe())).toEqual([base + 20_000n]);
+		producer.close();
 	}
 });
 
@@ -1589,53 +1511,45 @@ test("a scale-less track ages by arrival alone", () => {
 // `a_group_written_off_at_the_bound_keeps_a_fresh_lower_one_owed`.
 test("a group written off at the bound keeps a fresh lower one buffered", () => {
 	const clock = manualTime(0);
-	try {
-		const producer = new TrackProducer("test").accept({ maxAge: Duration.millis(100) });
-		const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
-		const write = (key: bigint) => {
-			const group = hooks.createEmpty(producer, key);
-			group.writeFrame(textFrame("x", Timestamp.unscaled(key)));
-			group.finishAt(key + 1n);
-		};
-		write(3n);
-		clock.set(140);
-		write(2n);
-		write(1n);
-		// 2 went stale when 3 arrived a full budget ago, but 1's successor 2 arrived 10 ms ago.
-		clock.set(150);
-		expect(readable(reader)).toEqual([3n, 1n]);
-		producer.close();
-	} finally {
-		clock.installed.close();
-	}
+	const producer = new TrackProducer("test").accept({ maxAge: Duration.millis(100) });
+	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+	const write = (key: bigint) => {
+		const group = hooks.createEmpty(producer, key);
+		group.writeFrame(textFrame("x", Timestamp.unscaled(key)));
+		group.finishAt(key + 1n);
+	};
+	write(3n);
+	clock.set(140);
+	write(2n);
+	write(1n);
+	// 2 went stale when 3 arrived a full budget ago, but 1's successor 2 arrived 10 ms ago.
+	clock.set(150);
+	expect(readable(reader)).toEqual([3n, 1n]);
+	producer.close();
 });
 
 // A peek offers a group a widened budget re-offers, as the take hands it out, so a front picking
 // across copies by peek sees it.
 test("a peek offers a group a widened budget re-offers", () => {
 	const clock = manualTime(0);
-	try {
-		const producer = new TrackProducer("test").accept({ maxAge: Duration.millis(1000) });
-		const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(5) } }));
-		const write = (key: bigint) => {
-			const group = hooks.createEmpty(producer, key);
-			group.writeFrame(textFrame("x", Timestamp.unscaled(key)));
-			group.finishAt(key + 1n);
-		};
-		write(7n);
-		write(8n);
-		expect(reader.tryRecvGroup()?.start).toBe(8n);
-		clock.set(10);
-		write(9n);
-		// 7's successor arrived 10 ms ago, past the 5 ms budget: skipped, not given up.
-		expect(readable(reader)).toEqual([9n]);
-		reader.update(withMax({ delay: { max: Duration.millis(1000) } }));
-		expect(hooks.peekGroup(reader, false)).toBe(7n);
-		expect(readable(reader)).toEqual([7n]);
-		producer.close();
-	} finally {
-		clock.installed.close();
-	}
+	const producer = new TrackProducer("test").accept({ maxAge: Duration.millis(1000) });
+	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(5) } }));
+	const write = (key: bigint) => {
+		const group = hooks.createEmpty(producer, key);
+		group.writeFrame(textFrame("x", Timestamp.unscaled(key)));
+		group.finishAt(key + 1n);
+	};
+	write(7n);
+	write(8n);
+	expect(reader.tryRecvGroup()?.start).toBe(8n);
+	clock.set(10);
+	write(9n);
+	// 7's successor arrived 10 ms ago, past the 5 ms budget: skipped, not given up.
+	expect(readable(reader)).toEqual([9n]);
+	reader.update(withMax({ delay: { max: Duration.millis(1000) } }));
+	expect(hooks.peekGroup(reader, false)).toBe(7n);
+	expect(readable(reader)).toEqual([7n]);
+	producer.close();
 });
 
 // A read of disjoint ranges seeks past the cached groups between them in either Group Order, and
@@ -1777,11 +1691,11 @@ test("a drop a time end covers is reported", () => {
 		}),
 	);
 	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "group", group: { start: 0n } });
-	hooks.dropTrackGroups(producer, 600n, 700n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 600n, 700n, { reason: "drop" });
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 	zero.writeFrame(textFrame("0", Timestamp.fromMillis(0)));
-	hooks.dropTrackGroups(producer, 100n, 200n, { error: DROPPED });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 100n, end: 200n, error: DROPPED });
+	hooks.dropTrackGroups(producer, 100n, 200n, { reason: "drop" });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 100n, end: 200n, reason: "drop" });
 });
 
 // A scale-less track's keys are bare units, so a time anchor reads them as they are. Mirrors the
@@ -2056,20 +1970,16 @@ test("ordered frame reads skip a late lower-sequence group", async () => {
 });
 
 test("zero latency takes the latest group when ages are equal", async () => {
-	const clock = manualTime(10_000);
-	try {
-		const producer = new TrackProducer("test").accept({
-			timescale: Timescale.MILLI,
-			maxAge: Duration.millis(5000),
-		});
-		const track = producer.subscribe();
-		appendFrozen(producer, "old");
-		appendFrozen(producer, "new");
+	manualTime(10_000);
+	const producer = new TrackProducer("test").accept({
+		timescale: Timescale.MILLI,
+		maxAge: Duration.millis(5000),
+	});
+	const track = producer.subscribe();
+	appendFrozen(producer, "old");
+	appendFrozen(producer, "new");
 
-		expect((await track.recvGroup())?.start).toBe(1n);
-	} finally {
-		clock.installed.close();
-	}
+	expect((await track.recvGroup())?.start).toBe(1n);
 });
 
 test("the default joins live under a zero max, and history sets no limit", async () => {
@@ -2189,24 +2099,20 @@ test("the budget is clamped to the publisher's maxAge", async () => {
 // successor begins, which the zero budget already puts out of range.
 test("a stamped successor expires a group stalled before its first frame", async () => {
 	const clock = manualTime(10_000);
-	try {
-		const producer = new TrackProducer("test").accept({
-			timescale: Timescale.MILLI,
-			maxAge: Duration.millis(5000),
-		});
-		const track = producer.subscribe();
-		hooks.appendNext(producer); // group 0 has no timestamp
+	const producer = new TrackProducer("test").accept({
+		timescale: Timescale.MILLI,
+		maxAge: Duration.millis(5000),
+	});
+	const track = producer.subscribe();
+	hooks.appendNext(producer); // group 0 has no timestamp
 
-		clock.set(11_000);
-		producer.writeFrame({ payload: enc.encode("edge"), timestamp: Timestamp.fromMillis(1000) });
-		producer.finish();
-		producer.close();
+	clock.set(11_000);
+	producer.writeFrame({ payload: enc.encode("edge"), timestamp: Timestamp.fromMillis(1000) });
+	producer.finish();
+	producer.close();
 
-		expect((await track.recvGroup())?.start).toBe(1000n);
-		expect(track.recvGroup()).resolves.toBeUndefined();
-	} finally {
-		clock.installed.close();
-	}
+	expect((await track.recvGroup())?.start).toBe(1000n);
+	expect(track.recvGroup()).resolves.toBeUndefined();
 });
 
 test("real time reads a live stream without truncating it", async () => {
@@ -2297,29 +2203,25 @@ test("a budget is measured from the reader's position", async () => {
 
 test("a handed-out group still expires while its first frame is stalled", async () => {
 	const clock = manualTime(10_000);
-	try {
-		const producer = new TrackProducer("test").accept({
-			timescale: Timescale.MILLI,
-			maxAge: Duration.millis(5000),
-		});
-		const track = producer.subscribe();
-		hooks.appendNext(producer);
+	const producer = new TrackProducer("test").accept({
+		timescale: Timescale.MILLI,
+		maxAge: Duration.millis(5000),
+	});
+	const track = producer.subscribe();
+	hooks.appendNext(producer);
 
-		const stalled = await track.recvGroup();
-		expect(stalled?.start).toBe(0n);
-		if (!stalled) throw new Error("missing stalled group");
-		const pending = stalled.readFrame();
-		const closed = stalled.closed;
+	const stalled = await track.recvGroup();
+	expect(stalled?.start).toBe(0n);
+	if (!stalled) throw new Error("missing stalled group");
+	const pending = stalled.readFrame();
+	const closed = stalled.closed;
 
-		clock.set(11_000);
-		producer.writeFrame({ payload: enc.encode("edge"), timestamp: Timestamp.fromMillis(1000) });
+	clock.set(11_000);
+	producer.writeFrame({ payload: enc.encode("edge"), timestamp: Timestamp.fromMillis(1000) });
 
-		// The producer never closed it, so even an empty prefix is not the group.
-		await expect(pending).rejects.toMatchObject({ code: StreamCode.Old });
-		expect(await closed).toMatchObject({ code: StreamCode.Old });
-	} finally {
-		clock.installed.close();
-	}
+	// The producer never closed it, so even an empty prefix is not the group.
+	await expect(pending).rejects.toMatchObject({ code: StreamCode.Old });
+	expect(await closed).toMatchObject({ code: StreamCode.Old });
 });
 
 test("committing track info wakes a group newly past the publisher's maxAge", async () => {
@@ -2413,7 +2315,6 @@ test("a fully read group still reports its expiry", async () => {
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -2449,7 +2350,6 @@ test("a stalled track serves only its newest group", () => {
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -2475,14 +2375,13 @@ test("frozen timestamps still age out by wall clock", () => {
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
 // Groups that arrive at once are judged by media time, which convicts them before the wall
 // clock can.
 test("a startup burst ages out by media time", () => {
-	const clock = manualTime(10_000);
+	manualTime(10_000);
 	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
 	try {
 		for (let second = 0; second < 5; second++) appendAt(producer, second * 1000);
@@ -2492,7 +2391,6 @@ test("a startup burst ages out by media time", () => {
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -2557,6 +2455,23 @@ async function idleBut(keys: bigint[], evicted: bigint[]) {
 	return { producer, clock };
 }
 
+// Assert the cache keeps the groups at `keys` but those in `evicted`, so a test of what outlives an
+// eviction first proves the eviction happened.
+function expectEvicted(producer: TrackProducer, keys: bigint[], evicted: bigint[]) {
+	for (const key of keys) {
+		expect([key, hooks.producerHoldsGroup(producer, key)]).toEqual([key, !evicted.includes(key)]);
+	}
+}
+
+// Whether the cache keeps group `key` in any state, an aborted one included, which `cachedGroup`
+// never offers.
+function keeps(producer: TrackProducer, key: bigint): boolean {
+	const probe = producer.subscribe();
+	const landed = hooks.landed(probe, key, key + 1n);
+	probe.close();
+	return landed !== undefined;
+}
+
 // A group stays stale once the cache lets its successor go: the one gone still bounds its reach
 // and starts its wall clock, rather than the next group the cache happens to keep. Mirrors the
 // Rust `an_evicted_successor_still_bounds_the_reach`.
@@ -2568,6 +2483,7 @@ test("an evicted successor still bounds the reach", async () => {
 		const { producer, clock } = await idleBut([0n, 1000n], evicted);
 		try {
 			for (const key of [5000n, 6000n]) putGroup(producer, key, Number(key));
+			expectEvicted(producer, [0n, 1000n], evicted);
 			const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(2000) } }));
 			expect(drainGroups(subscriber)).toEqual(read);
 		} finally {
@@ -2586,6 +2502,7 @@ test("an evicted successor past an unserved one still bounds the reach", async (
 		const { producer, clock } = await idleBut([0n, 1000n, 2000n, 3000n], evicted);
 		try {
 			putGroup(producer, 4000n, 4000);
+			expectEvicted(producer, [0n, 1000n, 2000n, 3000n], evicted);
 			const subscriber = producer.subscribe(
 				withMax({ ranges: [{ end: 0n }, { start: 3000n }], delay: { max: Duration.millis(500) } }),
 			);
@@ -2623,6 +2540,7 @@ test("a join ignores an evicted older group running past the edge", async () => 
 			reader.close();
 			clock.set(10_000 + CACHE_WINDOW_MS + 200);
 			putGroup(producer, 3001n, 3001);
+			expectEvicted(producer, [1000n, 2000n, 3000n], evicted ? [1000n] : []);
 			const subscriber = producer.subscribe({
 				ranges: [{ start: { live: { min: Duration.millis(500), max: null } } }],
 			});
@@ -2647,6 +2565,7 @@ test("a local time start ignores an older group kept past an evicted one", async
 		const { producer, clock } = await idleBut([1000n, 2000n], evicted);
 		try {
 			putGroup(producer, 3000n, 3000);
+			expectEvicted(producer, [1000n, 2000n], evicted);
 			const subscriber = producer.subscribe({ ranges: [{ start: 2500n }] });
 			expect(drainGroups(subscriber)).toEqual(read);
 		} finally {
@@ -2686,6 +2605,7 @@ test("a join after the end measures an evicted edge", async () => {
 			const subscriber = producer.subscribe({
 				ranges: [{ start: { live: { min: Duration.millis(1500), max: null } } }],
 			});
+			expectEvicted(producer, keys, evicted);
 			expect(drainGroups(subscriber)).toEqual(read);
 		} finally {
 			producer.close();
@@ -2714,11 +2634,12 @@ test("an evicted successor with unread frames still starts the wall clock", asyn
 			stale = true;
 			return err;
 		});
-		write(); // the successor, left unread
+		const successor = write(); // left unread
 		await settle();
-		// A later live edge, so the successor ages out of the cache.
-		await clock.advanceTo(20_000);
+		// A later live edge past the cache window, so the successor ages out of the cache.
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + 10_000);
 		write();
+		expect(hooks.producerHoldsGroup(producer, successor)).toBe(false);
 
 		await clock.advanceTo(10_000 + budget - 1);
 		expect(stale).toBe(false);
@@ -2728,7 +2649,6 @@ test("an evicted successor with unread frames still starts the wall clock", asyn
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -2759,11 +2679,13 @@ test("a failed successor hands the wall clock on after the cache evicts it", asy
 		// Past the cache window, so the next write evicts the failed successor at once.
 		const replacement = 10_000 + CACHE_WINDOW_MS + 10_000;
 		await clock.advanceTo(replacement);
-		failed.abort(new Error("upstream failed"));
+		hooks.abortGroup(failed, new Error("upstream failed"));
 		const live = hooks.appendNext(producer);
 		// Frozen media time, presenting at its key, so only the wall clock convicts.
 		live.writeFrame({ payload: enc.encode("y"), timestamp: Timestamp.fromMillis(Number(live.start)) });
 		live.finish();
+		// An aborted group is no cache hit, so ask for what the cache keeps of it.
+		expect(hooks.landed(track, failed.start, failed.start + 1n)).toBeUndefined();
 
 		await clock.advanceTo(10_000 + budget + 1);
 		expect(stale).toBe(false);
@@ -2775,7 +2697,6 @@ test("a failed successor hands the wall clock on after the cache evicts it", asy
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -2804,7 +2725,6 @@ test("a run of empty groups ages out by wall clock", () => {
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -2820,13 +2740,13 @@ test("a live track retains its newest closed group through idle expiry", async (
 		}
 		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + 200);
 		const replay = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+		expectEvicted(producer, [1n, 2n], [1n]);
 		expect(replay.tryRecvGroup()?.start).toBe(2n);
 		expect(replay.tryRecvGroup()).toBeUndefined();
 		replay.close();
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -2836,105 +2756,68 @@ test("a live track retains its newest closed group through idle expiry", async (
 // to bound the held group with).
 test("retention eviction surfaces as a gap for a handed-out group", async () => {
 	const clock = manualTime(10_000);
-	try {
-		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
-		const track = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
-		const source = hooks.appendNext(producer);
-		source.writeFrame(textFrame("first", Timestamp.fromMillis(Number(source.start))));
-		source.writeFrame(textFrame("tail", Timestamp.fromMillis(Number(source.start))));
-		source.finish();
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
+	const track = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+	const source = hooks.appendNext(producer);
+	source.writeFrame(textFrame("first", Timestamp.fromMillis(Number(source.start))));
+	source.writeFrame(textFrame("tail", Timestamp.fromMillis(Number(source.start))));
+	source.finish();
 
-		const group = await track.recvGroup();
-		if (!group) throw new Error("missing group");
-		expect(new TextDecoder().decode((await group.readFrame())?.payload)).toBe("first");
+	const group = await track.recvGroup();
+	if (!group) throw new Error("missing group");
+	expect(new TextDecoder().decode((await group.readFrame())?.payload)).toBe("first");
 
-		clock.set(10_000 + CACHE_WINDOW_MS + 200);
-		hooks.appendNext(producer);
+	clock.set(10_000 + CACHE_WINDOW_MS + 200);
+	hooks.appendNext(producer);
 
-		await expect(group.readFrame()).rejects.toThrow(TooFarBehind);
-	} finally {
-		clock.installed.close();
-	}
+	await expect(group.readFrame()).rejects.toThrow(TooFarBehind);
 });
 
 test("idle expiry reclaims an ended track's held mirror", async () => {
 	const clock = manualTime(10_000);
-	try {
-		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
-		const track = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
-		const source = hooks.appendNext(producer);
-		source.writeFrame(textFrame("first", Timestamp.fromMillis(Number(source.start))));
-		source.writeFrame(textFrame("tail", Timestamp.fromMillis(Number(source.start))));
-		source.finish();
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
+	const track = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+	const source = hooks.appendNext(producer);
+	source.writeFrame(textFrame("first", Timestamp.fromMillis(Number(source.start))));
+	source.writeFrame(textFrame("tail", Timestamp.fromMillis(Number(source.start))));
+	source.finish();
 
-		const group = await track.recvGroup();
-		if (!group) throw new Error("missing group");
-		expect(new TextDecoder().decode((await group.readFrame())?.payload)).toBe("first");
+	const group = await track.recvGroup();
+	if (!group) throw new Error("missing group");
+	expect(new TextDecoder().decode((await group.readFrame())?.payload)).toBe("first");
 
-		producer.finish();
-		producer.close();
-		clock.set(10_000 + CACHE_WINDOW_MS + 200);
-		producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+	producer.finish();
+	producer.close();
+	clock.set(10_000 + CACHE_WINDOW_MS + 200);
+	producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
 
-		await expect(group.readFrame()).rejects.toBeInstanceOf(TooFarBehind);
-	} finally {
-		clock.installed.close();
-	}
-});
-
-test("retention reclaims a group the publisher abandoned open", async () => {
-	const clock = manualTime(10_000);
-	try {
-		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
-		const track = producer.subscribe(withMax({ order: "ascending", delay: { max: Duration.millis(100) } }));
-		const stalled = hooks.appendNext(producer);
-		stalled.writeFrame(textFrame("first", Timestamp.fromMillis(Number(stalled.start))));
-		// A successor, so the stalled group is not the live edge the publisher is
-		// still filling. It is never closed: the publisher simply walked away.
-		hooks.appendNext(producer);
-
-		const group = await track.recvGroup();
-		if (!group) throw new Error("missing group");
-		expect(await group.readString()).toBe("first");
-
-		clock.set(10_000 + CACHE_WINDOW_MS + 200);
-		producer.subscribe(withMax({ order: "ascending", delay: { max: Duration.millis(100) } }));
-
-		// A gap, not a clean finish: the publisher never ended this group.
-		await expect(group.readFrame()).rejects.toBeInstanceOf(TooFarBehind);
-	} finally {
-		clock.installed.close();
-	}
+	await expect(group.readFrame()).rejects.toBeInstanceOf(TooFarBehind);
 });
 
 test("an idle live edge ages out once a newer group arrives", async () => {
 	const clock = manualTime(10_000);
-	try {
-		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
-		const track = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
-		const edge = hooks.appendNext(producer);
-		edge.writeFrame(textFrame("first", Timestamp.fromMillis(Number(edge.start))));
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
+	const track = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+	const edge = hooks.appendNext(producer);
+	edge.writeFrame(textFrame("first", Timestamp.fromMillis(Number(edge.start))));
 
-		const group = await track.recvGroup();
-		if (!group) throw new Error("missing group");
-		expect(await group.readString()).toBe("first");
+	const group = await track.recvGroup();
+	if (!group) throw new Error("missing group");
+	expect(await group.readString()).toBe("first");
 
-		// A prune while it is still the live edge keeps it, and finds nothing else to age out.
-		clock.set(10_000 + CACHE_WINDOW_MS + 200);
-		producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+	// A prune while it is still the live edge keeps it, and finds nothing else to age out.
+	clock.set(10_000 + CACHE_WINDOW_MS + 200);
+	producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
 
-		// A successor ends the exemption, and the group is long past the window, so the
-		// write evicts it rather than a later wakeup.
-		clock.set(10_000 + CACHE_WINDOW_MS + 4_000);
-		hooks.appendNext(producer);
-		const read = group.readFrame().then(
-			() => "clean end",
-			(err: unknown) => err,
-		);
-		expect(await Promise.race([read, settle().then(() => "still parked")])).toBeInstanceOf(TooFarBehind);
-	} finally {
-		clock.installed.close();
-	}
+	// A successor ends the exemption, and the group is long past the window, so the
+	// write evicts it rather than a later wakeup.
+	clock.set(10_000 + CACHE_WINDOW_MS + 4_000);
+	hooks.appendNext(producer);
+	const read = group.readFrame().then(
+		() => "clean end",
+		(err: unknown) => err,
+	);
+	expect(await Promise.race([read, settle().then(() => "still parked")])).toBeInstanceOf(TooFarBehind);
 });
 
 test("an abandoned open group ages out with no further write", async () => {
@@ -2958,7 +2841,6 @@ test("an abandoned open group ages out with no further write", async () => {
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -2986,46 +2868,39 @@ test("publisher maxAge does not change the idle cache deadline", async () => {
 
 test("retention pruning preserves clean EOF for a drained mirror", async () => {
 	const clock = manualTime(10_000);
-	try {
-		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
-		const track = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
-		const source = hooks.appendNext(producer);
-		source.writeFrame(textFrame("only", Timestamp.fromMillis(Number(source.start))));
-		source.finish();
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
+	const track = producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+	const source = hooks.appendNext(producer);
+	source.writeFrame(textFrame("only", Timestamp.fromMillis(Number(source.start))));
+	source.finish();
 
-		const group = await track.recvGroup();
-		if (!group) throw new Error("missing group");
-		expect(await group.readString()).toBe("only");
-		expect(await group.readFrame()).toBeUndefined();
+	const group = await track.recvGroup();
+	if (!group) throw new Error("missing group");
+	expect(await group.readString()).toBe("only");
+	expect(await group.readFrame()).toBeUndefined();
 
-		producer.finish();
-		producer.close();
-		clock.set(10_000 + CACHE_WINDOW_MS + 200);
-		producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+	producer.finish();
+	producer.close();
+	clock.set(10_000 + CACHE_WINDOW_MS + 200);
+	producer.subscribe(withMax({ delay: { max: Duration.millis(100) } }));
+	expectEvicted(producer, [source.start], [source.start]);
 
-		expect(await group.readFrame()).toBeUndefined();
-		expect(await group.closed).toBeNull();
-	} finally {
-		clock.installed.close();
-	}
+	expect(await group.readFrame()).toBeUndefined();
+	expect(await group.closed).toBeNull();
 });
 
 test("system clock changes do not affect the latency budget", async () => {
 	const clock = manualTime(10_000);
 	clock.stepWall(10_000);
-	try {
-		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
-		const track = producer.subscribe(withMax({ order: "ascending", delay: { max: Duration.millis(100) } }));
-		appendFrozen(producer, "old");
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(100) });
+	const track = producer.subscribe(withMax({ order: "ascending", delay: { max: Duration.millis(100) } }));
+	appendFrozen(producer, "old");
 
-		clock.stepWall(20_000);
-		appendFrozen(producer, "new");
+	clock.stepWall(20_000);
+	appendFrozen(producer, "new");
 
-		expect((await track.recvGroup())?.start).toBe(0n);
-		expect((await track.recvGroup())?.start).toBe(1n);
-	} finally {
-		clock.installed.close();
-	}
+	expect((await track.recvGroup())?.start).toBe(0n);
+	expect((await track.recvGroup())?.start).toBe(1n);
 });
 
 test("frame readiness cancels the losing latency waiter", async () => {
@@ -3065,7 +2940,7 @@ test("an aborted live-edge anchor does not make older content stale", async () =
 
 	const edge = hooks.createEmpty(producer, 2n);
 	edge.writeFrame({ payload: enc.encode("edge"), timestamp: Timestamp.fromMillis(2000) });
-	edge.abort(new Error("aborted"));
+	hooks.abortGroup(edge, new Error("aborted"));
 
 	const older = hooks.createEmpty(producer, 1n);
 	older.writeFrame({ payload: enc.encode("older"), timestamp: Timestamp.fromMillis(0) });
@@ -3378,7 +3253,7 @@ test("createGroup replaces a live sequence", async () => {
 
 	// An aborted incarnation is replaced the same way: the retry serves the sequence fresh.
 	const aborted = hooks.createEmpty(producer, 8n);
-	aborted.abort(new Error("upstream reset"));
+	hooks.abortGroup(aborted, new Error("upstream reset"));
 
 	const retry = hooks.createEmpty(producer, 8n);
 	retry.writeFrame(textFrame("retry", Timestamp.fromMillis(Number(retry.start))));
@@ -3633,6 +3508,25 @@ test("largest ends at the declared end while the producer stays open", async () 
 	producer.close();
 });
 
+test("skipping the largest settles the reader at the declared end", async () => {
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+	const subscriber = producer.subscribe();
+	const group = hooks.appendNext(producer);
+	group.writeFrame({ payload: enc.encode("a"), timestamp: Timestamp.now() });
+	producer.finishAt({ group: 1n, frame: 0 });
+	expect(await subscriber.largest()).toEqual({ group: 0n, frame: 0 });
+	const ended = subscriber.largest();
+	expect(await isPending(ended)).toBe(true);
+
+	try {
+		group.skip();
+		expect(await isPending(ended)).toBe(false);
+		expect(await ended).toBeUndefined();
+	} finally {
+		producer.close();
+	}
+});
+
 // Every sequence below a reached end already raised the largest, so a late group below it
 // changes nothing, and the ended stream stays ended.
 test("a late group below the largest changes nothing", async () => {
@@ -3667,7 +3561,7 @@ test("a recreated largest group is reported before the end", async () => {
 	const timestamp = Timestamp.now();
 	const first = hooks.createEmpty(producer, 0n);
 	first.writeFrame({ payload: enc.encode("a"), timestamp });
-	first.abort(new Error("cut"));
+	hooks.abortGroup(first, new Error("cut"));
 	producer.finishAt({ group: 1n, frame: 0 });
 
 	expect(await subscriber.largest()).toEqual({ group: 0n, frame: 0 });
@@ -3859,7 +3753,7 @@ test("a lowered range re-offers a cached cut with its error", async () => {
 	const track = producer.subscribe({ ranges: [{}] }).withRange({ start: { included: 1n } });
 	const cut = hooks.createEmpty(producer, 0n);
 	const error = new StreamError(StreamCode.app(6), { message: "cut" });
-	cut.abort(error);
+	hooks.abortGroup(cut, error);
 	hooks.createEmpty(producer, 1n);
 	expect(track.tryRecvGroup()?.start).toBe(1n);
 
@@ -4030,7 +3924,6 @@ test("no publisher limit still ages idle groups out", async () => {
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -4043,7 +3936,7 @@ test("a live track does not pin an aborted newest group", () => {
 		good.finish();
 		const reset = hooks.appendNext(producer);
 		reset.writeFrame(textFrame("partial", Timestamp.fromMillis(1)));
-		reset.abort(new Error("reset"));
+		hooks.abortGroup(reset, new Error("reset"));
 
 		clock.set(10_000 + CACHE_WINDOW_MS + CACHE_WINDOW_MS / 8);
 		const late = producer.subscribe(withMax({ delay: { max: Duration.millis(100_000) } }));
@@ -4052,74 +3945,65 @@ test("a live track does not pin an aborted newest group", () => {
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
 test("closing a track keeps an idle newest group for subscribers to drain", async () => {
 	const clock = manualTime(10_000);
-	try {
-		const producer = new TrackProducer("catalog").accept({ timescale: Timescale.MILLI });
-		const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(100_000) } }));
-		const snapshot = hooks.appendNext(producer);
-		snapshot.writeFrame(textFrame("snapshot", Timestamp.fromMillis(Number(snapshot.start))));
-		snapshot.finish();
+	const producer = new TrackProducer("catalog").accept({ timescale: Timescale.MILLI });
+	const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(100_000) } }));
+	const snapshot = hooks.appendNext(producer);
+	snapshot.writeFrame(textFrame("snapshot", Timestamp.fromMillis(Number(snapshot.start))));
+	snapshot.finish();
 
-		// Idle well past the window, but protected while the track is live.
-		clock.set(10_000 + CACHE_WINDOW_MS + CACHE_WINDOW_MS / 8);
-		producer.finish();
-		producer.close();
-		expect(await (await subscriber.recvGroup())?.readString()).toBe("snapshot");
-		expect(await subscriber.recvGroup()).toBeUndefined();
+	// Idle well past the window, but protected while the track is live.
+	clock.set(10_000 + CACHE_WINDOW_MS + CACHE_WINDOW_MS / 8);
+	producer.finish();
+	producer.close();
+	expect(await (await subscriber.recvGroup())?.readString()).toBe("snapshot");
+	expect(await subscriber.recvGroup()).toBeUndefined();
 
-		// The close restarted its window, which now runs out like any other.
-		clock.set(10_000 + 2 * (CACHE_WINDOW_MS + CACHE_WINDOW_MS / 8));
-		const late = producer.subscribe(withMax({ delay: { max: Duration.millis(100_000) } }));
-		expect(late.tryRecvGroup()).toBeUndefined();
-		late.close();
-	} finally {
-		clock.installed.close();
-	}
+	// The close restarted its window, which now runs out like any other.
+	clock.set(10_000 + 2 * (CACHE_WINDOW_MS + CACHE_WINDOW_MS / 8));
+	const late = producer.subscribe(withMax({ delay: { max: Duration.millis(100_000) } }));
+	expect(late.tryRecvGroup()).toBeUndefined();
+	late.close();
 });
 
 test("a late subscriber to a closed unlimited track is released once the cache ages out", async () => {
 	const clock = manualTime(10_000);
+	const producer = new TrackProducer("unlimited").accept({ timescale: Timescale.MILLI });
+	const source = hooks.appendNext(producer);
+	source.writeFrame(textFrame("last", Timestamp.fromMillis(Number(source.start))));
+	source.finish();
+	producer.finish();
+	producer.close();
+
+	// Counts the map entries subscribing leaves behind, rather than the heap: any entry
+	// keyed by the subscriber that outlives the cache window would pin it. Only an object key
+	// can be, so the subscriber's own ranges, keyed by number, don't count.
+	const added: [Map<unknown, unknown>, unknown][] = [];
+	const set = Map.prototype.set;
+	const spy = spyOn(Map.prototype, "set").mockImplementation(function (this: Map<unknown, unknown>, key, value) {
+		added.push([this, key]);
+		return set.call(this, key, value);
+	});
+	let subscriber: ReturnType<TrackProducer["subscribe"]>;
 	try {
-		const producer = new TrackProducer("unlimited").accept({ timescale: Timescale.MILLI });
-		const source = hooks.appendNext(producer);
-		source.writeFrame(textFrame("last", Timestamp.fromMillis(Number(source.start))));
-		source.finish();
-		producer.finish();
-		producer.close();
-
-		// Counts the map entries subscribing leaves behind, rather than the heap: any entry
-		// keyed by the subscriber that outlives the cache window would pin it. Only an object key
-		// can be, so the subscriber's own ranges, keyed by number, don't count.
-		const added: [Map<unknown, unknown>, unknown][] = [];
-		const set = Map.prototype.set;
-		const spy = spyOn(Map.prototype, "set").mockImplementation(function (this: Map<unknown, unknown>, key, value) {
-			added.push([this, key]);
-			return set.call(this, key, value);
-		});
-		let subscriber: ReturnType<TrackProducer["subscribe"]>;
-		try {
-			subscriber = producer.subscribe();
-		} finally {
-			spy.mockRestore();
-		}
-
-		const group = await subscriber.recvGroup();
-		expect(await group?.readString()).toBe("last");
-		expect(await subscriber.recvGroup()).toBeUndefined();
-		subscriber.close();
-
-		// A closed track protects nothing, so the next scan past the window reclaims it all.
-		clock.set(10_000 + CACHE_WINDOW_MS + 200);
-		producer.subscribe().close();
-		expect(added.filter(([map, key]) => typeof key === "object" && map.has(key)).length).toBe(0);
+		subscriber = producer.subscribe();
 	} finally {
-		clock.installed.close();
+		spy.mockRestore();
 	}
+
+	const group = await subscriber.recvGroup();
+	expect(await group?.readString()).toBe("last");
+	expect(await subscriber.recvGroup()).toBeUndefined();
+	subscriber.close();
+
+	// A closed track protects nothing, so the next scan past the window reclaims it all.
+	clock.set(10_000 + CACHE_WINDOW_MS + 200);
+	producer.subscribe().close();
+	expect(added.filter(([map, key]) => typeof key === "object" && map.has(key)).length).toBe(0);
 });
 
 test("an abort keeps finished groups for a slow reader, then reports it", async () => {
@@ -4189,23 +4073,153 @@ test("a settled end survives a late group and an abort", async () => {
 // As in Rust, an evicted group no longer holds the end open.
 test("closed settles once the cache evicts the last open group below the end", async () => {
 	const clock = manualTime(10_000);
-	try {
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+	const open = hooks.appendNext(producer);
+	open.writeFrame(textFrame("open", Timestamp.fromMillis(0)));
+	const last = hooks.appendNext(producer);
+	last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+	last.finish();
+	producer.finish();
+	await settle();
+	expect(producer.closed.peek()).toBeUndefined();
+
+	await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+	await settle();
+	expect(open.closed.peek()).toBeInstanceOf(TooFarBehind);
+	expect(producer.closed.peek()).toBeNull();
+});
+
+// As in Rust, a group its producer aborted unfinished holds a later end open even once the cache
+// reclaims it, so a track abort after the end cuts the track off.
+test("a group aborted before the end is declared still holds it once reclaimed", async () => {
+	const clock = manualTime(10_000);
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+	const head = hooks.appendNext(producer);
+	head.writeFrame(textFrame("head", Timestamp.fromMillis(0)));
+	const last = hooks.appendNext(producer);
+	last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+	last.finish();
+	head.abort();
+	await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+	await settle();
+	expect(keeps(producer, 0n)).toBe(false);
+
+	producer.finishAt({ group: 2n, frame: 0 });
+	await settle();
+	expect(producer.closed.peek()).toBeUndefined();
+	const abort = new Error("boom");
+	producer.abort(abort);
+	expect(producer.closed.peek()).toBe(abort);
+});
+
+// As in Rust, a reclaimed cut stops holding the end once its key resolves: a copy created again
+// finishes, or the key is skipped or dropped for good.
+test("a resolved cut releases the end", async () => {
+	for (const resolve of ["refill", "skip", "drop"] as const) {
+		for (const reclaimed of [false, true]) {
+			const clock = manualTime(10_000);
+			try {
+				const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+				const requests = producer.requests();
+				const head = hooks.appendNext(producer);
+				head.writeFrame(textFrame("head", Timestamp.fromMillis(0)));
+				const last = hooks.appendNext(producer);
+				last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+				last.finish();
+				head.abort();
+				if (reclaimed) await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+				expect([resolve, reclaimed, keeps(producer, 0n)]).toEqual([resolve, reclaimed, !reclaimed]);
+				producer.finishAt({ group: 2n, frame: 0 });
+				await settle();
+				expect(producer.closed.peek()).toBeUndefined();
+
+				if (resolve === "refill") {
+					const refill = hooks.createEmpty(producer, 0n);
+					refill.writeFrame(textFrame("refill", Timestamp.fromMillis(0)));
+					refill.finish();
+				} else if (resolve === "skip") requests.skipGroups(0n, 1n);
+				else requests.dropGroups(0n, 1n);
+				await settle();
+				expect([resolve, reclaimed, producer.closed.peek()]).toEqual([resolve, reclaimed, null]);
+				producer.abort(new Error("boom"));
+				expect(producer.closed.peek()).toBeNull();
+				requests.close();
+			} finally {
+				clock.installed.close();
+			}
+		}
+	}
+});
+
+// As in Rust, a cut resolved by a whole copy stays resolved once the cache lets that copy go.
+test("a resolved cut outlives its copy", async () => {
+	const clock = manualTime(10_000);
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+	const head = hooks.appendNext(producer);
+	head.writeFrame(textFrame("head", Timestamp.fromMillis(0)));
+	const last = hooks.appendNext(producer);
+	last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+	last.finish();
+	head.abort();
+	const refill = hooks.createEmpty(producer, 0n);
+	refill.writeFrame(textFrame("refill", Timestamp.fromMillis(0)));
+	refill.finish();
+	await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+	await settle();
+	expect(hooks.cachedGroup(producer.subscribe(), 0n)).toBeUndefined();
+
+	producer.finishAt({ group: 2n, frame: 0 });
+	await settle();
+	expect(producer.closed.peek()).toBeNull();
+});
+
+// As in Rust, a refill that starts past frame 0 restores less than the track promised, so the cut
+// it answers still holds the end, and a later track abort cuts the track off.
+test("a refill short of frame zero leaves the cut", async () => {
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
+	const head = hooks.appendNext(producer);
+	head.writeFrame(textFrame("head", Timestamp.fromMillis(0)));
+	const last = hooks.appendNext(producer);
+	last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
+	last.finish();
+	head.abort();
+	producer.finishAt({ group: 2n, frame: 0 });
+
+	const tail = hooks.receiveGroup(producer, { start: 0n, offset: 1 });
+	tail.writeFrame(textFrame("tail", Timestamp.fromMillis(0)));
+	tail.finish();
+	await settle();
+	expect(producer.closed.peek()).toBeUndefined();
+	const abort = new Error("boom");
+	producer.abort(abort);
+	expect(producer.closed.peek()).toBe(abort);
+});
+
+// As in Rust, a refill of the group the end cuts inside restores it once it writes up to that end;
+// one finished short of it still holds the end, so a track abort cuts the track off.
+test("a refill reaching a mid-group end resolves the cut", async () => {
+	for (const written of [2, 1]) {
 		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
-		const open = hooks.appendNext(producer);
-		open.writeFrame(textFrame("open", Timestamp.fromMillis(0)));
-		const last = hooks.appendNext(producer);
-		last.writeFrame(textFrame("last", Timestamp.fromMillis(1)));
-		last.finish();
-		producer.finish();
+		const head = hooks.appendNext(producer);
+		head.writeFrame(textFrame("a", Timestamp.fromMillis(0)));
+		producer.finishAt({ group: 0n, frame: 2 });
+		head.abort();
 		await settle();
 		expect(producer.closed.peek()).toBeUndefined();
 
-		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+		const refill = hooks.createEmpty(producer, 0n);
+		for (const [index, payload] of ["a", "b"].slice(0, written).entries())
+			refill.writeFrame(textFrame(payload, Timestamp.fromMillis(index)));
+		refill.finish();
 		await settle();
-		expect(open.closed.peek()).toBeInstanceOf(TooFarBehind);
-		expect(producer.closed.peek()).toBeNull();
-	} finally {
-		clock.installed.close();
+		if (written === 2) {
+			expect(producer.closed.peek()).toBeNull();
+			continue;
+		}
+		expect(producer.closed.peek()).toBeUndefined();
+		const abort = new Error("boom");
+		producer.abort(abort);
+		expect(producer.closed.peek()).toBe(abort);
 	}
 });
 
@@ -4332,7 +4346,7 @@ test("a frame whose timedness disagrees with its track is refused", async () => 
 });
 
 test("unknown track metadata keeps presentation-time expiry until accepted", () => {
-	const clock = manualTime(10_000);
+	manualTime(10_000);
 	const producer = new TrackProducer("pending");
 	try {
 		// Joined before the first group, so each places at group 0.
@@ -4348,7 +4362,6 @@ test("unknown track metadata keeps presentation-time expiry until accepted", () 
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -4384,7 +4397,6 @@ test("an untimed subscriber starts at the oldest fresh group", () => {
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -4435,20 +4447,23 @@ test("a scale-less single-frame write lands at its key", () => {
 	expect(() => hooks.createEmpty(producer, 4n)).toThrow(Skipped);
 });
 
-// The error an upstream SUBSCRIBE_DROP gave groups up with.
-const DROPPED = new StreamError(StreamCode.NotFound, { message: "dropped" });
-
-test("explicit and producer-cut drops survive outside the group cache", async () => {
+test("an explicit drop survives outside the group cache, an aborted group records none", async () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe({ ranges: [{}] });
-	hooks.dropTrackGroups(producer, 3n, 4n, { error: DROPPED });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 3n, end: 4n, error: DROPPED });
+	hooks.dropTrackGroups(producer, 3n, 4n, { reason: "drop" });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 3n, end: 4n, reason: "drop" });
 
 	const group = hooks.createEmpty(producer, 4n);
-	const cut = new Error("cut");
-	group.abort(cut);
+	group.abort();
 	await settle();
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 4n, end: 5n, error: cut });
+	// The reader sees its copy fail, but the track holds no verdict on the key.
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({
+		kind: "drop",
+		start: 4n,
+		end: 5n,
+		reason: "drop",
+		failed: true,
+	});
 
 	reader.close();
 	producer.finish();
@@ -4467,7 +4482,7 @@ test("a group ended by a cancel or cache policy is a hole, not a drop", async ()
 	];
 	for (const [key, hole] of holes.entries()) {
 		const group = hooks.createEmpty(producer, BigInt(key));
-		group.abort(hole);
+		hooks.abortGroup(group, hole);
 	}
 	await settle();
 	for (const key of holes.keys()) expect(hooks.givenUp(reader, BigInt(key)).error).toBeUndefined();
@@ -4477,7 +4492,7 @@ test("a group ended by a cancel or cache policy is a hole, not a drop", async ()
 	producer.close();
 });
 
-test("an upstream drop ends a group still arriving with its error", async () => {
+test("a drop ends a group still arriving as not found", async () => {
 	const producer = new TrackProducer("video").accept({ maxAge: null });
 	const reader = producer.subscribe(withMax({ order: "ascending", delay: { max: Duration.millis(60_000) } }));
 	const arriving = hooks.createEmpty(producer, 3n);
@@ -4489,10 +4504,9 @@ test("an upstream drop ends a group still arriving with its error", async () => 
 	const group = await reader.recvGroup();
 	expect(group?.start).toBe(3n);
 	expect(await group?.readString()).toBe("3");
-	const cut = new StreamError(StreamCode.app(6), { message: "cut" });
-	hooks.dropTrackGroups(producer, 3n, 5n, { error: cut });
+	hooks.dropTrackGroups(producer, 3n, 5n, { reason: "drop" });
 	// Settled by the drop itself, not a later reset; the finished group stays whole.
-	await expect(group?.readString()).rejects.toBe(cut);
+	await expect(group?.readString()).rejects.toBeInstanceOf(NotFound);
 	const whole = await reader.recvGroup();
 	expect(whole?.start).toBe(4n);
 	expect(await whole?.readString()).toBe("4");
@@ -4539,7 +4553,7 @@ test.each([
 	if (kind === "closed") {
 		// A frame still buffered when the copy fails stays readable after a close.
 		first.writeFrame({ payload: enc.encode("c"), timestamp: Timestamp.unscaled(first.start) });
-		first.abort(failed);
+		hooks.abortGroup(first, failed);
 		reader.close();
 		expect(await reader.readString()).toBe("c");
 		expect(await reader.readString()).toBeUndefined();
@@ -4547,7 +4561,7 @@ test.each([
 		producer.close();
 		return;
 	}
-	first.abort(failed);
+	hooks.abortGroup(first, failed);
 	if (kind === "observed") {
 		let closed: Error | null | undefined;
 		reader.closed.then((value) => {
@@ -4571,7 +4585,7 @@ test.each([
 		const second = hooks.receiveGroup(producer, { start: 3n, offset: 0 });
 		arriving?.release();
 		const held = hooks.arrivingGroup(producer, 3n);
-		second.abort(failed);
+		hooks.abortGroup(second, failed);
 		await settle();
 		expect(reader.closed.peek()).toBeUndefined();
 		const third = hooks.receiveGroup(producer, { start: 3n, offset: 0 });
@@ -4690,7 +4704,7 @@ test("a chain of takeovers keeps a stalled reader within the tail", async () => 
 	for (let index = 0; index < 8; index++) {
 		copy.writeFrame({ payload, timestamp: Timestamp.unscaled(copy.start) });
 		const held = hooks.arrivingGroup(producer, 3n);
-		copy.abort(failed);
+		hooks.abortGroup(copy, failed);
 		copy = hooks.receiveGroup(producer, { start: 3n, offset: index + 1 });
 		held?.release();
 	}
@@ -4725,7 +4739,7 @@ test.each(["buffered", "handed", "partial", "replay", "positions", "once"])(
 			// The sink hands the group out before or after its copy fails.
 			const handed = kind === "handed" ? await track.recvGroup() : undefined;
 			if (handed) expect(await handed.readString()).toBe("a");
-			first.abort(failed);
+			hooks.abortGroup(first, failed);
 			takeover();
 			const group = handed ?? (await track.recvGroup());
 			expect(group?.start).toBe(3n);
@@ -4743,7 +4757,7 @@ test.each(["buffered", "handed", "partial", "replay", "positions", "once"])(
 			// `ahead` joins the frame as it arrives; `behind` has yet to reach it.
 			const joining = ahead.readString();
 			await settle();
-			first.abort(failed);
+			hooks.abortGroup(first, failed);
 			await expect(joining).rejects.toBe(failed);
 			takeover();
 			for (const payload of ["a", "b", "c"]) expect(await behind.readString()).toBe(payload);
@@ -4753,12 +4767,12 @@ test.each(["buffered", "handed", "partial", "replay", "positions", "once"])(
 			// third copy held for the group still continues it.
 			const reader = first.consume();
 			expect(await reader.readString()).toBe("a");
-			first.abort(failed);
+			hooks.abortGroup(first, failed);
 			const second = hooks.receiveGroup(producer, { start: 3n, offset: 0 });
 			arriving?.release();
 			const held = hooks.arrivingGroup(producer, 3n);
 			second.createFrame({ size: 2, timestamp: Timestamp.unscaled(second.start) }).write(enc.encode("a"));
-			second.abort(failed);
+			hooks.abortGroup(second, failed);
 			await settle();
 			expect(reader.closed.peek()).toBeUndefined();
 			const third = hooks.receiveGroup(producer, { start: 3n, offset: 0 });
@@ -4774,7 +4788,7 @@ test.each(["buffered", "handed", "partial", "replay", "positions", "once"])(
 			expect(await readers[1].readString()).toBe("a");
 			expect(await readers[2].readString()).toBe("a");
 			expect(await readers[2].readString()).toBe("b");
-			first.abort(failed);
+			hooks.abortGroup(first, failed);
 			takeover();
 			const rest = [["a", "b", "c"], ["b", "c"], ["c"]];
 			for (const [i, reader] of readers.entries()) {
@@ -4786,7 +4800,7 @@ test.each(["buffered", "handed", "partial", "replay", "positions", "once"])(
 			const group = await track.recvGroup();
 			const reader = first.consume();
 			first.writeFrame({ payload: enc.encode("b"), timestamp: Timestamp.unscaled(first.start) });
-			first.abort(failed);
+			hooks.abortGroup(first, failed);
 			await settle();
 			expect(group?.closed.peek()).toBeUndefined();
 			expect(reader.closed.peek()).toBeUndefined();
@@ -4813,12 +4827,8 @@ test.each(["buffered", "handed", "partial", "replay", "positions", "once"])(
 // A subscriber's reader of a failed copy keeps its place when a re-offer replaces that copy in the
 // track, continuing on it, and its budget still gives up on it while it waits on a held re-offer.
 test.each(["buffered", "expires"])("a subscriber's failed copy waits on its re-offer (%p)", async (kind) => {
-	const clock = manualTime(0);
-	try {
-		await subscriberReoffer(kind);
-	} finally {
-		clock.installed.close();
-	}
+	manualTime(0);
+	await subscriberReoffer(kind);
 });
 
 async function subscriberReoffer(kind: string): Promise<void> {
@@ -4834,7 +4844,7 @@ async function subscriberReoffer(kind: string): Promise<void> {
 
 	const arriving = hooks.arrivingGroup(producer, 3n);
 	const failed = new Error("reset");
-	first.abort(failed);
+	hooks.abortGroup(first, failed);
 	if (kind === "expires") {
 		expect(await reader.readString()).toBe("b");
 		let read: unknown;
@@ -4879,14 +4889,13 @@ test("a drop below the window is reported once the window lowers to it", () => {
 	const reader = producer
 		.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }))
 		.withRange({ start: { included: 5n } });
-	hooks.dropTrackGroups(producer, 2n, 3n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 2n, 3n, { reason: "drop" });
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 
 	reader.withRange({ start: { included: 0n } });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 3n, error: DROPPED });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 3n, reason: "drop" });
 
 	reader.close();
-	producer.finish();
 	producer.close();
 });
 
@@ -4894,7 +4903,7 @@ test("a re-created cut group is served, not dropped", async () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
 	const cut = hooks.createEmpty(producer, 4n);
-	cut.abort(new Error("cut"));
+	hooks.abortGroup(cut, new Error("cut"));
 	await settle();
 
 	hooks.createEmpty(producer, 4n);
@@ -4910,8 +4919,8 @@ test("a re-created cut group is served, not dropped", async () => {
 test("a reported drop still allows a late group, handed out once", () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
-	hooks.dropTrackGroups(producer, 2n, 4n, { error: DROPPED });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 4n, error: DROPPED });
+	hooks.dropTrackGroups(producer, 2n, 4n, { reason: "drop" });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 4n, reason: "drop" });
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 	hooks.createEmpty(producer, 3n).finish();
 	const recv = hooks.tryRecvGroup(reader, true);
@@ -4948,7 +4957,7 @@ test("a received stale drop settles only the readers it covers", () => {
 	const dropped = (subscriber: typeof covering) => {
 		const runs: [bigint, bigint, boolean][] = [];
 		for (let run = hooks.tryDrop(subscriber); run; run = hooks.tryDrop(subscriber))
-			runs.push([run.start, run.end, run.skip === true]);
+			runs.push([run.start, run.end, run.reason === "skip"]);
 		return runs;
 	};
 	const settled: [bigint, bigint, boolean][] = [
@@ -4961,7 +4970,6 @@ test("a received stale drop settles only the readers it covers", () => {
 	// A wider budget waits, a capped range may judge otherwise, and a range above the run lacks it.
 	for (const subscriber of [wider, capped, above]) expect(dropped(subscriber)).toEqual([[3n, 4n, true]]);
 	for (const subscriber of [covering, narrower, wider, capped, above]) subscriber.close();
-	producer.finish();
 	producer.close();
 });
 
@@ -4989,7 +4997,6 @@ test("a received stale drop settles a reader capped where the upstream judged it
 	// A wider budget still asks, and a cap apart from the verdict's may see other groups above it.
 	for (const subscriber of [wider, lower, higher]) expect(dropped(subscriber)).toEqual([]);
 	for (const subscriber of [same, narrower, wider, lower, higher]) subscriber.close();
-	producer.finish();
 	producer.close();
 });
 
@@ -5011,10 +5018,10 @@ test("a superseded stale run is unknown again, and its group is handed out", () 
 test("superseding withdraws a partly reported stale run", () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(500) }, ranges: [{ start: 0n }] }));
-	hooks.dropTrackGroups(producer, 4n, 5n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 4n, 5n, { reason: "drop" });
 	expect(hooks.tryDrop(reader)).toMatchObject({ start: 4n, end: 5n });
 	hooks.dropTrackGroups(producer, 3n, 7n, staleHole(500));
-	expect(hooks.tryDrop(reader)).toMatchObject({ start: 3n, end: 4n, stale: 500 });
+	expect(hooks.tryDrop(reader)).toMatchObject({ start: 3n, end: 4n, maxAge: 500 });
 	hooks.supersedeStale(producer);
 	// 5 and 6 are unknown again.
 	expect(hooks.tryDrop(reader)).toBeUndefined();
@@ -5026,41 +5033,36 @@ test("superseding withdraws a partly reported stale run", () => {
 test("a wide drop is held and reported as one run", () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
-	hooks.dropTrackGroups(producer, 2n, 2n ** 40n, { error: DROPPED });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 2n ** 40n, error: DROPPED });
+	hooks.dropTrackGroups(producer, 2n, 2n ** 40n, { reason: "drop" });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 2n, end: 2n ** 40n, reason: "drop" });
 
-	// A wider drop reports only what this cursor has not reported yet, with its own error.
-	const wider = new StreamError(StreamCode.Old, { message: "old" });
-	hooks.dropTrackGroups(producer, 1n, 2n ** 40n + 2n, { error: wider });
-	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 1n, end: 2n, error: wider });
+	// A wider drop reports only what this cursor has not reported yet, with its own reason.
+	hooks.dropTrackGroups(producer, 1n, 2n ** 40n + 2n, { reason: "old" });
+	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "drop", start: 1n, end: 2n, reason: "old" });
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({
 		kind: "drop",
 		start: 2n ** 40n,
 		end: 2n ** 40n + 2n,
-		error: wider,
+		reason: "old",
 	});
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 
 	reader.close();
-	producer.finish();
 	producer.close();
 });
 
-test("adjacent drops with the same code merge into one run", () => {
+test("adjacent drops with the same reason merge into one run", () => {
 	const producer = new TrackProducer("video").accept({});
 	const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
-	// Each DROP decodes to its own error, so runs must merge by code, not identity.
+	// Each DROP decodes to its own hole, so runs must merge by value, not identity.
 	for (let key = 2n; key < 5n; key++) {
-		hooks.dropTrackGroups(producer, key, key + 1n, {
-			error: new StreamError(StreamCode.NotFound, { message: "dropped" }),
-		});
+		hooks.dropTrackGroups(producer, key, key + 1n, { reason: "drop" });
 	}
 	const recv = hooks.tryRecvGroup(reader, true);
-	expect(recv.kind === "drop" ? [recv.start, recv.end, recv.error] : recv).toEqual([2n, 5n, DROPPED]);
+	expect(recv.kind === "drop" ? [recv.start, recv.end, recv.reason] : recv).toEqual([2n, 5n, "drop"]);
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 
 	reader.close();
-	producer.finish();
 	producer.close();
 });
 
@@ -5075,7 +5077,8 @@ test("a mid-group end survives eviction and a filtered late reader", async () =>
 		group.finish();
 		producer.finish();
 		producer.close();
-		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + 1);
+		await clock.advanceTo(10_000 + CACHE_WINDOW_MS + SWEEP_LAG_MS);
+		expectEvicted(producer, [5n], [5n]);
 		expect(await producer.subscribe().largest()).toEqual({ group: 5n, frame: 4 });
 		// The cap excludes the only group, so nothing is within it.
 		const reader = producer.subscribe().withRange({ end: { excluded: 5n } });
@@ -5085,7 +5088,6 @@ test("a mid-group end survives eviction and a filtered late reader", async () =>
 	} finally {
 		producer.finish();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -5147,7 +5149,7 @@ function stampGroup(producer: TrackProducer, key: bigint, ms: number): GroupProd
 	try {
 		group.writeFrame({ payload: enc.encode(`${ms}`), timestamp: Timestamp.fromMillis(ms) });
 	} catch (err) {
-		group.abort(err as Error);
+		hooks.abortGroup(group, err as Error);
 		throw err;
 	}
 	group.finish();
@@ -5179,7 +5181,7 @@ test("a re-created group is handed out once", () => {
 	const aborted = hooks.createEmpty(producer, 1n);
 	expect(drainGroups(subscriber)).toEqual([1n, 0n]);
 
-	aborted.abort(new Error("aborted"));
+	hooks.abortGroup(aborted, new Error("aborted"));
 	stampGroup(producer, 1n, 1);
 	stampGroup(producer, 2n, 2);
 	expect(drainGroups(subscriber)).toEqual([2n]);
@@ -5188,59 +5190,51 @@ test("a re-created group is handed out once", () => {
 // A gap is remembered until a group above it is past the budget, max delay or max age alike.
 // Then every group below that one counts as handed out.
 test("a gap is forgotten once a group above it is past the budget", () => {
-	const time = manualTime(1_000);
-	try {
-		const readers = [
-			{ info: { timescale: Timescale.MILLI, maxAge: Duration.millis(30_000) }, maxDelay: Duration.millis(10) },
-			{ info: { timescale: Timescale.MILLI, maxAge: Duration.millis(10) }, maxDelay: Duration.millis(3_600_000) },
-		];
-		for (const { info, maxDelay } of readers) {
-			const producer = new TrackProducer("test").accept(info);
-			const subscriber = producer.subscribe(withMax({ delay: { max: maxDelay } }));
-			// Group 3 never arrives.
-			for (const key of [0n, 1n, 2n, 4n, 5n, 6n]) stampGroup(producer, key, Number(key));
-			expect(drainGroups(subscriber)).toEqual([6n, 5n, 4n, 2n, 1n, 0n]);
-			// Group 4 reaches until group 5 presents at 5ms, so it is past a 10ms budget once the
-			// edge presents at 15ms.
-			for (let key = 7n; key <= 14n; key++) {
-				stampGroup(producer, key, Number(key));
-				expect(drainGroups(subscriber)).toEqual([key]);
-				expect(hooks.deliveredRuns(subscriber)).toBe(2);
-			}
-			stampGroup(producer, 15n, 15);
-			expect(drainGroups(subscriber)).toEqual([15n]);
-			expect(hooks.deliveredRuns(subscriber)).toBe(1);
+	manualTime(1_000);
+	const readers = [
+		{ info: { timescale: Timescale.MILLI, maxAge: Duration.millis(30_000) }, maxDelay: Duration.millis(10) },
+		{ info: { timescale: Timescale.MILLI, maxAge: Duration.millis(10) }, maxDelay: Duration.millis(3_600_000) },
+	];
+	for (const { info, maxDelay } of readers) {
+		const producer = new TrackProducer("test").accept(info);
+		const subscriber = producer.subscribe(withMax({ delay: { max: maxDelay } }));
+		// Group 3 never arrives.
+		for (const key of [0n, 1n, 2n, 4n, 5n, 6n]) stampGroup(producer, key, Number(key));
+		expect(drainGroups(subscriber)).toEqual([6n, 5n, 4n, 2n, 1n, 0n]);
+		// Group 4 reaches until group 5 presents at 5ms, so it is past a 10ms budget once the
+		// edge presents at 15ms.
+		for (let key = 7n; key <= 14n; key++) {
+			stampGroup(producer, key, Number(key));
+			expect(drainGroups(subscriber)).toEqual([key]);
+			expect(hooks.deliveredRuns(subscriber)).toBe(2);
 		}
-	} finally {
-		time.installed.close();
+		stampGroup(producer, 15n, 15);
+		expect(drainGroups(subscriber)).toEqual([15n]);
+		expect(hooks.deliveredRuns(subscriber)).toBe(1);
 	}
 });
 
 test("an endless track with gaps remembers only those within the budget", () => {
-	const time = manualTime(1_000);
-	try {
-		const producer = new TrackProducer("test").accept({
-			timescale: Timescale.MILLI,
-			maxAge: Duration.millis(30_000),
-		});
-		// Groups present 1ms apart, so the budget spans ten of them.
-		const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(10) } }));
-		let most = 0;
-		for (let key = 0n; key < 3000n; key++) {
-			// Every third group never arrives.
-			if (key % 3n === 1n) continue;
-			stampGroup(producer, key, Number(key));
-			expect(drainGroups(subscriber)).toEqual([key]);
-			most = Math.max(most, hooks.deliveredRuns(subscriber));
-		}
-		expect(most).toBe(5);
-
-		// A late unseen group within the budget is still delivered.
-		stampGroup(producer, 2995n, 2995);
-		expect(drainGroups(subscriber)).toEqual([2995n]);
-	} finally {
-		time.installed.close();
+	manualTime(1_000);
+	const producer = new TrackProducer("test").accept({
+		timescale: Timescale.MILLI,
+		maxAge: Duration.millis(30_000),
+	});
+	// Groups present 1ms apart, so the budget spans ten of them.
+	const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(10) } }));
+	let most = 0;
+	for (let key = 0n; key < 3000n; key++) {
+		// Every third group never arrives.
+		if (key % 3n === 1n) continue;
+		stampGroup(producer, key, Number(key));
+		expect(drainGroups(subscriber)).toEqual([key]);
+		most = Math.max(most, hooks.deliveredRuns(subscriber));
 	}
+	expect(most).toBe(5);
+
+	// A late unseen group within the budget is still delivered.
+	stampGroup(producer, 2995n, 2995);
+	expect(drainGroups(subscriber)).toEqual([2995n]);
 });
 
 // A moq-transport frame's time is its Group ID, so it cannot rewind and is checked.
@@ -5292,7 +5286,7 @@ test("a replaced aborted group still bounds later ones", () => {
 	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI });
 	const first = hooks.createEmpty(producer, 0n);
 	first.writeFrame({ payload: enc.encode("1000"), timestamp: Timestamp.fromMillis(1000) });
-	first.abort(new Error("aborted"));
+	hooks.abortGroup(first, new Error("aborted"));
 
 	const replacement = hooks.createEmpty(producer, 0n);
 	replacement.writeFrame({ payload: enc.encode("500"), timestamp: Timestamp.fromMillis(500) });
@@ -5330,56 +5324,43 @@ test("a group's first frame is checked against the group below it", () => {
 
 test("an evicted group still bounds, and a late group below it is unverified", async () => {
 	const clock = manualTime(10_000);
-	try {
-		const producer = new TrackProducer("test").accept({
-			timescale: Timescale.MILLI,
-			maxAge: Duration.millis(60_000),
-		});
-		for (const [key, ms] of [
-			[0n, 1000],
-			[1n, 2000],
-			[2n, 3000],
-		] as const) {
-			stampGroup(producer, key, ms);
-		}
-
-		// Idle past the cache window, so the next write evicts every group but the new edge.
-		clock.set(10_000 + CACHE_WINDOW_MS + 200);
-		const edge = hooks.appendNext(producer);
-		expect(() => edge.writeFrame({ payload: enc.encode("rewind"), timestamp: Timestamp.fromMillis(2500) })).toThrow(
-			TimestampMismatch,
-		);
-		// Past the evicted group 2's start, not at it: starts strictly increase.
-		edge.writeFrame({ payload: enc.encode("edge"), timestamp: Timestamp.fromMillis(3500) });
-
-		// At or below the watermark the lower neighbor may be gone, so the watermark only caps
-		// the group and it is accepted without being trusted to time anything.
-		const track = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
-		expect(() => stampGroup(producer, 1n, 4000)).toThrow(TimestampMismatch);
-		stampGroup(producer, 1n, 500).finish();
-		edge.finish();
-		producer.finish();
-		producer.close();
-
-		const timestamps = new Map<bigint, Timestamp | undefined>();
-		for (let group = await track.recvGroup(); group; group = await track.recvGroup()) {
-			timestamps.set(group.start, hooks.groupTimestamp(group));
-		}
-		expect(timestamps.get(3n)?.value).toBe(3500);
-		expect(timestamps.has(1n)).toBe(true);
-		expect(timestamps.get(1n)).toBeUndefined();
-	} finally {
-		clock.installed.close();
+	const producer = new TrackProducer("test").accept({
+		timescale: Timescale.MILLI,
+		maxAge: Duration.millis(60_000),
+	});
+	for (const [key, ms] of [
+		[0n, 1000],
+		[1n, 2000],
+		[2n, 3000],
+	] as const) {
+		stampGroup(producer, key, ms);
 	}
-});
 
-test("an untimed track takes groups in any order", () => {
-	const producer = new TrackProducer("test").accept({});
-	for (const key of [5n, 3n, 4n]) {
-		const group = hooks.createEmpty(producer, key);
-		group.writeFrame({ payload: enc.encode(`${key}`), timestamp: Timestamp.unscaled(group.start) });
-		group.finish();
+	// Idle past the cache window, so the next write evicts every group but the new edge.
+	clock.set(10_000 + CACHE_WINDOW_MS + 200);
+	const edge = hooks.appendNext(producer);
+	expect(() => edge.writeFrame({ payload: enc.encode("rewind"), timestamp: Timestamp.fromMillis(2500) })).toThrow(
+		TimestampMismatch,
+	);
+	// Past the evicted group 2's start, not at it: starts strictly increase.
+	edge.writeFrame({ payload: enc.encode("edge"), timestamp: Timestamp.fromMillis(3500) });
+
+	// At or below the watermark the lower neighbor may be gone, so the watermark only caps
+	// the group and it is accepted without being trusted to time anything.
+	const track = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
+	expect(() => stampGroup(producer, 1n, 4000)).toThrow(TimestampMismatch);
+	stampGroup(producer, 1n, 500).finish();
+	edge.finish();
+	producer.finish();
+	producer.close();
+
+	const timestamps = new Map<bigint, Timestamp | undefined>();
+	for (let group = await track.recvGroup(); group; group = await track.recvGroup()) {
+		timestamps.set(group.start, hooks.groupTimestamp(group));
 	}
+	expect(timestamps.get(3n)?.value).toBe(3500);
+	expect(timestamps.has(1n)).toBe(true);
+	expect(timestamps.get(1n)).toBeUndefined();
 });
 
 test.each(["descending", "ascending"] as const)(
@@ -5685,47 +5666,40 @@ for (const [waited, clean] of [
 ] as const) {
 	test(`an abort ${waited}ms after a hole opened ${clean ? "ends" : "errors"} a pending tail`, async () => {
 		const clock = manualTime(0);
-		try {
-			// A latest join's zero max waits the default grace, a second, for the hole.
-			// It joins at group 0, read before group 2 arrives above the hole.
-			const { producer, reader, write } = pendingTail(3n, Subscription.default());
-			write(0n);
-			expect((await reader.recvGroup())?.start).toBe(0n);
-			write(2n);
-			expect((await reader.recvGroup())?.start).toBe(2n);
-			const next = reader.recvGroup();
-			expect(await settled(next)).toBe(false);
+		// A latest join's zero max waits the default grace, a second, for the hole.
+		// It joins at group 0, read before group 2 arrives above the hole.
+		const { producer, reader, write } = pendingTail(3n, Subscription.default());
+		write(0n);
+		expect((await reader.recvGroup())?.start).toBe(0n);
+		write(2n);
+		expect((await reader.recvGroup())?.start).toBe(2n);
+		const next = reader.recvGroup();
+		expect(await settled(next)).toBe(false);
 
-			clock.set(waited);
-			producer.abort(new Error("dropped"));
-			if (clean) expect(await next).toBeUndefined();
-			else await expect(next).rejects.toThrow("dropped");
-		} finally {
-			clock.installed.close();
-		}
+		clock.set(waited);
+		producer.abort(new Error("dropped"));
+		if (clean) expect(await next).toBeUndefined();
+		else await expect(next).rejects.toThrow("dropped");
 	});
 }
 
 // Judged by what arrived, not by the cache, so an evicted group still counts.
 test("an evicted group still fills a pending tail", async () => {
 	const clock = manualTime(0);
-	try {
-		const { producer, reader, write } = pendingTail(3n);
-		for (const key of [0n, 1n]) {
-			write(key);
-			expect((await reader.recvGroup())?.start).toBe(key);
-		}
-		clock.set(CACHE_WINDOW_MS + 1000);
-		write(2n);
-		// A late subscriber replays only what the cache still holds.
-		expect(producer.subscribe({ ranges: [{}] }).tryRecvGroup()?.start).toBe(2n);
-		expect((await reader.recvGroup())?.start).toBe(2n);
-		expect(await reader.recvGroup()).toBeUndefined();
-		producer.finish();
-		producer.close();
-	} finally {
-		clock.installed.close();
+	const { producer, reader, write } = pendingTail(3n);
+	for (const key of [0n, 1n]) {
+		write(key);
+		expect((await reader.recvGroup())?.start).toBe(key);
 	}
+	clock.set(CACHE_WINDOW_MS + 1000);
+	write(2n);
+	expectEvicted(producer, [0n, 1n, 2n], [0n, 1n]);
+	// A late subscriber replays only what the cache still holds.
+	expect(producer.subscribe({ ranges: [{}] }).tryRecvGroup()?.start).toBe(2n);
+	expect((await reader.recvGroup())?.start).toBe(2n);
+	expect(await reader.recvGroup()).toBeUndefined();
+	producer.finish();
+	producer.close();
 });
 
 // SUBSCRIBE_DROP says the publisher gave the range up, so the tail owes nothing there: readers
@@ -5738,7 +5712,7 @@ for (const abort of [false, true]) {
 		const next = reader.recvGroup();
 		expect(await settled(next)).toBe(false);
 
-		hooks.dropTrackGroups(producer, 0n, 2n, { error: DROPPED });
+		hooks.dropTrackGroups(producer, 0n, 2n, { reason: "drop" });
 		if (abort) producer.abort(new Error("dropped"));
 		expect(await next).toBeUndefined();
 		if (abort) expect(await reader.closed).toBeNull();
@@ -5748,26 +5722,29 @@ for (const abort of [false, true]) {
 	});
 }
 
-// A widened budget re-offers the cached groups the reader skipped as stale, and never one it
-// already handed out.
-test("a widened maxDelay re-offers what it skipped as stale", () => {
-	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
-	const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(1500) } }));
+// A group the track's max age gave up stays given up when the reader widens its budget, even once
+// the edge that aged it is gone: the publisher's bound, not the reader's budget, judged it. Group 0
+// is 1.6s behind the edge past the range, and within the range only 0.9s behind group 1. Mirrors
+// the Rust `a_bounded_range_keeps_a_group_past_max_age_given_up_on_widening`.
+test("a bounded range keeps a group past max age given up on widening", () => {
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.millis(1000) });
 	stampGroup(producer, 0n, 0);
-	expect(drainGroups(subscriber)).toEqual([0n]);
-	for (const [key, ms] of [
-		[1n, 1000],
-		[2n, 2000],
-		[3n, 3000],
-		[4n, 6000],
-	] as const) {
-		stampGroup(producer, key, ms);
-	}
-	// Groups 1 and 2 reach 2s and 3s, at least 1.5s behind the 6s edge.
-	expect(drainGroups(subscriber)).toEqual([4n, 3n]);
+	stampGroup(producer, 1n, 900);
+	const edge = hooks.createEmpty(producer, 2n);
+	edge.writeFrame({ payload: enc.encode("2500"), timestamp: Timestamp.fromMillis(2500) });
+	const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(100) }, ranges: [{ end: 1n }] }));
+	// Named at the max age, so a peer reading it is settled however wide its budget.
+	expect(hooks.tryRecvGroup(subscriber, true)).toEqual({
+		kind: "drop",
+		start: 0n,
+		end: 1n,
+		reason: "old",
+		maxAge: 1000,
+	});
+	expect(drainGroups(subscriber)).toEqual([1n]);
 
-	subscriber.update(withMax({ delay: { max: Duration.millis(10_000) } }));
-	expect(drainGroups(subscriber)).toEqual([2n, 1n]);
+	edge.abort();
+	subscriber.update(withMax({ delay: { max: Duration.millis(10_000) }, ranges: [{ end: 1n }] }));
 	expect(drainGroups(subscriber)).toEqual([]);
 	producer.close();
 });
@@ -5837,7 +5814,6 @@ test("a stale skip may not be taken once its successors leave", async () => {
 		keeper.close();
 	} finally {
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -5868,21 +5844,19 @@ test("a stale skip at the max age bound may not be taken", async () => {
 		expect(hooks.taking(subscriber)(1n)).toBe(false);
 		expect(hooks.taking(subscriber)(2n)).toBe(false);
 
-		// Another reader keeps group 1 cached while 2 and 3 idle out.
+		// A cache hit keeps group 1 cached while 2 and 3 idle out: past the max age, no read of it,
+		// bounded or not, hands it out.
 		await clock.advanceTo(10_000 + window - 1);
-		const keeper = producer.subscribe(
-			withMax({ order: "ascending", delay: { max: null }, ranges: [{ start: 1n, end: 2n }] }),
-		);
-		expect(keeper.tryRecvGroup()?.start).toBe(1n);
+		const keeper = hooks.cachedGroup(subscriber, 1n);
+		expect(keeper?.start).toBe(1n);
 		await clock.advanceTo(10_000 + window + SWEEP_LAG_MS + 1);
 		await settle();
 		expect(hooks.holdsGroup(subscriber, 1n, true)).toBe(true);
 		expect(hooks.holdsGroup(subscriber, 3n, false)).toBe(false);
 		expect(hooks.taking(subscriber)(1n)).toBe(false);
-		keeper.close();
+		keeper?.close();
 	} finally {
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -5927,34 +5901,30 @@ test("a widened maxDelay wakes a parked read", async () => {
 // delivered gaps above it.
 test("an evicted stale skip lets the delivered gaps fold", () => {
 	const time = manualTime(1_000);
-	try {
-		const producer = new TrackProducer("test").accept({
-			timescale: Timescale.MILLI,
-			maxAge: Duration.millis(30_000),
-		});
-		const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(10) } }));
-		stampGroup(producer, 0n, 0);
-		expect(drainGroups(subscriber)).toEqual([0n]);
-		// Group 1 reaches 5ms, past the 10ms budget behind the 30ms edge.
-		stampGroup(producer, 1n, 1);
-		stampGroup(producer, 2n, 5);
-		stampGroup(producer, 3n, 30);
-		expect(drainGroups(subscriber)).toEqual([3n, 2n]);
+	const producer = new TrackProducer("test").accept({
+		timescale: Timescale.MILLI,
+		maxAge: Duration.millis(30_000),
+	});
+	const subscriber = producer.subscribe(withMax({ delay: { max: Duration.millis(10) } }));
+	stampGroup(producer, 0n, 0);
+	expect(drainGroups(subscriber)).toEqual([0n]);
+	// Group 1 reaches 5ms, past the 10ms budget behind the 30ms edge.
+	stampGroup(producer, 1n, 1);
+	stampGroup(producer, 2n, 5);
+	stampGroup(producer, 3n, 30);
+	expect(drainGroups(subscriber)).toEqual([3n, 2n]);
 
-		// Past the cache window, so the next write evicts group 1.
-		time.set(1_000 + 2 * CACHE_WINDOW_MS);
-		let most = 0;
-		for (let key = 4n; key < 300n; key++) {
-			// Every third group never arrives.
-			if (key % 3n === 1n) continue;
-			stampGroup(producer, key, Number(key) + 30);
-			expect(drainGroups(subscriber)).toEqual([key]);
-			most = Math.max(most, hooks.deliveredRuns(subscriber));
-		}
-		expect(most).toBeLessThan(10);
-	} finally {
-		time.installed.close();
+	// Past the cache window, so the next write evicts group 1.
+	time.set(1_000 + 2 * CACHE_WINDOW_MS);
+	let most = 0;
+	for (let key = 4n; key < 300n; key++) {
+		// Every third group never arrives.
+		if (key % 3n === 1n) continue;
+		stampGroup(producer, key, Number(key) + 30);
+		expect(drainGroups(subscriber)).toEqual([key]);
+		most = Math.max(most, hooks.deliveredRuns(subscriber));
 	}
+	expect(most).toBeLessThan(10);
 });
 
 // A re-offer never hands out a group below a floor raised in the same update.
@@ -6105,77 +6075,6 @@ test("reading a shed frame head requests refresh", async () => {
 	producer.close();
 });
 
-// A track ended by `fail` keeps the history below its end: a reader gets every group, then the
-// error, even one arriving after the producer closed.
-test("a failed track keeps its history", async () => {
-	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
-	for (const key of [0n, 1n]) {
-		const group = hooks.createEmpty(producer, key);
-		group.writeFrame(textFrame("a", Timestamp.fromMillis(Number(key))));
-
-		group.finish();
-	}
-	const failed = new StreamError(StreamCode.app(7));
-	producer.fail(failed);
-	producer.close();
-	expect(producer.closed.peek()).toBe(failed);
-
-	const replay = withMax({ ranges: [{ start: 0n }], delay: { max: Duration.millis(30_000) } });
-	const arrival = producer.subscribe(replay);
-	expect((await arrival.recvGroup())?.start).toBe(1n);
-	expect((await arrival.recvGroup())?.start).toBe(0n);
-	await expect(arrival.recvGroup()).rejects.toBe(failed);
-
-	const ordered = producer.subscribe(replay).ordered();
-	expect((await ordered.nextGroup())?.start).toBe(0n);
-	expect((await ordered.nextGroup())?.start).toBe(1n);
-	await expect(ordered.nextGroup()).rejects.toBe(failed);
-
-	// The nonblocking reads end the same way.
-	const polled = producer.subscribe(replay);
-	expect(polled.tryRecvGroup()?.start).toBe(1n);
-	expect(polled.tryRecvGroup()?.start).toBe(0n);
-	expect(() => polled.tryRecvGroup()).toThrow(failed);
-	const polledOrdered = producer.subscribe(replay).ordered();
-	expect(polledOrdered.tryNextGroup()?.start).toBe(0n);
-	expect(polledOrdered.tryNextGroup()?.start).toBe(1n);
-	expect(() => polledOrdered.tryNextGroup()).toThrow(failed);
-});
-
-// `fail` ends where `finish` would, after the highest group written, so a late group below it is
-// still taken. Like `finish`, it leaves whatever outcome was already given.
-test("fail ends at the live edge and leaves an end already given", async () => {
-	const failed = new StreamError(StreamCode.app(7));
-	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
-	const latest = hooks.createEmpty(producer, 2n);
-	latest.writeFrame(textFrame("c", Timestamp.fromMillis(2)));
-	latest.finish();
-	producer.fail(failed);
-	expect(() => hooks.createEmpty(producer, 3n)).toThrow();
-	const late = hooks.createEmpty(producer, 1n);
-	late.writeFrame(textFrame("b", Timestamp.fromMillis(1)));
-	late.finish();
-	const sub = producer.subscribe(withMax({ ranges: [{ start: 1n }], delay: { max: Duration.millis(30_000) } }));
-	expect((await sub.recvGroup())?.start).toBe(2n);
-	expect((await sub.recvGroup())?.start).toBe(1n);
-	await expect(sub.recvGroup()).rejects.toBe(failed);
-	producer.close();
-
-	// An end already declared stands: the track still finishes cleanly.
-	const finished = new TrackProducer("finished").accept({ timescale: Timescale.MILLI, maxAge: null });
-	finished.finish();
-	finished.fail(failed);
-	finished.close();
-	expect(finished.closed.peek()).toBeNull();
-
-	// So does an abort.
-	const aborted = new TrackProducer("aborted").accept({ timescale: Timescale.MILLI, maxAge: null });
-	const cause = new StreamError(StreamCode.app(6));
-	aborted.abort(cause);
-	aborted.fail(failed);
-	expect(aborted.closed.peek()).toBe(cause);
-});
-
 // An appended first group skips every key below it, down to 0: a time-keyed track's first group
 // starts at its wall-clock time, and a reader asking from the oldest group must not wait on the
 // keys below it. Mirrors the Rust `appending_the_first_group_skips_everything_below`.
@@ -6184,7 +6083,7 @@ test("an appended first group skips everything below it", () => {
 	producer.accept({ timescale: Timescale.MILLI, maxAge: null });
 	const reader = producer.subscribe(withMax({ delay: { max: null } }));
 	hooks.appendEmpty(producer, Timestamp.fromMillis(5)).finish();
-	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 5n, skip: true });
+	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 5n, reason: "skip" });
 	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "group" });
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 });
@@ -6197,7 +6096,7 @@ test("an append after a created group skips from zero", () => {
 	const reader = producer.subscribe(withMax({ delay: { max: null } }));
 	hooks.createEmpty(producer, 3n).finish();
 	hooks.appendNext(producer).finish();
-	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 3n, skip: true });
+	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 3n, reason: "skip" });
 });
 
 // Creating a group says nothing about the gap it leaves: groups may be created out of order. An
@@ -6216,13 +6115,13 @@ test("an append skips the holes created groups left below it", () => {
 			next = hooks.tryRecvGroup(reader, true)
 		) {
 			if (next.kind === "group") got.push(next.group.start);
-			else if (next.kind === "drop") got.push([next.start, next.end, next.skip === true]);
+			else if (next.kind === "drop") got.push([next.start, next.end, next.reason === "skip"]);
 			else throw new Error(`unexpected ${next.kind}`);
 		}
 		return got;
 	};
 	hooks.createEmpty(producer, 0n).finish();
-	hooks.dropTrackGroups(producer, 2n, 3n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 2n, 3n, { reason: "drop" });
 	hooks.createEmpty(producer, 4n).finish();
 	expect(drain()).toEqual([[2n, 3n, false], 4n, 0n]);
 
@@ -6294,7 +6193,9 @@ test("declared skips up to the end settle the track", async () => {
 	await yieldNow();
 	producer.finishAt({ group: 3n, frame: 0 });
 	expect(producer.closed.peek()).toBeUndefined();
-	producer.skipTo(3n);
+	const requests = producer.requests();
+	requests.skipGroups(1n, 3n);
+	requests.close();
 	expect(producer.closed.peek()).toBeNull();
 	expect((await reader.recvGroup())?.start).toBe(0n);
 	expect(await reader.recvGroup()).toBeUndefined();
@@ -6313,7 +6214,7 @@ test("creating a skipped sequence throws Skipped", () => {
 	hooks.appendNext(producer).finish();
 	expect(() => hooks.createEmpty(producer, 1n)).toThrow(Skipped);
 
-	producer.skipTo(7n);
+	requests.skipGroups(5n, 7n);
 	expect(() => hooks.createEmpty(producer, 6n)).toThrow(Skipped);
 	expect(() => requests.createGroup(textFrame("six", Timestamp.unscaled(6n)))).toThrow(Skipped);
 	// No skip below group 0.
@@ -6321,10 +6222,10 @@ test("creating a skipped sequence throws Skipped", () => {
 	// The next sequence, 5, was skipped too.
 	expect(() => hooks.appendNext(producer)).toThrow(Skipped);
 	// A later drop leaves a skipped sequence skipped.
-	expect(hooks.dropTrackGroups(producer, 1n, 2n, { error: DROPPED })).toEqual([]);
+	expect(hooks.dropTrackGroups(producer, 1n, 2n, { reason: "drop" })).toEqual([]);
 	expect(() => hooks.createEmpty(producer, 1n)).toThrow(Skipped);
 	// A dropped sequence may be created again.
-	hooks.dropTrackGroups(producer, 9n, 10n, { error: DROPPED });
+	hooks.dropTrackGroups(producer, 9n, 10n, { reason: "drop" });
 	hooks.createEmpty(producer, 9n).finish();
 	requests.close();
 
@@ -6332,7 +6233,7 @@ test("creating a skipped sequence throws Skipped", () => {
 	other.accept({});
 	const reader = other.subscribe(withMax({ delay: { max: null } }));
 	hooks.createEmpty(other, 1n).finish();
-	hooks.dropTrackGroups(other, 3n, 4n, { error: DROPPED });
+	hooks.dropTrackGroups(other, 3n, 4n, { reason: "drop" });
 	hooks.dropTrackGroups(other, 4n, 5n, staleHole(1000));
 	const skipper = other.requests();
 	skipper.skipGroups(0n, 5n);
@@ -6340,7 +6241,7 @@ test("creating a skipped sequence throws Skipped", () => {
 	hooks.supersedeStale(other);
 	const drops: unknown[] = [];
 	for (let next = hooks.tryRecvGroup(reader, true); next.kind !== "idle"; next = hooks.tryRecvGroup(reader, true)) {
-		if (next.kind === "drop") drops.push([next.start, next.end, next.skip === true]);
+		if (next.kind === "drop") drops.push([next.start, next.end, next.reason === "skip"]);
 	}
 	expect(drops).toEqual([
 		[0n, 1n, true],
@@ -6348,25 +6249,22 @@ test("creating a skipped sequence throws Skipped", () => {
 	]);
 });
 
-// An append or `skipTo` keeps a drop below it, and `dropTo` drops at the head what it never
-// produced: each settles only what no earlier verdict covers. Mirrors Rust
-// `appending_keeps_a_drop_below_it` and `drop_to_drops_at_the_head`.
-test("the head keeps a drop below it", () => {
+// An append keeps a drop below it, whether given before or between appends: it skips only what no
+// earlier verdict covers, and a drop is not final. Mirrors Rust `appending_keeps_a_drop_below_it`.
+test("an append keeps a drop below it", () => {
 	const producer = new TrackProducer("test");
 	producer.accept({ maxAge: null });
 	const reader = producer.subscribe(withMax({ delay: { max: null } }));
+	const requests = producer.requests();
 	hooks.createEmpty(producer, 0n).finish();
 	hooks.createEmpty(producer, 4n).finish();
-	hooks.dropTrackGroups(producer, 1n, 2n, { error: DROPPED });
+	requests.dropGroups(1n, 2n);
 	hooks.appendNext(producer).finish();
-	producer.dropTo(8n, DROPPED);
-	producer.skipTo(9n);
-	// At or below the head settles nothing.
-	producer.dropTo(7n, DROPPED);
-	producer.skipTo(9n);
+	requests.dropGroups(6n, 8n);
+	producer.appendGroup(textFrame("nine", Timestamp.unscaled(9n))).finish();
 	const drops: unknown[] = [];
 	for (let next = hooks.tryRecvGroup(reader, true); next.kind !== "idle"; next = hooks.tryRecvGroup(reader, true)) {
-		if (next.kind === "drop") drops.push([next.start, next.end, next.skip === true]);
+		if (next.kind === "drop") drops.push([next.start, next.end, next.reason === "skip"]);
 	}
 	expect(drops).toEqual([
 		[1n, 2n, false],
@@ -6374,19 +6272,9 @@ test("the head keeps a drop below it", () => {
 		[6n, 8n, false],
 		[8n, 9n, true],
 	]);
-	// A drop at the head is not final.
-	producer
-		.requests()
-		.createGroup(textFrame("six", Timestamp.unscaled(6n)))
-		.finish();
-	// The head does not rewind: an append below it throws.
-	expect(() => producer.appendGroup(textFrame("eight", Timestamp.unscaled(8n)))).toThrow(Skipped);
-	producer.dropTo(12n, DROPPED);
-	expect(() => producer.appendGroup(textFrame("ten", Timestamp.unscaled(10n)))).toThrow(TimestampMismatch);
-	producer.appendGroup(textFrame("twelve", Timestamp.unscaled(12n))).finish();
-	// The reserved skip code skips.
-	producer.dropTo(15n, new StreamError(StreamCode.Skip));
-	expect(() => producer.requests().createGroup(textFrame("fourteen", Timestamp.unscaled(14n)))).toThrow(Skipped);
+	// A drop is not final.
+	requests.createGroup(textFrame("six", Timestamp.unscaled(6n))).finish();
+	requests.close();
 });
 
 // Skips are kept and reported as runs: a huge skip or append gap costs one run and one
@@ -6402,7 +6290,9 @@ test("a huge skip costs one run", () => {
 			hooks.createEmpty(producer, FAR).finish();
 			hooks.appendNext(producer).finish();
 		} else {
-			producer.skipTo(FAR);
+			const requests = producer.requests();
+			requests.skipGroups(1n, FAR);
+			requests.close();
 			hooks.createEmpty(producer, FAR).finish();
 		}
 		const got: unknown[] = [];
@@ -6412,7 +6302,7 @@ test("a huge skip costs one run", () => {
 			next = hooks.tryRecvGroup(reader, true)
 		) {
 			if (next.kind === "group") got.push(next.group.start);
-			else if (next.kind === "drop") got.push([next.start, next.end, next.skip === true]);
+			else if (next.kind === "drop") got.push([next.start, next.end, next.reason === "skip"]);
 		}
 		const groups = append ? [FAR + 1n, FAR, 0n] : [FAR, 0n];
 		expect(got.filter((entry) => typeof entry === "bigint")).toEqual(groups);
@@ -6433,7 +6323,6 @@ test("the reserved sequence is refused", () => {
 	const requests = producer.requests();
 	requests.skipGroups(1n << 63n, reserved);
 	expect(() => requests.skipGroups(0n, 1n << 64n)).toThrow(RangeError);
-	expect(() => producer.skipTo(1n << 64n)).toThrow(RangeError);
 	requests.close();
 });
 
@@ -6453,7 +6342,7 @@ test("a streamed first frame keys its group, and a dropped run reaches a reader"
 	expect(group.start).toBe(5n);
 	group.writeFrame(textFrame("next", Timestamp.fromMillis(6)));
 	group.finish();
-	requests.dropGroups(0n, 5n, new StreamError(StreamCode.Evicted));
+	requests.dropGroups(0n, 5n);
 	requests.close();
 
 	expect(hooks.tryRecvGroup(subscriber, true)).toMatchObject({ kind: "drop", start: 0n, end: 5n });
@@ -6490,6 +6379,24 @@ test("finishing returns handles that write nothing new but fill a late group", a
 	expect(got.sort()).toEqual([0n, 1n]);
 	expect(hooks.tryRecvGroup(subscriber, false)).toEqual({ kind: "done" });
 	finished.close();
+});
+
+// A wider budget places its join on the groups a copy holds, judged against the reader's cap rather
+// than the newest group, and nowhere of its own on a copy whose upstream answers joins: the groups
+// owed there may not have arrived yet. Mirrors the Rust
+// `a_fresh_start_judges_within_the_cap_and_defers_to_an_answering_upstream`.
+test("track: a fresh start judges within the cap and defers to an answering upstream", () => {
+	const producer = new TrackProducer("test").accept({ maxAge: null, timescale: Timescale.MILLI });
+	try {
+		for (let key = 0n; key < 1000n; key += 20n) putGroup(producer, key, Number(key));
+		const reader = producer.subscribe();
+		expect(hooks.freshStart(reader, 0n, 200, undefined)).toBe(780n);
+		expect(hooks.freshStart(reader, 0n, 200, 500n)).toBe(280n);
+		hooks.answersJoins(producer);
+		expect(hooks.freshStart(reader, 0n, 200, undefined)).toBe(0n);
+	} finally {
+		producer.close();
+	}
 });
 
 // A join already placed, as a route switch asks a new copy for one, settles nothing for a live join
@@ -6618,8 +6525,9 @@ test("track: readers with the same lag and end share one pending join", () => {
 	}
 });
 
-// Readers waiting on the same join share its answer within the max it was asked under, since the
-// publisher starts a join past the groups its max expired: a wider reader asks again. The copy asks
+// Readers waiting on the same join share its answer within the max it was asked under, since a
+// relay starts a join no lower than the groups its own copy's max age bound expired: a wider reader
+// asks again. The copy asks
 // it upstream once, under the widest. Mirrors the Rust `a_received_copy_shares_a_join_answer_within_its_budget`.
 test("track: a received copy shares a join answer within its budget", () => {
 	const producer = receivedTrack({ timescale: Timescale.MILLI });
@@ -6769,7 +6677,7 @@ test("track: a read takes a join answered after the end", async () => {
 			for (const key of [10n, 11n, 12n]) putGroup(producer, key, Number(key));
 			hooks.skipTrackGroups(producer, 0n, 10n);
 			// SUBSCRIBE_END, as its session declares it: the tail is still pending.
-			hooks.endTrack(producer, { group: 13n, frame: 0 }, undefined);
+			hooks.endTrack(producer, { group: 13n, frame: 0 });
 			expect(read()).toBeUndefined();
 			hooks.answerJoin(producer, 1000, undefined, 10n, NO_MAX_DELAY);
 			hooks.settleTail(producer);
@@ -6853,8 +6761,11 @@ test("track: a bounded join answered empty delivers nothing past a declared end"
 // ordered read parked on it wake then and take the group. Mirrors the Rust
 // `a_frame_or_end_placing_a_time_start_wakes_its_reads`.
 test("track: a frame or end placing a time start wakes its reads", async () => {
-	for (const place of ["frame", "finish", "finishAt"] as const) {
-		const producer = receivedTrack({ timescale: Timescale.MILLI });
+	for (const place of ["frame", "open", "finish", "finishAt"] as const) {
+		const producer = receivedTrack({
+			timescale: Timescale.MILLI,
+			compression: place === "open" ? "deflate" : undefined,
+		});
 		try {
 			const group = hooks.createEmpty(producer, 1000n);
 			group.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
@@ -6874,15 +6785,18 @@ test("track: a frame or end placing a time start wakes its reads", async () => {
 				woke = true;
 			});
 			// Ending before the time leaves it in the skipped keys past the group, which reads none.
+			const open =
+				place === "open" ? group.createFrame({ size: 0, timestamp: Timestamp.fromMillis(1600) }) : undefined;
 			if (place === "frame") group.writeFrame(textFrame("x", Timestamp.fromMillis(1600)));
 			else if (place === "finish") group.finish();
-			else group.finishAt(1001n);
+			else if (place === "finishAt") group.finishAt(1001n);
 			await yieldNow();
 			dispose();
 			const taken = place === "finishAt" ? undefined : 1000n;
 			expect([place, woke]).toEqual([place, true]);
 			expect([place, arrival.tryRecvGroup()?.start]).toEqual([place, taken]);
 			expect([place, orderedTook]).toEqual([place, taken]);
+			open?.finish().finish();
 			producer.close();
 			await read.catch(() => undefined);
 		} finally {
@@ -6901,7 +6815,6 @@ test("track: a reader's unplaced times are only times its holdings can't place",
 		// The high bits: an LCG's low bits cycle.
 		return (seed >>> 16) % below;
 	};
-	const errors = [new StreamError(StreamCode.NotFound), new StreamError(StreamCode.Cancel)];
 	for (let round = 0; round < 400; round++) {
 		const received = random(2) === 0;
 		const producer = received ? receivedTrack() : new TrackProducer("test").accept({ maxAge: null });
@@ -6939,7 +6852,7 @@ test("track: a reader's unplaced times are only times its holdings can't place",
 				} catch {
 					// A key this copy refuses, such as one a skip covers.
 				}
-			} else hooks.dropTrackGroups(producer, key, key + BigInt(1 + random(4)), { error: errors[random(2)] });
+			} else hooks.dropTrackGroups(producer, key, key + BigInt(1 + random(4)), { reason: "drop" });
 		}
 		producer.close();
 	}
@@ -7026,14 +6939,14 @@ test("the counted aggregates match a full fold of every subscriber", async () =>
 				for (const [key, r] of add) pick.keys.set(key, r);
 				hooks.editSubscriber(pick.subscriber, { retire, add });
 			} else if (op === 5 && !pick.fetch) {
-				hooks.fetchFrom(pick.subscriber);
+				hooks.asFetch(pick.subscriber);
 				pick.fetch = true;
 			} else if (op >= 6) {
 				pick.subscriber.close();
 				held.splice(held.indexOf(pick), 1);
+				// The close signal removes this subscriber from both aggregates.
+				await pick.subscriber.closed;
 			}
-			// A close leaves the aggregates once its signal fires.
-			await yieldNow();
 			for (const { subscriber, keys } of held)
 				expect(subscriber.subscription.peek()?.ranges).toEqual([...keys.values()]);
 			const all = held.map(({ subscriber }) => subscriber.subscription.peek());
@@ -7081,9 +6994,8 @@ test("a lite-07 fill refusal below the old start waits for the widened feed", as
 		read(2n);
 		arrive(0n);
 		read(0n);
-		const missing = new StreamError(StreamCode.NotFound);
-		hooks.dropTrackGroups(producer, 1n, 2n, { error: missing });
-		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 1n, end: 2n, error: missing });
+		hooks.dropTrackGroups(producer, 1n, 2n, { reason: "drop" });
+		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 1n, end: 2n, reason: "drop" });
 		arrive(4n);
 		read(4n);
 	} finally {
@@ -7115,7 +7027,7 @@ test("a lite-07 fill refusal settles when the covering range answers empty", asy
 
 		// The empty answer leaves only the unrelated feed, with the same aggregate START.
 		hooks.startTrack(producer, { start: 3n, resolved: true, feed: [{ start: 3n, end: 5n }] });
-		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 3n, error: missing });
+		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 3n, reason: "drop" });
 	} finally {
 		reader.close();
 		requests.close();
@@ -7150,14 +7062,13 @@ test("a bounded lite-07 reader ages out a deferred fill refusal", async () => {
 			kind: "drop",
 			start: 1n,
 			end: 2n,
-			error: { code: StreamCode.Old },
+			reason: "old",
 		});
 		expect(await reader.recvGroup()).toBeUndefined();
 	} finally {
 		reader.close();
 		requests.close();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -7197,16 +7108,14 @@ test("an ordered lite-07 reader names the gap when it ages out a deferred fill r
 		reader.close();
 		requests.close();
 		producer.close();
-		clock.installed.close();
 	}
 });
 
 // A fill asked for a kept-out key is withdrawn once the reader's range moves: what the new range
-// still owes is asked again only once that read would otherwise end. Mirrors the Rust
-// `a_kept_out_fill_is_withdrawn_when_the_range_moves`.
+// still owes is asked again only once that read would otherwise end.
 test("a kept-out fill is withdrawn when the range moves", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
 	const unpooled = new TrackProducer("test");
 	hooks.poolTrack(unpooled, pool);
@@ -7247,7 +7156,6 @@ test("a kept-out fill is withdrawn when the range moves", async () => {
 	} finally {
 		requests.close();
 		producer.close();
-		installed.close();
 	}
 });
 
@@ -7255,7 +7163,7 @@ test("a kept-out fill is withdrawn when the range moves", async () => {
 // read polled again asks anew. Mirrors the Rust `a_kept_out_fill_is_withdrawn_when_the_feed_ends`.
 test("a kept-out fill is withdrawn when the feed ends", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
 	const unpooled = new TrackProducer("test");
 	hooks.poolTrack(unpooled, pool);
@@ -7293,14 +7201,13 @@ test("a kept-out fill is withdrawn when the feed ends", async () => {
 	} finally {
 		requests.close();
 		producer.close();
-		installed.close();
 	}
 });
 
 // A read that ended once a fill refused its kept-out keys stays ended: polled again, it asks nothing.
 test("a kept-out key a fill refused stays given up once the read ends", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
 	const unpooled = new TrackProducer("test");
 	hooks.poolTrack(unpooled, pool);
@@ -7339,7 +7246,6 @@ test("a kept-out key a fill refused stays given up once the read ends", async ()
 	} finally {
 		requests.close();
 		producer.close();
-		installed.close();
 	}
 });
 
@@ -7347,7 +7253,7 @@ test("a kept-out key a fill refused stays given up once the read ends", async ()
 // part gone stale is given up, while the history part, which never goes stale, stays asked.
 test("a forgotten kept-out run is judged by each range's budget", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
 	const unpooled = new TrackProducer("test");
 	hooks.poolTrack(unpooled, pool);
@@ -7404,7 +7310,6 @@ test("a forgotten kept-out run is judged by each range's budget", async () => {
 	} finally {
 		requests.close();
 		producer.close();
-		installed.close();
 	}
 });
 
@@ -7414,7 +7319,7 @@ test("a forgotten kept-out run is judged by each range's budget", async () => {
 // `a_local_skip_between_held_groups_outlives_its_expiry`.
 test("a local skip between held groups outlives its expiry", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
 	const unpooled = new TrackProducer("test");
 	hooks.poolTrack(unpooled, pool);
@@ -7474,7 +7379,6 @@ test("a local skip between held groups outlives its expiry", async () => {
 	} finally {
 		requests.close();
 		producer.close();
-		installed.close();
 	}
 });
 
@@ -7484,7 +7388,7 @@ test("a local skip between held groups outlives its expiry", async () => {
 // `a_bounded_read_asks_again_for_a_kept_out_skip_its_track_forgot`.
 test("a bounded read asks again for a kept-out skip its track forgot", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
 	const unpooled = new TrackProducer("test");
 	hooks.poolTrack(unpooled, pool);
@@ -7526,7 +7430,6 @@ test("a bounded read asks again for a kept-out skip its track forgot", async () 
 	} finally {
 		requests.close();
 		producer.close();
-		installed.close();
 	}
 });
 
@@ -7534,7 +7437,7 @@ test("a bounded read asks again for a kept-out skip its track forgot", async () 
 // reaches back to, though the reader's own budget already gave up everything below the groups
 // it read: no range covered those, so none was judged.
 test("a join added behind a caught-up read hands out what it reaches", () => {
-	const clock = manualTime(0);
+	manualTime(0);
 	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: Duration.secs(30) });
 	try {
 		const read = (subscriber: ReturnType<typeof producer.subscribe>) => {
@@ -7555,7 +7458,24 @@ test("a join added behind a caught-up read hands out what it reaches", () => {
 		subscriber.close();
 	} finally {
 		producer.close();
-		clock.installed.close();
+	}
+});
+
+test("a compressed frame advances the live join edge on open", () => {
+	manualTime(0);
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, compression: "deflate" });
+	try {
+		putGroup(producer, 0n, 0);
+		const live = hooks.createEmpty(producer, 100n);
+		live.writeFrame(textFrame("head", Timestamp.fromMillis(100)));
+		const frame = live.createFrame({ size: 0, timestamp: Timestamp.fromMillis(1100) });
+		const delay = Duration.millis(500);
+		const subscriber = producer.subscribe({ ranges: [{ start: { live: { min: delay, max: delay } } }] });
+		expect(subscriber.tryRecvGroup()?.start).toBe(100n);
+		frame.finish().finish();
+		subscriber.close();
+	} finally {
+		producer.close();
 	}
 });
 
@@ -7564,7 +7484,7 @@ test("a join added behind a caught-up read hands out what it reaches", () => {
 // own budget folded that gap before any range held it. Mirrors the Rust
 // `a_range_added_behind_a_caught_up_relay_read_hands_out_what_arrives_later`.
 test("a range added behind a caught-up relay read hands out what arrives later", () => {
-	const clock = manualTime(0);
+	manualTime(0);
 	const producer = receivedTrack();
 	try {
 		const read = (subscriber: ReturnType<typeof producer.subscribe>) => {
@@ -7585,7 +7505,6 @@ test("a range added behind a caught-up relay read hands out what arrives later",
 		subscriber.close();
 	} finally {
 		producer.close();
-		clock.installed.close();
 	}
 });
 
@@ -7620,11 +7539,11 @@ test("delivery starts at the first group it can serve", () => {
 				// Newest first, the read hands out the last group written and holds the rest.
 				const first = held[held.length - 1].key;
 				expect(subscriber.tryRecvGroup()?.start).toBe(first);
-				// Alternating errors keep adjacent runs separate entries.
+				// Alternating reasons keep adjacent runs separate entries.
 				const givenUp = new Runs<DropRun>(sameHole);
 				given.forEach(([start, len], index) => {
-					const code = index % 2 === 0 ? StreamCode.Old : StreamCode.Cancel;
-					givenUp.set(start, start + len, { start, end: start + len, error: new StreamError(code) });
+					const reason = index % 2 === 0 ? "old" : "drop";
+					givenUp.set(start, start + len, { start, end: start + len, reason });
 				});
 				const whole = new Map(held.map((group) => [group.key, group.whole]));
 				const lowest = held.find((group) => group.key < first && group.whole)?.key ?? first;
@@ -7639,153 +7558,140 @@ test("delivery starts at the first group it can serve", () => {
 });
 
 test("disjoint ranges on a proven copy settle at end without waiting on unasked gaps", async () => {
-	for (const err of [undefined, new StreamError(StreamCode.Cancel, { message: "boom" })]) {
-		const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
-		hooks.receiveTrack(producer);
-		hooks.proveTrack(producer);
-		const sub = producer.subscribe(
-			everyRange(
-				{
-					ranges: [
-						{ start: 0n, end: 2n },
-						{ start: 10n, end: 12n },
-					],
-				},
-				{ order: "ascending" },
-			),
-		);
-		try {
-			hooks.startTrack(producer, { requested: 0n, start: 0n });
-			for (const key of [0n, 1n, 10n, 11n]) {
-				const group = hooks.createEmpty(producer, key);
-				group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(key))));
-				group.finish();
-			}
-			hooks.endTrack(producer, { group: 12n, frame: 0 }, err);
-			hooks.settleTail(producer);
-			for (const expected of [0n, 1n, 10n, 11n]) {
-				const group = await sub.recvGroup();
-				expect(group?.start).toBe(expected);
-				group?.close();
-			}
-			if (err) {
-				await expect(sub.recvGroup()).rejects.toThrow("boom");
-			} else {
-				expect(await sub.recvGroup()).toBeUndefined();
-			}
-		} finally {
-			sub.close();
-			producer.close();
+	const producer = new TrackProducer("test").accept({ timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(producer);
+	hooks.proveTrack(producer);
+	const sub = producer.subscribe(
+		everyRange(
+			{
+				ranges: [
+					{ start: 0n, end: 2n },
+					{ start: 10n, end: 12n },
+				],
+			},
+			{ order: "ascending" },
+		),
+	);
+	try {
+		hooks.startTrack(producer, { requested: 0n, start: 0n });
+		for (const key of [0n, 1n, 10n, 11n]) {
+			const group = hooks.createEmpty(producer, key);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(key))));
+			group.finish();
 		}
+		hooks.endTrack(producer, { group: 12n, frame: 0 });
+		hooks.settleTail(producer);
+		for (const expected of [0n, 1n, 10n, 11n]) {
+			const group = await sub.recvGroup();
+			expect(group?.start).toBe(expected);
+			group?.close();
+		}
+		expect(await sub.recvGroup()).toBeUndefined();
+	} finally {
+		sub.close();
+		producer.close();
 	}
 });
 
 test("local group finishAt skips its span while cached and preserves it on eviction", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		const pool = new Pool({ expiry: Duration.millis(100) });
-		const producer = new TrackProducer("test").accept({ maxAge: null });
-		hooks.poolTrack(producer, pool);
-		hooks.startsAtKeys(producer);
-		const requests = producer.requests();
-		const asked: [bigint, bigint][] = [];
-		void (async () => {
-			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
-				asked.push([fill.start, fill.end]);
-				fill.refuseGroups(fill.start, fill.end, new Error("unexpected"));
-			}
-		})();
-		try {
-			const group = hooks.createEmpty(producer, 10n);
-			group.writeFrame(textFrame("x", Timestamp.unscaled(10n)));
-			group.finishAt(20n);
-
-			const sub = producer.subscribe({ ranges: [{ start: 10n, end: 19n }] });
-			const got = await sub.recvGroup();
-			expect(got?.start).toBe(10n);
-			got?.close();
-			expect(await sub.recvGroup()).toBeUndefined();
-			expect(asked).toEqual([]);
-			sub.close();
-
-			// A newer group demotes 10 so pool expiry evicts it; its span 11..20 stays skipped.
-			const later = hooks.createEmpty(producer, 20n);
-			later.writeFrame(textFrame("y", Timestamp.unscaled(20n)));
-			later.finish();
-			await clock.advance(Duration.millis(200));
-			const trigger = hooks.createEmpty(producer, 21n);
-			trigger.writeFrame(textFrame("z", Timestamp.unscaled(21n)));
-			trigger.finish();
-
-			const after = producer.subscribe({ ranges: [{ start: 11n, end: 19n }] });
-			expect(await after.recvGroup()).toBeUndefined();
-			expect(asked).toEqual([]);
-			after.close();
-		} finally {
-			requests.close();
-			producer.close();
+	installs.push(clock.install());
+	const pool = new Pool({ expiry: Duration.millis(100) });
+	const producer = new TrackProducer("test").accept({ maxAge: null });
+	hooks.poolTrack(producer, pool);
+	hooks.startsAtKeys(producer);
+	const requests = producer.requests();
+	const asked: [bigint, bigint][] = [];
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+			asked.push([fill.start, fill.end]);
+			fill.refuseGroups(fill.start, fill.end, new Error("unexpected"));
 		}
+	})();
+	try {
+		const group = hooks.createEmpty(producer, 10n);
+		group.writeFrame(textFrame("x", Timestamp.unscaled(10n)));
+		group.finishAt(20n);
+
+		const sub = producer.subscribe({ ranges: [{ start: 10n, end: 19n }] });
+		const got = await sub.recvGroup();
+		expect(got?.start).toBe(10n);
+		got?.close();
+		expect(await sub.recvGroup()).toBeUndefined();
+		expect(asked).toEqual([]);
+		sub.close();
+
+		// A newer group demotes 10 so pool expiry evicts it; its span 11..20 stays skipped.
+		const later = hooks.createEmpty(producer, 20n);
+		later.writeFrame(textFrame("y", Timestamp.unscaled(20n)));
+		later.finish();
+		await clock.advance(Duration.millis(200));
+		const trigger = hooks.createEmpty(producer, 21n);
+		trigger.writeFrame(textFrame("z", Timestamp.unscaled(21n)));
+		trigger.finish();
+		expectEvicted(producer, [10n, 20n, 21n], [10n, 20n]);
+
+		const after = producer.subscribe({ ranges: [{ start: 11n, end: 19n }] });
+		expect(await after.recvGroup()).toBeUndefined();
+		expect(asked).toEqual([]);
+		after.close();
 	} finally {
-		installed.close();
+		requests.close();
+		producer.close();
 	}
 });
 
 test("a sparse live track coalesces reported runs and keeps bounded records", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
+	const spacing = 17n;
+	const base = 1_000_003n;
+	const producer = new TrackProducer("sparse").accept({ timescale: Timescale.MILLI, maxAge: null });
+	hooks.startsAtKeys(producer);
+
+	const wireSub = producer.subscribe(withMax({ delay: { max: Duration.millis(200) } }));
+	const wire = hooks.wire(wireSub);
+	const ordered = producer.subscribe({ ranges: [{ start: base }] }).ordered();
+	const staleProducer = new TrackProducer("stale").accept({ timescale: Timescale.MILLI, maxAge: null });
+	putGroup(staleProducer, 0n, 0);
+	const lagging = staleProducer.subscribe(withMax({ delay: { max: Duration.millis(200) } }));
 	try {
-		const spacing = 17n;
-		const base = 1_000_003n;
-		const producer = new TrackProducer("sparse").accept({ timescale: Timescale.MILLI, maxAge: null });
-		hooks.startsAtKeys(producer);
+		let maxDelivered = 0;
+		for (let n = 0n; n < 300n; n++) {
+			const key = base + n * spacing;
+			const group = producer.appendGroup(textFrame("x", Timestamp.fromMillis(Number(key))));
+			group.finishAt(key + spacing);
+			hooks.skipTrackGroups(producer, key + 1n, key + spacing);
+			await clock.advance(Duration.millis(Number(spacing)));
 
-		const wireSub = producer.subscribe(withMax({ delay: { max: Duration.millis(200) } }));
-		const wire = hooks.wire(wireSub);
-		const ordered = producer.subscribe({ ranges: [{ start: base }] }).ordered();
-		const staleProducer = new TrackProducer("stale").accept({ timescale: Timescale.MILLI, maxAge: null });
-		putGroup(staleProducer, 0n, 0);
-		const lagging = staleProducer.subscribe(withMax({ delay: { max: Duration.millis(200) } }));
-		try {
-			let maxDelivered = 0;
-			for (let n = 0n; n < 300n; n++) {
-				const key = base + n * spacing;
-				const group = producer.appendGroup(textFrame("x", Timestamp.fromMillis(Number(key))));
-				group.finishAt(key + spacing);
-				hooks.skipTrackGroups(producer, key + 1n, key + spacing);
-				await clock.advance(Duration.millis(Number(spacing)));
+			const got = wireSub.tryRecvGroup();
+			expect(got?.start).toBe(key);
+			got?.close();
+			wire.tell(key, key + 1n);
+			while (hooks.tryDrop(wireSub)) {}
+			expect(hooks.reportedRuns(wireSub)).toBeLessThanOrEqual(2);
+			maxDelivered = Math.max(maxDelivered, hooks.deliveredRuns(wireSub));
 
-				const got = wireSub.tryRecvGroup();
-				expect(got?.start).toBe(key);
-				got?.close();
-				wire.tell(key, key + 1n);
-				while (hooks.tryDrop(wireSub)) {}
-				expect(hooks.reportedRuns(wireSub)).toBeLessThanOrEqual(2);
-				maxDelivered = Math.max(maxDelivered, hooks.deliveredRuns(wireSub));
+			// Lagging viewer receiving alternating stale drops and skips coalesces into 1 run.
+			hooks.dropTrackGroups(staleProducer, key, key + 1n, staleHole(200));
+			hooks.skipTrackGroups(staleProducer, key + 1n, key + spacing);
+			while (hooks.tryDrop(lagging)) {}
+			expect(hooks.reportedRuns(lagging)).toBeLessThanOrEqual(2);
 
-				// Lagging viewer receiving alternating stale drops and skips coalesces into 1 run.
-				hooks.dropTrackGroups(staleProducer, key, key + 1n, staleHole(200));
-				hooks.skipTrackGroups(staleProducer, key + 1n, key + spacing);
-				while (hooks.tryDrop(lagging)) {}
-				expect(hooks.reportedRuns(lagging)).toBeLessThanOrEqual(2);
-
-				const item = await ordered.nextItem();
-				expect(item?.kind).toBe("group");
-				if (item?.kind === "group") {
-					expect(item.group.start).toBe(key);
-					item.group.close();
-				}
+			const item = await ordered.nextItem();
+			expect(item?.kind).toBe("group");
+			if (item?.kind === "group") {
+				expect(item.group.start).toBe(key);
+				item.group.close();
 			}
-			expect(maxDelivered).toBeLessThanOrEqual(20);
-		} finally {
-			ordered.close();
-			lagging.close();
-			staleProducer.close();
-			wireSub.close();
-			producer.close();
 		}
+		expect(maxDelivered).toBeLessThanOrEqual(20);
 	} finally {
-		installed.close();
+		ordered.close();
+		lagging.close();
+		staleProducer.close();
+		wireSub.close();
+		producer.close();
 	}
 });
 
@@ -7809,8 +7715,7 @@ function putWhole(producer: TrackProducer, key: bigint, millis: number) {
 
 // A group the cache let go of that landed late keeps the stretch below it owed, whichever way a fill's
 // stale give-up reaches the stretch: judged when the fill is asked, or when the one out for it ages. The
-// stretch above it is judged by its own, older successor. Mirrors the Rust
-// `a_departed_late_group_keeps_its_stretch_of_a_stalled_fill`.
+// stretch above it is judged by its own, older successor.
 test("a departed late group keeps its stretch of a stalled fill", async () => {
 	for (const when of ["before", "asked", "after"] as const) {
 		const clock = new Manual();
@@ -7856,7 +7761,7 @@ test("a departed late group keeps its stretch of a stalled fill", async () => {
 // them so: a publisher keying groups by timestamp skips the keys between, one verdict each.
 test("an arrival read holds fill verdicts only within its budget", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
 	hooks.receiveTrack(producer);
 	const requests = producer.requests();
@@ -7896,7 +7801,6 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 	} finally {
 		requests.close();
 		producer.close();
-		installed.close();
 	}
 });
 
@@ -7905,7 +7809,7 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 // as one that never passed that group does, by the empty group's arrival.
 test("an arrival read asks for the keys below a late empty group under a group its fill floor passed", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
 	hooks.receiveTrack(producer);
 	const requests = producer.requests();
@@ -7946,7 +7850,6 @@ test("an arrival read asks for the keys below a late empty group under a group i
 	} finally {
 		requests.close();
 		producer.close();
-		installed.close();
 	}
 });
 
@@ -8056,7 +7959,7 @@ test("an arrival read's fill floor walks to where each key judged alone puts it"
 // asked for again by an empty group's arrival below it.
 test("an arrival read judges the keys below a late group again", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
 	hooks.receiveTrack(producer);
 	const requests = producer.requests();
@@ -8085,7 +7988,6 @@ test("an arrival read judges the keys below a late group again", async () => {
 	} finally {
 		requests.close();
 		producer.close();
-		installed.close();
 	}
 });
 
@@ -8094,7 +7996,7 @@ test("an arrival read judges the keys below a late group again", async () => {
 // after the group above goes stale, as a reader that never folded judges them.
 test("an arrival read keeps the gap below a late empty group it handed out", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
 	try {
 		putGroup(producer, 0n, 0);
@@ -8115,7 +8017,6 @@ test("an arrival read keeps the gap below a late empty group it handed out", asy
 		reader.close();
 	} finally {
 		producer.close();
-		installed.close();
 	}
 });
 
@@ -8123,7 +8024,7 @@ test("an arrival read keeps the gap below a late empty group it handed out", asy
 // bounds the keys below it, so a fold under the group above leaves them owed.
 test("a closed reader's fold keeps the keys below a late group it kept the arrival of", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
 	try {
 		const reader = producer.subscribe(latest(Duration.millis(200)));
@@ -8141,7 +8042,6 @@ test("a closed reader's fold keeps the keys below a late group it kept the arriv
 		expect(delivered.has(29n)).toBe(false);
 	} finally {
 		producer.close();
-		installed.close();
 	}
 });
 
@@ -8150,7 +8050,7 @@ test("a closed reader's fold keeps the keys below a late group it kept the arriv
 // unbounded. Mirrors the Rust `a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap`.
 test("a fold keeps the keys below a group outside the window ended at a gap's top", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
 	try {
 		const reader = producer.subscribe({ ranges: [{ start: 0n, end: 20n }, { start: 40n }] });
@@ -8171,7 +8071,6 @@ test("a fold keeps the keys below a group outside the window ended at a gap's to
 		reader.close();
 	} finally {
 		producer.close();
-		installed.close();
 	}
 });
 
@@ -8180,7 +8079,7 @@ test("a fold keeps the keys below a group outside the window ended at a gap's to
 // `a_reader_keeps_a_fetched_group_its_own_end_keeps_fresh`.
 test("a fold keeps a group outside the window its own end keeps fresh", async () => {
 	const clock = new Manual();
-	const installed = clock.install();
+	installs.push(clock.install());
 	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
 	try {
 		const reader = producer.subscribe({ ranges: [{ start: 0n, end: 20n }, { start: 200n }] });
@@ -8200,7 +8099,6 @@ test("a fold keeps a group outside the window its own end keeps fresh", async ()
 		reader.close();
 	} finally {
 		producer.close();
-		installed.close();
 	}
 });
 

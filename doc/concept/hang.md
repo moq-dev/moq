@@ -9,8 +9,13 @@ hang is the media format on top of [moq-lite](/concept/moq-lite): a catalog
 track that describes the media tracks, and a container that gives each frame a
 timestamp. It is modeled on [WebCodecs](https://www.w3.org/TR/webcodecs/) so a
 browser can decode it directly. The spec is
-[draft-lcurley-moq-hang](/draft/moq-hang). Broadcast names end in
-`.hang` so a player knows which catalog to expect.
+[draft-lcurley-moq-hang](/draft/moq-hang). Plaintext broadcast names end in
+`.hang` so a player knows which catalog to expect. End-to-end encrypted
+broadcasts live at `<opaque>`, derived from the credential and a semantic name
+such as `foo.hang`, and the [identity](/concept/moq-lite#publisher-identities)
+on their route identifies each publisher. The path exposes no format or
+protection marker; the payloads follow [moq-e2ee](/draft/moq-e2ee). See
+[Encryption](#encryption).
 
 ## Catalog
 
@@ -97,8 +102,10 @@ only the language it picked. Renditions work like audio: usually one per
 language, with `lang` and `label` driving the picker.
 
 There is no WebCodecs decoder for text, so a consumer parses each cue itself.
-`format` says how (`vtt`, `ttml`, or `utf8`) and `role` is `subtitle` (dialogue)
-or `caption` (all audio). Each frame's timestamp is the cue's start time on the
+`format` says how (`vtt`, `ttml`, `utf8`, or `transcript`) and `role` is
+`subtitle` (dialogue) or `caption` (all audio). A `transcript` rendition carries
+one utterance per group, each frame a JSON revision of one of its segments with
+optional word timings and speaker labels. Each frame's timestamp is the cue's start time on the
 same media clock, so cues schedule against the same playhead.
 
 ## Data tracks
@@ -164,16 +171,17 @@ it:
 {
   "mpegts": {
     "muxRate": 2499999,
-    "passthrough": { "track": "0.m2ts", "randomAccess": true }
+    "passthrough": { "track": "0.m2ts", "randomAccess": true, "pcrPid": 256 }
   }
 }
 ```
 
-Each frame is a run of whole 188-byte packets in input order, timestamped on
-the multiplex's own PCR clock, which never steps back: a source whose clock
-steps back is a new broadcast. `randomAccess` says whether every published group
-began where a receiver can start decoding, and `muxRate` is the measured
-constant multiplex rate in bits per second, absent for a variable-rate source.
+Each object contains only whole 188-byte packets in input order. Exporters pace
+by the PCRs on `pcrPid`, or the first program's PMT clock when omitted, and
+fail when they receive neither. This
+also works across `moq-transport` hops, where objects inherit their group's
+timestamp. `randomAccess` describes the published group starts. `muxRate` gives
+the measured constant multiplex rate in bits per second when known.
 A player has nothing to decode here. `moq import ts --passthrough` writes this
 member (see [MPEG-TS](/bin/ts#passthrough-mode)); the section, which also
 describes a demultiplexed stream, is in
@@ -192,10 +200,9 @@ The `container.kind` on each rendition says how frames are framed:
 | `cts` | varint composition offset (track timescale) + codec payload | Reordered video on a decode-ordered track. Decode only for now. |
 
 `raw` and `cts` take the time from each frame's transport timestamp, so they
-need a timed track whose every hop carries per-frame timestamps. moq-lite does;
-a moq-transport hop gives every object its group's time until
-[moq-timestamp](/draft/moq-timestamp) object timestamps land, so use `legacy`
-or `loc` for viewers behind one. Publishers refuse `cts` until they can write it. A consumer skips
+need a timed track whose every hop carries per-frame timestamps: moq-lite-07,
+and moq-transport between endpoints that speak [moq-timestamp](/draft/moq-timestamp)
+Object IDs (`ID_TIMESCALE`). moq-lite before 07 drops them. Publishers refuse `cts` until they can write it. A consumer skips
 renditions with a kind it doesn't recognize and carries them through when
 republishing the catalog.
 
@@ -235,6 +242,25 @@ parameter sets live: `avc1`/`hvc1` keep them in the `description`, while
 handle every combination. CMAF samples are always length-prefixed, so a CMAF
 track always carries the configuration record, even when the parameter sets
 ride in the samples.
+
+## Encryption
+
+[moq-e2ee](/draft/moq-e2ee) encrypts groups, datagrams, and track names so a
+relay forwards ciphertext and never sees a content key. The application
+distributes the credential on its own channel. Each publisher binds that
+credential to the semantic broadcast name and the
+[identity](/concept/moq-lite#publisher-identities) it announces on its route,
+which derive the track names and keys; every group, and every run of datagrams,
+has a key of its own. A publisher takes a fresh random identity per run, or its
+own stable one only if its group starts and datagram timestamps never go back
+under it: a replica or a restored snapshot sharing an identity repeats AES-GCM
+nonces. A subscriber binds the identity of the route it resolves; a session
+older than moq-lite-07, or on MoQ Transport, carries none, so the application
+delivers the publisher's identity alongside the credential. The broadcast path
+is an opaque name derived from the credential and a semantic name such as
+`foo.hang`; it carries no format marker. `moq-e2ee` is
+the Rust implementation and `@moq/e2ee` the JavaScript one. Relays need no
+configuration to carry it.
 
 ## Your own format
 

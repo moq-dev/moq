@@ -33,6 +33,11 @@ path arrives verbatim. The grant answers with `publish` and
 `subscribe` prefix lists, each optionally [capped](#bitrate-caps), and optionally a `root` alias, read-only `mounts`,
 `expires`, a `revalidate` cadence, a stats `tier` and `label`, and a `link` (`peer` or
 `upstream`) to mark another relay and an [upstream link](/bin/relay/cluster#upstream-links).
+The `publish` object may also name `exclude_hidden`, prefixes beneath which the session publishes
+no hidden (`.`-led) path, even through a covering `path`, as in
+`{"path": ["**"], "exclude_hidden": ["robot/d/**"]}`. The exclusion holds on the relay the session
+reaches, so whoever does serve such a path publishes it exactly, a route more specific than any
+prefix covering it. A relay before 0.22 refuses it, so send it only to one whose request names a `relay`.
 A `tier` is `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`, such as `region/sjc`,
 because it becomes a metrics label: a grant naming any other tier is an auth server error, and a refusal naming one reads as unattributed.
 The fields are documented on `moq_auth::Request` and `moq_auth::Grant`
@@ -85,13 +90,13 @@ or `MalformedAuthToken` for those reasons, which stops the client's reconnect
 loop, and an unreachable auth server closes it with application code 502.
 
 **Revalidate.** On the grant's cadence the relay asks again. A grant with the
-same `root` and `mounts` resizes the live session in place, narrower or wider,
+same `root`, `mounts`, and publish `exclude_hidden` resizes the live session in place, narrower or wider,
 so a moderation decision lands on the session it targets and can be lifted the
 same way: what falls outside a narrower grant resets with `Unauthorized`, the
 broadcasts the session published outside it abort, and everything else keeps
 flowing. A wider grant brings those paths back within the admitted root and
 SETUP role. A one-shot HTTP `/fetch` ends on a narrower grant instead. A
-changed `root`, `mounts`, or `link`, a grant the relay cannot read or accept, or a 401 or 403, ends that
+changed `root`, `mounts`, publish `exclude_hidden`, or `link`, a grant the relay cannot read or accept, or a 401 or 403, ends that
 credential's grant, which closes the session unless an
 [in-band](#in-band-renewal) credential still holds it. A changed `tier` or
 `label` keeps the session and moves its later stats. Any other failure retries with backoff and the session lives
@@ -153,8 +158,8 @@ sign a token, hand it to the client. Install the [moq CLI](/setup/install)
 and use its `moq auth` subcommand.
 
 ```bash
-# Asymmetric: the relay only needs public.jwk.
-moq auth generate --algorithm ES256 --out private.jwk --public public.jwk
+# Asymmetric: the relay only needs public.jwk. ES384 rather than ES256 or EdDSA, which rely on 256-bit curves.
+moq auth generate --algorithm ES384 --out private.jwk --public public.jwk
 
 # Let the bearer publish under rooms/123/alice and subscribe to anything in rooms/123.
 # The token expires in an hour unless --ttl, --expires, or --unbounded says otherwise.
@@ -169,13 +174,13 @@ moq auth serve --key public.jwk   # or --key-dir /etc/moq/keys/ or --key-set /et
 
 A native client passes it as `--connect-token <token>` (or `MOQ_CONNECT_TOKEN`)
 and dials `https://relay.example.com/rooms/123`. The first token is the
-connection credential, sent in SETUP: moq-lite-07-wip's Token parameter, or
+connection credential, sent in SETUP: moq-lite-07's Token parameter, or
 moq-transport's `AUTHORIZATION TOKEN` option with Token Type 0. While the client
 also offers a version that cannot carry it (moq-lite before 07), it sends the
 same value as `?jwt=`, which `moq auth serve` admits since they match; two
 different values are refused. A URL token can land in server and proxy access
 logs, so to keep it out, offer only versions that carry it in SETUP, such as
-`--connect-version moq-lite-07-wip`; a relay that predates SETUP tokens then
+`--connect-version moq-lite-07`; a relay that predates SETUP tokens then
 cannot receive it. Each further token is presented
 [in band](#in-band-renewal) and widens the session's grant. A URL that already
 carries a `?jwt=`, such as a cluster peer's, keeps it as the connection
@@ -187,7 +192,7 @@ key can itself be **scoped** at generation (`--root`, `--publish`,
 
 ### In-band renewal
 
-On moq-lite-07-wip a client can present another JWT without reconnecting.
+On moq-lite-07 a client can present another JWT without reconnecting.
 Present its replacement before the current grant expires and keep the returned
 token handle alive.
 The auth handle a reconnecting connection owns (native `Connection::auth()`,

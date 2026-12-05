@@ -634,10 +634,10 @@ impl<T: Serialize> Snapshot<T> {
 					moq_json::Error::Net(err) => err.clone(),
 					_ => moq_net::StreamError::Internal.into(),
 				};
-				if let Some(group) = self.group.take() {
-					let _ = group.abort(reason.clone());
-				}
+				// Held through the track's abort, which ends the open group with `reason` too.
+				let group = self.group.take();
 				let _ = self.track.clone().abort(reason);
+				drop(group);
 				return Err(err);
 			}
 		};
@@ -659,7 +659,7 @@ impl<T: Serialize> Snapshot<T> {
 			// An append skips what it leaves below, which would contradict a relay still serving
 			// an earlier track's group there; a drop leaves the relay's copy readable.
 			if self.recreated && self.opened.is_none() {
-				self.track.drop_to(start, moq_net::StreamError::NotFound);
+				self.track.requests().drop_groups(0..start)?;
 			}
 			let group = self
 				.track
@@ -1829,7 +1829,7 @@ mod tests {
 	/// is reclaimed. A re-hold must refresh that cache before exposing any frame.
 	#[tokio::test(start_paused = true)]
 	async fn reheld_wire_presence_refreshes_two_relay_caches() {
-		for version in ["moq-lite-06", "moq-lite-07-wip"].map(|value| value.parse().unwrap()) {
+		for version in ["moq-lite-06", "moq-lite-07"].map(|value| value.parse().unwrap()) {
 			let registry = Registry::new(moq_net::stats::Config::new());
 			let origin = produce_origin();
 			let mut drain = Drain::new(Task {
@@ -1973,7 +1973,7 @@ mod tests {
 	/// group's stream. A cut there would drop the deltas a counter's reader needs.
 	#[tokio::test(start_paused = true)]
 	async fn a_patient_reader_waits_for_a_finish_behind_the_next_group() {
-		for version in ["moq-lite-06", "moq-lite-07-wip"].map(|value| value.parse().unwrap()) {
+		for version in ["moq-lite-06", "moq-lite-07"].map(|value| value.parse().unwrap()) {
 			let origin = produce_origin();
 			let route = origin
 				.route(Path::from_static(".stats/node"), origin::RouteOptions::default())
@@ -2020,11 +2020,22 @@ mod tests {
 			// A latest-only reader at the edge sees the next group arrive there.
 			let mut latest = remote.track("t.json").unwrap().subscribe(None).await.unwrap();
 			while latest.recv_group().await.unwrap().unwrap().start != second.start {}
+			let after_first = first.start + 1;
 			first.finish().unwrap();
 			assert!(
 				reading.read_frame().await.unwrap().is_none(),
 				"{version}: the group ends cleanly"
 			);
+			// Lite-06 has no SUBSCRIBE_SKIP, so its publisher names the keys between the two groups
+			// with a drop, which reads as superseded: a gap before the next group, never over the
+			// first.
+			if version == "moq-lite-06".parse().unwrap() {
+				match ordered.next_item().await.unwrap().unwrap() {
+					track::Item::Gap { range, .. } => assert_eq!(range, after_first..second.start, "{version}"),
+					track::Item::Group(group) => panic!("{version}: group {} with no gap before it", group.start),
+					_ => panic!("{version}: unexpected item"),
+				}
+			}
 			match ordered.next_item().await.unwrap().unwrap() {
 				track::Item::Group(group) => assert_eq!(group.start, second.start, "{version}"),
 				track::Item::Gap { range, error, .. } => panic!("{version}: groups {range:?} given up: {error}"),
@@ -3716,7 +3727,7 @@ mod tests {
 		})
 		.unwrap();
 		let (edge, _cache) = relay();
-		let _link = link(&origin, &edge, "moq-lite-07-wip".parse().unwrap()).await;
+		let _link = link(&origin, &edge, "moq-lite-07".parse().unwrap()).await;
 		let start = Instant::now();
 
 		let acme =

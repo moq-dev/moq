@@ -12,6 +12,7 @@ mod import;
 pub(crate) mod metadata;
 mod muxer;
 mod sample;
+pub mod stats;
 mod text;
 
 pub use export::*;
@@ -238,6 +239,16 @@ pub enum Error {
 	/// are staged.
 	#[error("text sample of {0} bytes is more than the {MAX_HELD_BYTES} an importer holds")]
 	TextSampleTooLarge(usize),
+
+	/// A text sample with no duration is ended by its track's next fragment, which never came:
+	/// the input ended or a discontinuity moved to another timeline first.
+	#[error("text sample has no duration and no later fragment on its timeline ends it")]
+	UnendedTextSample,
+
+	/// A text sample with no duration is held until its track's next fragment, so it is bounded
+	/// to keep every track's held sample within the importer's bound.
+	#[error("text sample of {0} bytes has no duration and is too large to hold for one")]
+	UnendedTextSampleTooLarge(usize),
 
 	/// A fragment declaring more than 131,072 samples, or more than one sample per byte
 	/// of its metadata past a small base, is refused before parsing. A `trun` without per-sample
@@ -1119,13 +1130,7 @@ pub(crate) fn synthesize_video_trak(
 }
 
 /// The OpusHead mapping for a `dOps` channel mapping table, checked by [`crate::codec::opus::Mapping::new`].
-///
-/// Family 3 is refused: its OpusHead carries a demixing matrix (RFC 8486 §3.2) where
-/// `dOps` has a table, so neither side can describe the other.
 pub(crate) fn opus_mapping(mapping: &mp4_atom::OpusChannelMapping) -> Result<crate::codec::opus::Mapping> {
-	if mapping.family == 3 {
-		return Err(crate::codec::opus::Error::UnsupportedMappingFamily(3).into());
-	}
 	Ok(crate::codec::opus::Mapping::new(crate::codec::opus::mapping::Config {
 		family: mapping.family,
 		streams: mapping.stream_count,
@@ -1134,18 +1139,14 @@ pub(crate) fn opus_mapping(mapping: &mp4_atom::OpusChannelMapping) -> Result<cra
 	})?)
 }
 
-/// The `dOps` channel mapping table for an OpusHead mapping, refusing family 3 as
-/// [`opus_mapping`] does.
-fn dops_mapping(mapping: &crate::codec::opus::Mapping) -> Result<mp4_atom::OpusChannelMapping> {
-	if mapping.family() == 3 {
-		return Err(crate::codec::opus::Error::UnsupportedMappingFamily(3).into());
-	}
-	Ok(mp4_atom::OpusChannelMapping {
+/// The `dOps` channel mapping table for an OpusHead mapping.
+fn dops_mapping(mapping: &crate::codec::opus::Mapping) -> mp4_atom::OpusChannelMapping {
+	mp4_atom::OpusChannelMapping {
 		family: mapping.family(),
 		stream_count: mapping.streams(),
 		coupled_count: mapping.coupled(),
 		channel_mapping: mapping.table().to_vec(),
-	})
+	}
 }
 
 /// Synthesize a CMAF `Trak` for an audio rendition that has no init segment.
@@ -1181,9 +1182,20 @@ pub(crate) fn synthesize_audio_trak(track_id: u32, timescale: u64, config: &Audi
 					}
 					head
 				}
-				// Without a head there is no mapping table, which only mono and stereo go without.
-				None if channel_count <= 2 => crate::codec::opus::Config::new(config.sample_rate, config.channel_count),
-				None => return Err(crate::codec::opus::Error::UnsupportedChannelCount(config.channel_count).into()),
+				// Without a head, surround is assumed to be the family 1 Vorbis layout a
+				// surround encoder writes, as the TS importer does; family 0 covers only mono and
+				// stereo. A declared layout such as ambisonics names no speakers to map, so it is refused.
+				None => {
+					let mut head = crate::codec::opus::Config::new(config.sample_rate, config.channel_count);
+					if channel_count > 2 {
+						let channels = u8::try_from(channel_count)
+							.ok()
+							.filter(|_| config.layout.is_none())
+							.ok_or(crate::codec::opus::Error::UnsupportedChannelCount(config.channel_count))?;
+						head.mapping = Some(crate::codec::opus::Mapping::vorbis(channels)?);
+					}
+					head
+				}
 			};
 			mp4_atom::Codec::from(mp4_atom::Opus {
 				audio,
@@ -1193,7 +1205,7 @@ pub(crate) fn synthesize_audio_trak(track_id: u32, timescale: u64, config: &Audi
 					pre_skip: head.pre_skip,
 					input_sample_rate: head.sample_rate,
 					output_gain: head.output_gain,
-					channel_mapping: head.mapping.as_ref().map(dops_mapping).transpose()?,
+					channel_mapping: head.mapping.as_ref().map(dops_mapping),
 				},
 				btrt: None,
 			})

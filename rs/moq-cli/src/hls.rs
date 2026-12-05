@@ -218,11 +218,14 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 	// The playlist ended: serve the finished broadcast for the linger, so a subscriber that
 	// arrives after the end still gets the tail. An interrupt drops it at once.
 	let finished = importer.finish()?;
+	// The other tracks finished, so they still linger; the failed ones fail the import after.
+	let failed = finished.failed().to_vec();
 	let linger = ingest.linger;
 	tracing::info!(?linger, "playlist ended; serving the finished broadcast");
 	moq_mux::Linger::new([route.broadcast().clone()], finished, linger)
 		.wait()
 		.await;
+	anyhow::ensure!(failed.is_empty(), "tracks failed: {}", failed.join(", "));
 	Ok(())
 }
 
@@ -285,7 +288,7 @@ pub async fn export(origin: moq_net::origin::Consumer, args: ExportArgs, name: S
 
 	// Serving and recording share one server, which follows the publisher identities: a recording
 	// ends at what its identity listed once another takes the broadcast over.
-	let server = moq_hls::Server::new(scoped.clone(), config);
+	let server = moq_hls::Server::new(scoped.clone(), config.into());
 
 	let tls = args.tls.into_config()?;
 	let listen = match (args.listen, &args.output) {

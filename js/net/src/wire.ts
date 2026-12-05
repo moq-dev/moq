@@ -44,7 +44,7 @@ export interface Broadcast {
 	 * none. With `timescale`, its `frame` is that frame's moq-timestamp Object ID at that scale.
 	 */
 	largest(name: string, timescale?: Timescale): track.Position | undefined;
-	/** Fetch one group; absent when the session's version has no FETCH, so callers never ask. */
+	/** Fetch one group; absent when the session's version cannot fetch, so callers never ask. */
 	fetchGroup?(name: string, key: bigint, options?: track.FetchGroupOptions): Promise<GroupConsumer>;
 	requested(): Promise<track.Request | undefined>;
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.

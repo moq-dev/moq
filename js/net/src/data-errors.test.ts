@@ -6,6 +6,7 @@ import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { ProtocolViolation, StreamCode, StreamError } from "./error.ts";
 import type { Producer as GroupProducer } from "./group.ts";
+import { hooks } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
@@ -46,7 +47,7 @@ async function forward(
 				out?.finish();
 			} catch (err: unknown) {
 				failed(err);
-				out?.abort(asError(err));
+				if (out) hooks.abortGroup(out, asError(err));
 			}
 		}
 	})()

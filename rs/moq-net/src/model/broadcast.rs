@@ -811,6 +811,28 @@ impl Drop for SourceGuard {
 	}
 }
 
+/// Every handler a session's source answers with, registered before the source is served,
+/// so nothing its requester asks of it first fails `NotFound` or lists as synced.
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+pub(crate) struct SourceHandlers {
+	pub tracks: Requests,
+	pub datagrams: DatagramRequests,
+	pub lister: Lister,
+}
+
+impl SourceHandlers {
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn new(tracks: Requests) -> Self {
+		Self {
+			datagrams: tracks.datagrams(),
+			lister: tracks
+				.lister()
+				.expect("only the source answers its broadcast's listings"),
+			tracks,
+		}
+	}
+}
+
 /// Handles on-demand track creation for a broadcast.
 ///
 /// When a consumer requests a track that doesn't exist, the dynamic producer
@@ -2954,7 +2976,7 @@ mod test {
 		drop(track);
 
 		assert!(matches!(demand.closed().await, Ok(())));
-		assert!(open.is_aborted(), "nobody can finish the open group");
+		assert!(open.handle().is_aborted(), "nobody can finish the open group");
 		dynamic.assert_no_request();
 		let _again = consumer.track("video").unwrap().subscribe(None);
 		dynamic.assert_request();
@@ -2978,7 +3000,7 @@ mod test {
 		track.abandon();
 
 		assert!(matches!(demand.closed().await, Ok(())));
-		assert!(open.is_aborted(), "nobody can finish the open group");
+		assert!(open.handle().is_aborted(), "nobody can finish the open group");
 		assert!(kept.append_next().is_err(), "the clone can't extend it");
 		dynamic.assert_no_request();
 		let _again = consumer.track("video").unwrap().subscribe(None);

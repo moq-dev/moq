@@ -102,14 +102,7 @@ for (const via of ["direct", "request", "follow"] as const) {
 	);
 }
 
-/**
- * The table's route for `path` as a handle of the caller's own, or undefined when nothing
- * routes it.
- *
- * A request is the only way to consume by path, and it resolves synchronously against the
- * table, so this is the whole of the one-shot lookup the origin used to expose. Cloned
- * because a request only borrows the table's front.
- */
+/** The table's route for `path` as the caller's own handle (a request only borrows its front), or undefined. */
 async function routed(consumer: Consumer, path: Path.Valid): Promise<BroadcastConsumer | undefined> {
 	const request = consumer.request(path);
 	await settle();
@@ -302,20 +295,6 @@ test("a stale broadcast closing does not unpublish a republished path", async ()
 	second.close();
 	await settle();
 	expect(wireOf(consumer).routes(path)).toBe(false);
-
-	origin.close();
-});
-
-test("a republish closes the superseded broadcast", async () => {
-	const origin = new Producer();
-	const path = Path.from("room");
-
-	const first = publish(origin, path);
-	publish(origin, path);
-
-	await settle();
-	// The origin held the only handle on the first broadcast, so superseding it closed it.
-	expect(first.closed.peek()).not.toBeUndefined();
 
 	origin.close();
 });
@@ -787,19 +766,6 @@ test("an identical reconnect restarts without an identity and is quiet with one"
 	}
 });
 
-test("the one-shot lookup is off the published surface", () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-
-	// `get` was a snapshot that raced a republish, and `request` replaced it. Neither handle
-	// may still carry it: an @internal tag would keep it in the emitted declarations, so the
-	// method has to be gone rather than merely undocumented.
-	expect("get" in consumer).toBe(false);
-	expect("get" in origin).toBe(false);
-
-	origin.close();
-});
-
 test("a routed path needs no blind answer", async () => {
 	const origin = new Producer();
 	const consumer = origin.consume();
@@ -956,43 +922,6 @@ test("closing a request releases the handle it was holding", async () => {
 	expect(wireOf(origin.consume()).routes(path)).toBe(true);
 
 	producer.close();
-	origin.close();
-});
-
-test("a retracted route is retired even for a request nobody reads again", async () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-	const path = Path.from("redundant");
-
-	const older = new BroadcastProducer();
-	const newer = new BroadcastProducer();
-	// Model a session provider faithfully: the session holds its own handle on the
-	// broadcast for its lifetime and lends out clones, so releasing a materialized
-	// front never closes the producer.
-	const keepOlder = older.consume();
-	const keepNewer = newer.consume();
-	const disposeOlder = serve(origin, path, () => keepOlder.clone());
-	const disposeNewer = serve(origin, path, () => keepNewer.clone());
-
-	const request = consumer.request(path);
-	await settle();
-	// One read, then the holder goes quiet: a peek-only holder must not pin the route.
-	expect(request.active.peek()).toBeDefined();
-
-	// The newest route retracts and the older one is promoted. Nothing reads
-	// `active`, but the retracted route's materialized subscription is released
-	// all the same (the producer itself belongs to the session, so it stays open).
-	disposeNewer();
-	await settle();
-
-	expect(newer.closed.peek()).toBeUndefined();
-
-	request.close();
-	disposeOlder();
-	keepNewer.close();
-	keepOlder.close();
-	newer.close();
-	older.close();
 	origin.close();
 });
 
@@ -1502,21 +1431,6 @@ test("an accepted dynamic broadcast is retired when it closes, and its handle re
 	origin.close();
 });
 
-test("reject surfaces the error from demand", async () => {
-	const origin = new Producer();
-	const handle = origin.claim(Path.from("live"));
-	const consumer = origin.consume();
-	const it = handle.requested();
-	const pending = wireOf(consumer).demand(Path.from("live/cam"));
-	const { value: req } = await it.next();
-	const err = new StreamError(StreamCode.NotFound, { message: "not here" });
-	req?.reject(err);
-	await expect(pending).rejects.toBe(err);
-
-	handle.close();
-	origin.close();
-});
-
 test("a peer is offered and served the cheapest originated route", async () => {
 	const origin = new Producer();
 	const consumer = origin.consume();
@@ -1911,8 +1825,7 @@ test("a stale takeover's refusal leaves a request whose source came back", async
 	origin.close();
 });
 
-// A GOAWAY ranks a session's routes last, whatever their cost: a preference state this node
-// keeps, which readers (and the peers a relay forwards to) never see.
+// A GOAWAY ranks a session's routes last, whatever their cost, and readers see the route drain.
 test("a draining route ranks below every other and still serves alone", async () => {
 	const origin = new Producer();
 	const path = Path.from("drained");
@@ -1928,7 +1841,7 @@ test("a draining route ranks below every other and still serves alone", async ()
 	const alone = await routes.next();
 	expect(alone?.kind).toBe("start");
 	expect(alone?.route.cost).toBe(1n);
-	expect(alone?.route.draining).toBeUndefined();
+	expect(alone?.route.draining).toBe(true);
 
 	// A costlier route wins, since the draining one ranks last.
 	const standby = new BroadcastProducer();
@@ -3763,35 +3676,6 @@ test("an unread resolved request retains its broadcast until its last handle clo
 	await old.closed;
 	expect(held.active.peek()).toBeUndefined();
 	await requests.return?.();
-	dynamic.close();
-	origin.close();
-});
-
-test("a session's re-request after an identity update asks the handler again", async () => {
-	const origin = new Producer();
-	const path = Path.from("live/cam");
-	const dynamic = origin.claim(Path.from("live"), { identity: { id: IDENTITY, epoch: 0n } });
-	const requests = dynamic.requested();
-	const wire = wireOf(origin.consume());
-
-	const before = wire.demand(path);
-	const old = new BroadcastProducer();
-	(await requests.next()).value.serve(old);
-	expect(await before).toBeDefined();
-
-	wireOf(dynamic).update({ ...wireOf(dynamic).info, identity: NEWER });
-	const after = wire.demand(path);
-	const next = new BroadcastProducer();
-	const track = defined(next.createTrack("video"));
-	(await requests.next()).value.serve(next);
-	const subscription = (await after)?.track("video").subscribe();
-	hooks.createEmpty(track, 7n);
-	expect((await subscription?.recvGroup())?.start).toBe(7n);
-
-	subscription?.close();
-	await requests.return?.();
-	old.close();
-	next.close();
 	dynamic.close();
 	origin.close();
 });

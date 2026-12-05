@@ -937,8 +937,6 @@ impl<'de> serde::Deserialize<'de> for FetchGroup {
 /// Admit a one-shot HTTP read: the auth server sees the path, the raw query, the
 /// SNI on HTTPS, the dialed host, the peer, and any certificate. Only a grant that may
 /// subscribe counts as a request; the returned origin meters reads under its token.
-// The `Err` is axum's own `ErrorResponse`, so there is nothing here to box.
-#[expect(clippy::result_large_err, reason = "the error type is axum's, not ours")]
 #[expect(
 	clippy::too_many_arguments,
 	reason = "one fact per axum extractor the handlers pass through"
@@ -1010,8 +1008,6 @@ fn dialed_host(uri: &http::Uri, headers: &http::HeaderMap) -> Option<String> {
 }
 
 /// Serve the announced broadcasts for a given prefix.
-// The `Err` is axum's own `ErrorResponse`, so there is nothing here to box.
-#[expect(clippy::result_large_err, reason = "the error type is axum's, not ours")]
 #[expect(
 	clippy::too_many_arguments,
 	reason = "one axum extractor per fact the admission needs"
@@ -1056,8 +1052,6 @@ async fn serve_announced(
 }
 
 /// Serve the given group for a given track
-// The `Err` is axum's own `ErrorResponse`, so there is nothing here to box.
-#[expect(clippy::result_large_err, reason = "the error type is axum's, not ours")]
 #[expect(
 	clippy::too_many_arguments,
 	reason = "one axum extractor per fact the admission needs"
@@ -1246,7 +1240,6 @@ mod tests {
 	}
 	use rcgen::CertificateParams;
 	use rind_rcgen::KeyPair;
-	use std::io::Write;
 	use tempfile::TempDir;
 	use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -1777,142 +1770,41 @@ mod tests {
 		(ca_path, cert_path, key_path)
 	}
 
+	/// Every accepted shape (client-auth roots, none, several cert pairs) advertises
+	/// h2 and http/1.1, or reqwest's h2 attempt would silently downgrade or fail.
 	#[tokio::test]
-	async fn build_https_config_round_trips() {
+	async fn build_https_config_advertises_h2() {
 		let dir = TempDir::new().unwrap();
-		let (ca_path, cert_path, key_path) = make_certs(&dir);
-
-		let (_, config) =
-			build_https_config(&[cert_path], &[key_path], &[ca_path]).expect("build_https_config should succeed");
-
-		// ALPN must include h2 + http/1.1; otherwise reqwest's h2 attempt
-		// would silently downgrade or fail. Mirrors axum_server's default.
-		assert_eq!(
-			config.alpn_protocols,
-			vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-			"ALPN must advertise h2 and http/1.1",
-		);
-	}
-
-	#[tokio::test]
-	async fn build_https_config_no_client_auth_when_ca_empty() {
-		let dir = TempDir::new().unwrap();
-		let (_ca_path, cert_path, key_path) = make_certs(&dir);
-
-		// Empty root is the JWT-only path; should still produce a valid
-		// config with ALPN set so axum-server's hyper layer can negotiate h2.
-		let (_, config) =
-			build_https_config(&[cert_path], &[key_path], &[]).expect("no-CA path should still build a usable config");
-
-		assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()],);
-	}
-
-	#[tokio::test]
-	async fn build_https_config_accepts_multiple_cert_pairs() {
-		let dir = TempDir::new().unwrap();
-		let (_ca_a, cert_a, key_a) = make_named_certs(&dir, "cdn", "cdn.moq.dev");
-		let (_ca_b, cert_b, key_b) = make_named_certs(&dir, "pro", "moq.pro");
-
-		let (_, config) = build_https_config(&[cert_a, cert_b], &[key_a, key_b], &[])
-			.expect("multiple HTTPS cert/key pairs should build");
-
-		assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-	}
-
-	#[tokio::test]
-	async fn build_https_config_rejects_missing_ca() {
-		let dir = TempDir::new().unwrap();
-		let (_ca_path, cert_path, key_path) = make_certs(&dir);
-
-		let bogus = dir.path().join("does-not-exist.pem");
-		let res = build_https_config(&[cert_path], &[key_path], &[bogus]);
-		assert!(res.is_err(), "missing CA file should be a hard error");
-	}
-
-	#[tokio::test]
-	async fn build_https_config_rejects_empty_cert_list() {
-		let res = build_https_config(&[], &[], &[]);
-		assert!(res.is_err(), "HTTPS must require at least one cert/key pair");
-	}
-
-	#[tokio::test]
-	async fn build_https_config_rejects_mismatched_cert_key_lists() {
-		let dir = TempDir::new().unwrap();
-		let (_ca_path, cert_path, _key_path) = make_certs(&dir);
-
-		let res = build_https_config(&[cert_path], &[], &[]);
-		assert!(res.is_err(), "HTTPS cert/key lists must be paired");
-	}
-
-	#[tokio::test]
-	async fn build_https_config_rejects_empty_pem() {
-		let dir = TempDir::new().unwrap();
-		let (_ca_path, cert_path, key_path) = make_certs(&dir);
-
-		let empty = dir.path().join("empty.pem");
-		let mut f = std::fs::File::create(&empty).unwrap();
-		writeln!(f, "# no certs here").unwrap();
-
-		let res = build_https_config(&[cert_path], &[key_path], &[empty]);
-		assert!(
-			res.is_err(),
-			"empty PEM must be rejected to avoid a silently disabled verifier"
-		);
-	}
-
-	/// A real accepted socket must reach the request as an extension.
-	///
-	/// Without a capture the handle is `None`, qmux gets no socket, and the session
-	/// advertises no Probe capability -- silently, which is why this drives an actual
-	/// `TcpStream` rather than constructing the service by hand.
-	#[cfg(unix)]
-	#[tokio::test]
-	async fn web_acceptor_surfaces_the_accepted_socket() {
-		use axum::http::Request;
-		use std::convert::Infallible;
-
-		/// Reports whether the socket extension arrived on the request.
-		#[derive(Clone)]
-		struct EchoSocket;
-		impl Service<Request<()>> for EchoSocket {
-			type Response = bool;
-			type Error = Infallible;
-			type Future = std::pin::Pin<Box<dyn Future<Output = Result<bool, Infallible>> + Send>>;
-			fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-				Poll::Ready(Ok(()))
-			}
-			fn call(&mut self, req: Request<()>) -> Self::Future {
-				let has = req.extensions().get::<SocketStats>().is_some();
-				Box::pin(async move { Ok(has) })
-			}
+		let (ca, cert, key) = make_certs(&dir);
+		let (_, cert_a, key_a) = make_named_certs(&dir, "cdn", "cdn.moq.dev");
+		let (_, cert_b, key_b) = make_named_certs(&dir, "pro", "moq.pro");
+		for (certs, keys, roots) in [
+			(vec![cert.clone()], vec![key.clone()], vec![ca]),
+			(vec![cert], vec![key], vec![]),
+			(vec![cert_a, cert_b], vec![key_a, key_b], vec![]),
+		] {
+			let (_, config) = build_https_config(&certs, &keys, &roots).expect("build_https_config");
+			assert_eq!(config.alpn_protocols, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
 		}
+	}
 
-		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let addr = listener.local_addr().unwrap();
-		let connecting = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
-		let (accepted, _) = listener.accept().await.unwrap();
-		let mut client = connecting.await.unwrap();
-		// The acceptor waits for a first byte to classify the connection.
-		tokio::io::AsyncWriteExt::write_all(&mut client, b"GET").await.unwrap();
-
-		let acceptor = WebAcceptor::plain(true, rtmp::Handoff::default(), acceptor_state());
-		let accepted = crate::listener::Accepted::new(accepted);
-		let (stream, mut service) = Accept::<_, EchoSocket>::accept(&acceptor, accepted, EchoSocket)
-			.await
-			.unwrap();
-
-		assert!(
-			service.socket.is_some(),
-			"the acceptor must capture the descriptor of the socket it accepted"
-		);
-
-		let req = Request::builder().body(()).unwrap();
-		assert!(
-			service.call(req).await.unwrap(),
-			"the captured socket must reach the request, or qmux never sees it"
-		);
-
-		drop(stream);
+	/// A missing or empty root file, no cert pair, or unpaired lists are hard errors,
+	/// never a silently disabled verifier.
+	#[tokio::test]
+	async fn build_https_config_rejects() {
+		let dir = TempDir::new().unwrap();
+		let (_, cert, key) = make_certs(&dir);
+		let empty = dir.path().join("empty.pem");
+		std::fs::write(&empty, "# no certs here\n").unwrap();
+		let missing = dir.path().join("does-not-exist.pem");
+		for (name, certs, keys, roots) in [
+			("missing root", vec![cert.clone()], vec![key.clone()], vec![missing]),
+			("empty root", vec![cert.clone()], vec![key], vec![empty]),
+			("no cert pair", vec![], vec![], vec![]),
+			("unpaired", vec![cert], vec![], vec![]),
+		] {
+			assert!(build_https_config(&certs, &keys, &roots).is_err(), "{name}");
+		}
 	}
 
 	/// With no WebSocket route to read them, the capture is skipped.
@@ -1997,8 +1889,7 @@ mod tests {
 
 	/// [`Web::serve`] must install the capturing acceptor on every listener it opens.
 	///
-	/// The tests above cover the acceptor; this covers its installation. A listener
-	/// that skips it hands qmux a session with no descriptor, which stays on the
+	/// A listener that skips it hands qmux a session with no descriptor, which stays on the
 	/// fallback jitter buffer while the other listener still looks correct, so both
 	/// run here and each is asked whether the capture reached the request.
 	#[cfg(unix)]

@@ -56,7 +56,7 @@ pulseaudio = ["cpal?/pulseaudio"]
 [dependencies]
 bytes = { workspace = true }
 # Pure-Rust cross-platform audio I/O. Optional: only the `capture` and
-# `playback` features need it. Encode stays on kopus, so a build
+# `playback` features need it. Encode stays on kodecs-opus, so a build
 # without either pulls no new dependency.
 cpal = { version = "0.18", optional = true }
 hang = { workspace = true }
@@ -66,7 +66,7 @@ kio = { workspace = true, features = ["async", "runtime"] }
 # keeps cross-compiling the bindings simple. Trade-off: ~20% slower than the C
 # version with intrinsics enabled, but for the 20 ms Opus frames moq-audio
 # publishes that's still well under any real-time budget.
-kopus = { workspace = true }
+kodecs-opus = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
 rand = { workspace = true }

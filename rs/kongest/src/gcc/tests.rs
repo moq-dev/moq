@@ -349,7 +349,7 @@ fn probes_aim_at_the_target() {
         let mut sim = Sim::new(10 * LINK, Source::Media(MEDIA));
         sim.fill_probes = true;
         if let Some(target) = target {
-            sim.gcc.on_probe_target(target);
+            sim.gcc.on_probe_target(std::num::NonZeroU64::new(target));
         }
         sim.run(Duration::from_secs(10));
         sim.estimate()

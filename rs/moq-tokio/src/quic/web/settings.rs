@@ -73,7 +73,9 @@ impl Settings {
 
 		// Reading the header took the stream type, which the SETTINGS reader expects to see.
 		let mut control = (&[0u8][..]).chain(&mut recv);
-		let settings = web_transport_proto::Settings::read(&mut control).await?;
+		let settings = web_transport_proto::Settings::read(&mut control)
+			.await
+			.map_err(super::Error::settings)?;
 
 		tracing::debug!(?settings, "received SETTINGS frame");
 
@@ -92,7 +94,7 @@ impl Settings {
 		tracing::debug!(?settings, "sending SETTINGS frame");
 
 		let mut send = conn.open_uni(Default::default()).await?;
-		settings.write(&mut send).await?;
+		settings.write(&mut send).await.map_err(super::Error::settings)?;
 
 		Ok(send)
 	}

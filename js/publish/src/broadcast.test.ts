@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { Duration, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
@@ -78,13 +78,13 @@ for (const kind of ["video", "audio", "text"] as const) {
 			expect(restored).toEqual(configs);
 			for (const rendition of again) expect(rendition.track.peek()?.name).toBe(rendition.name);
 
-			// A codec change replaces each prototype-named track under a fresh name. Text has no codec identity.
-			if (kind === "text") return;
-			const codec = kind === "video" ? "vp8" : "mp4a.40.2";
+			// A codec change (a format change, for text) replaces each prototype-named track under a fresh name.
+			const field = kind === "text" ? "format" : "codec";
+			const value = { video: "vp8", audio: "mp4a.40.2", text: "ttml" }[kind];
 			const byName = new Map(again.map((rendition) => [rendition.name, rendition]));
 			for (const [name, config] of Object.entries(configs)) {
-				expect(config.codec).not.toBe(codec);
-				byName.get(name)?.config.set({ ...config, codec });
+				expect(config[field as keyof typeof config]).not.toBe(value);
+				byName.get(name)?.config.set({ ...config, [field]: value });
 			}
 			await settle();
 			const replaced = (await readCatalog(broadcast))?.[kind]?.renditions ?? {};
@@ -92,7 +92,7 @@ for (const kind of ["video", "audio", "text"] as const) {
 			for (const rendition of again) {
 				const track = `${rendition.name}/1`;
 				expect(rendition.track.peek()?.name).toBe(track);
-				expect(replaced[rendition.name]?.codec).toBe(codec);
+				expect((replaced[rendition.name] as Record<string, unknown> | undefined)?.[field]).toBe(value);
 				expect(replaced[rendition.name]?.track).toBe(track);
 			}
 		} finally {
@@ -947,6 +947,7 @@ test("stats names a track in the catalog and reports each listed rendition while
 		name: Path.from("test.hang"),
 		stats,
 		probe,
+		sample: { at: now(), bytesSent: 2_000, bytesLost: 0, packetsLost: 0, estimatedSendRate: 1234.5 },
 	});
 	try {
 		const video = broadcast.video("video");
@@ -971,7 +972,15 @@ test("stats names a track in the catalog and reports each listed rendition while
 		await clock.advance(Duration.millis(1000));
 		// Sub-millisecond durations are floored on the wire.
 		expect((await consumer.latest())?.value as unknown).toEqual({
-			transport: { rtt: Duration.millis(12) },
+			transport: {
+				uptime: Duration.secs(1),
+				age: Duration.secs(1),
+				rtt: Duration.millis(12),
+				sentBytes: 2_000,
+				lostBytes: 0,
+				lostPackets: 0,
+				rate: 1234,
+			},
 			renditions: { video: { frames: 3, bytes: 300, keyframes: 1, skipped: 2, bitrate: 1_000_000 } },
 		});
 		consumer.close();

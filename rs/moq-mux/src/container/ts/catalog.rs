@@ -207,10 +207,8 @@ impl Mpegts {
 
 /// A transport stream carried whole, as one track of verbatim packets.
 ///
-/// The track's frames are runs of whole 188-byte packets in source order, each in the legacy
-/// container with the PCR time of its first byte. Nothing else about the multiplex is described
-/// for it, because all of it stays in-band: the PAT, PMT, and SI ride the track as authored,
-/// scrambled payloads included. The section's [`mux_rate`](Mpegts::mux_rate) is measured over
+/// The track's objects are runs of whole 188-byte packets in source order, including PAT, PMT,
+/// SI, and scrambled payloads. The section's [`mux_rate`](Mpegts::mux_rate) is measured over
 /// every packet of the track.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -218,6 +216,10 @@ impl Mpegts {
 pub struct PassthroughTrack {
 	/// The track carrying the packets, published in the same broadcast as the catalog.
 	pub track: String,
+
+	/// The PID to pace on. When absent, use the PCR PID in the first program's PMT.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub pcr_pid: Option<u16>,
 
 	/// Whether every group starts at a random access point of the multiplex's video stream, or of
 	/// its clock PID when it has none, so a subscriber can decode from the first object of any.
@@ -234,6 +236,7 @@ impl PassthroughTrack {
 	pub fn new(track: impl Into<String>) -> Self {
 		Self {
 			track: track.into(),
+			pcr_pid: None,
 			random_access: false,
 		}
 	}

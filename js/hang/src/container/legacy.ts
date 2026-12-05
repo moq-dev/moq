@@ -428,13 +428,14 @@ export class Producer {
 	}
 
 	/**
-	 * Abort the current group and the track with `err`, which readers see in place of a clean end. A
+	 * Abort the current group, and the track with `err`, which readers see in place of a clean end. A
 	 * no-op after {@link finish}: the track is already complete.
 	 */
 	// fallow-ignore-next-line unused-class-member
 	abort(err: Error) {
-		this.#group?.abort(err);
-		this.#group = undefined;
+		// The track's abort ends the open group with `err` first, so its readers see the cause.
 		this.#track.abort(err);
+		this.#group?.abort();
+		this.#group = undefined;
 	}
 }
