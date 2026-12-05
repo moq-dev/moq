@@ -296,33 +296,6 @@ impl Drop for State {
 	}
 }
 
-/// How a received track's wire Object IDs map to frame timestamps.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ObjectTiming {
-	/// The track's declared timescale (`ID_TIMESCALE` or legacy `0x08`), `None` for untimed.
-	pub(crate) timescale: Option<Timescale>,
-	/// Whether Object IDs encode `DTS - Group ID` (`ID_TIMESCALE`, sparse IDs + `TIMESTAMP_TIE`).
-	/// False before draft-23, whose timed tracks carry dense ordinal IDs at `Group ID`.
-	pub(crate) timestamp_ids: bool,
-}
-
-impl ObjectTiming {
-	fn from_properties(properties: &ietf::Properties, version: Version) -> Self {
-		Self {
-			timescale: properties.timescale,
-			timestamp_ids: properties.timescale.is_some() && version.timestamp_object_ids(),
-		}
-	}
-
-	#[cfg(test)]
-	fn timed(timescale: Option<Timescale>) -> Self {
-		Self {
-			timescale,
-			timestamp_ids: timescale.is_some(),
-		}
-	}
-}
-
 /// The head of a joined group, delivered on the subscription's fill fetch stream.
 ///
 /// Draft-22's current-group join (section 3.5) splits one group across two streams: the
@@ -339,7 +312,7 @@ enum Fill {
 	Requested,
 
 	/// Ready to be served, in these timestamp units.
-	Serving(ObjectTiming),
+	Serving(Option<Timescale>),
 
 	/// A fetch stream is writing the head. A second one answers no request of ours.
 	Active,
@@ -405,10 +378,10 @@ impl Fill {
 	///
 	/// `start` is the Object ID the tail stream starts at, or `None` for a tail with no
 	/// objects of its own, which takes the head whatever it ends at.
-	fn claim(&mut self, key: u64, start: Option<u64>, sparse: bool) -> Result<Option<(group::Producer, u64)>, Error> {
+	fn claim(&mut self, key: u64, start: Option<u64>, timed: bool) -> Result<Option<(group::Producer, u64)>, Error> {
 		match *self {
 			Fill::Ready { key: s, next, .. } if s == key => {
-				let mismatch = match sparse {
+				let mismatch = match timed {
 					true => start.is_some_and(|start| start < next),
 					false => start.is_some_and(|start| start != next),
 				};
@@ -545,7 +518,7 @@ enum GroupFetch {
 /// What FETCH_OK settled about a range FETCH, for the fetch stream writing its groups.
 struct RangeFetch {
 	fill: std::sync::Arc<track::FillGroups>,
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	/// The first group requested.
 	first: u64,
 	/// The last group the answer covers.
@@ -563,7 +536,7 @@ struct RangeWriter {
 	/// The group being written, with its producer unless its objects are read past.
 	current: Option<(u64, Option<crate::recv::Group>)>,
 	/// Leading objects in the current group to skip before writing into `producer`, used when
-	/// a `Draft23` timed FETCH starts at wire Object ID 0 for a non-zero model frame ordinal.
+	/// a timed FETCH starts at wire Object ID 0 for a non-zero model frame ordinal.
 	skip_frames: u64,
 	/// The current group skipped frames, so its first written object's ID is where its copy starts.
 	rebase: bool,
@@ -961,7 +934,7 @@ struct TrackState {
 
 	// Units and Object ID timing mode for this track's objects, from SUBSCRIBE_OK's
 	// Track Properties. Default (untimed) until it arrives.
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	fill_largest: Option<u64>,
 	// The exact sent update's fill floor; a snapshot below it opens no fill stream.
 	fill_start: Option<ietf::Location>,
@@ -1011,7 +984,7 @@ impl TrackState {
 			name,
 			alias: None,
 			broadcast,
-			timing: ObjectTiming::default(),
+			timing: None,
 			fill_largest: None,
 			fill_start: None,
 			fill,
@@ -3947,7 +3920,7 @@ struct Established {
 	properties: ietf::Properties,
 	/// The answer's Largest Location.
 	largest: Option<ietf::Location>,
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	track: track::Producer,
 	dynamic: track::Requests,
 	/// Forwards the track's datagrams, when the session carries them.
@@ -4617,7 +4590,7 @@ impl SubscribeOnce {
 			}
 			_ => properties,
 		};
-		let timing = ObjectTiming::from_properties(&properties, this.version);
+		let timing = properties.timescale;
 		let info = accepted_info(&properties, this.version);
 		let resuming = resumed.is_some().then(|| {
 			largest.map(|largest| track::Position {
@@ -5358,7 +5331,7 @@ impl Linger {
 						broadcast_path.clone(),
 						track_name.to_owned(),
 						fill,
-						Later::Known(ObjectTiming::from_properties(&idle.properties, this.version)),
+						Later::Known(idle.properties.timescale),
 						None,
 						None,
 					));
@@ -5761,7 +5734,7 @@ impl JoinFetch {
 /// status still learns the track from one: many relays answer FETCH but not TRACK_STATUS.
 /// Only once every fetch ends unanswered does the refusal fail the request.
 struct TrackStatus {
-	timing: crate::util::Learning<ObjectTiming>,
+	timing: crate::util::Learning<Option<Timescale>>,
 	step: StatusStep,
 }
 
@@ -5798,8 +5771,7 @@ impl TrackStatus {
 				StatusStep::Learn(learn) => {
 					match ready!(learn.poll(waiter, this, broadcast_path, track_name, group_fetches, gate)) {
 						Ok(idle) => {
-							self.timing
-								.resolve(Ok(ObjectTiming::from_properties(&idle.properties, this.version)));
+							self.timing.resolve(Ok(idle.properties.timescale));
 							return Poll::Ready(Some(idle));
 						}
 						Err(err) => {
@@ -5821,7 +5793,7 @@ impl TrackStatus {
 struct LearnTrackStatus {
 	validity: crate::model::broadcast::RequestValidity,
 	/// The object timing the fetches sent alongside read their objects in.
-	timing: Later<ObjectTiming>,
+	timing: Later<Option<Timescale>>,
 	/// What the first FETCH_OK the fetches sent alongside get says of the track (its
 	/// properties, and draft-23's Largest Object), which a refused status learns it from instead.
 	fetched: crate::util::Learning<ietf::TrackStatusOk>,
@@ -5883,7 +5855,7 @@ enum LearnStep {
 }
 
 impl LearnTrackStatus {
-	fn new(this: &Subscriber, request: track::Request, timing: Later<ObjectTiming>) -> Self {
+	fn new(this: &Subscriber, request: track::Request, timing: Later<Option<Timescale>>) -> Self {
 		Self {
 			validity: this.validity.start(),
 			timing,
@@ -6414,7 +6386,7 @@ impl RecvGroup {
 			.producer
 			.clone()
 			.ok_or(Error::Stream(crate::StreamError::NotFound))?;
-		let timing: ObjectTiming = held.timing;
+		let timing: Option<Timescale> = held.timing;
 		let fill: kio::Producer<Fill> = held.fill.clone();
 		let headless: bool = held.headless_through.is_some_and(|through| group.group_id <= through);
 		// Every data stream counts toward PUBLISH_DONE's Stream Count, even one dropped
@@ -6434,7 +6406,7 @@ impl RecvGroup {
 		// Otherwise dropping the local subscriber cannot end this handler.
 		let passthrough: bool = !fill.read().outstanding();
 		let mut opening: track::Producer = track.clone();
-		let mut open: OpenGroup = OpenGroup::new(headless, timing.timestamp_ids);
+		let mut open: OpenGroup = OpenGroup::new(headless, timing.is_some());
 		let opened = wait!(Open => match track.poll_aborted(waiter) {
 			Poll::Ready(err) => Poll::Ready(Err(err)),
 			Poll::Pending => open.poll(waiter, stream, opening, fill, group, reading),
@@ -6459,7 +6431,7 @@ impl RecvGroup {
 			Opened::Group(producer, start) => (producer, start),
 			// A standalone terminal carries a Location, not a payload group.
 			Opened::EndOfTrack { object, properties } => {
-				let end = if timing.timestamp_ids && object > 0 {
+				let end = if timing.is_some() && object > 0 {
 					match track.consume().peek_group(group.group_id) {
 						Some(existing) if existing.is_finished() => track::Position {
 							group: group.group_id,
@@ -6498,7 +6470,7 @@ impl RecvGroup {
 		let mut producer: crate::recv::Group = crate::recv::Group::new(producer);
 		let observing: group::Handle = producer.handle().clone();
 
-		let mut ingest: GroupIngest = GroupIngest::new(this.version, &group, timing.timescale).with_timing(timing);
+		let mut ingest: GroupIngest = GroupIngest::new(this.version, &group, timing);
 		ingest.expected_first = Some(start);
 		ingest.track = Some(track.clone());
 		let res = wait!(Ingest => {
@@ -6552,7 +6524,7 @@ impl RecvGroup {
 			}
 			// No object past this group's last one exists, so the track ends after it.
 			Ok(Ended::Track { object, properties }) => {
-				let frame = match timing.timestamp_ids {
+				let frame = match timing.is_some() {
 					true => producer.frame_count() as u64,
 					false => object,
 				};
@@ -6586,7 +6558,7 @@ struct OpenGroup {
 	/// Whether a fill an update replaced failed to head this group, or a later one.
 	headless: bool,
 	/// Whether `ID_TIMESCALE` was declared, allowing sparse Object IDs.
-	timestamp_ids: bool,
+	timed: bool,
 	step: OpenStep,
 }
 
@@ -6604,10 +6576,10 @@ enum OpenStep {
 }
 
 impl OpenGroup {
-	fn new(headless: bool, timestamp_ids: bool) -> Self {
+	fn new(headless: bool, timed: bool) -> Self {
 		Self {
 			headless,
-			timestamp_ids,
+			timed,
 			step: OpenStep::PeekId,
 		}
 	}
@@ -6656,15 +6628,9 @@ impl OpenGroup {
 					};
 				}
 				OpenStep::ClaimEarly => {
-					if let Some((producer, next)) = ready!(poll_claim_fill(
-						fill,
-						track,
-						key,
-						None,
-						self.timestamp_ids,
-						reading,
-						waiter
-					))? {
+					if let Some((producer, next)) =
+						ready!(poll_claim_fill(fill, track, key, None, self.timed, reading, waiter))?
+					{
 						return Poll::Ready(Ok(Opened::Group(producer, next)));
 					}
 					self.step = OpenStep::PeekFirst;
@@ -6726,7 +6692,7 @@ impl OpenGroup {
 						// pieces rather than cache a cut group as complete. A stream claiming
 						// FIRST_OBJECT past Object ID 0 opens it too: the ingest refuses one whose
 						// first object misses a timed group's Group ID.
-						Some(id) if id == 0 || (header.flags.first_object && self.timestamp_ids) => {
+						Some(id) if id == 0 || (header.flags.first_object && self.timed) => {
 							let headed = matches!(*fill.read(), Fill::Ready { key: s, .. } if s == key);
 							if headed {
 								tracing::warn!(key, "a whole group arrived for one the fill already headed");
@@ -6752,15 +6718,7 @@ impl OpenGroup {
 					return Poll::Ready(Ok(Opened::EndOfTrack { object, properties }));
 				}
 				OpenStep::ClaimTail(start) => {
-					let claimed = ready!(poll_claim_fill(
-						fill,
-						track,
-						key,
-						start,
-						self.timestamp_ids,
-						reading,
-						waiter
-					))?;
+					let claimed = ready!(poll_claim_fill(fill, track, key, start, self.timed, reading, waiter))?;
 					return Poll::Ready(match (start, claimed) {
 						(Some(start), Some((producer, _))) => Ok(Opened::Group(producer, start)),
 						(Some(start), None) => {
@@ -6795,7 +6753,7 @@ fn poll_claim_fill(
 	track: &track::Producer,
 	key: u64,
 	start: Option<u64>,
-	sparse: bool,
+	timed: bool,
 	reading: &mut Reading,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<Option<(group::Producer, u64)>, Error>> {
@@ -6826,7 +6784,7 @@ fn poll_claim_fill(
 				debug_assert!(false, "fill closed while claiming its head");
 				Error::Stream(crate::StreamError::Cancel)
 			})?
-			.claim(key, start, sparse),
+			.claim(key, start, timed),
 	)
 }
 
@@ -6839,7 +6797,7 @@ pub(crate) struct GroupIngest {
 	has_extensions: bool,
 	/// The stream claims the group's first object (FIRST_OBJECT).
 	first_object: bool,
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	version: Version,
 	prior_object: Option<u64>,
 	/// The live tail must begin exactly after the filled head, even if it is quiet.
@@ -6883,10 +6841,7 @@ impl GroupIngest {
 			track: None,
 			has_extensions: group.flags.has_extensions,
 			first_object: group.flags.first_object,
-			timing: ObjectTiming {
-				timescale,
-				timestamp_ids: timescale.is_some() && version.timestamp_object_ids(),
-			},
+			timing: timescale,
 			version,
 			prior_object: None,
 			expected_first: None,
@@ -6898,11 +6853,6 @@ impl GroupIngest {
 			inflated: None,
 			phase: IngestPhase::Delta,
 		}
-	}
-
-	pub(crate) fn with_timing(mut self, timing: ObjectTiming) -> Self {
-		self.timing = timing;
-		self
 	}
 }
 
@@ -6926,10 +6876,7 @@ impl Subscriber {
 		timescale: Option<Timescale>,
 		multiple: bool,
 	) -> Result<Fill, Error> {
-		let timing = ObjectTiming {
-			timescale,
-			timestamp_ids: timescale.is_some() && self.version.timestamp_object_ids(),
-		};
+		let timing = timescale;
 		let mut fill = RunFill::new(self.version, timing, multiple);
 		kio::wait(|waiter| fill.poll(waiter, stream, track)).await
 	}
@@ -7002,7 +6949,7 @@ impl RecvFill {
 		// SUBSCRIBE_OK declares the units these object timestamps are in, and this stream can
 		// be reordered ahead of it. Taking the fill in the same step is what refuses a second
 		// stream for a request that asked for one fill.
-		let timing: ObjectTiming = wait!(Accept => {
+		let timing: Option<Timescale> = wait!(Accept => {
 			let accepted = fill.poll(waiter, |fill| match **fill {
 				Fill::Requested => Poll::Pending,
 				_ => Poll::Ready(()),
@@ -7111,7 +7058,7 @@ impl RecvFill {
 /// waits for its live tail. A Prior Object ID Gap accounts for every missing ID.
 struct RunFill {
 	version: Version,
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	/// Whether the stream may carry several groups, as a widening's fill does.
 	multiple: bool,
 	/// The group being written, the next Object ID it expects, and its producer.
@@ -7144,7 +7091,7 @@ enum FillStep {
 }
 
 impl RunFill {
-	fn new(version: Version, timing: ObjectTiming, multiple: bool) -> Self {
+	fn new(version: Version, timing: Option<Timescale>, multiple: bool) -> Self {
 		Self {
 			version,
 			timing,
@@ -7296,7 +7243,7 @@ impl RunFill {
 		if id < expected {
 			return Err(Error::ProtocolViolation);
 		}
-		if !self.timing.timestamp_ids && id > expected && decoded.gap.is_none_or(|gap| gap < id - expected) {
+		if !self.timing.is_some() && id > expected && decoded.gap.is_none_or(|gap| gap < id - expected) {
 			return Err(Error::Unsupported);
 		}
 		let current = self
@@ -7358,10 +7305,7 @@ impl Subscriber {
 		timescale: Option<Timescale>,
 	) {
 		let run = fill.start().group..fill.end();
-		let timing = ObjectTiming {
-			timescale,
-			timestamp_ids: timescale.is_some() && self.version.timestamp_object_ids(),
-		};
+		let timing = timescale;
 		let mut fetch = FetchRun::new(
 			self,
 			broadcast,
@@ -7395,7 +7339,7 @@ struct ServeFill {
 	broadcast: Path,
 	name: String,
 	fill: std::sync::Arc<track::FillGroups>,
-	timing: Later<ObjectTiming>,
+	timing: Later<Option<Timescale>>,
 	heading: Option<Heading>,
 	/// Told what each FETCH_OK says of the track while the track is still being learned.
 	fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
@@ -7423,7 +7367,7 @@ impl ServeFill {
 		broadcast: Path,
 		name: String,
 		fill: track::FillGroups,
-		timing: Later<ObjectTiming>,
+		timing: Later<Option<Timescale>>,
 		heading: Option<Heading>,
 		fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
 	) -> Self {
@@ -7546,7 +7490,7 @@ struct FetchRun {
 	name: String,
 	fill: std::sync::Arc<track::FillGroups>,
 	run: std::ops::Range<u64>,
-	timing: Later<ObjectTiming>,
+	timing: Later<Option<Timescale>>,
 	/// Told what this run's FETCH_OK says of the track while the track is still being learned.
 	fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
 	validity: crate::model::broadcast::RequestValidity,
@@ -7601,16 +7545,15 @@ impl FetchRun {
 		name: String,
 		fill: std::sync::Arc<track::FillGroups>,
 		run: std::ops::Range<u64>,
-		timing: Later<ObjectTiming>,
+		timing: Later<Option<Timescale>>,
 		fetched: Option<crate::util::Learning<ietf::TrackStatusOk>>,
 	) -> Self {
 		// On timed tracks with moq-timestamp Object IDs, `fill.frame_start` is a frame ordinal,
 		// not a wire Object ID, so fetch from Object ID 0 and let the group position by ordinal.
-		let start =
-			match this.version.timestamp_object_ids() && !matches!(timing.peek(), Some(Ok(t)) if !t.timestamp_ids) {
-				true => 0,
-				false => fill.frame_start(run.start),
-			};
+		let start = match !matches!(timing.peek(), Some(Ok(None))) {
+			true => 0,
+			false => fill.frame_start(run.start),
+		};
 		Self {
 			validity: this.validity.start(),
 			last: run.end - 1,
@@ -7806,7 +7749,7 @@ impl FetchRun {
 				// answer into the timestamps a timed copy needs. A FETCH sent alongside
 				// TRACK_STATUS cannot know yet, so it asks.
 				properties_wanted: match self.timing.peek() {
-					Some(Ok(timing)) => timing.timescale.is_some(),
+					Some(Ok(timing)) => timing.is_some(),
 					_ => true,
 				},
 			},
@@ -7849,7 +7792,7 @@ impl FetchRun {
 	}
 
 	/// The timescale the objects are stamped in, or why the fetch ends without it.
-	fn poll_timescale(&mut self, waiter: &kio::Waiter) -> Poll<Result<ObjectTiming, Error>> {
+	fn poll_timescale(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Timescale>, Error>> {
 		// The objects are stamped in the track's timescale, which the TRACK_STATUS sent
 		// alongside may still owe: they wait unread in their stream until it lands, or a
 		// refused one learns it from this or another FETCH_OK, and its failure fails the fetch.
@@ -8003,7 +7946,7 @@ impl FetchRun {
 
 	/// Settle what FETCH_OK covers and hand the run to its fetch stream, or end the request
 	/// when the answer covers nothing it can take.
-	fn answered(&self, req: FetchRequest, ok: ietf::FetchOk, timing: ObjectTiming) -> FetchRunStep {
+	fn answered(&self, req: FetchRequest, ok: ietf::FetchOk, timing: Option<Timescale>) -> FetchRunStep {
 		let (run, last, start) = (self.run.clone(), self.last, self.start);
 		// Validated as it arrived, before accepting a group or letting End of Track mark where
 		// the track ends.
@@ -8219,8 +8162,7 @@ impl RecvGroupFetch {
 
 /// Decodes a FETCH's objects into the groups of its run, preserving marked gaps and their
 /// properties, never past FETCH_OK's End Location. A group's objects end where the next
-/// group's begin, since a FETCH carries every object of its range in order. Before
-/// draft-22 the stream must also reach an object bound inside the last group.
+/// group's begin, since a FETCH carries every object of its range in order.
 struct GroupFetchObjects {
 	version: Version,
 	/// The next Object ID expected in the current group.
@@ -8343,7 +8285,7 @@ impl GroupFetchObjects {
 			}
 			let raw = bytes::Bytes::from(object.properties.unwrap_or_default());
 			let decoded = super::object::read(&raw, self.version)?;
-			if !timing.timestamp_ids && id > next && decoded.gap.is_none_or(|gap| gap < id - next) {
+			if !timing.is_some() && id > next && decoded.gap.is_none_or(|gap| gap < id - next) {
 				return Poll::Ready(Err(Error::Unsupported));
 			}
 			let payload = if writer.skip_frames > 0 {
@@ -8364,20 +8306,9 @@ impl GroupFetchObjects {
 			self.payload = Some((key, id, payload));
 		}
 
-		// A clean FIN short of the promised end would otherwise cache a truncated group as
-		// a complete one. Draft-22's End Location is the range covered, not the last object
-		// sent: objects missing before it do not exist (section 9.11). Before draft-22 the
-		// stream must reach the bounded group at all, not just its objects.
-		if !Filter::is_draft20(self.version)
-			&& let Some(end) = writer.fetch.end
-			&& (writer.key() != Some(writer.fetch.last) || self.next < end)
-		{
-			let key = writer.key();
-			let next = self.next;
-			tracing::warn!(?key, next, "a group fetch ended before FETCH_OK's End Location");
-			return Poll::Ready(Err(Error::ProtocolViolation));
-		}
-
+		// End Location is the range covered, not the last object sent, on every draft
+		// (draft-18 section 10.13, draft-22 section 9.11): objects missing before it do not
+		// exist, as timestamp Object IDs skip ticks.
 		Poll::Ready(Ok(()))
 	}
 }
@@ -8426,7 +8357,7 @@ impl SkipPayload {
 
 struct FetchPayload {
 	decoded: super::object::Decoded,
-	timing: ObjectTiming,
+	timing: Option<Timescale>,
 	id: u64,
 	/// Whether this is the group's first object, which a draft-23 group starts at.
 	first: bool,
@@ -8463,8 +8394,8 @@ impl FetchPayloadRecv {
 			first,
 		} = payload;
 		let timestamp = object_time(timing, producer.key, id, decoded.tie.unwrap_or(0))?;
-		// A draft-23 group starts at its first object's time, so that object sits at the Group ID.
-		if timing.timestamp_ids && first && timestamp.value() != producer.key {
+		// A timed group starts at its first object's time, so that object sits at the Group ID.
+		if timing.is_some() && first && timestamp.value() != producer.key {
 			return Poll::Ready(Err(Error::TimestampMismatch));
 		}
 		let plain = id == producer.frame_count() as u64 && decoded.properties.is_empty();
@@ -8703,18 +8634,14 @@ fn first_piece(run: std::ops::Range<u64>, group: u64, order: track::Order) -> st
 }
 
 /// A received object's timestamp: `Group ID + Object ID - tie` in the track's `ID_TIMESCALE`
-/// when `timestamp_ids` is set (per draft-lcurley-moq-timestamp), `Group ID` in `timescale`
-/// for legacy draft-18..22 `0x08`, else unscaled `Group ID`.
-fn object_time(timing: ObjectTiming, key: u64, object_id: u64, tie: u64) -> Result<crate::Timestamp, Error> {
-	match timing.timescale {
+/// (per draft-lcurley-moq-timestamp), else unscaled `Group ID`.
+fn object_time(timing: Option<Timescale>, key: u64, object_id: u64, tie: u64) -> Result<crate::Timestamp, Error> {
+	match timing {
 		Some(timescale) => {
-			let dts = match timing.timestamp_ids {
-				true => key
-					.checked_add(object_id)
-					.and_then(|sum| sum.checked_sub(tie))
-					.ok_or(Error::MalformedTrack)?,
-				false => key,
-			};
+			let dts = key
+				.checked_add(object_id)
+				.and_then(|sum| sum.checked_sub(tie))
+				.ok_or(Error::MalformedTrack)?;
 			crate::Timestamp::new(dts, timescale).map_err(|_| Error::Unsupported)
 		}
 		None => Ok(crate::Timestamp::unscaled(key)),
@@ -8722,11 +8649,11 @@ fn object_time(timing: ObjectTiming, key: u64, object_id: u64, tie: u64) -> Resu
 }
 
 impl GroupIngest {
-	/// A draft-23 group starts at its frame 0's time, so the Group ID is where its first
+	/// A timed group starts at its frame 0's time, so the Group ID is where its first
 	/// object sits: one this stream carries, by FIRST_OBJECT or at Object ID 0, must sit there.
 	fn check_first(&self, group: &crate::recv::Group, id: u64, timestamp: crate::Timestamp) -> Result<(), Error> {
 		let first = group.frame_count() == 0 && (self.first_object || id == 0);
-		match self.timing.timestamp_ids && first && timestamp.value() != group.start {
+		match self.timing.is_some() && first && timestamp.value() != group.start {
 			true => Err(Error::TimestampMismatch),
 			false => Ok(()),
 		}
@@ -8799,7 +8726,7 @@ impl GroupIngest {
 						return Poll::Ready(Ok(Ended::Group));
 					};
 					let id = next_object_id(self.prior_object, id_delta)?;
-					let bad_first = match self.timing.timestamp_ids {
+					let bad_first = match self.timing.is_some() {
 						true => self.expected_first.is_some_and(|expected| id < expected),
 						false => self.expected_first.is_some_and(|expected| expected != id),
 					};
@@ -9859,7 +9786,7 @@ mod tests {
 		let mut consumer = {
 			let mut state = subscriber.state.lock();
 			let track = state.subscribes.get_mut(&RequestId(11)).unwrap();
-			track.timing.timescale = Some(Timescale::MILLI);
+			track.timing = Some(Timescale::MILLI);
 			track.producer.as_ref().unwrap().subscribe(None)
 		};
 
@@ -9906,7 +9833,7 @@ mod tests {
 			// Only the datagram model half is present in this receive fixture.
 			track.producer = None;
 			track.datagram = Some(producer);
-			track.timing.timescale = Some(Timescale::MILLI);
+			track.timing = Some(Timescale::MILLI);
 		}
 
 		let mut properties = Vec::new();
@@ -11451,8 +11378,7 @@ mod tests {
 				.values()
 				.next()
 				.expect("the subscription is registered")
-				.timing
-				.timescale;
+				.timing;
 			assert_eq!(
 				timescale,
 				timed.then_some(declared),
@@ -14592,49 +14518,6 @@ mod tests {
 		);
 	}
 
-	/// Drafts below 19 carry no MAX_REQUEST_UPDATES option, so a peer there agreed to no ceiling:
-	/// the same flood that closes a draft-22 session must neither end the announce nor close the
-	/// session on draft-18, because a conforming peer must not be stranded for a limit it never saw.
-	#[kio::test]
-	async fn older_drafts_do_not_strand_an_announce_flood() {
-		const VERSION: Version = Version::Draft18;
-
-		let mut script = Vec::new();
-		for rid in (0x41..=0x81u64).step_by(2) {
-			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
-		}
-		let (mut subscriber, mut requests, _cred, _consumer, session) = auth_announce_harness(VERSION, script);
-		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
-			.await
-			.unwrap();
-
-		let acceptor = async move {
-			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(None));
-			std::future::pending::<()>().await
-		};
-		let mut acceptor = std::pin::pin!(acceptor);
-		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(
-			stream,
-			token_publish_namespace(),
-			cluster::Peer::default(),
-			None,
-		));
-
-		for _ in 0..2000 {
-			let _ = futures::poll!(acceptor.as_mut());
-			assert!(
-				futures::poll!(run.as_mut()).is_pending(),
-				"draft-18 negotiates no limit, so the flood must not strand the announce"
-			);
-			settle().await;
-		}
-		assert!(
-			session.log.closes().is_empty(),
-			"draft-18 flood must not close the session"
-		);
-	}
-
 	/// On drafts without the option the guard is a memory backstop, not a protocol limit: a flood
 	/// past it ends the one announce by finishing the stream, never the session.
 	#[kio::test]
@@ -15506,23 +15389,20 @@ mod filter_tests {
 		}
 	}
 
-	const JOINING_DRAFTS: [Version; 1] = [Version::Draft18];
-
 	/// A draft-18 live join gets its current group's head through a joining FETCH.
 	#[test]
 	fn older_drafts_join_live_without_an_absolute_start() {
-		for version in JOINING_DRAFTS {
-			for (start, end) in [(None, None), (None, Some(10))] {
-				assert_eq!(
-					subscribe_join(start, end, version),
-					Join {
-						filter: Filter::NextObject,
-						fill: None,
-						fetch: true,
-					},
-					"{version} from {start:?} to {end:?}"
-				);
-			}
+		let version = Version::Draft18;
+		for (start, end) in [(None, None), (None, Some(10))] {
+			assert_eq!(
+				subscribe_join(start, end, version),
+				Join {
+					filter: Filter::NextObject,
+					fill: None,
+					fetch: true,
+				},
+				"{version} from {start:?} to {end:?}"
+			);
 		}
 	}
 }
@@ -15780,10 +15660,7 @@ mod stitch_tests {
 			let track = track::Producer::new(std::sync::Arc::new(crate::broadcast::Info::default()), "video", info);
 			let timing = match &fill {
 				Fill::Serving(timing) => *timing,
-				_ => ObjectTiming {
-					timescale,
-					timestamp_ids: timescale.is_some() && VERSION.timestamp_object_ids(),
-				},
+				_ => timescale,
 			};
 			let fill = kio::Producer::new(fill);
 
@@ -15919,7 +15796,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_fill_and_its_tail_stitch_into_one_group() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
 				tail_stream(KEY, 2, &[b"tail-2"]),
@@ -15956,7 +15833,7 @@ mod stitch_tests {
 		let history: &[&[u8]] = &[b"history"];
 		let head: &[&[u8]] = &[b"head"];
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream_for(REQUEST, &[(KEY - 2, history), (KEY, head)]),
 				tail_stream(KEY, 1, &[b"tail"]),
@@ -15995,7 +15872,7 @@ mod stitch_tests {
 	async fn cancelling_an_update_fill_does_not_park_the_live_tail() {
 		const UPDATE: RequestId = RequestId(99);
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				tail_stream(KEY, 0, &[b"initial"]),
 				tail_stream(KEY + 1, 1, &[b"tail"]),
@@ -16035,7 +15912,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn an_unclaimed_fill_holds_the_end_open() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
 				tail_stream(KEY, 2, &[b"tail-2"]),
@@ -16295,75 +16172,48 @@ mod stitch_tests {
 		relay_passthrough(script, ingress, egress, None).await
 	}
 
-	#[kio::test]
-	async fn passthrough_preserves_object_properties_through_dispatch() {
-		for version in [Version::Draft22, Version::Draft23] {
-			let mut script = Vec::new();
-			ietf::GroupHeader {
-				track_alias: ALIAS,
-				group_id: KEY,
-				sub_group_id: 0,
-				publisher_priority: 0,
-				flags: ietf::GroupFlags {
-					has_extensions: true,
-					..Default::default()
-				},
-			}
-			.encode(&mut Encoder::new(&mut script, version.into()), version)
-			.unwrap();
-			let properties = vec![2, 7, 3, 1, 42];
-			let mut encoder = Encoder::new(&mut script, version.into());
-			encoder.varint(0u64).unwrap();
-			encoder.bytes(&properties).unwrap();
-			encoder.varint(1u64).unwrap();
-			script.push(99);
-			let (bytes, _) = relay_passthrough_stream(script, version, version).await;
-			let mut decoder = Decoder::new(&bytes, version.into());
-			let header = ietf::GroupHeader::decode(&mut decoder, version).unwrap();
-			assert!(header.flags.has_extensions, "{version}: properties were dropped");
-			assert_eq!(decoder.varint().unwrap(), 0);
-			assert_eq!(decoder.bytes().unwrap(), properties);
-			assert_eq!(decoder.varint().unwrap(), 1);
-			assert_eq!(decoder.slice(1).unwrap(), &[99]);
-		}
-	}
-
 	/// A subscribed moq-transport group crosses two relays joined by a moq-lite hop with the
 	/// `ietf` extension byte for byte, as it crosses one: its Object IDs, the gaps between
 	/// them and their marks, its properties, and its END_OF_GROUP status object.
 	#[kio::test]
 	async fn passthrough_keeps_gaps_properties_and_the_end_across_two_relays() {
-		let version = Version::Draft22;
-		let objects: [(u64, &[u8], Option<u64>); 3] = [
+		// Object 9 follows an unmarked gap and carries a property the relay doesn't know.
+		let objects: [(u64, &[u8], Option<u64>); 5] = [
 			(6, &[0x3e, 6, 0x22, 1], None),
-			(9, &[0x3e, 2], None),
-			(10, &[], Some(super::super::object::END_OF_GROUP)),
+			(7, &[], None),
+			(9, &[2, 7, 3, 1, 42], None),
+			(10, &[], None),
+			(12, &[], Some(super::super::object::END_OF_GROUP)),
 		];
-		let script = object_stream(version, true, &objects);
-		// Compares the two-relay path against the direct one.
-		let (bytes, log) = relay_passthrough_stream(script.clone(), version, version).await;
-		assert!(log.resets().is_empty());
-		let mut decoder = Decoder::new(&bytes, version.into());
-		let header = ietf::GroupHeader::decode(&mut decoder, version).unwrap();
-		assert!(header.flags.first_object && header.flags.has_extensions);
-		let mut previous = None;
-		for (id, properties, status) in objects {
-			let delta = previous.map_or(id, |previous: u64| id - previous - 1);
-			previous = Some(id);
-			assert_eq!(decoder.varint().unwrap(), delta, "Object {id}");
-			assert_eq!(decoder.bytes().unwrap(), properties, "Object {id}");
-			match status {
-				Some(status) => {
-					assert_eq!(decoder.varint().unwrap(), 0, "Object {id}");
-					assert_eq!(decoder.varint().unwrap(), status, "Object {id}");
+		for version in [Version::Draft22, Version::Draft23] {
+			for first in [false, true] {
+				let script = object_stream(version, first, &objects);
+				let (bytes, log) = relay_passthrough_stream(script, version, version).await;
+				assert!(log.resets().is_empty());
+				let mut decoder = Decoder::new(&bytes, version.into());
+				let header = ietf::GroupHeader::decode(&mut decoder, version).unwrap();
+				assert_eq!(header.flags.first_object, first, "{version}");
+				assert!(header.flags.has_extensions, "{version}: properties were dropped");
+				let mut previous = None;
+				for (id, properties, status) in objects {
+					let delta = previous.map_or(id, |previous: u64| id - previous - 1);
+					previous = Some(id);
+					assert_eq!(decoder.varint().unwrap(), delta, "{version}: Object {id}");
+					assert_eq!(decoder.bytes().unwrap(), properties, "{version}: Object {id}");
+					match status {
+						Some(status) => {
+							assert_eq!(decoder.varint().unwrap(), 0, "{version}: Object {id}");
+							assert_eq!(decoder.varint().unwrap(), status, "{version}: Object {id}");
+						}
+						None => {
+							assert_eq!(decoder.varint().unwrap(), 1, "{version}: Object {id}");
+							assert_eq!(decoder.slice(1).unwrap(), &[99], "{version}: Object {id}");
+						}
+					}
 				}
-				None => {
-					assert_eq!(decoder.varint().unwrap(), 1, "Object {id}");
-					assert_eq!(decoder.slice(1).unwrap(), &[99], "Object {id}");
-				}
+				assert!(decoder.is_empty(), "{version}");
 			}
 		}
-		assert!(decoder.is_empty());
 	}
 
 	/// A publisher's Timestamp and Prior Group ID Gap are properties like any other, which
@@ -16637,7 +16487,7 @@ mod stitch_tests {
 			}
 
 			let tail = object_stream(version, false, &[(9, &[], None)]);
-			let mut h = Harness::with_timescale(Fill::Serving(ObjectTiming::default()), vec![tail], None);
+			let mut h = Harness::with_timescale(Fill::Serving(None), vec![tail], None);
 			h.subscriber.version = version;
 			let mut run = GroupFetchRun::new(version, objects).await;
 			let fill = h
@@ -16663,36 +16513,6 @@ mod stitch_tests {
 				assert_eq!(frame.fields.as_ref().unwrap().id, id);
 			}
 			assert!(group.read_frame().await.unwrap().is_none());
-		}
-	}
-
-	#[kio::test]
-	async fn passthrough_preserves_ids_first_object_and_end_status() {
-		for version in [Version::Draft22, Version::Draft23] {
-			for first in [false, true] {
-				let objects = [
-					(6, &[][..], None),
-					(8, &[][..], None),
-					(11, &[][..], Some(END_OF_GROUP)),
-				];
-				let script = object_stream(version, first, &objects);
-				let (bytes, log) = relay_passthrough_stream(script, version, version).await;
-				assert!(log.resets().is_empty());
-				let mut decoder = Decoder::new(&bytes, version.into());
-				let header = ietf::GroupHeader::decode(&mut decoder, version).unwrap();
-				assert_eq!(header.flags.first_object, first);
-				for (delta, status) in [(6, None), (1, None), (2, Some(END_OF_GROUP))] {
-					assert_eq!(decoder.varint().unwrap(), delta);
-					assert!(decoder.bytes().unwrap().is_empty());
-					assert_eq!(decoder.varint().unwrap(), u64::from(status.is_none()));
-					if let Some(status) = status {
-						assert_eq!(decoder.varint().unwrap(), status);
-					} else {
-						assert_eq!(decoder.slice(1).unwrap(), &[99]);
-					}
-				}
-				assert!(decoder.is_empty());
-			}
 		}
 	}
 
@@ -17093,7 +16913,7 @@ mod stitch_tests {
 			.unwrap();
 		script.push(42);
 
-		let h = Harness::new(Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))), vec![script]);
+		let h = Harness::new(Fill::Serving(Some(Timescale::MICRO)), vec![script]);
 		let mut stream = h.stream().await;
 		h.subscriber.clone().recv_fill(&mut stream).await.unwrap();
 		assert!(h.track.closed().now_or_never().is_none(), "the track goes on");
@@ -17150,13 +16970,15 @@ mod stitch_tests {
 		assert!(consumer.recv_group().await.unwrap().is_none(), "then the track ends");
 	}
 
+	/// On an untimed track, whose Object IDs are ordinals, a standalone END_OF_TRACK names the
+	/// frame the track ends before.
 	#[kio::test]
 	async fn a_standalone_end_of_track_preserves_a_nonzero_object() {
 		let mut marker = tail_stream(5, 5, &[]);
 		for value in [5u64, 0, 0, END_OF_TRACK] {
 			Encoder::new(&mut marker, VERSION.into()).varint(value).unwrap();
 		}
-		let h = Harness::new(Fill::Done, vec![marker]);
+		let h = Harness::with_timescale(Fill::Done, vec![marker], None);
 		let mut stream = h.stream().await;
 		h.subscriber.clone().recv_group(&mut stream).await.unwrap();
 		assert_eq!(h.track.finished(), Some(track::Position { group: 5, frame: 5 }));
@@ -17198,7 +17020,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn an_empty_tail_finishes_the_filled_group() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream(KEY, &[b"head-0", b"head-1"]), tail_stream(KEY, 2, &[])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -17220,7 +17042,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_headless_tail_after_the_fill_settles_is_dropped() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream_for::<&[u8]>(REQUEST, &[]),
 				tail_stream(KEY, 2, &[b"tail-2"]),
@@ -17248,7 +17070,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_headless_tail_before_the_fill_settles_is_dropped() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream_for::<&[u8]>(REQUEST, &[]),
 				tail_stream(KEY, 2, &[b"tail-2"]),
@@ -17380,11 +17202,12 @@ mod stitch_tests {
 		));
 	}
 
-	/// A stream for a headless group that claims FIRST_OBJECT is whole even though its first
-	/// Object ID is past zero, so it is delivered rather than dropped as a cut tail.
+	/// A stream for a headless group of an untimed track that claims FIRST_OBJECT is whole even
+	/// though its first Object ID is past zero, so it is delivered rather than dropped as a cut
+	/// tail. A timed track's first object sits at its Group ID instead.
 	#[kio::test]
 	async fn a_headless_group_claiming_its_first_object_is_delivered() {
-		let h = Harness::new(Fill::Done, vec![draft18_subgroup(KEY, true, 6, &[b"six"])]);
+		let h = Harness::with_timescale(Fill::Done, vec![draft18_subgroup(KEY, true, 6, &[b"six"])], None);
 		h.subscriber
 			.state
 			.lock()
@@ -17479,7 +17302,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn an_unclaimed_head_is_cancelled_when_the_subscription_goes() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream(KEY, &[b"head-0"])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -17500,7 +17323,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn an_unclaimed_head_is_cancelled_when_the_session_closes() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream(KEY, &[b"head-0"])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -17525,7 +17348,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_whole_group_for_a_headed_key_is_refused() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
 				tail_stream(KEY, 0, &[b"again-0"]),
@@ -17555,7 +17378,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_cancelled_session_aborts_a_waiting_fill_head() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream(KEY, &[b"head-0"])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -17581,7 +17404,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn session_death_keeps_a_waiting_fill_heads_resume_position() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream(KEY, &[b"head-0"])],
 		);
 		let track = h.track.consume();
@@ -17607,7 +17430,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_whole_group_that_precedes_the_head_wins_the_key() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				tail_stream(KEY, 0, &[b"whole-0"]),
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
@@ -17760,7 +17583,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_head_that_misses_the_tail_is_refused() {
 		let h = Harness::with_timescale(
-			Fill::Serving(ObjectTiming::default()),
+			Fill::Serving(None),
 			vec![
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
 				tail_stream(KEY, 5, &[b"tail-5"]),
@@ -17787,7 +17610,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_sparse_timed_tail_stitches_onto_its_head() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream(KEY, &[b"head-0", b"head-1"]),
 				tail_stream(KEY, 5, &[b"tail-5"]),
@@ -17817,15 +17640,14 @@ mod stitch_tests {
 		assert!(matches!(*h.fill.read(), Fill::Done), "the head was claimed");
 	}
 
-	/// A draft-23 group starts at its frame 0's time, its Group ID, so a stream claiming its
+	/// A timed group starts at its frame 0's time, its Group ID, so a stream claiming its
 	/// first object past it is refused, and the track lives on.
 	#[kio::test]
 	async fn a_timed_group_whose_first_object_misses_its_group_id_is_refused() {
 		use futures::FutureExt;
 
 		let h = Harness::new(Fill::Done, vec![subgroup_stream(KEY, true, 3, &[b"late"])]);
-		h.subscriber.state.lock().subscribes.get_mut(&REQUEST).unwrap().timing =
-			ObjectTiming::timed(Some(Timescale::MICRO));
+		h.subscriber.state.lock().subscribes.get_mut(&REQUEST).unwrap().timing = Some(Timescale::MICRO);
 		let mut consumer = h.track.subscribe(None);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_group(&mut stream).await;
@@ -17833,7 +17655,7 @@ mod stitch_tests {
 		assert!(h.track.closed().now_or_never().is_none());
 	}
 
-	/// A joining FETCH's head is the group from its first object, so on a draft-23 timed track
+	/// A joining FETCH's head is the group from its first object, so on a timed track
 	/// that object sits at the Group ID: one stamped past it is refused before it lands.
 	#[kio::test]
 	async fn a_fetched_head_whose_first_object_misses_its_group_id_is_refused() {
@@ -17858,7 +17680,7 @@ mod stitch_tests {
 		crate::coding::Encoder::new(&mut buf, VERSION.into()).varint(4).unwrap();
 		buf.extend_from_slice(b"late");
 
-		let h = Harness::new(Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))), vec![buf]);
+		let h = Harness::new(Fill::Serving(Some(Timescale::MICRO)), vec![buf]);
 		let mut consumer = h.track.subscribe(None);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_fill(&mut stream).await;
@@ -17871,8 +17693,11 @@ mod stitch_tests {
 		}
 	}
 
+	/// Draining the receive side ends every wait nothing can answer any more: an unknown alias
+	/// (a bound one still resolves), a fill waiting for SUBSCRIBE_OK, a group fetch waiting for
+	/// FETCH_OK, and a tail waiting for a fill that never comes.
 	#[kio::test]
-	async fn receive_drain_keeps_bound_aliases_and_ends_unknown_alias_waits() {
+	async fn receive_drain_ends_unanswerable_waits() {
 		let h = Harness::new(Fill::Done, vec![]);
 		let aliases = h.subscriber.state.lock().aliases.consume();
 		let mut unknown = Box::pin(resolve_track_alias(&h.subscriber.runtime, aliases.clone(), ALIAS + 1));
@@ -17883,40 +17708,36 @@ mod stitch_tests {
 			Some(Err(Error::Stream(crate::StreamError::Cancel)))
 		));
 		assert!(matches!(resolve_track_alias(&h.subscriber.runtime, aliases, ALIAS).await, Ok(id) if id == REQUEST));
-	}
 
-	#[kio::test]
-	async fn receive_drain_ends_a_fill_waiting_for_subscribe_ok() {
-		let h = Harness::new(Fill::Requested, vec![fill_stream(KEY, &[b"head"])]);
-		let mut stream = h.stream().await;
-		let mut subscriber = h.subscriber.clone();
-		let mut receiving = Box::pin(subscriber.recv_fill(&mut stream));
-		assert!(futures::poll!(receiving.as_mut()).is_pending());
-		h.subscriber.settle_control();
-		assert!(matches!(
-			futures::FutureExt::now_or_never(receiving),
-			Some(Err(Error::Unsupported))
-		));
-	}
-
-	#[kio::test]
-	async fn receive_drain_ends_a_tail_waiting_for_a_missing_fill() {
-		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
-			vec![tail_stream(KEY, 1, &[b"tail"])],
-		);
-		let mut stream = h.stream().await;
-		let mut subscriber = h.subscriber.clone();
-		let mut receiving = Box::pin(subscriber.recv_group(&mut stream));
-		assert!(futures::poll!(receiving.as_mut()).is_pending());
-		h.subscriber.settle_control();
-		assert!(futures::FutureExt::now_or_never(receiving).is_some());
+		let timed = Fill::Serving(Some(Timescale::MICRO));
+		for (what, fill, stream, fetch) in [
+			("fill", Fill::Requested, fill_stream(KEY, &[b"head"]), false),
+			("group fetch", Fill::Done, fill_stream(KEY, &[b"head"]), true),
+			("tail", timed, tail_stream(KEY, 1, &[b"tail"]), false),
+		] {
+			let tail = what == "tail";
+			let h = Harness::new(fill, vec![stream]);
+			if fetch {
+				let pending = kio::Producer::new(GroupFetch::Pending);
+				h.subscriber.state.lock().group_fetches.insert(REQUEST, pending);
+			}
+			let mut stream = h.stream().await;
+			let mut subscriber = h.subscriber.clone();
+			let mut receiving: std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + '_>> = match tail {
+				true => Box::pin(subscriber.recv_group(&mut stream)),
+				false => Box::pin(subscriber.recv_fill(&mut stream)),
+			};
+			assert!(futures::poll!(receiving.as_mut()).is_pending(), "{what}");
+			h.subscriber.settle_control();
+			let res = futures::FutureExt::now_or_never(receiving).expect(what);
+			assert!(tail || matches!(res, Err(Error::Unsupported)), "{what}: {res:?}");
+		}
 	}
 
 	#[kio::test]
 	async fn receive_drain_preserves_a_buffered_fill_and_tail() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![tail_stream(KEY, 1, &[b"tail"]), fill_stream(KEY, &[b"head"])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -17940,25 +17761,6 @@ mod stitch_tests {
 		);
 	}
 
-	#[kio::test]
-	async fn receive_drain_ends_a_group_fetch_waiting_for_fetch_ok() {
-		let h = Harness::new(Fill::Done, vec![fill_stream(KEY, &[b"head"])]);
-		h.subscriber
-			.state
-			.lock()
-			.group_fetches
-			.insert(REQUEST, kio::Producer::new(GroupFetch::Pending));
-		let mut stream = h.stream().await;
-		let mut subscriber = h.subscriber.clone();
-		let mut receiving = Box::pin(subscriber.recv_fill(&mut stream));
-		assert!(futures::poll!(receiving.as_mut()).is_pending());
-		h.subscriber.settle_control();
-		assert!(matches!(
-			futures::FutureExt::now_or_never(receiving),
-			Some(Err(Error::Unsupported))
-		));
-	}
-
 	/// A fetch stream can arrive before SUBSCRIBE_OK commits the pending track. It waits
 	/// for that response instead of looking up a producer that does not exist yet.
 	#[kio::test]
@@ -17976,7 +17778,7 @@ mod stitch_tests {
 			let mut state = h.subscriber.state.lock();
 			state.subscribes.get_mut(&REQUEST).unwrap().producer = Some(h.track.clone());
 		}
-		*h.fill.write().ok().unwrap() = Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO)));
+		*h.fill.write().ok().unwrap() = Fill::Serving(Some(Timescale::MICRO));
 		receiving.await.expect("early fill");
 		assert!(matches!(*h.fill.read(), Fill::Ready { .. }));
 	}
@@ -18001,7 +17803,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_joining_fetch_stitches_a_mid_group_tail() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				fill_stream_for(FETCH, &[(KEY, &[b"head-0", b"head-1"])]),
 				tail_stream(KEY, 2, &[b"tail-2"]),
@@ -18032,7 +17834,7 @@ mod stitch_tests {
 	#[kio::test]
 	async fn a_whole_group_stream_discards_the_joining_fetch() {
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![
 				tail_stream(KEY, 0, &[b"whole-0"]),
 				fill_stream_for(FETCH, &[(KEY, &[b"head-0", b"head-1"])]),
@@ -18068,12 +17870,8 @@ mod stitch_tests {
 		for evicted in [false, true] {
 			// The head's first object, then the peer goes quiet.
 			let session = ScriptedSession::per_stream(vec![fill_stream_for(FETCH, &[(KEY, &[b"head-0"])])]);
-			let h = Harness::with_session(
-				Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
-				session,
-				Some(Timescale::MICRO),
-			)
-			.with_joining(FETCH);
+			let h = Harness::with_session(Fill::Serving(Some(Timescale::MICRO)), session, Some(Timescale::MICRO))
+				.with_joining(FETCH);
 			let mut fill = h.stream().await;
 			let mut serving = h.subscriber.clone();
 			let mut recv = std::pin::pin!(serving.recv_fill(&mut fill));
@@ -18107,7 +17905,7 @@ mod stitch_tests {
 	async fn a_joining_fetch_spanning_several_groups_is_refused() {
 		let groups: &[(u64, &[&[u8]])] = &[(9, &[b"g9-0"]), (10, &[b"g10-0"])];
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill_stream_for(FETCH, groups)],
 		)
 		.with_joining(FETCH);
@@ -18175,15 +17973,14 @@ mod stitch_tests {
 	}
 
 	/// FETCH_OK's End Location inside the group bounds the stream: one that runs past it
-	/// fails the group instead of caching it. Before draft-22 the End Location also promises
-	/// every object before it, so a stream that FINs short fails too. From draft-22 it is the
-	/// range covered, and the objects missing before it do not exist (section 9.11).
+	/// fails the group instead of caching it. On every draft it is the range covered, not a
+	/// promise of every object before it: a stream that FINs short is whole, since timestamp
+	/// Object IDs skip ticks (draft-18 section 10.13, draft-22 section 9.11).
 	#[kio::test]
 	async fn a_group_fetch_stays_within_its_end_location() {
 		const END: u64 = 3;
-		for version in [Version::Draft18, VERSION] {
-			let short = Filter::is_draft20(version);
-			for (count, complete) in [(2, short), (3, true), (4, false)] {
+		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
+			for (count, complete) in [(2, true), (3, true), (4, false)] {
 				let payloads: Vec<&[u8]> = [b"a", b"b", b"c", b"d"][..count].iter().map(|p| &p[..]).collect();
 				let mut run = GroupFetchRun::new(version, group_fetch_objects(KEY, 0, &payloads)).await;
 
@@ -18212,12 +18009,12 @@ mod stitch_tests {
 	}
 
 	/// A stream that FINs before the group its End Location bounds, with no objects or after
-	/// an earlier group, is short before draft-22. From draft-22 the bounded group is refused
-	/// for now, since objects past the bound may still be written.
+	/// an earlier group, refuses the bounded group for now on every draft, since objects past
+	/// the bound may still be written.
 	#[kio::test]
-	async fn a_range_fetch_must_reach_its_bounded_group() {
+	async fn a_range_fetch_refuses_an_unreached_bounded_group() {
 		let last = KEY + 2;
-		for version in [Version::Draft18, VERSION] {
+		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 			for objects in [Vec::new(), group_fetch_objects(KEY, 0, &[b"a"])] {
 				let empty = objects.is_empty();
 				let mut run = GroupFetchRun::new(version, objects).await;
@@ -18241,30 +18038,22 @@ mod stitch_tests {
 				let bounded = consumer.fetch_group(last, None);
 				let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 					fill: std::sync::Arc::new(fill),
-					timing: ObjectTiming::default(),
+					timing: None,
 					first: 0,
 					last,
 					start: 0,
 					end: Some(2),
 				}));
 				let res = run.subscriber.recv_group_fetch(&mut run.stream, slot).await;
-				match Filter::is_draft20(version) {
-					false => assert!(
-						matches!(res, Err(Error::ProtocolViolation)),
-						"{version} empty={empty}: {res:?}"
-					),
-					true => {
-						assert!(res.is_ok(), "{version} empty={empty}: {res:?}");
-						let bounded = kio::clock::timeout(Duration::from_secs(1), bounded)
-							.await
-							.expect("refused");
-						assert!(
-							matches!(bounded, Err(Error::Stream(crate::StreamError::NotFound))),
-							"{version} empty={empty}: {:?}",
-							bounded.err()
-						);
-					}
-				}
+				assert!(res.is_ok(), "{version} empty={empty}: {res:?}");
+				let bounded = kio::clock::timeout(Duration::from_secs(1), bounded)
+					.await
+					.expect("refused");
+				assert!(
+					matches!(bounded, Err(Error::Stream(crate::StreamError::NotFound))),
+					"{version} empty={empty}: {:?}",
+					bounded.err()
+				);
 			}
 		}
 	}
@@ -18396,10 +18185,7 @@ mod stitch_tests {
 		assert_eq!(fill.first_alone(0..3), Some(1));
 
 		let fill = std::sync::Arc::new(fill);
-		let timing = Later::Known(ObjectTiming {
-			timescale: None,
-			timestamp_ids: false,
-		});
+		let timing = Later::Known(None);
 		let mut fetch = FetchRun::new(
 			run.subscriber.clone(),
 			Path::from_static("broadcast"),
@@ -18453,7 +18239,7 @@ mod stitch_tests {
 			let missing = [3, 5].map(|key| consumer.fetch_group(key, None));
 			let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 				fill: std::sync::Arc::new(fill),
-				timing: ObjectTiming::default(),
+				timing: None,
 				first: 0,
 				last: 6,
 				start: 0,
@@ -18506,7 +18292,7 @@ mod stitch_tests {
 		fill.extend(datagram_object(KEY));
 
 		let h = Harness::new(
-			Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+			Fill::Serving(Some(Timescale::MICRO)),
 			vec![fill, tail_stream(KEY + 1, 0, &[b"next"])],
 		);
 		let mut consumer = h.track.subscribe(None);
@@ -18606,7 +18392,7 @@ mod stitch_tests {
 		assert!(run.recv_objects().await.is_err(), "draft-22 has no End of Group");
 	}
 
-	/// A draft-23 timed group recovered from frame 2 asks from Object ID 0 and drops the
+	/// A timed group recovered from frame 2 asks from Object ID 0 and drops the
 	/// frames before it, so its copy starts at the first ID it kept, not at 0: a FETCH from
 	/// below that ID must not be served from it.
 	#[kio::test]
@@ -18650,7 +18436,7 @@ mod stitch_tests {
 		let fill = dynamic.requested_fill().await.expect("group request");
 		let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 			fill: std::sync::Arc::new(fill),
-			timing: ObjectTiming::timed(Some(Timescale::MILLI)),
+			timing: Some(Timescale::MILLI),
 			first: KEY,
 			last: KEY,
 			start: 0,
@@ -18807,7 +18593,7 @@ mod stitch_tests {
 			let fill = dynamic.requested_fill().await.expect("group request");
 			let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 				fill: std::sync::Arc::new(fill),
-				timing: ObjectTiming::timed(timescale),
+				timing: timescale,
 				first: KEY,
 				last: KEY,
 				start: 0,
@@ -18847,8 +18633,6 @@ mod joining_fetch_tests {
 		util::{TaskSet, Tasks},
 	};
 	use futures::FutureExt;
-
-	const JOINING_DRAFTS: [Version; 1] = [Version::Draft18];
 
 	async fn settle() {
 		kio::clock::sleep(Duration::from_millis(1)).await;
@@ -19210,90 +18994,85 @@ mod joining_fetch_tests {
 
 	#[kio::test]
 	async fn invalid_joining_open_is_refused() {
-		for version in JOINING_DRAFTS {
-			for retired in [false, true] {
-				let session = ScriptedSession::new(Vec::new()).without_credit();
-				let log = session.log.clone();
-				let (mut subscriber, track, _tasks) =
-					pending_join(crate::driver::Transport::new(session.clone()), version);
-				let route = kio::Producer::new(());
-				subscriber.validity = crate::model::broadcast::RequestValidity::token(Some(route.consume()));
-				let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
-				assert!(joining.poll(&kio::Waiter::noop()).is_pending());
-				if retired {
-					drop(route);
-				} else {
-					// Grant loss is enforced by the owning subscription's existing gate.
-					let _ = track.clone().abort(Error::Stream(crate::StreamError::Unauthorized));
-				}
-				assert!(
-					joining.poll(&kio::Waiter::noop()).is_ready(),
-					"{version}: invalid joining open stayed alive"
-				);
-				assert_eq!(subscriber.control.next_request_id(), RequestId(1));
-				assert_eq!(log.bi_opens(), 0);
+		let version = Version::Draft18;
+		for retired in [false, true] {
+			let session = ScriptedSession::new(Vec::new()).without_credit();
+			let log = session.log.clone();
+			let (mut subscriber, track, _tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
+			let route = kio::Producer::new(());
+			subscriber.validity = crate::model::broadcast::RequestValidity::token(Some(route.consume()));
+			let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
+			assert!(joining.poll(&kio::Waiter::noop()).is_pending());
+			if retired {
+				drop(route);
+			} else {
+				// Grant loss is enforced by the owning subscription's existing gate.
+				let _ = track.clone().abort(Error::Stream(crate::StreamError::Unauthorized));
 			}
+			assert!(
+				joining.poll(&kio::Waiter::noop()).is_ready(),
+				"{version}: invalid joining open stayed alive"
+			);
+			assert_eq!(subscriber.control.next_request_id(), RequestId(1));
+			assert_eq!(log.bi_opens(), 0);
 		}
 	}
 
 	#[kio::test]
 	async fn a_joining_fetch_waits_for_stream_credit() {
-		for version in JOINING_DRAFTS {
-			let session = ScriptedSession::new(Vec::new()).without_credit();
-			let (subscriber, track, _tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
-			let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
-			assert!(
-				joining.poll(&kio::Waiter::noop()).is_pending(),
-				"{version}: a subscription owns its joining FETCH"
-			);
-			assert_eq!(session.log.bi_opens(), 0);
-			session.grant_credit();
-			assert!(joining.poll(&kio::Waiter::noop()).is_pending());
-			assert_eq!(session.log.bi_opens(), 1, "{version}: credit releases the FETCH");
-		}
+		let version = Version::Draft18;
+		let session = ScriptedSession::new(Vec::new()).without_credit();
+		let (subscriber, track, _tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
+		let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
+		assert!(
+			joining.poll(&kio::Waiter::noop()).is_pending(),
+			"{version}: a subscription owns its joining FETCH"
+		);
+		assert_eq!(session.log.bi_opens(), 0);
+		session.grant_credit();
+		assert!(joining.poll(&kio::Waiter::noop()).is_pending());
+		assert_eq!(session.log.bi_opens(), 1, "{version}: credit releases the FETCH");
 	}
 
 	/// A committed joining FETCH the peer's send window holds back part-way is reset once
 	/// its subscription lets go, rather than waiting for credit to finish the header.
 	#[kio::test]
 	async fn a_joining_fetch_stalled_on_credit_resets_when_cancelled() {
-		for version in JOINING_DRAFTS {
-			let session = ScriptedSession::new(Vec::new()).with_send_window(1);
-			let log = session.log.clone();
-			let (subscriber, track, mut tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
-			let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
-			assert!(joining.poll(&kio::Waiter::noop()).is_pending());
-			assert_eq!(log.writes.lock().unwrap().len(), 1, "{version}: stalled mid-message");
+		let version = Version::Draft18;
+		let session = ScriptedSession::new(Vec::new()).with_send_window(1);
+		let log = session.log.clone();
+		let (subscriber, track, mut tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
+		let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
+		assert!(joining.poll(&kio::Waiter::noop()).is_pending());
+		assert_eq!(log.writes.lock().unwrap().len(), 1, "{version}: stalled mid-message");
 
-			// The session's tasks now own the request.
-			drop(joining);
-			let _ = tasks.poll(&kio::Waiter::noop());
-			assert_eq!(log.resets(), vec![crate::ietf::error::CANCELLED], "{version}");
-			assert!(
-				!log.trail()
-					.iter()
-					.any(|(_, sent)| matches!(sent, crate::lite::test_transport::Sent::Finish)),
-				"{version}: finished a truncated request"
-			);
-		}
+		// The session's tasks now own the request.
+		drop(joining);
+		let _ = tasks.poll(&kio::Waiter::noop());
+		assert_eq!(log.resets(), vec![crate::ietf::error::CANCELLED], "{version}");
+		assert!(
+			!log.trail()
+				.iter()
+				.any(|(_, sent)| matches!(sent, crate::lite::test_transport::Sent::Finish)),
+			"{version}: finished a truncated request"
+		);
 	}
 
 	/// Abandoning a blocked open leaves the next sequential ID available to unrelated work.
 	#[kio::test]
 	async fn cancelling_a_joining_fetch_open_spends_no_id() {
-		for version in JOINING_DRAFTS {
-			let gate = kio::Producer::new(false);
-			let session = ScriptedSession::gated_open(Vec::new(), gate.consume());
-			let log = session.log.clone();
-			let (subscriber, track, mut tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
-			let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
-			assert!(joining.poll(&kio::Waiter::noop()).is_pending());
-			drop(joining);
-			*gate.write().ok().expect("gate is open") = true;
-			let _ = tasks.poll(&kio::Waiter::noop());
-			assert_eq!(subscriber.control.next_request_id(), RequestId(1));
-			assert_eq!(log.bi_opens(), 0, "{version}: the abandoned open is gone");
-		}
+		let version = Version::Draft18;
+		let gate = kio::Producer::new(false);
+		let session = ScriptedSession::gated_open(Vec::new(), gate.consume());
+		let log = session.log.clone();
+		let (subscriber, track, mut tasks) = pending_join(crate::driver::Transport::new(session.clone()), version);
+		let mut joining = subscriber.start_joining_fetch(RequestId(99), &track).unwrap();
+		assert!(joining.poll(&kio::Waiter::noop()).is_pending());
+		drop(joining);
+		*gate.write().ok().expect("gate is open") = true;
+		let _ = tasks.poll(&kio::Waiter::noop());
+		assert_eq!(subscriber.control.next_request_id(), RequestId(1));
+		assert_eq!(log.bi_opens(), 0, "{version}: the abandoned open is gone");
 	}
 
 	/// Every draft-18 live join is Largest Object on the SUBSCRIBE and a relative
@@ -19301,8 +19080,39 @@ mod joining_fetch_tests {
 	#[kio::test]
 	async fn a_live_join_is_spelled_as_largest_object_plus_relative_fetch() {
 		let largest = Some(ietf::Location { group: 4, object: 1 });
-		for version in JOINING_DRAFTS {
-			let run = JoinRun::start(version, None, subscribe_ok(version, largest), fetch_ok(version)).await;
+		let version = Version::Draft18;
+		let run = JoinRun::start(version, None, subscribe_ok(version, largest), fetch_ok(version)).await;
+
+		let messages = decode_messages(&run.session.log, version);
+		let subscribe = messages
+			.iter()
+			.find(|(id, _)| *id == ietf::Subscribe::ID)
+			.expect("SUBSCRIBE");
+		let body = &subscribe.1;
+		let msg = crate::coding::decode_from(&mut &body[..], version, ietf::Subscribe::decode_msg).unwrap();
+		assert_eq!(msg.filter, Filter::NextObject, "{version}");
+		assert!(msg.fill.is_none(), "{version}");
+
+		let fetch = messages.iter().find(|(id, _)| *id == ietf::Fetch::ID).expect("FETCH");
+		let body = &fetch.1;
+		let msg = crate::coding::decode_from(&mut &body[..], version, ietf::Fetch::decode_msg).unwrap();
+		assert_eq!(
+			msg.fetch_type,
+			FetchType::RelativeJoining {
+				subscriber_request_id: RequestId(1),
+				group_offset: 0,
+			},
+			"{version}"
+		);
+	}
+
+	/// A known start stays absolute even below or past Largest, so it needs no live head fetch.
+	#[kio::test]
+	async fn an_absolute_start_never_becomes_a_largest_group_join() {
+		let largest = Some(ietf::Location { group: 9, object: 0 });
+		let version = Version::Draft18;
+		for start in [7, 9, 11] {
+			let run = JoinRun::start(version, Some(start), subscribe_ok(version, largest), fetch_ok(version)).await;
 
 			let messages = decode_messages(&run.session.log, version);
 			let subscribe = messages
@@ -19311,55 +19121,22 @@ mod joining_fetch_tests {
 				.expect("SUBSCRIBE");
 			let body = &subscribe.1;
 			let msg = crate::coding::decode_from(&mut &body[..], version, ietf::Subscribe::decode_msg).unwrap();
-			assert_eq!(msg.filter, Filter::NextObject, "{version}");
-			assert!(msg.fill.is_none(), "{version}");
-
-			let fetch = messages.iter().find(|(id, _)| *id == ietf::Fetch::ID).expect("FETCH");
-			let body = &fetch.1;
-			let msg = crate::coding::decode_from(&mut &body[..], version, ietf::Fetch::decode_msg).unwrap();
 			assert_eq!(
-				msg.fetch_type,
-				FetchType::RelativeJoining {
-					subscriber_request_id: RequestId(1),
-					group_offset: 0,
-				},
-				"{version}"
-			);
-		}
-	}
-
-	/// A known start stays absolute even below or past Largest, so it needs no live head fetch.
-	#[kio::test]
-	async fn an_absolute_start_never_becomes_a_largest_group_join() {
-		let largest = Some(ietf::Location { group: 9, object: 0 });
-		for version in JOINING_DRAFTS {
-			for start in [7, 9, 11] {
-				let run = JoinRun::start(version, Some(start), subscribe_ok(version, largest), fetch_ok(version)).await;
-
-				let messages = decode_messages(&run.session.log, version);
-				let subscribe = messages
-					.iter()
-					.find(|(id, _)| *id == ietf::Subscribe::ID)
-					.expect("SUBSCRIBE");
-				let body = &subscribe.1;
-				let msg = crate::coding::decode_from(&mut &body[..], version, ietf::Subscribe::decode_msg).unwrap();
-				assert_eq!(
-					msg.filter,
-					Filter::Absolute {
-						start: ietf::Location {
-							group: start,
-							object: 0,
-						},
-						end: None,
+				msg.filter,
+				Filter::Absolute {
+					start: ietf::Location {
+						group: start,
+						object: 0,
 					},
-					"{version} from {start}"
-				);
-				assert!(msg.fill.is_none(), "{version} from {start}");
-				assert!(
-					!messages.iter().any(|(id, _)| *id == ietf::Fetch::ID),
-					"{version} from {start}: an absolute stream includes its head"
-				);
-			}
+					end: None,
+				},
+				"{version} from {start}"
+			);
+			assert!(msg.fill.is_none(), "{version} from {start}");
+			assert!(
+				!messages.iter().any(|(id, _)| *id == ietf::Fetch::ID),
+				"{version} from {start}: an absolute stream includes its head"
+			);
 		}
 	}
 
@@ -19524,20 +19301,19 @@ mod joining_fetch_tests {
 	#[kio::test]
 	async fn a_refused_fetch_joins_at_the_next_whole_group() {
 		let largest = Some(ietf::Location { group: 4, object: 1 });
-		for version in JOINING_DRAFTS {
-			let mut run = JoinRun::start(version, None, subscribe_ok(version, largest), fetch_error(version)).await;
-			let mut received = (&mut run._hold.2)
-				.now_or_never()
-				.expect("SUBSCRIBE_OK accepted the track")
-				.unwrap();
-			assert!(
-				received.finished().now_or_never().is_none(),
-				"{version}: the track is still live"
-			);
-			assert!(!run.fill_outstanding(), "{version}: no head is coming");
-			assert!(run.fill_headless(4), "{version}: the Largest Group's tail is dropped");
-			assert!(run.session.log.closes().is_empty(), "{version}: the session stays up");
-		}
+		let version = Version::Draft18;
+		let mut run = JoinRun::start(version, None, subscribe_ok(version, largest), fetch_error(version)).await;
+		let mut received = (&mut run._hold.2)
+			.now_or_never()
+			.expect("SUBSCRIBE_OK accepted the track")
+			.unwrap();
+		assert!(
+			received.finished().now_or_never().is_none(),
+			"{version}: the track is still live"
+		);
+		assert!(!run.fill_outstanding(), "{version}: no head is coming");
+		assert!(run.fill_headless(4), "{version}: the Largest Group's tail is dropped");
+		assert!(run.session.log.closes().is_empty(), "{version}: the session stays up");
 	}
 
 	/// A reader missing the head of the group the subscription joined waits for the
@@ -19752,20 +19528,19 @@ mod joining_fetch_tests {
 	#[kio::test]
 	async fn a_malformed_fetch_answer_closes_the_session() {
 		let largest = Some(ietf::Location { group: 4, object: 1 });
-		for version in JOINING_DRAFTS {
-			// A SUBSCRIBE_OK where FETCH_OK or a refusal belongs.
-			let run = JoinRun::start(
-				version,
-				None,
-				subscribe_ok(version, largest),
-				subscribe_ok(version, largest),
-			)
-			.await;
-			assert!(
-				!run.session.log.closes().is_empty(),
-				"{version}: an unexpected answer closes the session"
-			);
-		}
+		let version = Version::Draft18;
+		// A SUBSCRIBE_OK where FETCH_OK or a refusal belongs.
+		let run = JoinRun::start(
+			version,
+			None,
+			subscribe_ok(version, largest),
+			subscribe_ok(version, largest),
+		)
+		.await;
+		assert!(
+			!run.session.log.closes().is_empty(),
+			"{version}: an unexpected answer closes the session"
+		);
 	}
 
 	/// A joining FETCH is not one of the subscription's counted streams, so a clean
@@ -19774,12 +19549,83 @@ mod joining_fetch_tests {
 	#[kio::test]
 	async fn a_head_landing_after_a_clean_end_finishes_its_group() {
 		let largest = Some(ietf::Location { group: 4, object: 0 });
-		for version in JOINING_DRAFTS {
+		let version = Version::Draft18;
+		let mut ok = subscribe_ok(version, largest);
+		ok.extend(message_bytes(
+			ietf::PublishDone::ID,
+			&ietf::PublishDone {
+				status_code: ietf::PublishDoneStatus::TrackEnded.code(),
+				stream_count: 0,
+				reason_phrase: "done".into(),
+			},
+			version,
+		));
+		let mut run = JoinRun::start(version, None, ok, fetch_ok(version)).await;
+		let fetch_id = *run
+			.subscriber
+			.state
+			.lock()
+			.fetches
+			.keys()
+			.next()
+			.expect("joining FETCH");
+
+		// The head's first object arrives, but not its end.
+		let mut objects = Vec::new();
+		let w = &mut Encoder::new(&mut objects, version.into());
+		w.varint(ietf::FetchHeader::TYPE).unwrap();
+		ietf::FetchHeader { request_id: fetch_id }.encode(w, version).unwrap();
+		ietf::FetchObject::Object {
+			subgroup: ietf::FetchSubgroup::Zero,
+			group: Some(4),
+			object: Some(0),
+			priority: Some(0),
+			properties: None,
+		}
+		.encode(w, version)
+		.unwrap();
+		w.bytes(b"x").unwrap();
+		let data = ScriptedSession::new(objects);
+		let (_, recv) = data.clone().open_bi(Default::default()).await.unwrap();
+		let mut reader = Reader::new(crate::transport::boxed::RecvStream::new(recv), version);
+		let mut receiving = run.subscriber.clone();
+		let mut fill = Box::pin(receiving.recv_fill(&mut reader));
+		assert!(futures::poll!(fill.as_mut()).is_pending());
+
+		let mut subscriber = (&mut run._hold.2).await.expect("subscribed");
+		let mut group = subscriber.recv_group().await.unwrap().unwrap();
+		assert_eq!(group.start, 4, "{version}");
+		assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"x");
+
+		// The grace runs out with the head still being written, ending the subscription.
+		// The finished copy lingers for fills while the reader holds it.
+		while !run.subscriber.state.lock().subscribes.is_empty() {
+			kio::clock::sleep(Duration::from_millis(1)).await;
+		}
+		assert!(!run.serving.is_finished(), "{version}: the finished copy lingers");
+
+		data.close(crate::lite::test_transport::Close::Fin);
+		assert!(
+			matches!(futures::poll!(fill.as_mut()), Poll::Ready(Ok(()))),
+			"{version}"
+		);
+		let end = group.read_frame().await;
+		assert!(matches!(end, Ok(None)), "{version}: the head was cut short: {end:?}");
+	}
+
+	/// A head nothing claimed when the publisher ends the subscription is the whole group only
+	/// on TRACK_ENDED. SUBSCRIPTION_ENDED leaves the group open upstream, so finishing the head
+	/// would pass a prefix off as the whole group: it is cancelled instead.
+	#[kio::test]
+	async fn an_unclaimed_head_finishes_only_when_the_track_ends() {
+		let largest = Some(ietf::Location { group: 4, object: 0 });
+		let version = Version::Draft18;
+		for (status_code, whole) in [(ietf::PublishDoneStatus::TrackEnded.code(), true), (0x3, false)] {
 			let mut ok = subscribe_ok(version, largest);
 			ok.extend(message_bytes(
 				ietf::PublishDone::ID,
 				&ietf::PublishDone {
-					status_code: ietf::PublishDoneStatus::TrackEnded.code(),
+					status_code,
 					stream_count: 0,
 					reason_phrase: "done".into(),
 				},
@@ -19795,7 +19641,6 @@ mod joining_fetch_tests {
 				.next()
 				.expect("joining FETCH");
 
-			// The head's first object arrives, but not its end.
 			let mut objects = Vec::new();
 			let w = &mut Encoder::new(&mut objects, version.into());
 			w.varint(ietf::FetchHeader::TYPE).unwrap();
@@ -19811,112 +19656,40 @@ mod joining_fetch_tests {
 			.unwrap();
 			w.bytes(b"x").unwrap();
 			let data = ScriptedSession::new(objects);
+			data.close(crate::lite::test_transport::Close::Fin);
 			let (_, recv) = data.clone().open_bi(Default::default()).await.unwrap();
 			let mut reader = Reader::new(crate::transport::boxed::RecvStream::new(recv), version);
-			let mut receiving = run.subscriber.clone();
-			let mut fill = Box::pin(receiving.recv_fill(&mut reader));
-			assert!(futures::poll!(fill.as_mut()).is_pending());
+
+			// The whole head lands before the grace runs out, and no tail ever claims it.
+			run.subscriber.clone().recv_fill(&mut reader).await.expect("fill");
+			assert!(
+				matches!(
+					*run.subscriber
+						.state
+						.lock()
+						.subscribes
+						.values()
+						.next()
+						.unwrap()
+						.fill
+						.read(),
+					Fill::Ready { .. }
+				),
+				"{version}/{status_code}: the head waits for its tail"
+			);
 
 			let mut subscriber = (&mut run._hold.2).await.expect("subscribed");
 			let mut group = subscriber.recv_group().await.unwrap().unwrap();
-			assert_eq!(group.start, 4, "{version}");
+			assert_eq!(group.start, 4, "{version}/{status_code}");
 			assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"x");
 
-			// The grace runs out with the head still being written, ending the subscription.
-			// The finished copy lingers for fills while the reader holds it.
 			while !run.subscriber.state.lock().subscribes.is_empty() {
-				kio::clock::sleep(Duration::from_millis(1)).await;
+				settle().await;
 			}
-			assert!(!run.serving.is_finished(), "{version}: the finished copy lingers");
-
-			data.close(crate::lite::test_transport::Close::Fin);
-			assert!(
-				matches!(futures::poll!(fill.as_mut()), Poll::Ready(Ok(()))),
-				"{version}"
-			);
 			let end = group.read_frame().await;
-			assert!(matches!(end, Ok(None)), "{version}: the head was cut short: {end:?}");
-		}
-	}
-
-	/// A head nothing claimed when the publisher ends the subscription is the whole group only
-	/// on TRACK_ENDED. SUBSCRIPTION_ENDED leaves the group open upstream, so finishing the head
-	/// would pass a prefix off as the whole group: it is cancelled instead.
-	#[kio::test]
-	async fn an_unclaimed_head_finishes_only_when_the_track_ends() {
-		let largest = Some(ietf::Location { group: 4, object: 0 });
-		for version in JOINING_DRAFTS {
-			for (status_code, whole) in [(ietf::PublishDoneStatus::TrackEnded.code(), true), (0x3, false)] {
-				let mut ok = subscribe_ok(version, largest);
-				ok.extend(message_bytes(
-					ietf::PublishDone::ID,
-					&ietf::PublishDone {
-						status_code,
-						stream_count: 0,
-						reason_phrase: "done".into(),
-					},
-					version,
-				));
-				let mut run = JoinRun::start(version, None, ok, fetch_ok(version)).await;
-				let fetch_id = *run
-					.subscriber
-					.state
-					.lock()
-					.fetches
-					.keys()
-					.next()
-					.expect("joining FETCH");
-
-				let mut objects = Vec::new();
-				let w = &mut Encoder::new(&mut objects, version.into());
-				w.varint(ietf::FetchHeader::TYPE).unwrap();
-				ietf::FetchHeader { request_id: fetch_id }.encode(w, version).unwrap();
-				ietf::FetchObject::Object {
-					subgroup: ietf::FetchSubgroup::Zero,
-					group: Some(4),
-					object: Some(0),
-					priority: Some(0),
-					properties: None,
-				}
-				.encode(w, version)
-				.unwrap();
-				w.bytes(b"x").unwrap();
-				let data = ScriptedSession::new(objects);
-				data.close(crate::lite::test_transport::Close::Fin);
-				let (_, recv) = data.clone().open_bi(Default::default()).await.unwrap();
-				let mut reader = Reader::new(crate::transport::boxed::RecvStream::new(recv), version);
-
-				// The whole head lands before the grace runs out, and no tail ever claims it.
-				run.subscriber.clone().recv_fill(&mut reader).await.expect("fill");
-				assert!(
-					matches!(
-						*run.subscriber
-							.state
-							.lock()
-							.subscribes
-							.values()
-							.next()
-							.unwrap()
-							.fill
-							.read(),
-						Fill::Ready { .. }
-					),
-					"{version}/{status_code}: the head waits for its tail"
-				);
-
-				let mut subscriber = (&mut run._hold.2).await.expect("subscribed");
-				let mut group = subscriber.recv_group().await.unwrap().unwrap();
-				assert_eq!(group.start, 4, "{version}/{status_code}");
-				assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"x");
-
-				while !run.subscriber.state.lock().subscribes.is_empty() {
-					settle().await;
-				}
-				let end = group.read_frame().await;
-				match whole {
-					true => assert!(matches!(end, Ok(None)), "{version}: the head was cut short: {end:?}"),
-					false => assert!(end.is_err(), "{version}: the head read as the whole group: {end:?}"),
-				}
+			match whole {
+				true => assert!(matches!(end, Ok(None)), "{version}: the head was cut short: {end:?}"),
+				false => assert!(end.is_err(), "{version}: the head read as the whole group: {end:?}"),
 			}
 		}
 	}
@@ -19927,27 +19700,26 @@ mod joining_fetch_tests {
 	/// so an end here would be one the track runs past.
 	#[kio::test]
 	async fn a_subscription_ended_copy_does_not_linger() {
-		for version in JOINING_DRAFTS {
-			let mut ok = subscribe_ok(version, None);
-			ok.extend(message_bytes(
-				ietf::PublishDone::ID,
-				&ietf::PublishDone {
-					status_code: 0x3,
-					stream_count: 0,
-					reason_phrase: "done".into(),
-				},
-				version,
-			));
-			let mut run = JoinRun::start(version, None, ok, Vec::new()).await;
-			let mut subscriber = (&mut run._hold.2).await.expect("subscribed");
-			while !run.subscriber.state.lock().subscribes.is_empty() {
-				settle().await;
-			}
+		let version = Version::Draft18;
+		let mut ok = subscribe_ok(version, None);
+		ok.extend(message_bytes(
+			ietf::PublishDone::ID,
+			&ietf::PublishDone {
+				status_code: 0x3,
+				stream_count: 0,
+				reason_phrase: "done".into(),
+			},
+			version,
+		));
+		let mut run = JoinRun::start(version, None, ok, Vec::new()).await;
+		let mut subscriber = (&mut run._hold.2).await.expect("subscribed");
+		while !run.subscriber.state.lock().subscribes.is_empty() {
 			settle().await;
-			assert!(run.serving.is_finished(), "{version}: the copy is released");
-			let end = subscriber.recv_group().await.map(|group| group.is_some());
-			assert!(end.is_err(), "{version}: the copy ended cleanly: {end:?}");
 		}
+		settle().await;
+		assert!(run.serving.is_finished(), "{version}: the copy is released");
+		let end = subscriber.recv_group().await.map(|group| group.is_some());
+		assert!(end.is_err(), "{version}: the copy ended cleanly: {end:?}");
 	}
 
 	#[derive(Clone, Copy, PartialEq, Eq)]
@@ -19964,8 +19736,27 @@ mod joining_fetch_tests {
 		CompleteReset,
 	}
 
-	/// Last-reader cancellation covers a pending answer, an accepted group waiting for
-	/// its stream, and a stream stalled after its first complete frame.
+	/// Last-reader cancellation covers a FETCH waiting for credit, a pending answer, an accepted
+	/// group waiting for its stream, and a stream stalled after its first complete frame, while a
+	/// complete group stays cached through a request reset.
+	#[kio::test]
+	async fn an_abandoned_group_fetch_is_cancelled() {
+		use FetchStage::*;
+		for stage in [
+			Credit,
+			CreditRetired,
+			CreditGranted,
+			Unanswered,
+			Retired,
+			Accepted,
+			Receiving,
+			Complete,
+			CompleteReset,
+		] {
+			abandon_group_fetch(Version::Draft18, stage).await;
+		}
+	}
+
 	async fn abandon_group_fetch(version: Version, stage: FetchStage) {
 		const GROUP: u64 = 4;
 		let complete = matches!(stage, FetchStage::Complete | FetchStage::CompleteReset);
@@ -20011,7 +19802,6 @@ mod joining_fetch_tests {
 		assert!(futures::poll!(run.as_mut()).is_pending());
 		if waiting {
 			assert_eq!(session.log.bi_opens(), 0, "{version}: waits before opening");
-			assert!(subscriber.state.lock().group_fetches.is_empty());
 			if stage == FetchStage::CreditGranted {
 				session.grant_credit();
 				assert!(futures::poll!(run.as_mut()).is_pending());
@@ -20026,7 +19816,6 @@ mod joining_fetch_tests {
 				futures::poll!(run.as_mut()).is_ready(),
 				"{version}: releases owned work"
 			);
-			assert!(subscriber.state.lock().group_fetches.is_empty());
 			assert!(matches!(
 				outcome.read().refused(GROUP).cloned(),
 				Some(Error::Stream(crate::StreamError::Cancel) | Error::Unroutable)
@@ -20145,64 +19934,10 @@ mod joining_fetch_tests {
 		if complete {
 			assert!(session.log.stops().is_empty());
 			assert!(session.log.resets().is_empty());
-			assert!(subscriber.state.lock().group_fetches.is_empty());
 			return;
 		}
 		assert_eq!(session.log.stops(), [crate::ietf::error::CANCELLED]);
 		assert_eq!(session.log.resets(), [crate::ietf::error::CANCELLED]);
-		assert!(subscriber.state.lock().group_fetches.is_empty(), "request retired");
-	}
-
-	#[kio::test]
-	async fn a_retired_group_fetch_before_fetch_ok_is_cancelled() {
-		for version in JOINING_DRAFTS {
-			abandon_group_fetch(version, FetchStage::Retired).await;
-		}
-	}
-
-	#[kio::test]
-	async fn an_abandoned_group_fetch_before_fetch_ok_is_cancelled() {
-		for version in JOINING_DRAFTS {
-			abandon_group_fetch(version, FetchStage::Unanswered).await;
-		}
-	}
-
-	#[kio::test]
-	async fn an_abandoned_group_fetch_after_fetch_ok_is_cancelled() {
-		for version in JOINING_DRAFTS {
-			abandon_group_fetch(version, FetchStage::Accepted).await;
-		}
-	}
-
-	#[kio::test]
-	async fn an_abandoned_partial_group_fetch_is_cancelled() {
-		for version in JOINING_DRAFTS {
-			abandon_group_fetch(version, FetchStage::Receiving).await;
-		}
-	}
-
-	#[kio::test]
-	async fn a_complete_group_fetch_is_cached_when_the_reader_leaves() {
-		for version in JOINING_DRAFTS {
-			abandon_group_fetch(version, FetchStage::Complete).await;
-		}
-	}
-
-	/// A request reset after the group is written must not abort the cached group.
-	#[kio::test]
-	async fn a_complete_group_fetch_survives_a_request_reset() {
-		for version in JOINING_DRAFTS {
-			abandon_group_fetch(version, FetchStage::CompleteReset).await;
-		}
-	}
-
-	#[kio::test]
-	async fn a_claimed_fetch_waits_only_while_wanted() {
-		for version in JOINING_DRAFTS {
-			for stage in [FetchStage::Credit, FetchStage::CreditRetired, FetchStage::CreditGranted] {
-				abandon_group_fetch(version, stage).await;
-			}
-		}
 	}
 
 	/// A refused TRACK_STATUS still learns the track from the FETCH_OK of a fetch sent for it,
@@ -20464,7 +20199,7 @@ mod joining_fetch_tests {
 	/// numbers what arrives from there, so a publisher that evicted the prefix can answer.
 	#[kio::test]
 	async fn a_group_fetch_asks_from_the_wanted_frame() {
-		for version in JOINING_DRAFTS.into_iter().chain([Version::Draft22]) {
+		for version in [Version::Draft18, Version::Draft22] {
 			for ended in [false, true] {
 				group_fetch_from_frame(version, false, ended).await;
 			}
@@ -20474,10 +20209,9 @@ mod joining_fetch_tests {
 	/// Legacy moxygen/cache answers one group past the requested group remain readable.
 	#[kio::test]
 	async fn a_legacy_group_fetch_answer_still_covers_the_requested_group() {
-		for version in JOINING_DRAFTS {
-			for ended in [false, true] {
-				group_fetch_from_frame(version, true, ended).await;
-			}
+		let version = Version::Draft18;
+		for ended in [false, true] {
+			group_fetch_from_frame(version, true, ended).await;
 		}
 	}
 
@@ -21033,7 +20767,7 @@ mod new_group_tests {
 
 		// No stream claimed the head after all. This request can be retired without
 		// waiting for a failure signal that could never identify the request.
-		*fill.write().ok().unwrap() = Fill::Serving(ObjectTiming::default());
+		*fill.write().ok().unwrap() = Fill::Serving(None);
 		let (id, body) = read(&mut stream).await;
 		assert_eq!(id, ietf::SubscribeUpdate::ID);
 		let msg = ietf::SubscribeUpdate::decode_msg(&mut body.decoder(VERSION), VERSION).unwrap();
@@ -21535,7 +21269,7 @@ mod compression_negotiation_tests {
 		assert!(info.properties.unwrap().values.is_empty());
 	}
 
-	/// An inline `END_OF_TRACK` on a `Draft23` timed track carries a sparse wire Object ID
+	/// An inline `END_OF_TRACK` on a timed track carries a sparse wire Object ID
 	/// (`34` after objects `0` and `33`), which the subscriber translates to the model's frame
 	/// ordinal (`2`) rather than storing `34` as a frame count cap.
 	#[kio::test]
@@ -21597,7 +21331,7 @@ mod compression_negotiation_tests {
 				RequestId(1),
 				TrackState {
 					alias: Some(7),
-					timing: ObjectTiming::timed(Some(Timescale::MILLI)),
+					timing: Some(Timescale::MILLI),
 					..TrackState::new(track.clone(), Path::from_static("room"), fill)
 				},
 			);

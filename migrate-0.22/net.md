@@ -448,7 +448,7 @@ Rewrites:
   > `group::{Producer, Consumer}::timescale()` return `Option<Timescale>`.
   > A frame or datagram on an untimed track still carries a `Timestamp`: `Timestamp::unscaled(key)`, its group's key with no scale, whose `scale()` is `None`.
   > A write whose timedness does not match its track fails with `TimestampMismatch`.
-  > Tracks from moq-lite before 07 and moq-transport without `TIMESCALE` arrive untimed instead of stamped with their arrival time.
+  > Tracks from moq-lite before 07 and moq-transport without `ID_TIMESCALE` arrive untimed instead of stamped with their arrival time.
   > To keep millisecond timestamps, pass `track::Info::default().with_timescale(Timescale::MILLI)` to `create_track`.
 
 - "Data publishes keep optional timestamps": `moq_net::Timed` is gone ([#8638](https://github.com/moq-dev/moq/pull/8638)). Replace with:

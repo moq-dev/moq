@@ -78,12 +78,9 @@ pub(super) struct PathData {
 /// Builds the configured congestion controller for a path starting now at `mtu`, randomized
 /// from `seed`.
 fn build_congestion(now: Instant, mtu: u16, seed: u64, config: &transport::Config) -> Box<dyn congestion::Controller> {
-	config.congestion.clone().build(congestion::Init {
-		now,
-		mtu,
-		rtt: config.initial_rtt,
-		seed,
-	})
+	let mut init = congestion::Init::new(now, mtu, config.initial_rtt);
+	init.seed = seed;
+	config.congestion.clone().build(init)
 }
 
 impl PathData {

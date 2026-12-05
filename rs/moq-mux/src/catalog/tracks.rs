@@ -403,8 +403,7 @@ fn write<E: CatalogExt, C: RenditionConfig<E>>(catalog: &mut Catalog<E>, name: &
 	Ok(())
 }
 
-/// Refuse an edit that redefines rendition `name`'s track identity in place: a publisher whose
-/// decoder identity changed publishes under a new name instead.
+/// Refuse an in-place change to the fields that determine the track identity of `name`.
 fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalog<E>, name: &str) -> crate::Result<()> {
 	if let (Some(previous), Some(next)) = (previous.video.renditions.get(name), next.video.renditions.get(name))
 		&& !previous.same_identity(next)
@@ -412,6 +411,11 @@ fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalog<E>, name:
 		return Err(crate::Error::IdentityChanged(name.to_string()));
 	}
 	if let (Some(previous), Some(next)) = (previous.audio.renditions.get(name), next.audio.renditions.get(name))
+		&& !previous.same_identity(next)
+	{
+		return Err(crate::Error::IdentityChanged(name.to_string()));
+	}
+	if let (Some(previous), Some(next)) = (previous.text.renditions.get(name), next.text.renditions.get(name))
 		&& !previous.same_identity(next)
 	{
 		return Err(crate::Error::IdentityChanged(name.to_string()));

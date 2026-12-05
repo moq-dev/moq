@@ -1,8 +1,8 @@
 import { Errors as NetError } from "@moq/net";
-import type * as z from "zod/mini";
 import { deepEqual, diff } from "../diff.ts";
 import { MAX_FRAME_BYTES, TAIL_BYTES, tailCharge } from "../limits.ts";
 import { stringify } from "../parse.ts";
+import type { Schema } from "../schema.ts";
 
 // Bound the number of patches a joiner must apply before reaching the current value.
 const MAX_DELTA_FRAMES = 256;
@@ -20,8 +20,8 @@ export interface Config<T> {
 	 */
 	deltas?: boolean;
 
-	/** Optional zod schema used to validate each value before publishing. */
-	schema?: z.ZodMiniType<T>;
+	/** Validate each value before publishing and after decoding. */
+	schema?: Schema<T>;
 
 	/**
 	 * Starting value for {@link Producer.mutate} before anything has been published. Required to
