@@ -221,20 +221,22 @@ pub enum MoqAnnounceEvent {
 		/// The announcement that went.
 		announce: MoqAnnounce,
 	},
+	/// An event this version of the bindings cannot name yet: read past it.
+	Unknown,
 }
 
 impl MoqAnnounceEvent {
-	/// The event as bindings see it, or `None` for one they have no variant for.
-	fn new(event: moq_net::announce::Event) -> Option<Self> {
+	/// The event as bindings see it.
+	fn new(event: moq_net::announce::Event) -> Self {
 		use moq_net::announce::Event;
 		match event {
-			Event::Present(announce) => Some(Self::Present {
+			Event::Present(announce) => Self::Present {
 				announce: announce.into(),
-			}),
-			Event::Absent(announce) => Some(Self::Absent {
+			},
+			Event::Absent(announce) => Self::Absent {
 				announce: announce.into(),
-			}),
-			_ => None,
+			},
+			_ => Self::Unknown,
 		}
 	}
 }
@@ -684,16 +686,8 @@ impl MoqAnnounceConsumer {
 	pub async fn next(&self) -> Result<Option<MoqAnnounceEvent>, MoqError> {
 		self.reads
 			.wait(|announced, waiter| {
-				loop {
-					match ready!(announced.poll_next(waiter)) {
-						Some(event) => {
-							if let Some(event) = MoqAnnounceEvent::new(event) {
-								return Poll::Ready(Ok(Some(event)));
-							}
-						}
-						None => return Poll::Ready(Ok(None)),
-					}
-				}
+				let event = ready!(announced.poll_next(waiter));
+				Poll::Ready(Ok(event.map(MoqAnnounceEvent::new)))
 			})
 			.await
 	}

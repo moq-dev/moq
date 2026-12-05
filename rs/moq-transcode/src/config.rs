@@ -41,9 +41,9 @@ pub struct Config {
 	pub encoder: Encoder,
 
 	/// Where decoded and resized frames live. Native output keeps GPU-backed
-	/// frames on the GPU from decode through encode; CPU output downloads at
-	/// the decoder and scales on the CPU.
-	pub resize: moq_video::resize::Config,
+	/// frames on the GPU from decode through encode, scaling on the encoders'
+	/// device; CPU output downloads at the decoder and scales on the CPU.
+	pub output: moq_video::Output,
 
 	/// How many encoder sessions may be open at once, shared by every transcoder whose
 	/// config holds a clone. A hardware encoder refuses sessions past a device limit, which a
@@ -83,16 +83,21 @@ impl Config {
 	pub(crate) fn decoder(&self) -> moq_video::decode::Config {
 		let mut decoder = moq_video::decode::Config::new();
 		decoder.backend = self.decoder.backend.clone();
-		decoder.output = self.resize.output;
+		decoder.output = self.output;
 		decoder.device = self.decoder.device.clone();
 		decoder
 	}
 
-	/// A rung encoder at `size` and `framerate`: the configured implementation and device.
+	/// A rung encoder at `size` and `framerate`: the configured implementation and device,
+	/// scaling frames into the configured output on that same device.
 	pub(crate) fn encoder(&self, size: moq_video::Size, framerate: moq_video::FrameRate) -> moq_video::encode::Config {
 		let mut encoder = moq_video::encode::Config::new(size.width, size.height, framerate);
 		encoder.backend = self.encoder.backend.clone();
 		encoder.device = self.encoder.device.clone();
+		// `Device::Auto` scales on the encoder's device, so the scaled frame imports without a copy.
+		let mut resize = moq_video::resize::Config::default();
+		resize.output = self.output;
+		encoder.resize = Some(resize);
 		encoder
 	}
 }

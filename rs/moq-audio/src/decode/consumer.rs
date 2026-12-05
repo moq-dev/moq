@@ -2572,7 +2572,7 @@ mod tests {
 			config: EncodeConfig::new(48_000, Layout::Mono),
 			..EncodeOptions::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input.clone(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input.clone(), &options).unwrap();
 		let mut catalog = Encoder::new(&EncodeConfig::new(input.sample_rate, input.layout))
 			.unwrap()
 			.catalog();

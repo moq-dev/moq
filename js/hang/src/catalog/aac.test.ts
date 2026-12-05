@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { audioSpecificConfig, objectType, parseConfig, pickRate, SAMPLE_RATES, supportsRate } from "./aac";
-import * as Hex from "./hex";
+import { Hex } from "./hex";
 
 describe("pickRate", () => {
 	// 44.1kHz is in the AAC table, unlike Opus, so it must survive untouched.

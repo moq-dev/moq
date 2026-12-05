@@ -179,6 +179,11 @@ func (d *TrackDemand) Refresh(ctx context.Context) error {
 	return d.inner.Refresh(ctx)
 }
 
+// Cancel fails every current and future WantedChanged and Refresh. Terminal.
+func (d *TrackDemand) Cancel() {
+	d.inner.Cancel()
+}
+
 // TrackProducer writes arbitrary byte payloads with no codec required.
 type TrackProducer struct {
 	inner *ffi.MoqTrackProducer
@@ -406,12 +411,14 @@ func (f *Fill) End() uint64 {
 }
 
 // Priority is the most urgent delivery priority among the readers waiting on it.
-func (f *Fill) Priority() int8 {
+// Errors with ErrCancelled after Cancel.
+func (f *Fill) Priority() (int8, error) {
 	return f.inner.Priority()
 }
 
-// Order is which end to fill first.
-func (f *Fill) Order() Order {
+// Order is which end to fill first now, as the readers waiting on it change.
+// It fails with ErrCancelled after Cancel.
+func (f *Fill) Order() (Order, error) {
 	return f.inner.Order()
 }
 
@@ -456,4 +463,11 @@ func (f *Fill) IsWanted(start uint64) bool {
 // serving it.
 func (f *Fill) Unwanted(ctx context.Context, start uint64) error {
 	return f.inner.Unwanted(ctx, start)
+}
+
+// Cancel releases the fill now, from any goroutine, naming whatever is left as
+// dropped while a reader still wants it. Current and future waits fail with
+// ErrCancelled; groups already accepted keep filling. Terminal.
+func (f *Fill) Cancel() {
+	f.inner.Cancel()
 }

@@ -69,8 +69,8 @@ typedef WindowConsumer = MoqJsonWindowConsumer;
 /// Configures a JSON window producer.
 typedef WindowConfig = MoqJsonWindowConfig;
 
-/// One change to a window: [WindowEventPush], [WindowEventPop], or
-/// [WindowEventSkip].
+/// One change to a window: [WindowEventPush], [WindowEventPop],
+/// [WindowEventSkip], or [WindowEventUnknown].
 typedef WindowEvent = MoqJsonWindowEvent;
 
 /// A record joined the window at its absolute index.
@@ -81,6 +81,9 @@ typedef WindowEventPop = PopMoqJsonWindowEvent;
 
 /// The records in `[start, end)` will never be delivered to this reader.
 typedef WindowEventSkip = SkipMoqJsonWindowEvent;
+
+/// An event kind this version cannot name yet: read past it.
+typedef WindowEventUnknown = UnknownMoqJsonWindowEvent;
 
 /// A [WindowEvent] and the timestamp of the frame that carried it, or its
 /// unscaled group key on a scale-less track.

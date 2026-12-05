@@ -69,7 +69,7 @@ async fn opus_roundtrip(case: Case) {
 	options.track = Some("audio".into());
 	options.config = encode::Config::new(48_000, case.layout);
 	options.config.codec = encode::Codec::Opus;
-	let mut producer = encode::Producer::new(&mut broadcast, catalog.clone(), input, &options).unwrap();
+	let mut producer = encode::Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
 	let channels = case.layout.channels();
 	let chunk_frames = case.rate as usize / 50;
 	let expected_frames = chunk_frames * case.chunks;
@@ -154,7 +154,7 @@ async fn pcm_round_trip_is_lossless() {
 	options.track = Some("pcm".to_string());
 	options.config.codec = encode::Codec::Pcm;
 
-	let mut producer = encode::Producer::new(&mut broadcast, catalog.clone(), input, &options).unwrap();
+	let mut producer = encode::Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
 	let samples = sine_f32_interleaved(440.0, 48_000, 2, 960);
 	producer
 		.write(&Frame::new(
@@ -206,7 +206,7 @@ async fn pcm_five_one_reads_back_at_any_layout() {
 
 	// A level per speaker: left, right, center, LFE, side left, side right.
 	let speakers = [0.1f32, 0.2, 0.3, 0.4, 0.05, 0.06];
-	let mut producer = encode::Producer::new(&mut broadcast, catalog.clone(), input, &options).unwrap();
+	let mut producer = encode::Producer::new(&broadcast, catalog.clone(), input, &options).unwrap();
 	producer
 		.write(&Frame::new(
 			Timestamp::from_micros(0).unwrap(),

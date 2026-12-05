@@ -10,14 +10,6 @@ mod whip;
 
 use url::Url;
 
-/// Configuration shared by both `client publish` and `client pull`.
-///
-/// No options yet; it is where a later one, such as a dial policy, goes without
-/// changing [`Client::new`].
-#[derive(Clone, Debug, Default)]
-#[non_exhaustive]
-pub struct Config {}
-
 /// Outbound WHIP/WHEP dialer.
 ///
 /// Owns a [`reqwest::Client`] reused across calls so connection pooling and
@@ -28,18 +20,15 @@ pub struct Client {
 }
 
 impl Client {
-	/// Build a dialer from the shared client [`Config`]. The underlying
-	/// [`reqwest::Client`] (with its connection pool and rustls config) is created
-	/// once here and reused across every [`pull`](Self::pull) /
+	/// Build a dialer. The underlying [`reqwest::Client`] (with its connection pool and rustls
+	/// config) is created once here and reused across every [`pull`](Self::pull) /
 	/// [`publish`](Self::publish) call.
-	pub fn new(config: Config) -> crate::Result<Self> {
-		// Destructured so a new option cannot compile without being used.
-		let Config {} = config;
+	pub fn new() -> crate::Result<Self> {
 		// reqwest reads rustls's process default and panics without one, so install rind's
 		// unless the host already chose a provider.
 		moq_crypto::provider::install_default();
 		Ok(Self {
-			http: reqwest::Client::builder().build()?,
+			http: reqwest::Client::builder().build().map_err(crate::Error::http)?,
 		})
 	}
 
@@ -98,7 +87,7 @@ mod tests {
 		let url = format!("http://user:pass@{address}/whep/test?jwt=secret")
 			.parse()
 			.expect("WHEP URL");
-		let err = Client::new(Config::default())
+		let err = Client::new()
 			.unwrap()
 			.pull(url, &broadcast, &catalog)
 			.await

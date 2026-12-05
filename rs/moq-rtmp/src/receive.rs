@@ -23,7 +23,7 @@ const READ_INTERVAL: Duration = Duration::from_millis(10);
 ///
 /// Wrap the socket before any TLS layer so the cap includes TLS overhead. Start the
 /// limit uncapped for the handshake and set it after authorizing a publisher.
-pub struct Receive {
+pub(crate) struct Receive {
 	stream: TcpStream,
 	limit: Limit,
 	park: kio::Park,
@@ -33,7 +33,7 @@ pub struct Receive {
 
 impl Receive {
 	/// Wrap an accepted TCP stream with the receive limit the transport will enforce.
-	pub fn new(stream: TcpStream, mut limit: Limit) -> Self {
+	pub(crate) fn new(stream: TcpStream, mut limit: Limit) -> Self {
 		let bucket = limit.get().map(|cap| Bucket::new(cap, clock::now(), None));
 		Self {
 			stream,
