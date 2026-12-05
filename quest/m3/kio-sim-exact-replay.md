@@ -22,7 +22,7 @@ Today `KIO_SIM_SEED` fixes kio's own scheduler, clock, and `rng`, and the
 module docs promise a bit-exact replay, but other inputs still differ from
 run to run. A downstream sweep built on the simulator diverged on the first
 two, found by diffing two runs of one seed and then logging every kio poll
-and wake; review of this plan found the other two:
+and wake; review of this plan found the third:
 
 - **std hash keys.** std keys each thread's `HashMap` and `HashSet` from
   `getrandom` the first time it creates a `RandomState`. Iteration order then decides what a
@@ -80,10 +80,9 @@ Agent's choices, for the implementer to revisit:
   compares a trace each writes. kio supplies the schedule trace itself (each
   poll and wake by per-run task id, with spawn locations for diagnostics,
   since tasks spawned at one site share a location); a caller may add its own.
-- Verify a second way: tests whose schedule depends on `HashMap` iteration,
-  on `select!` order, and on allocation order each replay under the opt-in,
-  and the first two diverge with the seeding disabled, so the check is shown
-  to catch them.
+- Verify a second way: tests whose schedule depends on `HashMap` iteration
+  and on `select!` order each replay under the opt-in, and diverge with the
+  seeding disabled, so the check is shown to catch them.
 - Correct the replay promise in the `sim` module docs and in
   `doc/lib/rs/kio.md`: a plain run's seed covers kio's own scheduler, clock,
   and `rng`, and only the opt-in covers std hashing, tokio, and process-wide

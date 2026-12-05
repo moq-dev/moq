@@ -1,5 +1,5 @@
-//! An ordered hash map built on std alone, so the model stays within what translates to other
-//! languages from source.
+//! An ordered hash map built on std and hashbrown, which the model already uses, so it
+//! translates to other languages from source as `hashlink`'s `unsafe` list does not.
 
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
@@ -200,29 +200,11 @@ impl<K: Clone + Eq + Hash, V, S: BuildHasher> Ordered<K, V, S> {
 		Some(self.take(node))
 	}
 
-	/// The entry at the front.
-	pub fn front(&self) -> Option<(&K, &V)> {
-		let (key, value) = self.entry(self.ends?.front);
-		Some((key, value))
-	}
-
 	pub fn pop_front(&mut self) -> Option<(K, V)> {
 		let node = self.ends?.front;
 		let (key, value) = self.take(node);
 		self.map.remove(&key);
 		Some((key, value))
-	}
-
-	/// Move the entry under `key`, if there is one, to the back.
-	pub fn move_to_back<Q>(&mut self, key: &Q)
-	where
-		K: Borrow<Q>,
-		Q: Hash + Eq + ?Sized,
-	{
-		if let Some(&node) = self.map.get(key) {
-			self.unlink(node);
-			self.link(node, false);
-		}
 	}
 
 	/// The entries, front to back.
@@ -265,10 +247,9 @@ mod tests {
 		assert_eq!(map.insert_front("b", 5), Some(2));
 		assert_eq!(order(&map), [("b", 5), ("c", 3), ("a", 4)]);
 
-		map.move_to_back("b");
-		map.move_to_back("missing");
+		assert_eq!(map.pop_front(), Some(("b", 5)));
+		assert_eq!(map.insert("b", 5), None);
 		assert_eq!(order(&map), [("c", 3), ("a", 4), ("b", 5)]);
-		assert_eq!(map.front(), Some((&"c", &3)));
 		assert_eq!(map.pop_front(), Some(("c", 3)));
 		assert_eq!(map.remove_entry("b"), Some(("b", 5)));
 		assert_eq!(map.keys().copied().collect::<Vec<_>>(), ["a"]);
@@ -295,19 +276,21 @@ mod tests {
 						proptest::prop_assert_eq!(got, old);
 					}
 					2 => proptest::prop_assert_eq!(map.remove(&key), at.map(|at| list.remove(at).1)),
+					// Rotate the front to the back, as `WeakCache`'s sweep does.
 					3 => {
-						if let Some(at) = at {
-							let entry = list.remove(at);
+						if !list.is_empty() {
+							let entry = list.remove(0);
 							list.push(entry);
 						}
-						map.move_to_back(&key);
+						if let Some((key, value)) = map.pop_front() {
+							map.insert(key, value);
+						}
 					}
 					_ => proptest::prop_assert_eq!(map.pop_front(), (!list.is_empty()).then(|| list.remove(0))),
 				}
 				let entries: Vec<_> = map.iter().map(|(k, v)| (*k, *v)).collect();
 				proptest::prop_assert_eq!(&entries, &list);
 				proptest::prop_assert_eq!(map.len(), list.len());
-				proptest::prop_assert_eq!(map.front().map(|(k, v)| (*k, *v)), list.first().copied());
 			}
 		}
 	}

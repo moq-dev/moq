@@ -126,12 +126,11 @@ where
 	/// Probe a bounded, rotating window, unlinking closed entries in place.
 	fn gc(&mut self) {
 		for _ in 0..self.map.len().min(GC_PROBE) {
-			let Some((key, entry)) = self.map.front() else { break };
-			let (key, closed) = (key.clone(), entry.is_closed());
-			if closed {
-				self.map.remove(&key);
-			} else {
-				self.map.move_to_back(&key);
+			let Some((key, entry)) = self.map.pop_front() else {
+				break;
+			};
+			if !entry.is_closed() {
+				self.map.insert(key, entry);
 			}
 		}
 	}

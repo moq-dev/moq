@@ -20,10 +20,11 @@ rust2-ts stays general, translating safe dependencies from source and refusing `
 and trait objects, so the moq-specific changes are made here. None of these changes
 behavior.
 
-- `Track` and `FrameContent` take a unique id at construction, a `u64` from a counter, and
-  key `cache.rs`'s deadlines and `frame.rs`'s per-group frames by it in place of their
-  addresses (`Arc::as_ptr(..) as usize`, and `ptr::from_ref(self) as usize` in `Drop`).
-  rust2-ts refuses every address read, while `ptr::eq` and `Arc::ptr_eq` translate.
+- `Track` takes a unique id at construction, a `u64` from a counter, and keys `cache.rs`'s
+  deadlines by it in place of its address (`Arc::as_ptr(..) as usize`). `FrameContent`'s
+  `Drop` matches its row in `frame.rs`'s per-group frames with `ptr::eq` against the row's
+  weak handle instead of `ptr::from_ref(self) as usize`. rust2-ts refuses every address
+  read, while `ptr::eq` and `Arc::ptr_eq` translate.
 - The internal `unsafe`: `model/group.rs`'s `MaybeUninit` frame ring, `NonNull` in
   `track.rs` and `track/demand/ranges.rs`, `frame.rs`'s `Segment`, and kio's lock-free
   `log`. Each is either rewritten in safe Rust for both builds, at measured native cost, or
