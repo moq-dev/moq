@@ -4011,13 +4011,7 @@ impl Publisher {
 	) -> Poll<(crate::Path, Result<Answer, Error>)> {
 		// Registered before the take, so a wake landing between them is not lost.
 		*woken.owner.lock().unwrap() = Some(waiter.waker().clone());
-		// Each stream bounds the GOAWAYs it skips per poll; a pass takes at most 32 streams,
-		// leaving the rest queued for the next.
-		let mut suffixes = {
-			let mut queued = woken.suffixes.lock().unwrap();
-			let rest = queued.len().saturating_sub(32);
-			queued.split_off(rest)
-		};
+		let mut suffixes = std::mem::take(&mut *woken.suffixes.lock().unwrap());
 		while let Some(suffix) = suffixes.pop() {
 			let Some(request) = requests.get_mut(&suffix) else {
 				continue;
@@ -4073,17 +4067,10 @@ impl Publisher {
 			if current && now < *deadline {
 				break;
 			}
-			// One this pass left queued may hold its answer, so it is read before it is late.
-			if current && woken.suffixes.lock().unwrap().contains(suffix) {
-				break;
-			}
 			let (_, suffix) = inflight.pop_front().expect("just peeked");
 			if current {
 				return Poll::Ready((suffix, Ok(Answer::Late)));
 			}
-		}
-		if !woken.suffixes.lock().unwrap().is_empty() {
-			waiter.waker().wake_by_ref();
 		}
 		Poll::Pending
 	}
