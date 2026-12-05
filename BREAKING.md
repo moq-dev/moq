@@ -125,7 +125,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
   - `moq-binary` / `@moq/binary`: Opaque byte streams are ordinary raw tracks with optional compression.
   - `moq-native`: Renamed to `moq-tokio` before this window; removed from workspace.
   - `moq-room` (Rust), `moq-wasm` / `@moq/wasm`: Unmaintained / replaced by native SDKs and pure-JS `@moq/net`.
-  - `moq-loc` / `@moq/loc`: Folded into `moq_mux::container::loc` (`Frame`, now `#[non_exhaustive]` with `Frame::new`, `encode`, `decode`, `Error`) and `@moq/hang/container`'s `Loc` (`Frame`, `encode`, `decode` beside `Format`); both names get a pointer release (`quest/m3/release/retired-names.md`).
+  - `moq-loc` / `@moq/loc`: Folded into `moq_mux::container::loc` (`Frame`, now `#[non_exhaustive]` with `Frame::new`, `encode`, `decode`, `Error`) and `@moq/hang/container`'s `Loc` (`Frame`, `encode`, `decode` beside `Format`); `moq-loc` gets a crates.io pointer release and `@moq/loc` an npm deprecation (`quest/m3/release/retired-names.md`).
   - `@moq/hang/util`: Cut. `Aac`, `Opus`, and `Hex` (`toBytes`/`fromBytes`) move to `@moq/hang/catalog`; `Assets`, `Gesture`, `Hacks`, and `Libav` move to a private package bundled into `@moq/watch` and `@moq/publish`. `@moq/hang` drops its LGPL `@moq/libav` dependency and every browser global read at import.
   - `@moq/video`, `@moq/stats`: Never published at `0.22.0`; private workspace packages, with the renderer bundled into `@moq/watch` and `@moq/publish` (which keep re-exporting its `Backend` and `Canvas` types).
   - `@moq/boy` (`#8446`): Moved to `demo/boy` (application demo, not a library).
