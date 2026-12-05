@@ -7168,7 +7168,7 @@ test.each(["handed out", "buffered"])("an end below a group another copy %s leav
 test.each([
 	["fails", (answer: Lister) => answer.abort(new Error("old route failed"))],
 	["ends", (answer: Lister) => answer.end()],
-	["changes", (answer: Lister) => answer.add("gone", { info: INFO })],
+	["changes", (answer: Lister) => answer.add("gone", { type: "track", info: INFO })],
 ])("a listing follows the source that took over as the old one's listing %s", async (_, end) => {
 	const front = new Front();
 	const a = new BroadcastProducer();
@@ -7209,8 +7209,8 @@ test("a concluded front's listing keeps its closed source's finishes", async () 
 	const a = new BroadcastProducer();
 	const from = a.consume();
 	const answer = wireOf(from).lister();
-	answer.add("seq", { info: INFO });
-	answer.add("live", { info: INFO });
+	answer.add("seq", { type: "track", info: INFO });
+	answer.add("live", { type: "track", info: INFO });
 	answer.synced();
 	front.serve(from);
 	const tracks = front.consumer.tracks();
@@ -7225,7 +7225,7 @@ test("a concluded front's listing keeps its closed source's finishes", async () 
 	answer.finish("seq");
 	a.close();
 	front.conclude();
-	expect(await tracks.next()).toMatchObject({ kind: "finished", name: "seq" });
+	expect(await tracks.next()).toMatchObject({ kind: "finished", name: "seq", type: "track" });
 	expect(await tracks.next()).toBeUndefined();
 });
 
@@ -7271,7 +7271,7 @@ test("a front's listing leaves no registration behind per event", async () => {
 	});
 	expect(await tracks.next()).toMatchObject({ kind: "synced" });
 	for (let i = 0; i < 20; i++) {
-		answer.add(`track${i}`, { info: INFO });
+		answer.add(`track${i}`, { type: "track", info: INFO });
 		expect(await tracks.next()).toMatchObject({ kind: "added", name: `track${i}` });
 	}
 	expect(Math.max(0, ...[...live.values()].map((pending) => pending.size))).toBeLessThanOrEqual(2);

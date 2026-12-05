@@ -40,7 +40,7 @@ import {
 	staleHole,
 } from "../internal.ts";
 import { GRACE } from "../ledger.ts";
-import type { Lister } from "../listing.ts";
+import type { Kind, Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
 import { sendOrder } from "../priority.ts";
@@ -1326,7 +1326,7 @@ export class Subscriber {
 		// kind is a namespace apart.
 		const listedTracks = new Set<string>();
 		const listedDatagrams = new Set<string>();
-		const listed = (datagrams?: boolean) => (datagrams ? listedDatagrams : listedTracks);
+		const listed = (type: Kind) => (type === "datagrams" ? listedDatagrams : listedTracks);
 		const unused = new AbortController();
 		const stop = AbortSignal.any([unused.signal, revoked.signal, this.#closed.signal]);
 		const disposeWanted = lister.wanted.subscribe((wanted) => {
@@ -1356,24 +1356,24 @@ export class Subscriber {
 					return;
 				}
 				if (event.kind === "added") {
-					if (listed(event.datagrams).has(event.name))
+					if (listed(event.type).has(event.name))
 						throw new ProtocolViolation(`track listed twice: ${event.name}`);
 					if (!this.#announces.tryAcquire()) {
 						throw new SessionError(SessionCode.TooManyRequests, { reason: "too many listed tracks" });
 					}
-					listed(event.datagrams).add(event.name);
-					if (event.datagrams) {
+					listed(event.type).add(event.name);
+					if (event.type === "datagrams") {
 						const info = { priority: event.info.priority, timescale: event.info.timescale ?? null };
-						lister.add(event.name, { datagrams: true, info });
+						lister.add(event.name, { type: "datagrams", info });
 					} else {
-						lister.add(event.name, { info: this.#toModelInfo(event.info) });
+						lister.add(event.name, { type: "track", info: this.#toModelInfo(event.info) });
 					}
 				} else if (event.kind === "removed" || event.kind === "finished") {
-					if (!listed(event.datagrams).delete(event.name))
+					if (!listed(event.type).delete(event.name))
 						throw new ProtocolViolation(`unlisted track removed: ${event.name}`);
 					this.#announces.release();
-					if (event.kind === "finished") lister.finish(event.name, event.datagrams);
-					else lister.remove(event.name, event.datagrams);
+					if (event.kind === "finished") lister.finish(event.name, event.type);
+					else lister.remove(event.name, event.type);
 				} else {
 					if (synced) throw new ProtocolViolation("duplicate SYNCED");
 					synced = true;

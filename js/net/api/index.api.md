@@ -98,12 +98,13 @@ export namespace Broadcast {
 		track(name: string): Track.Consumer;
 		tracks(): Broadcast.Tracks;
 	}
+	export type Kind = "track" | "datagrams";
 	export type Listed = {
-		datagrams?: false;
 		info: Track.Info;
+		type: "track";
 	} | {
-		datagrams: true;
 		info: Datagram.Info;
+		type: "datagrams";
 	};
 	export class Producer {
 		constructor();
@@ -126,13 +127,13 @@ export namespace Broadcast {
 	} & Broadcast.Listed | {
 		kind: "synced";
 	} | {
-		datagrams?: boolean;
 		kind: "removed";
 		name: string;
+		type: Broadcast.Kind;
 	} | {
-		datagrams?: boolean;
 		kind: "finished";
 		name: string;
+		type: Broadcast.Kind;
 	};
 }
 
