@@ -33,9 +33,8 @@ VERIFIERS="rust"
 # can't silently stop exercising one. Override with --algorithms / TOKEN_ALGORITHMS.
 ALGORITHMS="${TOKEN_ALGORITHMS:-HS256,EdDSA,ES256,RS256}"
 
-# The Rust CLI under test, as a command prefix: the same `moq` binary smoke.sh
-# tests (CLI_BIN, else PATH), since moq-token-cli was folded into `moq auth`
-# (moq-dev/moq#3684). TOKEN_BIN overrides the whole prefix.
+# The Rust CLI under test, as a command prefix: `moq auth` from the same `moq`
+# binary smoke.sh tests (CLI_BIN, else PATH). TOKEN_BIN overrides the whole prefix.
 TOKEN="${TOKEN_BIN:-${CLI_BIN:-moq} auth}"
 
 # The published Docker image for the `rust-docker` cell. Untagged = :latest, the
