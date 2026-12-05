@@ -2594,7 +2594,8 @@ fn a_demand_callback_reads_its_priority_after_the_track_is_freed() {
 
 	/// What the callback saw: its code, then the priority query's return code and result.
 	struct Query {
-		watcher: std::sync::atomic::AtomicU32,
+		// Set once the test has the ID; the runtime may run the callback before then.
+		watcher: std::sync::OnceLock<u32>,
 		tx: mpsc::Sender<(i32, i32, bool, i8)>,
 	}
 
@@ -2602,13 +2603,7 @@ fn a_demand_callback_reads_its_priority_after_the_track_is_freed() {
 		let query = unsafe { &*(user_data as *const Query) };
 		let (mut present, mut priority) = (false, 0);
 		let ret = match code > 0 {
-			true => unsafe {
-				moq_datagram_demand_priority(
-					query.watcher.load(std::sync::atomic::Ordering::SeqCst),
-					&mut present,
-					&mut priority,
-				)
-			},
+			true => unsafe { moq_datagram_demand_priority(*query.watcher.wait(), &mut present, &mut priority) },
 			false => 0,
 		};
 		let _ = query.tx.send((code, ret, present, priority));
@@ -2647,9 +2642,7 @@ fn a_demand_callback_reads_its_priority_after_the_track_is_freed() {
 			.publish
 			.datagrams_demand(Id::try_from(track).unwrap(), callback)
 			.unwrap();
-		unsafe { &*user_data }
-			.watcher
-			.store(u32::from(watcher), std::sync::atomic::Ordering::SeqCst);
+		unsafe { &*user_data }.watcher.set(u32::from(watcher)).unwrap();
 		state.publish.datagrams_free(Id::try_from(track).unwrap()).unwrap();
 	}
 

@@ -82,15 +82,18 @@ impl Raw {
 			Self::Held(track) => track.subscribe(None),
 			Self::Released(released) => {
 				// An in-process track's info is known, so its subscription resolves at once, even
-				// once the track has ended.
-				if let std::task::Poll::Ready(Ok(subscriber)) =
-					released.track.subscribe(None).poll_ok(&kio::Waiter::noop())
+				// once the track has ended. One sealed cleanly ended unread when this handle failed,
+				// so it would pass the failure off as a complete track.
+				let waiter = kio::Waiter::noop();
+				if let std::task::Poll::Ready(Ok(mut subscriber)) = released.track.subscribe(None).poll_ok(&waiter)
+					&& !matches!(subscriber.poll_finished(&waiter), std::task::Poll::Ready(Ok(_)))
 				{
 					return subscriber;
 				}
-				// Only a track still staged, or ended before it was, has no info to resolve with.
-				// Nothing will serve it from this handle, so a stand-in under the same identity,
-				// dropped unfinished, ends the subscriber as the track ended its readers.
+				// A track still staged, or ended before it was, has no info to resolve with, and
+				// one sealed reports no failure. Nothing will serve it from this handle, so a
+				// stand-in under the same identity, dropped unfinished, ends the subscriber as
+				// dropping a read track does.
 				let broadcast = released.track.broadcast().clone().produce();
 				let track = broadcast
 					.create_track(released.track.name(), released.info.clone())

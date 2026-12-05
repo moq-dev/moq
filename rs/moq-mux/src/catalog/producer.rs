@@ -35,6 +35,8 @@ struct State<E: CatalogExt> {
 
 	/// The catalog tracks, shared by every clone so a failure ends them for all of them.
 	outputs: Outputs<E>,
+	/// Set once `outputs` failed, for [`Producer::consume`] to read without the lock.
+	failed: Arc<std::sync::atomic::AtomicBool>,
 
 	/// The broadcast's shared clock, advertised as the catalog's `sync.clock`. Every importer on this
 	/// catalog reads it (the same timeline), so timestamps they synthesize when a caller has none
@@ -59,6 +61,14 @@ struct State<E: CatalogExt> {
 }
 
 impl<E: CatalogExt> State<E> {
+	/// Drop open tracks after `err`, and flag it for readers opened later.
+	fn fail(&mut self, err: crate::Error) {
+		self.outputs.fail(err);
+		if matches!(self.outputs, Outputs::Failed(_)) {
+			self.failed.store(true, std::sync::atomic::Ordering::Release);
+		}
+	}
+
 	/// Whether a buffering gate opens now: no reservation is outstanding and the catalog lists a
 	/// track. The track scan runs last, so releasing each of many reservations stays linear.
 	fn gate_opens(&mut self) -> bool {
@@ -515,6 +525,9 @@ pub struct Producer<E: CatalogExt = ()> {
 	/// may do so while it holds a [`Guard`]) and keeps no track producer alive. Once a failure
 	/// drops the track, readers opened from it see [`Dropped`](moq_net::Error::Dropped).
 	reader: moq_net::track::Consumer,
+	/// Whether a failure dropped the catalog tracks: one nobody read then ends cleanly, so a reader
+	/// opened afterwards learns of the failure here instead.
+	failed: Arc<std::sync::atomic::AtomicBool>,
 
 	/// Keeps the broadcast open while the catalog is, so a publisher may hand its own handle to a
 	/// media producer and drop it. Declared after `current`, so the last clone drops the catalog
@@ -545,6 +558,7 @@ impl<E: CatalogExt> Clone for Producer<E> {
 			broadcast: self.broadcast.clone(),
 			current: self.current.clone(),
 			reader: self.reader.clone(),
+			failed: self.failed.clone(),
 			intervals: self.intervals.clone(),
 			max_age: self.max_age,
 			bandwidth: self.bandwidth.clone(),
@@ -696,6 +710,7 @@ impl<E: CatalogExt> Producer<E> {
 		let json_config = moq_json::snapshot::Config::default().with_deltas(false);
 		let hang = moq_json::snapshot::Producer::new(hang_track.clone(), json_config);
 		let reader = hang_track.consume();
+		let failed = Arc::<std::sync::atomic::AtomicBool>::default();
 
 		Ok(Self {
 			report,
@@ -712,6 +727,7 @@ impl<E: CatalogExt> Producer<E> {
 					#[cfg(test)]
 					published: Arc::default(),
 				}),
+				failed: failed.clone(),
 				clock,
 				anchored,
 				estimates: Throttle::default(),
@@ -719,6 +735,7 @@ impl<E: CatalogExt> Producer<E> {
 				msf: Msf::default(),
 			})),
 			reader,
+			failed,
 			intervals: Default::default(),
 			max_age: config.max_age,
 			bandwidth: config.bandwidth,
@@ -831,13 +848,12 @@ impl<E: CatalogExt> Producer<E> {
 	/// The catalog for an edit no caller times, such as a rendition's config or a measured estimate,
 	/// published at [`next_timestamp`](Self::next_timestamp) under the lock.
 	pub(crate) fn edit(&mut self) -> crate::Result<Guard<'_, E>> {
-		let hold = kio::hold();
 		let state = take(&self.current);
 		state.outputs.open()?;
 
 		Ok(Guard {
 			state,
-			_hold: hold,
+			hold: None,
 			updated: false,
 			stamp: Stamp::Unstamped,
 		})
@@ -1104,7 +1120,7 @@ impl<E: CatalogExt> Producer<E> {
 		};
 		if let Err(err) = tracks.emit(&state.catalog, &mut state.msf, &state.clock, at) {
 			tracing::error!(%err, "failed to publish the catalog, dropping its tracks");
-			state.outputs.fail(err);
+			state.fail(err);
 		}
 	}
 
@@ -1298,9 +1314,12 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// Create a consumer for this catalog, receiving updates as they're published.
 	///
-	/// Safe to call while a [`Guard`] is held. Once a failed publish dropped the catalog tracks, the
-	/// consumer ends with [`Dropped`](moq_net::Error::Dropped).
+	/// Safe to call while a [`Guard`] is held. Once a failed publish dropped the catalog tracks, a
+	/// consumer opened before ends with [`Dropped`](moq_net::Error::Dropped), and this returns it.
 	pub fn consume(&self) -> Result<Consumer<E>, moq_net::Error> {
+		if self.failed.load(std::sync::atomic::Ordering::Acquire) {
+			return Err(moq_net::Error::Dropped);
+		}
 		Ok(Consumer::new(self.reader.clone()))
 	}
 
@@ -1346,7 +1365,7 @@ impl<E: CatalogExt> Producer<E> {
 				if let Some(report) = &self.report {
 					report.close();
 				}
-				state.outputs.fail(err.clone());
+				state.fail(err.clone());
 				Err(err)
 			}
 		}
@@ -1369,8 +1388,9 @@ pub struct Guard<'a, E: CatalogExt = ()> {
 	state: MutexGuard<'a, State<E>>,
 	/// Holds back the wakes a publish or a failure (dropping the tracks) causes until `state`
 	/// unlocks, which it does first as the earlier field: a reader woken inline may reach the
-	/// catalog through a clone, which would deadlock on the held lock.
-	_hold: kio::Hold,
+	/// catalog through a clone, which would deadlock on the held lock. Opened only to publish,
+	/// so the caller's own edit wakes whatever it signals.
+	hold: Option<kio::Hold>,
 	updated: bool,
 	stamp: Stamp<E>,
 }
@@ -1416,6 +1436,7 @@ impl<E: CatalogExt> Guard<'_, E> {
 	/// Unlike a drop, a failure here leaves the tracks open: the caller has the error and decides
 	/// what to do with it, such as undoing the offending edit and committing again.
 	pub fn commit(mut self) -> crate::Result<()> {
+		self.hold.get_or_insert_with(kio::hold);
 		self.publish()
 	}
 
@@ -1668,6 +1689,7 @@ impl Guard<'_, Extra> {
 
 impl<E: CatalogExt> Drop for Guard<'_, E> {
 	fn drop(&mut self) {
+		self.hold.get_or_insert_with(kio::hold);
 		if let Err(err) = self.publish() {
 			if matches!(self.stamp, Stamp::Refused) {
 				// Undone, so the catalog is as it was: the next edit can go out.
@@ -1677,7 +1699,7 @@ impl<E: CatalogExt> Drop for Guard<'_, E> {
 			if !std::thread::panicking() {
 				tracing::error!(%err, "failed to publish the catalog on guard drop, dropping its tracks");
 			}
-			self.state.outputs.fail(err);
+			self.state.fail(err);
 		}
 	}
 }
@@ -2285,11 +2307,7 @@ mod test {
 				handle.modify(handle.next_timestamp()),
 				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
 			));
-			let mut reader = handle.consume().unwrap();
-			assert!(matches!(
-				reader.poll_next(&waiter),
-				Poll::Ready(Err(crate::Error::Moq(moq_net::Error::Dropped)))
-			));
+			assert!(matches!(handle.consume(), Err(moq_net::Error::Dropped)));
 		}
 		assert!(matches!(
 			copy.finish(),
@@ -2313,7 +2331,8 @@ mod test {
 			let free = self.catalog.current.try_lock().is_ok();
 			if free {
 				self.catalog.snapshot();
-				self.catalog.consume().unwrap();
+				// Refused once failed; it must only not block.
+				let _ = self.catalog.consume();
 			}
 			// Not `unwrap`: a panic in a wake running from a destructor would abort the test.
 			self.woken.lock().unwrap_or_else(|p| p.into_inner()).push(free);
@@ -2338,6 +2357,57 @@ mod test {
 		let mut reader = catalog.consume().unwrap();
 		assert!(reader.poll_next(&waiter).is_pending());
 		(wake, reader, waiter)
+	}
+
+	/// A failure nobody was reading still reaches a reader opened afterwards, though the dropped
+	/// track, unread, ended cleanly.
+	#[test]
+	fn a_reader_opened_after_an_unread_failure_sees_it() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let config = Config::default().with_catalog(Catalog::<Extra>::default());
+		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
+		catalog
+			.modify(catalog.next_timestamp())
+			.unwrap()
+			.set_section("big", "x".repeat(crate::jitter::MAX_BYTES + 1).into())
+			.unwrap();
+		assert!(matches!(catalog.consume(), Err(moq_net::Error::Dropped)));
+	}
+
+	/// An open guard holds back only its own publish's wakes: one the caller's edit causes elsewhere
+	/// lands at once, so a caller waiting on its acknowledgement doesn't stall.
+	#[test]
+	fn an_open_guard_lets_other_wakes_through() {
+		struct Flag(std::sync::atomic::AtomicBool);
+		impl std::task::Wake for Flag {
+			fn wake(self: Arc<Self>) {
+				self.wake_by_ref();
+			}
+			fn wake_by_ref(self: &Arc<Self>) {
+				self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+			}
+		}
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let config = Config::default().with_catalog(Catalog::<Extra>::default());
+		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
+		let other = kio::Shared::new(0u8);
+		let flag = Arc::new(Flag(Default::default()));
+		let waiter = kio::Waiter::new(std::task::Waker::from(flag.clone()));
+		let ready = |value: &kio::Ref<'_, u8>| match **value {
+			0 => Poll::Pending,
+			_ => Poll::Ready(()),
+		};
+		assert!(other.poll(&waiter, ready).is_pending());
+
+		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		guard.set_section("note", "x".into()).unwrap();
+		*other.lock() = 1;
+		assert!(
+			flag.0.load(std::sync::atomic::Ordering::SeqCst),
+			"held back by the guard"
+		);
+		guard.commit().unwrap();
 	}
 
 	/// The failure dropping the catalog tracks wakes their readers only after the guard unlocks, so a

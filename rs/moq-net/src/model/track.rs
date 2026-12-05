@@ -7866,6 +7866,10 @@ impl Drop for Requests {
 		// own publisher's starts it left unproduced are skipped first, under the track lock
 		// (then the fills lock, as everywhere): a reader waiting on one sees the skip, not the
 		// closed fill. A start a taken fill still answers stays with that fill.
+		//
+		// Ending a queued fill wakes its fetch, which reads the track inline: wakes wait for
+		// both locks to drop.
+		let _hold = kio::hold();
 		let Ok(mut state) = TrackState::modify(&self.state) else {
 			self.fills.lock().remove_handler(self.generation);
 			return;
@@ -30679,6 +30683,47 @@ mod test {
 		drop(producer);
 		assert!(fetch.await.is_err());
 		drop(dynamic);
+	}
+
+	/// Dropping the last fill handler ends a fetch it queued with the track unlocked, since the
+	/// fetch's wake may poll it inline, and polling reads the track.
+	#[test]
+	#[cfg(feature = "async")]
+	fn dropping_the_last_handler_wakes_its_queued_fetch_unlocked() {
+		struct Inline {
+			fetch: Mutex<Option<kio::Pending<Fetching>>>,
+			answered: std::sync::atomic::AtomicBool,
+		}
+		impl std::task::Wake for Inline {
+			fn wake(self: Arc<Self>) {
+				self.wake_by_ref();
+			}
+			fn wake_by_ref(self: &Arc<Self>) {
+				// Polled under the track lock, this hangs.
+				let Ok(mut fetch) = self.fetch.try_lock() else { return };
+				let Some(fetch) = fetch.as_mut() else { return };
+				if kio::Task::poll(&mut **fetch, &kio::Waiter::noop()).is_ready() {
+					self.answered.store(true, std::sync::atomic::Ordering::SeqCst);
+				}
+			}
+		}
+
+		let producer = track_producer("test", Info::timed());
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		let inline = Arc::new(Inline {
+			fetch: Mutex::new(Some(consumer.fetch_group(5, None))),
+			answered: Default::default(),
+		});
+		let waiter = kio::Waiter::new(std::task::Waker::from(inline.clone()));
+		let queued = kio::Task::poll(&mut **inline.fetch.lock().unwrap().as_mut().unwrap(), &waiter);
+		assert!(queued.is_pending(), "queued for the handler");
+		drop(dynamic);
+		assert!(
+			inline.answered.load(std::sync::atomic::Ordering::SeqCst),
+			"the fetch ended once its handler left"
+		);
+		drop(producer);
 	}
 
 	/// A finished track's handler stops too once its last producer drops, so a fill loop over a

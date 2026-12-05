@@ -280,6 +280,25 @@ impl Track {
 mod tests {
 	use super::*;
 
+	/// A first record that fails with nobody reading still fails a later subscriber, though the
+	/// released track, unread, ended cleanly.
+	#[test]
+	fn a_late_subscriber_sees_an_unread_failure() {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default())
+			.unwrap();
+		let mut producer = Producer::<std::collections::BTreeMap<(u8, u8), u8>>::new(track, Config::default());
+		let bad = std::collections::BTreeMap::from([((1, 2), 3)]);
+		assert!(producer.append(&bad, moq_net::Timestamp::unscaled(0)).is_err());
+
+		let mut late = producer.consume();
+		assert!(matches!(
+			late.poll_recv_group(&kio::Waiter::noop()),
+			std::task::Poll::Ready(Err(_))
+		));
+	}
+
 	/// A first record that fails to encode releases the track while the producer is locked, and the
 	/// reader waiting for that record, polled inline by its wake, must find the lock free.
 	#[test]
