@@ -1,0 +1,23 @@
+{
+	"name": "@moq/demo-relay-free",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "vite build",
+		"check": "bun check --no-script",
+		"smoke": "bun run smoke.ts"
+	},
+	"dependencies": {
+		"@moq/common": "workspace:^",
+		"@moq/json": "workspace:^",
+		"@moq/net": "workspace:^",
+		"@moq/watch": "workspace:^"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.4.5",
+		"playwright": "1.64.1",
+		"typescript": "7.0.2",
+		"vite": "^8.3.8"
+	}
+}

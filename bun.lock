@@ -80,6 +80,22 @@
         "vite": "^8.3.8",
       },
     },
+    "demo/relay-free": {
+      "name": "@moq/demo-relay-free",
+      "version": "0.1.0",
+      "dependencies": {
+        "@moq/common": "workspace:^",
+        "@moq/json": "workspace:^",
+        "@moq/net": "workspace:^",
+        "@moq/watch": "workspace:^",
+      },
+      "devDependencies": {
+        "@types/bun": "^1.4.5",
+        "playwright": "1.64.1",
+        "typescript": "7.0.2",
+        "vite": "^8.3.8",
+      },
+    },
     "demo/vr": {
       "name": "@moq/demo-vr",
       "dependencies": {
@@ -873,6 +889,8 @@
     "@moq/demo-boy": ["@moq/demo-boy@workspace:demo/boy"],
 
     "@moq/demo-carla": ["@moq/demo-carla@workspace:demo/carla/web"],
+
+    "@moq/demo-relay-free": ["@moq/demo-relay-free@workspace:demo/relay-free"],
 
     "@moq/demo-vr": ["@moq/demo-vr@workspace:demo/vr"],
 
