@@ -456,6 +456,14 @@ impl MoqContainerFormat {
 		Arc::new(Self(moq_mux::import::ContainerFormat::Fmp4))
 	}
 
+	/// Regular MP4, with its `moov` before or after its media, or fragmented, split into one frame
+	/// per sample. With the `moov` last, its media is held until the `moov` arrives, and a write
+	/// past 64 MiB of it fails; `ffmpeg -movflags +faststart` moves the `moov` to the front.
+	#[uniffi::constructor]
+	pub fn mp4() -> Arc<Self> {
+		Arc::new(Self(moq_mux::import::ContainerFormat::Mp4))
+	}
+
 	/// Matroska / WebM.
 	#[uniffi::constructor]
 	pub fn mkv() -> Arc<Self> {
@@ -796,6 +804,7 @@ mod test {
 
 		let container = [
 			MoqContainerFormat::fmp4,
+			MoqContainerFormat::mp4,
 			MoqContainerFormat::mkv,
 			MoqContainerFormat::ts,
 			MoqContainerFormat::flv,
@@ -1412,7 +1421,7 @@ impl MoqMediaContainerProducer {
 	///
 	/// For a caller that knows its source's segmentation out of band. An fMP4 source carrying
 	/// `styp` atoms declares its own, so this is only needed when it doesn't, and formats with no
-	/// segment concept (MKV, TS, FLV) ignore it.
+	/// segment concept (MP4, MKV, TS, FLV) ignore it.
 	pub fn cut(&self) -> Result<(), MoqError> {
 		self.driver.check()?;
 		let result = (|| {

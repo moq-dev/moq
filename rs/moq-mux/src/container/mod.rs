@@ -30,6 +30,7 @@ mod writer;
 pub mod cts;
 pub mod flv;
 pub mod fmp4;
+pub mod isobmff;
 pub mod legacy;
 pub mod loc;
 pub mod mkv;

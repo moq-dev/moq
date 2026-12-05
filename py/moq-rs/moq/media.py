@@ -282,7 +282,7 @@ class ContainerProducer:
 
         An fMP4 source carrying ``styp`` atoms declares its own segments, so
         this is only needed when it doesn't. Formats with no segment concept
-        (MKV, TS, FLV) ignore it.
+        (MP4, MKV, TS, FLV) ignore it.
         """
         self._inner.cut()
 

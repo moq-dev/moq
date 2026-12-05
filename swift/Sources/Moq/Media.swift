@@ -359,7 +359,7 @@ public enum Media {
         /// Declare that the next chunk starts a new segment, rolling a group on every track.
         ///
         /// An fMP4 source carrying `styp` atoms declares its own, so this is only needed when it
-        /// doesn't; formats with no segment concept (MKV, TS, FLV) ignore it.
+        /// doesn't; formats with no segment concept (MP4, MKV, TS, FLV) ignore it.
         public func cut() throws {
             try ffi.cut()
         }

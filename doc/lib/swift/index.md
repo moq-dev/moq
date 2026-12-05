@@ -36,6 +36,9 @@ source timeline; omitting it keeps an independent offset. A timebase belongs to 
 broadcast and does not keep it open. `ContainerProducer` takes chunks split anywhere,
 so a raw byte stream needs no other importer.
 `.fmp4()` splits each fragment into one frame per sample.
+`.mp4()` does the same for a regular MP4, its `moov` before or after its media.
+A file with more than 64 MiB of media before a trailing `moov` is refused;
+`ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4` moves the `moov` to the front.
 For arrival-order reads, decode each group from `TrackConsumer.recvGroup()` with
 `Media.GroupConsumer(group:rendition:)`; frames carry container media time as they land.
 

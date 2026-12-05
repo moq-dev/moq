@@ -66,7 +66,10 @@ fn run_fmp4_select(data: &[u8], select: crate::select::Broadcast) -> crate::cata
 	let buf = bytes::BytesMut::from(data);
 	if let Err(err) = fmp4.decode(&buf) {
 		assert!(
-			!matches!(err, crate::Error::Cmaf(crate::container::fmp4::Error::UnknownTrack(_))),
+			!matches!(
+				err,
+				crate::Error::Isobmff(crate::container::isobmff::Error::UnknownTrack(_))
+			),
 			"a skipped track's fragment raised UnknownTrack: {err:?}"
 		);
 	}
@@ -437,7 +440,7 @@ fn container_aspect_pasp_rejects_invalid_ratios() {
 		});
 		assert!(matches!(
 			video_config_result(with_pasp(codec, horizontal, vertical)),
-			Err(crate::Error::Cmaf(super::Error::InvalidAspect(_)))
+			Err(crate::Error::Isobmff(super::Error::InvalidAspect(_)))
 		));
 	}
 	// Large intermediate dimensions are valid when the reduced ratio fits the catalog.
@@ -595,7 +598,7 @@ fn spherical_boxes_the_catalog_cannot_describe_are_refused() {
 			assert!(
 				matches!(
 					err,
-					crate::Error::Cmaf(crate::container::fmp4::Error::UnsupportedSpatial(_))
+					crate::Error::Isobmff(crate::container::isobmff::Error::UnsupportedSpatial(_))
 				),
 				"{name}: {err:?}"
 			);
@@ -650,7 +653,7 @@ fn aac_without_decoder_specific_info_is_rejected() {
 
 	assert!(matches!(
 		err,
-		crate::Error::Cmaf(crate::container::fmp4::Error::MissingDecoderSpecific)
+		crate::Error::Isobmff(crate::container::isobmff::Error::MissingDecoderSpecific)
 	));
 }
 
@@ -980,7 +983,7 @@ fn empty_samples_are_refused() {
 			assert!(
 				matches!(
 					import.decode(&fragment),
-					Err(crate::Error::Cmaf(super::Error::EmptySample))
+					Err(crate::Error::Isobmff(super::Error::EmptySample))
 				),
 				"empty import: explicit={explicit}, passthrough={passthrough}"
 			);
@@ -1026,7 +1029,7 @@ fn absolute_sample_bases_are_refused() {
 			import.decode(&init).unwrap();
 			assert!(matches!(
 				import.decode(&fragment),
-				Err(crate::Error::Cmaf(super::Error::UnsupportedBaseDataOffset))
+				Err(crate::Error::Isobmff(super::Error::UnsupportedBaseDataOffset))
 			));
 		}
 		assert!(matches!(
@@ -1095,7 +1098,7 @@ async fn shared_sample_bytes_are_refused() {
 			assert!(
 				matches!(
 					err,
-					crate::Error::Cmaf(crate::container::fmp4::Error::InvalidDataOffset)
+					crate::Error::Isobmff(crate::container::isobmff::Error::InvalidDataOffset)
 				),
 				"passthrough {passthrough}: {err:?}"
 			);
@@ -1233,7 +1236,7 @@ fn fieldless_runs_do_not_stall_the_segment_scan() {
 			assert!(
 				matches!(
 					fmp4.decode(&forged),
-					Err(crate::Error::Cmaf(super::Error::TooManySamples(_)))
+					Err(crate::Error::Isobmff(super::Error::TooManySamples(_)))
 				),
 				"{trafs} trafs, passthrough {passthrough}"
 			);
@@ -2266,7 +2269,7 @@ fn opus_dops_mapping_the_head_cannot_describe_is_refused() {
 		let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve());
 		let err = fmp4.decode(&bytes::BytesMut::from(data.as_slice())).unwrap_err();
 		assert!(
-			matches!(&err, crate::Error::Cmaf(super::Error::Opus(opus)) if opus.to_string() == expected.to_string()),
+			matches!(&err, crate::Error::Isobmff(super::Error::Opus(opus)) if opus.to_string() == expected.to_string()),
 			"{err:?}"
 		);
 		assert!(catalog.snapshot().audio.renditions.is_empty());
@@ -2714,7 +2717,7 @@ fn non_advancing_fragment_decode_time_is_rejected() {
 	assert!(
 		matches!(
 			err,
-			crate::Error::Cmaf(crate::container::fmp4::Error::NonMonotonicDecodeTime {
+			crate::Error::Isobmff(crate::container::isobmff::Error::NonMonotonicDecodeTime {
 				track: 2,
 				decode_time,
 				previous,
@@ -3114,7 +3117,7 @@ async fn import_refuses_a_restart() {
 	assert!(
 		matches!(
 			err,
-			crate::Error::Cmaf(crate::container::fmp4::Error::NonMonotonicDecodeTime { .. })
+			crate::Error::Isobmff(crate::container::isobmff::Error::NonMonotonicDecodeTime { .. })
 		),
 		"{err:?}"
 	);
@@ -3162,7 +3165,10 @@ fn a_second_moov_is_refused() {
 	fmp4.decode(&init).unwrap();
 	let err = fmp4.decode(&init).unwrap_err();
 	assert!(
-		matches!(err, crate::Error::Cmaf(crate::container::fmp4::Error::DuplicateMoov)),
+		matches!(
+			err,
+			crate::Error::Isobmff(crate::container::isobmff::Error::DuplicateMoov)
+		),
 		"{err:?}"
 	);
 }
@@ -3525,7 +3531,7 @@ fn oversized_text_sample_is_refused_before_staging() {
 	importer.decode(&webvtt_init("WEBVTT")).unwrap();
 	let err = importer.decode(&header).unwrap_err();
 	assert!(
-		matches!(err, crate::Error::Cmaf(super::Error::TextSampleTooLarge(refused)) if refused == size),
+		matches!(err, crate::Error::Isobmff(super::Error::TextSampleTooLarge(refused)) if refused == size),
 		"{err:?}"
 	);
 	assert_eq!(importer.decode(&[0xA5; 1024]).unwrap_err().to_string(), err.to_string());
@@ -3987,7 +3993,7 @@ async fn ttml_samples_without_cues_are_dropped() {
 	] {
 		let (result, ..) = import(&fragments);
 		assert!(
-			matches!(result, Err(crate::Error::Cmaf(super::Error::InvalidSubtitle(_)))),
+			matches!(result, Err(crate::Error::Isobmff(super::Error::InvalidSubtitle(_)))),
 			"{result:?}"
 		);
 	}
@@ -4043,7 +4049,7 @@ async fn unended_text_samples_are_refused() {
 	let (mut importer, _catalog) = import();
 	let result = importer.decode(&input);
 	assert!(
-		matches!(result, Err(crate::Error::Cmaf(super::Error::UnknownTrack(99)))),
+		matches!(result, Err(crate::Error::Isobmff(super::Error::UnknownTrack(99)))),
 		"{result:?}"
 	);
 	assert!(importer.finish().unwrap().failed().is_empty());
@@ -4073,7 +4079,7 @@ async fn unended_text_samples_are_refused() {
 		.unwrap();
 	let result = importer.decode(&webvtt_fragment(900, std::slice::from_ref(&doc), 1000));
 	assert!(
-		matches!(result, Err(crate::Error::Cmaf(super::Error::InvalidSubtitle(_)))),
+		matches!(result, Err(crate::Error::Isobmff(super::Error::InvalidSubtitle(_)))),
 		"{result:?}"
 	);
 	unended(importer, &catalog);
@@ -4097,7 +4103,7 @@ async fn unended_text_samples_are_refused() {
 			.unwrap();
 		let result = importer.decode(&input);
 		assert!(
-			matches!(result, Err(crate::Error::Cmaf(super::Error::UnknownTrack(99)))),
+			matches!(result, Err(crate::Error::Isobmff(super::Error::UnknownTrack(99)))),
 			"{result:?}"
 		);
 		unended(importer, &catalog);
@@ -4111,7 +4117,7 @@ async fn unended_text_samples_are_refused() {
 	// A discontinuity moved to another timeline, so the input itself is refused.
 	let result = importer.decode(&webvtt_fragment(1000, std::slice::from_ref(&doc), 1000));
 	assert!(
-		matches!(result, Err(crate::Error::Cmaf(super::Error::UnendedTextSample))),
+		matches!(result, Err(crate::Error::Isobmff(super::Error::UnendedTextSample))),
 		"{result:?}"
 	);
 
@@ -4130,7 +4136,7 @@ async fn unended_text_samples_are_refused() {
 	let (mut importer, _catalog) = import();
 	let result = importer.decode(&webvtt_fragment(0, &[vec![b' '; size]], 0));
 	assert!(
-		matches!(result, Err(crate::Error::Cmaf(super::Error::UnendedTextSampleTooLarge(len))) if len == size),
+		matches!(result, Err(crate::Error::Isobmff(super::Error::UnendedTextSampleTooLarge(len))) if len == size),
 		"{result:?}"
 	);
 }
