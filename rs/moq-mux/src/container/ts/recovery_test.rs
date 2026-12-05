@@ -1725,12 +1725,7 @@ fn leading_out(video: &Ledger, group: usize) -> usize {
 		.iter()
 		.filter(|unit| unit.group == group && unit.leading)
 		.collect();
-	// A precondition on the clip: an encoder that ignores the profile's GOP layout (x265 4.3+107
-	// dropped `radl`) encodes none.
-	assert!(
-		!units.is_empty(),
-		"group {group} has no leading pictures: the FFmpeg on PATH ignored the profile's GOP layout"
-	);
+	assert!(!units.is_empty(), "group {group} has leading pictures");
 	units.iter().filter(|unit| unit.output).count()
 }
 
@@ -1773,6 +1768,13 @@ async fn hevc_trims_only_orphaned_rasl() {
 /// HEVC RADL pictures reference only their own IDR, so after a skip or a cut they go out with it.
 #[tokio::test(start_paused = true)]
 async fn hevc_keeps_radl_after_a_hole() {
+	// Some x265 builds (4.3+107) retype each IDR for `radl` but encode no RADL pictures. The merge
+	// gate sets CI_STRICT, so there the precondition fails instead.
+	if let Err(reason) = encodes_radl(&Profile::Radl.clip().ts) {
+		assert!(std::env::var_os("CI_STRICT").is_none(), "{reason}");
+		eprintln!("skipping: {reason}");
+		return;
+	}
 	let run = recover(arm(Profile::Radl, skip_and_cut).breaks(0)).await;
 	let video = run.ledger(true);
 	assert_eq!(
@@ -1781,6 +1783,30 @@ async fn hevc_keeps_radl_after_a_hole() {
 		"RADL survives a hole"
 	);
 	assert_eq!(run.stats.release.gaps, 2);
+}
+
+/// Whether the clip's video holds RADL pictures (NAL types 6 and 7), else why not, naming the
+/// x265 build from the info SEI it writes.
+fn encodes_radl(ts: &[u8]) -> Result<(), String> {
+	let packets = ts.as_chunks::<188>().0;
+	let pid = payload(packets.iter().find(|p| starts_video(p)).expect("a video PES")).0;
+	let video: Vec<u8> = (packets.iter())
+		.map(payload)
+		.filter(|(p, ..)| *p == pid)
+		.flat_map(|(_, data, _)| data.iter().copied())
+		.collect();
+	if (video.windows(4)).any(|w| w[..3] == [0, 0, 1] && matches!((w[3] >> 1) & 0x3f, 6 | 7)) {
+		return Ok(());
+	}
+	let tag = b"x265 (build ";
+	let build = (video.windows(tag.len()).position(|w| w == tag))
+		.map(|at| &video[at..])
+		.map(|info| &info[..info.iter().position(|&b| b == b':').unwrap_or(info.len().min(64))])
+		.map(|info| String::from_utf8_lossy(info).into_owned());
+	Err(format!(
+		"{} encoded no RADL pictures for `radl=2`",
+		build.as_deref().unwrap_or("this x265 (no version SEI)")
+	))
 }
 
 /// A subscriber joining 2.3 s in starts on a whole group and loses nothing after it.
