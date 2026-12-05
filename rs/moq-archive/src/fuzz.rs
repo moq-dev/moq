@@ -58,7 +58,8 @@ fn object(data: &[u8], timed: bool) -> bool {
 	let encoded = object
 		.encode(timed)
 		.unwrap_or_else(|err| panic!("{object:?} does not encode: {err}"));
-	let again = Object::decode(encoded.clone(), timed).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
+	let again =
+		Object::decode(encoded.clone(), timed).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
 	assert_eq!(again, object, "{data:?}");
 	let start = object.start().expect("a decoded object has an entry");
 	let name = start.name().expect("a decoded object's start is within the IDs");
@@ -73,7 +74,9 @@ fn end(data: &[u8]) -> bool {
 	let Ok(end) = End::decode(data) else {
 		return false;
 	};
-	let encoded = end.encode().unwrap_or_else(|err| panic!("{end:?} does not encode: {err}"));
+	let encoded = end
+		.encode()
+		.unwrap_or_else(|err| panic!("{end:?} does not encode: {err}"));
 	let again = End::decode(&encoded).unwrap_or_else(|err| panic!("{encoded:?} does not decode: {err}"));
 	assert_eq!(again, end, "{data:?}");
 	true
@@ -174,7 +177,10 @@ pub fn seeds() -> Vec<Seed> {
 	push(Kind::Key, start.name().expect("a seed names").as_bytes());
 	push(Kind::Key, b".info");
 	push(Kind::Key, b"end");
-	push(Kind::Key, encode_track("catalog.json").expect("a seed encodes").as_bytes());
+	push(
+		Kind::Key,
+		encode_track("catalog.json").expect("a seed encodes").as_bytes(),
+	);
 	seeds
 }
 

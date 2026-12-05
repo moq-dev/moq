@@ -300,7 +300,12 @@ fn crashed_recording() -> Vec<u8> {
 	let bbb = &include_bytes!("container/fmp4/test_data/bbb.mp4")[..2035];
 	// The ftyp is bbb.mp4's first 28 bytes.
 	let (ftyp, rest) = bbb.split_at(28);
-	[ftyp, &[0, 0, 0, 16, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0], rest].concat()
+	[
+		ftyp,
+		&[0, 0, 0, 16, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0],
+		rest,
+	]
+	.concat()
 }
 
 /// One input to start a target from.
