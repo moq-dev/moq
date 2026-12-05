@@ -324,7 +324,7 @@ An old catalog's `compression` key on a data track stays an unknown member, and 
 #### `Legacy.Producer` finishes instead of closing ([#6750](https://github.com/moq-dev/moq/pull/6750), [#8395](https://github.com/moq-dev/moq/pull/8395))
 
 `Container.Legacy.Producer`'s constructor takes no `props` (`ProducerProps.timeline` went with the archive).
-`close(err?)` is `finish()`, which ends the track and returns a `Legacy.Finished`, or `abort(err)` to end it with an error.
+`close(err?)` is `finish()`, which ends the track and returns a `Legacy.Finished`; to stop without finishing, `close()` it.
 
 #### Catalogs are refused whole when malformed ([#7035](https://github.com/moq-dev/moq/pull/7035), [#8920](https://github.com/moq-dev/moq/pull/8920))
 
@@ -404,7 +404,7 @@ Replaces #9924's `@moq/hang` Impact bullets, whose `Catalog.track` argument orde
 #### Finishing a producer returns a `Finished` handle ([#8395](https://github.com/moq-dev/moq/pull/8395))
 
 `snapshot::Producer::finish`, `stream::Producer::finish`, and `window::Producer::finish` take `self` and return `Result<Finished<T>>`, where they took `&mut self` and returned `Result<()>`.
-Keep the `Finished` to read the ended track (`consume()`, `demand()`, and for a window `window()` and `range()`) or to `abort` it; drop it otherwise.
+Keep the `Finished` to read the ended track (`consume()`, `demand()`, and for a window `window()` and `range()`); drop it otherwise.
 
 ### Auto-trait changes
 

@@ -2957,6 +2957,23 @@ mod test {
 		assert!(reader.await.is_err());
 	}
 
+	/// A request dropped unanswered ends its waiting reader and the fill handler taken from it,
+	/// rather than leaving the track open for as long as the handler lives.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_unanswered_request_ends_its_fill_handler() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let request = dynamic.assert_request();
+		let fills = request.requests();
+		let waiting = fills.requested_fill();
+		drop(request);
+		assert!(matches!(waiting.await, Ok(None)));
+		assert!(reader.await.is_err());
+	}
+
 	/// A track `create_track` made to answer a queued renewal is still a created track: dropped
 	/// while read, it ends its readers as dropped rather than asking the handler again, even once
 	/// another reader refilled the renewal budget.

@@ -7609,7 +7609,7 @@ impl Producer {
 }
 
 /// A track whose producer [finished](Producer::finish) it: its end is declared, and it can
-/// still take or serve an older group below that end, be read, or be aborted, but not append.
+/// still take or serve an older group below that end, or be read, but not append.
 ///
 /// Dropping it releases this handle like dropping a [`Producer`]: once no clone is left, the
 /// track leaves its broadcast's listing as finished, so a new reader can no longer find it.
@@ -7993,6 +7993,10 @@ impl Drop for Alive {
 				&& matches!(state.outcome, Outcome::Open)
 			{
 				Self::drop_wanted(state, &self.name);
+			} else if let Ok(mut state) = self.state.write() {
+				// Closed here, as `Request::reject` does: a `Requests` taken from it keeps none open.
+				state.release_fills();
+				state.close();
 			}
 			return;
 		}
@@ -34032,16 +34036,20 @@ mod test {
 		assert!(!Arc::ptr_eq(&a, &b), "each track owns its account");
 	}
 
-	/// A `Requests` still serving fetches keeps the track alive, so the publisher
-	/// letting go isn't an abrupt teardown: the handler can still serve the cache.
+	/// A `Requests` handle doesn't keep the track open: its loop ends once the publisher lets
+	/// go, though the cached groups it holds the track state for stay until it drops.
 	#[test]
-	fn a_dynamic_defers_teardown() {
+	fn a_dynamic_holds_the_cache_but_not_the_track() {
 		let (mut producer, pool) = pooled_producer(1 << 40);
 		let dynamic = producer.requests();
 		finished_group(&mut producer, 100);
 
 		drop(producer);
-		assert!(pool.used() > 0, "the handler still serves the cache");
+		assert!(matches!(
+			dynamic.poll_requested_fill(&kio::Waiter::noop()),
+			Poll::Ready(Ok(None))
+		));
+		assert!(pool.used() > 0, "the state still holds the cache");
 
 		drop(dynamic);
 		assert_eq!(pool.used(), 0, "the last handle tears it down");
