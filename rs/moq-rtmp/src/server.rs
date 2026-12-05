@@ -1904,11 +1904,12 @@ mod tests {
 			while let Some(result) = work.pop_front() {
 				match result {
 					ClientSessionResult::OutboundResponse(packet) => stream.write_all(&packet.bytes).await.unwrap(),
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work.push_back(
-						session
-							.request_publishing("cam0".to_string(), PublishMode::Live)
-							.unwrap(),
-					),
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => work
+						.push_back(
+							session
+								.request_publishing("cam0".to_string(), PublishMode::Live)
+								.unwrap(),
+						),
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestAccepted) => {
 						for body in [&vseq, &vframe] {
 							let data = bytes::Bytes::copy_from_slice(body);
