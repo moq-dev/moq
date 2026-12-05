@@ -4415,3 +4415,259 @@ async fn declared_boundaries_do_not_split_passthrough_fragments() {
 		);
 	}
 }
+
+/// A moof of one traf on track 1, each sample lasting `tick` and carrying its own payload, followed
+/// by its mdat.
+fn payload_fragment(dts: u64, tick: u64, samples: &[(u64, u32, &[u8])]) -> Vec<u8> {
+	let moof = mp4_atom::Moof {
+		mfhd: mp4_atom::Mfhd { sequence_number: 1 },
+		traf: vec![mp4_atom::Traf {
+			tfhd: mp4_atom::Tfhd {
+				track_id: 1,
+				..Default::default()
+			},
+			tfdt: Some(mp4_atom::Tfdt {
+				base_media_decode_time: dts,
+			}),
+			trun: vec![mp4_atom::Trun {
+				data_offset: None,
+				samples: samples
+					.iter()
+					.map(|&(cts, flags, payload)| mp4_atom::TrunEntry {
+						duration: Some(tick as u32),
+						size: Some(payload.len() as u32),
+						flags: Some(flags),
+						cts: Some(cts as i64),
+					})
+					.collect::<Vec<_>>()
+					.into(),
+			}],
+			..Default::default()
+		}],
+	};
+	let mut fragment = Vec::new();
+	moof.encode(&mut fragment).unwrap();
+	mp4_atom::Mdat {
+		data: samples.iter().flat_map(|&(_, _, payload)| payload.to_vec()).collect(),
+	}
+	.encode(&mut fragment)
+	.unwrap();
+	fragment
+}
+
+/// A length-prefixed H.264 access unit: an SEI carrying `pairs` as A/53 `cc_data` (when any),
+/// then a slice.
+fn captioned_sample(pairs: &[(u8, [u8; 2])], idr: bool) -> Vec<u8> {
+	let mut nals = Vec::new();
+	if !pairs.is_empty() {
+		let mut payload = vec![
+			0xb5,
+			0x00,
+			0x31,
+			b'G',
+			b'A',
+			b'9',
+			b'4',
+			0x03,
+			0x40 | pairs.len() as u8,
+			0xff,
+		];
+		for &(field, [a, b]) in pairs {
+			payload.extend_from_slice(&[0xfc | field, a, b]);
+		}
+		payload.push(0xff);
+		let mut sei = vec![0x06, 0x04, payload.len() as u8];
+		sei.extend_from_slice(&payload);
+		sei.push(0x80);
+		nals.push(sei);
+	}
+	nals.push(if idr {
+		vec![0x65, 0x88, 0x84, 0x21]
+	} else {
+		vec![0x41, 0x9a, 0x02, 0x03]
+	});
+	let mut sample = Vec::new();
+	for nal in nals {
+		sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+		sample.extend_from_slice(&nal);
+	}
+	sample
+}
+
+/// The frames of every `cea608` caption track, by channel, as (microseconds from the first video
+/// sample, payload), and how many groups each holds.
+async fn caption_tracks(passthrough: bool) -> std::collections::BTreeMap<String, (Vec<(i64, Vec<u8>)>, usize)> {
+	const NON_SYNC: u32 = 0x0001_0000;
+	const TICK: u64 = 3000;
+	// RCL, H I, EOC on CC1 with B-frames in between, so decode order is not presentation order; a
+	// CC3 RCL on field 2; padding on the last B-frame. The second fragment's keyframe starts a group.
+	let i0 = captioned_sample(&[(0, [0x94, 0x20]), (1, [0x15, 0x20])], true);
+	let p3 = captioned_sample(&[(0, [0xc8, 0x49])], false);
+	let b1 = captioned_sample(&[(0, [0x94, 0x2f])], false);
+	let b2 = captioned_sample(&[(0, [0x80, 0x80])], false);
+	let i4 = captioned_sample(&[(0, [0x94, 0x20])], true);
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
+	importer
+		.decode(&avc1_init(crate::codec::h264::fixtures::SPS_IPB, None))
+		.unwrap();
+	// Every sample presents one tick after it decodes, plus its reorder offset.
+	importer
+		.decode(&payload_fragment(
+			0,
+			TICK,
+			&[
+				(TICK, 0, &i0),
+				(3 * TICK, NON_SYNC, &p3),
+				(0, NON_SYNC, &b1),
+				(0, NON_SYNC, &b2),
+			],
+		))
+		.unwrap();
+	importer
+		.decode(&payload_fragment(4 * TICK, TICK, &[(TICK, 0, &i4)]))
+		.unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let video = snapshot
+		.video
+		.renditions
+		.keys()
+		.next()
+		.expect("a video rendition")
+		.clone();
+	let mut tracks = std::collections::BTreeMap::new();
+	for (name, config) in &snapshot.text.renditions {
+		assert_eq!(config.format, hang::catalog::TextFormat::Cea608);
+		assert_eq!(config.role, hang::catalog::TextRole::Caption);
+		let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+		let mut frames = Vec::new();
+		while let Some(frame) = reader.read_frame().await.unwrap() {
+			frames.push((frame.timestamp.as_micros().unwrap() as i64, frame.payload.to_vec()));
+		}
+		let mut groups = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+		assert_eq!(config.label, config.channel, "the default label names the channel");
+		tracks.insert(
+			config.channel.clone().expect("a channel"),
+			(frames, drain_group_starts(&mut groups).len()),
+		);
+	}
+
+	// The first video sample presents at the first caption's time, and keeps its SEI.
+	let track = consumer.track(&video).unwrap().subscribe(replay()).await.unwrap();
+	let wire = match passthrough {
+		true => crate::catalog::hang::Wire::new(
+			&snapshot.video.renditions[&video].container,
+			crate::container::Kind::Video,
+		)
+		.unwrap(),
+		false => crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
+	};
+	let mut reader = crate::container::Consumer::new(track, wire);
+	let first = reader.read_frame().await.unwrap().expect("a video frame");
+	let sei = &captioned_sample(&[(0, [0x94, 0x20]), (1, [0x15, 0x20])], true)[..24];
+	assert!(
+		first.payload.windows(sei.len()).any(|window| window == sei),
+		"the SEI stays in the video"
+	);
+	let origin = first.timestamp.as_micros().unwrap() as i64;
+	for (frames, _) in tracks.values_mut() {
+		for (timestamp, _) in frames.iter_mut() {
+			*timestamp -= origin;
+		}
+	}
+	tracks
+}
+
+/// Both the unwrapped and the CMAF passthrough import publish a `cea608` track per active channel,
+/// in presentation order, grouped at the video's keyframes, while the video keeps its SEI.
+#[tokio::test(start_paused = true)]
+async fn cea608_captions_become_text_tracks() {
+	for passthrough in [false, true] {
+		let tracks = caption_tracks(passthrough).await;
+		let cc1 = vec![
+			(0, vec![0x94, 0x20]),
+			(33_333, vec![0x94, 0x2f]),
+			(100_000, vec![0xc8, 0x49]),
+			(133_333, vec![0x94, 0x20]),
+		];
+		assert_eq!(
+			tracks.keys().collect::<Vec<_>>(),
+			["CC1", "CC3"],
+			"passthrough {passthrough}"
+		);
+		assert_eq!(tracks["CC1"], (cc1, 2), "passthrough {passthrough}");
+		assert_eq!(
+			tracks["CC3"],
+			(vec![(0, vec![0x15, 0x20])], 1),
+			"passthrough {passthrough}"
+		);
+	}
+}
+
+/// Two HLS-style variants import into one broadcast and catalog, both carrying CC1. One CC1 track
+/// is published; when its variant's importer is dropped (evicted), the other variant takes over
+/// writing the same track.
+#[tokio::test(start_paused = true)]
+async fn an_evicted_variant_hands_its_caption_channel_to_another() {
+	const TICK: u64 = 3000;
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let timebase = catalog.timebase();
+	let variant = || {
+		let mut importer = super::Import::new(broadcast.clone(), catalog.reserve()).with_timebase(timebase.clone());
+		importer
+			.decode(&avc1_init(crate::codec::h264::fixtures::SPS_IPB, None))
+			.unwrap();
+		importer
+	};
+	let fragment = |n: u64, pair: [u8; 2]| {
+		let sample = captioned_sample(&[(0, pair)], true);
+		payload_fragment(n * TICK, TICK, &[(0, 0, &sample)])
+	};
+	let mut high = variant();
+	let mut low = variant();
+	let lines = [[0x94, 0x20], [0xc8, 0x49], [0x94, 0x2f], [0x94, 0x20]];
+	for importer in [&mut high, &mut low] {
+		for (n, pair) in lines.into_iter().enumerate() {
+			importer.decode(&fragment(n as u64, pair)).unwrap();
+		}
+	}
+	let snapshot = catalog.snapshot();
+	assert_eq!(snapshot.video.renditions.len(), 2);
+	assert_eq!(snapshot.text.renditions.len(), 1, "one CC1 track for the broadcast");
+	let first = snapshot.text.renditions.keys().next().unwrap().clone();
+
+	drop(high);
+	for (n, pair) in [[0x94, 0x2c], [0xc1, 0xc2], [0x94, 0x2f]].into_iter().enumerate() {
+		low.decode(&fragment(lines.len() as u64 + n as u64, pair)).unwrap();
+	}
+	let _finished = low.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	assert_eq!(snapshot.video.renditions.len(), 1);
+	assert_eq!(snapshot.text.renditions.len(), 1);
+	assert_eq!(snapshot.text.renditions.keys().next().unwrap(), &first);
+	let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+	let payloads: Vec<_> = tracks["CC1"].iter().map(|(_, payload)| payload.clone()).collect();
+	// The old publisher's pairs, then the new one's from what it still held when the old one left.
+	assert_eq!(
+		payloads,
+		[
+			vec![0x94, 0x20],
+			vec![0xc8, 0x49],
+			vec![0x94, 0x2f],
+			vec![0x94, 0x20],
+			vec![0x94, 0x2c],
+			vec![0xc1, 0xc2],
+			vec![0x94, 0x2f]
+		]
+	);
+}

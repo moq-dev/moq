@@ -1436,3 +1436,57 @@ async fn aac_imports_to_a_microsecond_cmaf_track() {
 		[0, 21_000, 42_000, 64_000, 85_000, 106_000]
 	);
 }
+
+/// An AVC tag of one length-prefixed access unit: an SEI carrying `pairs` as A/53 `cc_data`, then
+/// a slice.
+fn captioned_tag(out: &mut Vec<u8>, ms: u32, keyframe: bool, pairs: &[(u8, [u8; 2])]) {
+	let sei = crate::codec::cea608::sei(pairs);
+	let slice: &[u8] = match keyframe {
+		true => &[0x65, 0x88, 0x84, 0x21],
+		false => &[0x41, 0x9a, 0x02, 0x03],
+	};
+	let frame_type = match keyframe {
+		true => super::FRAME_TYPE_KEY,
+		false => super::FRAME_TYPE_INTER,
+	};
+	let mut body = vec![(frame_type << 4) | super::VIDEO_CODEC_AVC, super::AVC_NALU, 0, 0, 0];
+	for nal in [&sei[..], slice] {
+		body.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+		body.extend_from_slice(nal);
+	}
+	write_tag(out, super::TAG_VIDEO, ms, &body);
+}
+
+/// FLV video's SEI captions publish as a `cea608` track per channel, while the video keeps them.
+#[tokio::test(start_paused = true)]
+async fn avc_sei_captions_become_cea608_tracks() {
+	let (mut input, _) = avc_session(&[]);
+	captioned_tag(&mut input, 0, true, &[(0, [0x94, 0x20]), (1, [0x15, 0x20])]);
+	captioned_tag(&mut input, 33, false, &[(0, [0xc8, 0x49]), (0, [0x80, 0x80])]);
+	captioned_tag(&mut input, 66, false, &[(0, [0x94, 0x2f])]);
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+	assert_eq!(tracks.keys().collect::<Vec<_>>(), ["CC1", "CC3"]);
+	let start = tracks["CC1"][0].0;
+	let cc1: Vec<_> = tracks["CC1"]
+		.iter()
+		.map(|(at, payload)| (at - start, payload.clone()))
+		.collect();
+	assert_eq!(
+		cc1,
+		[
+			(0, vec![0x94, 0x20]),
+			(33_000, vec![0xc8, 0x49]),
+			(66_000, vec![0x94, 0x2f])
+		]
+	);
+	assert_eq!(tracks["CC3"], [(start, vec![0x15, 0x20])]);
+}
