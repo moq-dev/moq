@@ -71,7 +71,7 @@ impl Fanout {
 					.await
 					.unwrap()
 			} else {
-				moq_mux::catalog::Consumer::from(catalog.consume().unwrap())
+				catalog.consume().unwrap()
 			};
 			readers.push(reader);
 		}
@@ -256,7 +256,13 @@ fn bench_write_order(c: &mut Criterion) {
 							let timestamp = Duration::from_millis(frame * 40 + 1_000)
 								.saturating_sub(Duration::from_millis(index as u64));
 							producer
-								.write(moq_mux::container::Frame::new(Timestamp::from_micros(timestamp.as_micros() as u64).unwrap(), bytes::Bytes::from_static(&[0; 64])).with_keyframe(frame == 0))
+								.write(
+									moq_mux::container::Frame::new(
+										Timestamp::from_micros(timestamp.as_micros() as u64).unwrap(),
+										bytes::Bytes::from_static(&[0; 64]),
+									)
+									.with_keyframe(frame == 0),
+								)
 								.unwrap();
 						}
 					}

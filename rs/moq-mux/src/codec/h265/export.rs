@@ -167,7 +167,7 @@ mod tests {
 		first.track = Some("a".into());
 		moving
 			.catalog
-			.modify(moving.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -188,7 +188,7 @@ mod tests {
 		assert_ne!(first_prefix, second_prefix);
 		moving
 			.catalog
-			.modify(moving.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -279,17 +279,12 @@ mod tests {
 		config.container = hang::catalog::Container::Legacy;
 		let sibling_config = config.clone();
 		let mut live = Live::new(".hev1", |catalog, name| {
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.video
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().video.renditions.insert(name, config);
 		});
 		let primary = live.track.name().to_string();
 		let mut sibling = live.add_track(".sibling", |catalog, name| {
 			catalog
-				.modify(catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -298,7 +293,7 @@ mod tests {
 		assert!(primary.as_str() < sibling.name(), "the primary is first by name");
 		let set_enabled = |live: &mut Live, enabled: bool| {
 			live.catalog
-				.modify(live.catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions

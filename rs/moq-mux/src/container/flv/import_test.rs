@@ -795,10 +795,10 @@ async fn import_reports_negative_pts_and_can_resume() {
 	let err = importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap_err();
 	assert!(matches!(
 		err,
-		crate::Error::NegativeFlvPts {
+		crate::Error::Flv(crate::container::flv::Error::NegativePts {
 			dts_ms: 0,
 			composition_time_ms: -1
-		}
+		})
 	));
 	importer.decode(&[]).unwrap();
 	let _finished = importer.finish().unwrap();

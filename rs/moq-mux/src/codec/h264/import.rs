@@ -326,7 +326,7 @@ pub fn config(buf: &[u8]) -> Result<hang::catalog::VideoConfig> {
 }
 
 /// The config an `AVCDecoderConfigurationRecord` describes, stored verbatim as the `description`
-/// (`inline: false`, the avc1 shape).
+/// (`in_band: false`, the avc1 shape).
 pub(crate) fn config_from_avcc(avcc_bytes: &[u8]) -> Result<hang::catalog::VideoConfig> {
 	let avcc = super::Avcc::parse(avcc_bytes)?;
 

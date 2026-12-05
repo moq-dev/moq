@@ -2,6 +2,7 @@
 //! - import `--listen` = WHIP server (accept publishes); `--connect` = WHEP client (pull).
 //! - export `--listen` = WHEP server (serve plays); `--connect` = WHIP client (push).
 
+use moq_mux::catalog::Stream as _;
 use std::net::SocketAddr;
 
 use anyhow::Context;

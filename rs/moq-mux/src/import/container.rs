@@ -31,7 +31,9 @@ impl<E: crate::catalog::hang::CatalogExt> ContainerImpl<E> {
 			ContainerFormat::Mkv => Self::Mkv(Box::new(mkv::Import::new(broadcast, reserved).with_timebase(timebase))),
 			// Generic over any extension, so nothing is recorded in an `mpegts` section; a caller
 			// that wants it builds a `ts::Import` over an extension that carries one.
-			ContainerFormat::Ts => Self::Ts(Box::new(ts::Import::untyped(broadcast, reserved).with_timebase(timebase))),
+			ContainerFormat::Ts => Self::Ts(Box::new(
+				ts::Import::untyped(broadcast, reserved).with_timebase(timebase),
+			)),
 			ContainerFormat::Flv => Self::Flv(Box::new(flv::Import::new(broadcast, reserved).with_timebase(timebase))),
 		}
 	}

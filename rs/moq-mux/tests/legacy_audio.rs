@@ -150,7 +150,11 @@ async fn a_dropped_run_waits_for_the_next_groups_first_packet() {
 			let start = n * 20_000;
 			let early = kio::clock::timeout(Duration::from_millis(50), reader.read()).await;
 			assert!(early.is_err(), "{version}: read {early:?} before packet {n} landed");
-			let packet = Frame::new(moq_net::Timestamp::from_micros(start).unwrap(), Bytes::from_static(&PACKET)).with_keyframe(true);
+			let packet = Frame::new(
+				moq_net::Timestamp::from_micros(start).unwrap(),
+				Bytes::from_static(&PACKET),
+			)
+			.with_keyframe(true);
 			// The packet appends its group, declaring every start since the previous one skipped.
 			let mut group = None;
 			container

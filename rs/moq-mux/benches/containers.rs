@@ -73,7 +73,11 @@ async fn prepare(video: Video, payload: &Bytes) -> (moq_mux::Source, impl Stream
 			.unwrap();
 		for index in 0..frames {
 			publisher
-				.write(Frame::new(timestamp(index), payload.clone()).with_keyframe(index % frames_per_group == 0).with_duration(Some(Timestamp::from_millis(20).unwrap())))
+				.write(
+					Frame::new(timestamp(index), payload.clone())
+						.with_keyframe(index % frames_per_group == 0)
+						.with_duration(Some(Timestamp::from_millis(20).unwrap())),
+				)
 				.unwrap();
 		}
 		publishers.push(publisher.finish().unwrap());

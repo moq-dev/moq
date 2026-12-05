@@ -35,7 +35,7 @@ async fn prepare(tracks: usize, frames: usize, live: bool) -> (moq_mux::Source, 
 	let driver = tokio::spawn(moq_net::clock::run(driver));
 	let broadcast = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
-	let stream = moq_mux::catalog::Consumer::from(catalog.consume().unwrap());
+	let stream = catalog.consume().unwrap();
 	let mut publishers = Vec::new();
 	for index in 0..tracks {
 		let track = broadcast
@@ -52,7 +52,13 @@ async fn prepare(tracks: usize, frames: usize, live: bool) -> (moq_mux::Source, 
 	for track in &mut publishers {
 		for index in 0..frames {
 			track
-				.write(Frame::new(Timestamp::from_millis(index as u64 * 20).unwrap(), Bytes::from_static(b"audio-frame")).with_keyframe(index == 0))
+				.write(
+					Frame::new(
+						Timestamp::from_millis(index as u64 * 20).unwrap(),
+						Bytes::from_static(b"audio-frame"),
+					)
+					.with_keyframe(index == 0),
+				)
 				.unwrap();
 		}
 	}
@@ -246,7 +252,7 @@ async fn prepare_video(
 	let driver = tokio::spawn(moq_net::clock::run(driver));
 	let broadcast = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
-	let stream = moq_mux::catalog::Consumer::from(catalog.consume().unwrap());
+	let stream = catalog.consume().unwrap();
 	let track = broadcast
 		.broadcast()
 		.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))

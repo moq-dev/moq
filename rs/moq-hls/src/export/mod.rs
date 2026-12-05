@@ -569,10 +569,8 @@ struct WatchCatalog {
 )]
 enum Watch {
 	Start,
-	/// Waiting for the catalog subscription, or the failure it started with. The consumer
-	/// subscribes itself; its track's info resolving rides on that subscription, so a refused
-	/// catalog fails here.
-	Subscribing(moq_mux::Result<(catalog::hang::Consumer<()>, moq_net::track::Resolving)>),
+	/// Waiting for the catalog subscription, or the failure it started with.
+	Subscribing(catalog::Subscribing<()>),
 	/// Waiting out a failed subscription's backoff, unless the broadcast closes first.
 	Backoff(kio::clock::Sleep),
 	Reading {
@@ -600,11 +598,10 @@ impl WatchCatalog {
 
 	/// Subscribe to the broadcast's hang catalog track.
 	fn subscribe(&self) -> Watch {
-		let track = self.broadcast().track(hang::Catalog::DEFAULT_NAME).map(|track| {
-			let info = track.info().into_inner();
-			(catalog::hang::Consumer::new(track), info)
-		});
-		Watch::Subscribing(track.map_err(Into::into))
+		Watch::Subscribing(catalog::Subscribing::new(
+			self.broadcast(),
+			catalog::CatalogFormat::Hang,
+		))
 	}
 
 	/// The next catalog to sync, `Ok(None)` once the stream ends cleanly.
@@ -665,21 +662,8 @@ impl kio::Task for WatchCatalog {
 					self.state = self.subscribe();
 				}
 				Watch::Subscribing(subscribing) => {
-					let subscribed = match subscribing {
-						Ok((_, info)) => ready!(info.poll_ok(waiter)).map(drop).map_err(moq_mux::Error::from),
-						Err(err) => Err(err.clone()),
-					};
-					let watch = std::mem::replace(&mut self.state, Watch::Start);
-					self.state = match subscribed {
-						Ok(()) => {
-							let Watch::Subscribing(Ok((consumer, _))) = watch else {
-								unreachable!("subscribed above");
-							};
-							Watch::Reading {
-								consumer: consumer.into(),
-								latest: None,
-							}
-						}
+					self.state = match ready!(subscribing.poll_ok(waiter)) {
+						Ok(consumer) => Watch::Reading { consumer, latest: None },
 						Err(err) => {
 							tracing::warn!(%err, "failed to subscribe to broadcast catalog, retrying");
 							let wait = self.delay.mul_f64(0.5 + kio::clock::rng().random::<f64>() / 2.0);
@@ -802,7 +786,11 @@ mod tests {
 	}
 
 	fn payload_frame(micros: u64, keyframe: bool, payload: &'static [u8]) -> moq_mux::container::Frame {
-		moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), bytes::Bytes::from_static(payload)).with_keyframe(keyframe)
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(micros).unwrap(),
+			bytes::Bytes::from_static(payload),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	/// A VP8 key frame whose 320x240 geometry is only known inline.
@@ -810,7 +798,11 @@ mod tests {
 
 	fn vp8_frame(micros: u64, keyframe: bool) -> moq_mux::container::Frame {
 		let payload = if keyframe { KEYFRAME } else { &[0x31, 0x00, 0x00][..] };
-		moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), bytes::Bytes::copy_from_slice(payload)).with_keyframe(keyframe)
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(micros).unwrap(),
+			bytes::Bytes::copy_from_slice(payload),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	fn video_config() -> hang::catalog::VideoConfig {
@@ -1385,7 +1377,7 @@ mod tests {
 						}
 					}
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		// Only the servable rendition is ever read.
@@ -1651,7 +1643,7 @@ mod tests {
 						catalog.video.renditions.insert(name.into(), config);
 					}
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		let other = if inline == "video0" { "video1" } else { "video0" };
@@ -1792,7 +1784,7 @@ mod tests {
 						catalog.video.renditions.insert(name.into(), config);
 					}
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		let mut video0 = Gops {
@@ -1993,7 +1985,7 @@ mod tests {
 		catalog
 			.mutate(
 				|catalog| catalog.video.renditions.get_mut("video1").unwrap().enabled = false,
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		let media = broadcast.broadcast().create_track("video1", timed()).unwrap();
@@ -2019,7 +2011,7 @@ mod tests {
 		catalog
 			.mutate(
 				|catalog| catalog.video.renditions.get_mut("video1").unwrap().enabled = true,
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		listed_in_manifest(&broadcaster).await;
@@ -2240,7 +2232,13 @@ mod tests {
 		// The new run's keyframes are 640x480 under the same catalog.
 		for micros in [6_000_000, 8_000_000, 10_000_000] {
 			media
-				.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), bytes::Bytes::from_static(&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01])).with_keyframe(true))
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_micros(micros).unwrap(),
+						bytes::Bytes::from_static(&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01]),
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		}
 		let _ = kio::clock::timeout(Duration::from_secs(5), rendition.playable()).await;
@@ -2855,7 +2853,7 @@ mod tests {
 				|catalog| {
 					catalog.video.renditions.insert("video0".into(), inline_vp8());
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		let video = broadcast
@@ -4290,7 +4288,7 @@ mod tests {
 						catalog.video.renditions.insert(name.into(), video_config());
 					}
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		let publish = |name: &str| Gops {

@@ -204,7 +204,13 @@ impl Text {
 			cue
 		);
 
-		self.producer.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(start_micros)?, Bytes::from(payload.into_bytes())).with_keyframe(true))?;
+		self.producer.write(
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(start_micros)?,
+				Bytes::from(payload.into_bytes()),
+			)
+			.with_keyframe(true),
+		)?;
 		// One cue per group, so a late joiner tunes in on the current caption.
 		self.producer.cut(None)?;
 		Ok(())
@@ -377,7 +383,7 @@ impl Pad {
 			// avoids cloning every rendition. Drop it before finalize takes the catalog lock again.
 			let mut catalog = catalog.clone();
 			let resolved = {
-				let current = catalog.modify(catalog.next_timestamp())?;
+				let current = catalog.modify(None)?;
 				let name = media.track.name();
 				if media.audio {
 					current.audio.renditions.contains_key(&name)

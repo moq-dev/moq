@@ -11,7 +11,7 @@ mod container;
 #[cfg(test)]
 mod ext;
 
-pub use consumer::Consumer;
+pub(crate) use consumer::Consumer;
 pub use container::Wire;
 pub(crate) use container::supported;
 pub use hang::Catalog;

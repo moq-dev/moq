@@ -50,9 +50,7 @@ impl SerializeAs<Option<Duration>> for MillisCeil {
 		};
 
 		if duration.is_zero() {
-			return Err(S::Error::custom(
-				"a duration of 0 has no meaning here; omit the field",
-			));
+			return Err(S::Error::custom("a duration of 0 has no meaning here; omit the field"));
 		}
 
 		Self::serialize_as(duration, serializer)
@@ -127,7 +125,10 @@ mod test {
 		config.jitter = Some(std::time::Duration::from_micros(500));
 		config.delay = Some(std::time::Duration::from_micros(500));
 		let json = catalog.to_json().unwrap();
-		assert!(json.contains(r#""delay":1"#) && json.contains(r#""jitter":1"#), "{json}");
+		assert!(
+			json.contains(r#""delay":1"#) && json.contains(r#""jitter":1"#),
+			"{json}"
+		);
 	}
 
 	/// A catalog carrying zero (a publisher that truncated a sub-millisecond value) reads as

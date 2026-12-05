@@ -4889,6 +4889,7 @@ fn reorder_delay(pts: Option<u64>, dts: Option<u64>) -> Option<Timestamp> {
 
 #[cfg(test)]
 pub(super) mod test {
+	use crate::catalog::Stream as _;
 	use std::collections::BTreeMap;
 	use std::time::Duration;
 
@@ -12151,12 +12152,7 @@ pub(super) mod test {
 			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<Ext>::default()),
 		)
 		.unwrap();
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.ext
-			.mpegts
-			.program_descriptors = vec![super::catalog::Descriptor {
+		catalog.modify(None).unwrap().ext.mpegts.program_descriptors = vec![super::catalog::Descriptor {
 			tag: 0x80,
 			data: bytes::Bytes::from_static(&[0xaa]),
 		}];

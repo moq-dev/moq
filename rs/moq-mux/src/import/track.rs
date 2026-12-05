@@ -2052,7 +2052,11 @@ mod tests {
 
 		let (_, av1_keyframe) = av1_init_and_keyframe();
 		let cases = [
-			(StreamFormat::H264, [h264_init(), annexb(&[H264_IDR])].concat(), H264_IDR),
+			(
+				StreamFormat::H264,
+				[h264_init(), annexb(&[H264_IDR])].concat(),
+				H264_IDR,
+			),
 			(
 				StreamFormat::H265,
 				annexb(&[h265::fixtures::VPS, h265::fixtures::SPS, h265::fixtures::PPS, H265_IDR]),

@@ -875,6 +875,7 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Drop for Rendition<E, C> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::catalog::Stream as _;
 
 	/// A millisecond track: the frames written here carry timestamps.
 	fn timed() -> moq_net::track::Info {
@@ -993,13 +994,11 @@ mod tests {
 	#[test]
 	fn rejected_jitter_is_not_retained() {
 		let (_broadcast, catalog, mut rendition) = video_track();
-		for jitter in [Duration::ZERO, Duration::MAX] {
-			assert!(rendition.set(config(None, Some(jitter))).is_err());
-			assert!(catalog.snapshot().video.renditions.is_empty());
-		}
+		assert!(rendition.set(config(None, Some(Duration::MAX))).is_err());
+		assert!(catalog.snapshot().video.renditions.is_empty());
 		rendition.set(config(None, Some(Duration::from_millis(100)))).unwrap();
 		let mut invalid = rendition.config().unwrap();
-		invalid.jitter = Some(Duration::ZERO);
+		invalid.jitter = Some(Duration::MAX);
 		assert!(rendition.replace(invalid).is_err());
 		assert_eq!(
 			catalog.snapshot().video.renditions.values().next().unwrap().jitter,
@@ -1210,7 +1209,7 @@ mod tests {
 		}
 		.try_into()
 		.unwrap();
-		config.jitter = Some(Duration::ZERO);
+		config.jitter = Some(Duration::MAX);
 		assert!(crate::codec::aac::Import::new(track, reserved, config).is_err());
 		assert!(catalog.snapshot().audio.renditions.is_empty());
 	}
@@ -1484,7 +1483,6 @@ mod tests {
 			}
 			solo.serialize(serializer)
 		}
-
 
 		#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 		struct Telemetry {

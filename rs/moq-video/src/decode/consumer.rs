@@ -710,7 +710,13 @@ mod tests {
 		// A keyframe opens a group, so this is three groups a second apart.
 		for index in 0..3u64 {
 			producer
-				.write(moq_mux::container::Frame::new(Timestamp::from_micros(index * 1_000_000).unwrap(), Bytes::from_static(b"access unit")).with_keyframe(true))
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(index * 1_000_000).unwrap(),
+						Bytes::from_static(b"access unit"),
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -793,7 +799,13 @@ mod tests {
 		);
 		for index in 0..3u64 {
 			producer
-				.write(moq_mux::container::Frame::new(Timestamp::from_micros(index * 1_000_000).unwrap(), Bytes::from_static(b"access unit")).with_keyframe(true))
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(index * 1_000_000).unwrap(),
+						Bytes::from_static(b"access unit"),
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -889,7 +901,10 @@ mod tests {
 		assert_eq!(published.subscription().map(|sub| sub.ranges[0].priority), Some(-20));
 
 		producer
-			.write(moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit")).with_keyframe(true))
+			.write(
+				moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit"))
+					.with_keyframe(true),
+			)
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 		let frame = consumer
@@ -979,7 +994,10 @@ mod tests {
 		);
 
 		producer
-			.write(moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit")).with_keyframe(true))
+			.write(
+				moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit"))
+					.with_keyframe(true),
+			)
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 		consumer
@@ -1084,7 +1102,10 @@ mod tests {
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		producer
-			.write(moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit")).with_keyframe(true))
+			.write(
+				moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit"))
+					.with_keyframe(true),
+			)
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 
@@ -1178,7 +1199,13 @@ mod tests {
 			let frames: Vec<_> = stamps
 				.iter()
 				.enumerate()
-				.map(|(index, stamp)| moq_mux::container::Frame::new(Timestamp::from_micros(*stamp).unwrap(), Bytes::from_static(b"access unit")).with_keyframe(index == 0))
+				.map(|(index, stamp)| {
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(*stamp).unwrap(),
+						Bytes::from_static(b"access unit"),
+					)
+					.with_keyframe(index == 0)
+				})
 				.collect();
 			wire.write(&mut moq_mux::container::Writer::new(&track, &mut group), &frames)
 				.unwrap();
@@ -1238,7 +1265,13 @@ mod tests {
 		for index in 0..2u64 {
 			written.push(Instant::now());
 			producer
-				.write(moq_mux::container::Frame::new(Timestamp::from_micros(index * 33_333).unwrap(), Bytes::from_static(b"access unit")).with_keyframe(index == 0))
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(index * 33_333).unwrap(),
+						Bytes::from_static(b"access unit"),
+					)
+					.with_keyframe(index == 0),
+				)
 				.unwrap();
 			tokio::time::advance(std::time::Duration::from_millis(10)).await;
 		}
@@ -1330,7 +1363,11 @@ mod tests {
 			landed.insert(frame, Instant::now());
 			wire.write(
 				&mut moq_mux::container::Writer::new(&track, &mut group),
-				&[moq_mux::container::Frame::new(Timestamp::from_micros(frame * 33_333).unwrap(), Bytes::from_static(b"access unit")).with_keyframe(index == 0)],
+				&[moq_mux::container::Frame::new(
+					Timestamp::from_micros(frame * 33_333).unwrap(),
+					Bytes::from_static(b"access unit"),
+				)
+				.with_keyframe(index == 0)],
 			)
 			.unwrap();
 			tokio::time::advance(std::time::Duration::from_millis(10)).await;
@@ -1374,7 +1411,13 @@ mod tests {
 		let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut group = None;
 		let frames: Vec<_> = (0..FRAMES)
-			.map(|index| moq_mux::container::Frame::new(Timestamp::from_micros(index * 33_333).unwrap(), Bytes::from_static(b"access unit")).with_keyframe(index == 0))
+			.map(|index| {
+				moq_mux::container::Frame::new(
+					Timestamp::from_micros(index * 33_333).unwrap(),
+					Bytes::from_static(b"access unit"),
+				)
+				.with_keyframe(index == 0)
+			})
 			.collect();
 		wire.write(&mut moq_mux::container::Writer::new(&track, &mut group), &frames)
 			.unwrap();
@@ -1405,7 +1448,11 @@ mod tests {
 			track,
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
-		let picture = |micros: u64, payload: &'static [u8]| moq_mux::container::Frame::new(Timestamp::from_micros(micros).unwrap(), Bytes::from_static(payload)).with_keyframe(true).with_duration(Some(Timestamp::from_micros(33_333).unwrap()));
+		let picture = |micros: u64, payload: &'static [u8]| {
+			moq_mux::container::Frame::new(Timestamp::from_micros(micros).unwrap(), Bytes::from_static(payload))
+				.with_keyframe(true)
+				.with_duration(Some(Timestamp::from_micros(33_333).unwrap()))
+		};
 		producer.write(picture(100_000, b"old access unit")).unwrap();
 		producer.cut(None).unwrap();
 		producer.discontinuity().unwrap();
@@ -1485,7 +1532,14 @@ mod tests {
 			track,
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
-		let picture = |micros: u64| moq_mux::container::Frame::new(Timestamp::from_micros(micros).unwrap(), Bytes::from_static(b"access unit")).with_keyframe(true).with_duration(Some(Timestamp::from_micros(33_333).unwrap()));
+		let picture = |micros: u64| {
+			moq_mux::container::Frame::new(
+				Timestamp::from_micros(micros).unwrap(),
+				Bytes::from_static(b"access unit"),
+			)
+			.with_keyframe(true)
+			.with_duration(Some(Timestamp::from_micros(33_333).unwrap()))
+		};
 		producer.write(picture(100_000)).unwrap();
 		producer.cut(None).unwrap();
 		producer.discontinuity().unwrap();
@@ -1561,7 +1615,13 @@ mod tests {
 			let frames: Vec<_> = stamps
 				.iter()
 				.enumerate()
-				.map(|(index, stamp)| moq_mux::container::Frame::new(Timestamp::from_micros(*stamp).unwrap(), Bytes::from_static(b"access unit")).with_keyframe(index == 0))
+				.map(|(index, stamp)| {
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(*stamp).unwrap(),
+						Bytes::from_static(b"access unit"),
+					)
+					.with_keyframe(index == 0)
+				})
 				.collect();
 			wire.write(&mut moq_mux::container::Writer::new(&track, &mut group), &frames)
 				.unwrap();
@@ -1905,7 +1965,10 @@ mod tests {
 		for keyframe in [true, false] {
 			wire.write(
 				&mut moq_mux::container::Writer::new(&track, &mut group),
-				&[moq_mux::container::Frame::new(Timestamp::ZERO, Bytes::from_static(b"access unit")).with_keyframe(keyframe)],
+				&[
+					moq_mux::container::Frame::new(Timestamp::ZERO, Bytes::from_static(b"access unit"))
+						.with_keyframe(keyframe),
+				],
 			)
 			.unwrap();
 			tokio::time::advance(std::time::Duration::from_millis(10)).await;

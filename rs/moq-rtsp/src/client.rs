@@ -1053,6 +1053,7 @@ mod tests {
 
 	use super::*;
 	use crate::fake::{self, Media, Server};
+	use moq_mux::catalog::Stream as _;
 
 	/// Real sockets, so a wall-clock bound on every wait instead of paused time.
 	const WAIT: Duration = Duration::from_secs(10);

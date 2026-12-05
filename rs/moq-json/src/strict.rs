@@ -304,10 +304,7 @@ pub(crate) mod test {
 		let record = encoder.encode(&nest(127)).unwrap();
 		assert_eq!(decoder.decode(&record).unwrap(), nest(127));
 		assert!(matches!(encoder.encode(&nest(128)), Err(Error::Json(_))));
-		assert_eq!(
-			decoder.decode(&encoder.encode(&json!(1)).unwrap()).unwrap(),
-			json!(1)
-		);
+		assert_eq!(decoder.decode(&encoder.encode(&json!(1)).unwrap()).unwrap(), json!(1));
 
 		// A snapshot nests its deltas no deeper than the value they patch.
 		let mut encoder = crate::snapshot::Encoder::<Value>::new(Default::default());

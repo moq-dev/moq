@@ -775,7 +775,7 @@ mod tests {
 		config.coded_width = Some(64);
 		config.coded_height = Some(64);
 		source_catalog
-			.modify(source_catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -785,7 +785,11 @@ mod tests {
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		producer
-			.write(moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), hevc_keyframe()).with_keyframe(true).with_duration(Some(Timestamp::from_micros(33_333).unwrap())))
+			.write(
+				moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), hevc_keyframe())
+					.with_keyframe(true)
+					.with_duration(Some(Timestamp::from_micros(33_333).unwrap())),
+			)
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 

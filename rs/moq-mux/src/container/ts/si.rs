@@ -887,7 +887,10 @@ mod tests {
 			crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<catalog::Ext>::default()),
 		)
 		.unwrap();
-		(Capture::new(broadcast, catalog.clone(), catalog::Catalog::mpegts_mut), catalog)
+		(
+			Capture::new(broadcast, catalog.clone(), catalog::Catalog::mpegts_mut),
+			catalog,
+		)
 	}
 
 	fn section(table: u8, id: u16, version: u8, last: u8) -> Bytes {

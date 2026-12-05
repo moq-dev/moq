@@ -6,6 +6,7 @@ use hang::Catalog;
 use serde::{Deserialize, Serialize};
 
 use super::Extra;
+use crate::catalog::Stream as _;
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 struct Scte35Ext {
@@ -27,16 +28,11 @@ fn extension_roundtrip() {
 
 	// The media pipeline sets a base section (flat field); the app adds its own extension.
 	// Sequential locks compose because each starts from the producer's retained catalog.
-	producer
-		.modify(producer.next_timestamp())
-		.unwrap()
-		.audio
-		.renditions
-		.insert(
-			"audio0".to_string(),
-			hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
-		);
-	producer.modify(producer.next_timestamp()).unwrap().ext.scte35 = Some(Scte35 { splice_id: 42 });
+	producer.modify(None).unwrap().audio.renditions.insert(
+		"audio0".to_string(),
+		hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+	);
+	producer.modify(None).unwrap().ext.scte35 = Some(Scte35 { splice_id: 42 });
 
 	let waiter = kio::Waiter::noop();
 	let mut latest = None;
@@ -57,17 +53,12 @@ fn untyped_extra_roundtrip() {
 	let mut consumer = producer.consume().unwrap();
 
 	// A media section (flat field) coexists with an arbitrary untyped application section.
+	producer.modify(None).unwrap().audio.renditions.insert(
+		"audio0".to_string(),
+		hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+	);
 	producer
-		.modify(producer.next_timestamp())
-		.unwrap()
-		.audio
-		.renditions
-		.insert(
-			"audio0".to_string(),
-			hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
-		);
-	producer
-		.modify(producer.next_timestamp())
+		.modify(None)
 		.unwrap()
 		.set_section("transcript", serde_json::json!({ "track": "transcript.json" }))
 		.unwrap();
@@ -75,14 +66,14 @@ fn untyped_extra_roundtrip() {
 	// Reserved media keys can't be smuggled in as application sections.
 	assert!(matches!(
 		producer
-			.modify(producer.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.set_section("video", serde_json::json!({})),
 		Err(crate::Error::Hang(hang::Error::ReservedSection(_)))
 	));
 	assert!(matches!(
 		producer
-			.modify(producer.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.set_section("timeline", serde_json::json!({})),
 		Err(crate::Error::Hang(hang::Error::ReservedSection(_)))
@@ -90,10 +81,7 @@ fn untyped_extra_roundtrip() {
 	for name in ["sync", "media", "clock", "stats", "echo", "include"] {
 		assert!(
 			matches!(
-				producer
-					.modify(producer.next_timestamp())
-					.unwrap()
-					.set_section(name, serde_json::json!({})),
+				producer.modify(None).unwrap().set_section(name, serde_json::json!({})),
 				Err(crate::Error::Hang(hang::Error::ReservedSection(_)))
 			),
 			"{name} must be refused",
@@ -106,7 +94,7 @@ fn untyped_extra_roundtrip() {
 		assert!(
 			matches!(
 				producer
-					.modify(producer.next_timestamp())
+					.modify(None)
 					.unwrap()
 					.set_section(name, serde_json::json!("nope")),
 				Err(crate::Error::Hang(hang::Error::ReservedSection(_)))

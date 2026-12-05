@@ -155,7 +155,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// catalog records: profile_idc, level_idc, and the packed constraint_set
 /// flags. The first byte of `nal` must be the NAL header.
 #[derive(Debug, Clone)]
-pub struct Sps {
+pub(crate) struct Sps {
 	/// The SPS profile_idc.
 	pub profile: u8,
 	/// The packed SPS constraint_set flags.

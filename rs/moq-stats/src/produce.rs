@@ -12,7 +12,7 @@ use moq_net::{Path, broadcast, origin, track};
 use serde::Serialize;
 
 use crate::{
-	Epoch, Prefix, Totals, Usage, parse_prefix_track, parse_presence_track, prefix_track, presence_track, TOTALS_TRACK,
+	Epoch, Prefix, TOTALS_TRACK, Totals, Usage, parse_prefix_track, parse_presence_track, prefix_track, presence_track,
 };
 
 /// Settings for a [`Producer`]. Construct with [`Config::new`] and chain
@@ -2129,8 +2129,7 @@ mod tests {
 	fn test_producer(node: Option<&str>) -> (Producer, origin::Producer) {
 		let origin = produce_origin();
 		let producer = crate::produce::spawned(Producer::new(
-			Config::new(origin.clone())
-				.with_node(node.map(|s| Path::try_from(s.to_string()).unwrap())),
+			Config::new(origin.clone()).with_node(node.map(|s| Path::try_from(s.to_string()).unwrap())),
 		));
 		(producer, origin)
 	}
@@ -2413,8 +2412,7 @@ mod tests {
 	/// A producer on `origin` publishing as node `sjc` at depth 0.
 	fn node_producer(origin: &origin::Producer) -> Producer {
 		crate::produce::spawned(Producer::new(
-			Config::new(origin.clone())
-				.with_node(Path::from_static("sjc")),
+			Config::new(origin.clone()).with_node(Path::from_static("sjc")),
 		))
 	}
 
@@ -2489,11 +2487,8 @@ mod tests {
 		let origin = produce_origin();
 		let mut events = origin.consume().with_hidden(true).routes();
 
-		let (stale, publisher) = Producer::new(
-			Config::new(origin.clone())
-				.with_node(Path::from_static("sjc")),
-		)
-		.unwrap();
+		let (stale, publisher) =
+			Producer::new(Config::new(origin.clone()).with_node(Path::from_static("sjc"))).unwrap();
 		drop(stale);
 
 		let _newer = node_producer(&origin);
@@ -2512,11 +2507,8 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_cancelled_publisher_finishes_its_tracks() {
 		let origin = produce_origin();
-		let (_producer, publisher) = Producer::new(
-			Config::new(origin.clone())
-				.with_node(Path::from_static("sjc")),
-		)
-		.unwrap();
+		let (_producer, publisher) =
+			Producer::new(Config::new(origin.clone()).with_node(Path::from_static("sjc"))).unwrap();
 		let task = tokio::spawn(publisher.run());
 		drive_tick().await;
 		let (_, broadcast) = announced(&origin).await;
@@ -2736,9 +2728,7 @@ mod tests {
 	async fn each_root_sees_only_its_own_subtree() {
 		let origin = produce_origin();
 		let producer = crate::produce::spawned(Producer::new(
-			Config::new(origin.clone())
-				.with_roots(true)
-				.with_linger(Duration::ZERO),
+			Config::new(origin.clone()).with_roots(true).with_linger(Duration::ZERO),
 		));
 		let registry = producer.registry();
 		let session = |root: &'static str, label: &'static str| {

@@ -3191,7 +3191,7 @@ async fn a_moov_with_nothing_selected_releases_its_reservation() {
 					hang::catalog::JsonConfig::new(hang::catalog::Mode::Snapshot),
 				);
 			},
-			catalog.next_timestamp(),
+			None,
 		)
 		.unwrap();
 	assert_eq!(clocks.drain().len(), 1, "no reservation still gates the catalog");

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use gst::glib;
 use gst::prelude::*;
 use gst::subclass::prelude::*;
+use moq_mux::catalog::Stream as _;
 use tokio::sync::{oneshot, watch};
 
 static CAT: LazyLock<gst::DebugCategory> =
@@ -944,14 +945,19 @@ impl Session {
 		// A restart can drop the resolved publisher before this run first gets polled. Treat
 		// loss at subscription the same as loss during reading, so an obsolete run cannot fail
 		// the session that is already following its replacement.
-		let track = broadcast.track(hang::catalog::Catalog::DEFAULT_NAME);
-		if let Err(err) = &track
-			&& source_lost(err)
-		{
-			tracing::warn!(%err, "catalog lost before subscribing, holding pads");
-			return Ok(());
-		}
-		let mut catalog_consumer = moq_mux::catalog::hang::Consumer::new(track.context("subscribe to catalog")?);
+		let subscribing = moq_mux::catalog::Consumer::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang);
+		let mut catalog_consumer = tokio::select! {
+			biased;
+			_ = cancel.changed() => return Ok(()),
+			subscribed = subscribing => match subscribed {
+				Ok(consumer) => consumer,
+				Err(err) if catalog_lost(&err) => {
+					tracing::warn!(%err, "catalog lost before subscribing, holding pads");
+					return Ok(());
+				}
+				Err(err) => return Err(anyhow::Error::from(err).context("subscribe to catalog")),
+			},
+		};
 
 		// Follow the catalog for the whole run and reconcile against every update, rather than
 		// building the renditions once from the first frame. This covers reactive publishers (the
@@ -2493,7 +2499,8 @@ mod tests {
 	#[test]
 	fn an_unrepresentable_timestamp_is_refused() {
 		gst::init().unwrap();
-		let frame = moq_mux::container::Frame::new(Timestamp::from_scale(1 << 60, 1).unwrap(), bytes::Bytes::new()).with_keyframe(true);
+		let frame = moq_mux::container::Frame::new(Timestamp::from_scale(1 << 60, 1).unwrap(), bytes::Bytes::new())
+			.with_keyframe(true);
 		assert!(super::build_buffer(frame, super::TrackKind::Video).is_err());
 	}
 }
@@ -2741,7 +2748,7 @@ mod session_tests {
 							})
 							.collect();
 						{
-							let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+							let mut guard = catalog.modify(None).unwrap();
 							guard.video.renditions.insert("video".into(), video);
 							guard.audio.renditions.insert("audio".into(), audio);
 						}
@@ -2762,10 +2769,16 @@ mod session_tests {
 						let other = 1 - first;
 						let mut write = |index: usize, seconds: u64| {
 							tracks[index]
-								.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_scale(seconds * scales[index], scales[index])
-										.unwrap(), bytes::Bytes::from_static(&[0xf8])).with_keyframe(true).with_duration(Some(
+								.write(
+									moq_mux::container::Frame::new(
+										moq_net::Timestamp::from_scale(seconds * scales[index], scales[index]).unwrap(),
+										bytes::Bytes::from_static(&[0xf8]),
+									)
+									.with_keyframe(true)
+									.with_duration(Some(
 										moq_net::Timestamp::from_scale(scales[index] / 50, scales[index]).unwrap(),
-									)))
+									)),
+								)
 								.unwrap();
 							rx.recv_timeout(Duration::from_secs(10))
 								.expect("reader did not deliver frame")
@@ -2847,7 +2860,7 @@ mod session_tests {
 		config.broadcast = Some(moq_net::path::Relative::new("./left").unwrap());
 		config.track = Some("encoded".into());
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -2877,7 +2890,7 @@ mod session_tests {
 		assert_eq!(request.name(), "encoded");
 		// The ID and wire track stay the same; only its broadcast changes.
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -2913,7 +2926,7 @@ mod session_tests {
 
 		// First update announces audio only, and no producer ever answers for it.
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
 
@@ -2932,7 +2945,7 @@ mod session_tests {
 		// Second update adds video, backed by a real track so its subscription resolves.
 		let _video = broadcast.create_track("video", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 
@@ -2959,7 +2972,7 @@ mod session_tests {
 		// the session still has to end cleanly.
 		let _video = broadcast.create_track("video", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
@@ -2981,8 +2994,7 @@ mod session_tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut dynamic = broadcast.requests();
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		catalog.modify(catalog.next_timestamp()).unwrap().video.renditions =
-			BTreeMap::from([("video".to_string(), video_rendition())]);
+		catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 
 		let max_delay = Duration::from_secs(5);
 		let (shutdown, mut cancelled) = watch::channel(false);
@@ -3019,7 +3031,7 @@ mod session_tests {
 		let mut dynamic = broadcast.requests();
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			let mut audio = audio_rendition();
 			audio.warmup = Some(warmup);
 			guard.audio.renditions = BTreeMap::from([("media".to_string(), audio)]);
@@ -3077,7 +3089,7 @@ mod session_tests {
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("stalled".to_string(), video_rendition())]);
 		}
 
@@ -3090,7 +3102,7 @@ mod session_tests {
 		// is cancelled while it is still waiting.
 		let request = await_request(&mut dynamic);
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.clear();
 		}
 
@@ -3115,8 +3127,7 @@ mod session_tests {
 			"a cancelled reader still took a pad"
 		);
 
-		catalog.modify(catalog.next_timestamp()).unwrap().video.renditions =
-			BTreeMap::from([("stalled".to_string(), video_rendition())]);
+		catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("stalled".to_string(), video_rendition())]);
 		await_pad(&element, "video_");
 
 		let _ = shutdown.send(true);
@@ -3137,7 +3148,7 @@ mod session_tests {
 
 		let _video = broadcast.create_track("video", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 		catalog.finish().unwrap();
@@ -3165,7 +3176,7 @@ mod session_tests {
 		let _video = broadcast.create_track("video", None).unwrap();
 		let _audio = broadcast.create_track("audio", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 
@@ -3174,7 +3185,7 @@ mod session_tests {
 		await_pad(&element, "video_");
 
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
 		catalog.finish().unwrap();
@@ -3203,7 +3214,7 @@ mod session_tests {
 			.unwrap();
 		let _reserved = broadcast.reserve_track("audio").unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
@@ -3270,7 +3281,7 @@ mod session_tests {
 			.create_track("audio2", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 
@@ -3306,7 +3317,13 @@ mod session_tests {
 		);
 		let mut write = |i: u64| {
 			producer
-				.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(i * 33_000).unwrap(), bytes::Bytes::from(vec![i as u8; 64])).with_keyframe(i == 0))
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+						bytes::Bytes::from(vec![i as u8; 64]),
+					)
+					.with_keyframe(i == 0),
+				)
 				.unwrap();
 		};
 
@@ -3330,7 +3347,7 @@ mod session_tests {
 		// stay open, so nothing else can end the reader. The same update lists an audio rendition:
 		// its pad appearing proves the session acted on the update before the tail is written.
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.clear();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
@@ -3342,7 +3359,7 @@ mod session_tests {
 			let _ = added.send(pad.name().to_string());
 		});
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.audio.renditions.insert("audio2".to_string(), audio_rendition());
 		}
 		while !added_rx.recv().expect("the element is alive").starts_with("audio_") {}
@@ -3404,7 +3421,7 @@ mod session_tests {
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 
@@ -3446,7 +3463,13 @@ mod session_tests {
 		);
 		let mut write = |i: u64| {
 			producer
-				.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(i * 33_000).unwrap(), bytes::Bytes::from(vec![i as u8; 64])).with_keyframe(i == 0 || i == HEAD))
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+						bytes::Bytes::from(vec![i as u8; 64]),
+					)
+					.with_keyframe(i == 0 || i == HEAD),
+				)
 				.unwrap();
 		};
 		let wait_for = |n: u64| {
@@ -3467,7 +3490,7 @@ mod session_tests {
 		// lists an audio rendition: its pad appearing proves the session acted on the delist
 		// rather than skipping straight to the relist below.
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.clear();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
@@ -3475,7 +3498,7 @@ mod session_tests {
 
 		// List it again, unchanged.
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 		}
 
@@ -3529,8 +3552,7 @@ mod session_tests {
 		let audio = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		catalog.modify(catalog.next_timestamp()).unwrap().video.renditions =
-			BTreeMap::from([("video".to_string(), video_rendition())]);
+		catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 
 		// Count what reaches the first video pad once it is added. A reader adds a new pad from the
 		// signal, before it pushes anything, so every buffer and every later stream is seen.
@@ -3584,7 +3606,13 @@ mod session_tests {
 		);
 		for i in 0..FRAMES {
 			producer
-				.write(moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(i * 33_000).unwrap(), bytes::Bytes::from(vec![i as u8; 64])).with_keyframe(i == 0))
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+						bytes::Bytes::from(vec![i as u8; 64]),
+					)
+					.with_keyframe(i == 0),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -3597,7 +3625,7 @@ mod session_tests {
 		// new reader, and lists a second rendition of that track. Its audio pad proves the session
 		// acted on it.
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.get_mut("video").unwrap().description = Some(bytes::Bytes::from_static(&[1]));
 			let mut again = video_rendition();
 			again.track = Some("video".into());
@@ -3634,12 +3662,15 @@ mod session_tests {
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
 		let container = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
-		let keyframe = moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::from(vec![0; 64])).with_keyframe(true);
+		let keyframe = moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(0).unwrap(),
+			bytes::Bytes::from(vec![0; 64]),
+		)
+		.with_keyframe(true);
 		let mut producer =
 			moq_mux::container::Producer::new(broadcast.create_track("video", info.clone()).unwrap(), container());
 		producer.write(keyframe.clone()).unwrap();
-		catalog.modify(catalog.next_timestamp()).unwrap().video.renditions =
-			BTreeMap::from([("video".to_string(), video_rendition())]);
+		catalog.modify(None).unwrap().video.renditions = BTreeMap::from([("video".to_string(), video_rendition())]);
 
 		// The probe goes on before the pad's first push, so it sees every buffer and every later
 		// stream start.
@@ -3697,7 +3728,7 @@ mod session_tests {
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.get_mut("video").unwrap().description = Some(bytes::Bytes::from_static(&[1]));
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
@@ -3730,7 +3761,7 @@ mod session_tests {
 		// separate one and the stalled rendition had its chance to claim an id first.
 		let _audio = broadcast.create_track("audio", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions = BTreeMap::from([("stalled".to_string(), video_rendition())]);
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
@@ -3745,7 +3776,7 @@ mod session_tests {
 
 		let _video = broadcast.create_track("video", None).unwrap();
 		{
-			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut guard = catalog.modify(None).unwrap();
 			guard.video.renditions.insert("video".to_string(), video_rendition());
 		}
 
@@ -3881,7 +3912,7 @@ mod session_tests {
 				.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 				.unwrap();
 			{
-				let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+				let mut guard = catalog.modify(None).unwrap();
 				guard.video.renditions = BTreeMap::from([("video".to_string(), config)]);
 			}
 			let video = moq_mux::container::Producer::new(
@@ -3924,7 +3955,11 @@ mod session_tests {
 		/// The keyframe [`Self::write`] writes for `tag`.
 		fn frame(&self, tag: u8) -> moq_mux::container::Frame {
 			let elapsed = (self.clock.time() - self.start).useconds();
-			moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(elapsed).unwrap(), bytes::Bytes::from(vec![tag; 64])).with_keyframe(true)
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(elapsed).unwrap(),
+				bytes::Bytes::from(vec![tag; 64]),
+			)
+			.with_keyframe(true)
 		}
 
 		/// Move the timestamps of later frames `by` ahead.
@@ -4518,16 +4553,10 @@ mod session_tests {
 		new.skip(Duration::from_secs(2));
 		recorder.written(&mut new, 4);
 
-		let mut again = room
-			.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions["video"]
-			.clone();
+		let mut again = room.catalog.modify(None).unwrap().video.renditions["video"].clone();
 		again.track = Some("video".into());
 		room.catalog
-			.modify(room.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -4774,12 +4803,7 @@ mod session_tests {
 		let mut cam = Publisher::sibling(&origin, Default::default());
 		recorder.written(&mut cam, 1);
 		// The delisted rendition plays out its track before its pad retires.
-		room.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.clear();
+		room.catalog.modify(None).unwrap().video.renditions.clear();
 		cam.finish_video();
 		for _ in 0..200 {
 			if pads(&element, "video_").is_empty() {
@@ -4923,21 +4947,15 @@ mod session_tests {
 
 		// The catalog consumer only yields the newest snapshot, so each update lists another audio
 		// rendition: its pad appearing proves the run acted on it.
-		let listed = room
-			.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.clone();
+		let listed = room.catalog.modify(None).unwrap().video.renditions.clone();
 		{
-			let mut guard = room.catalog.modify(room.catalog.next_timestamp()).unwrap();
+			let mut guard = room.catalog.modify(None).unwrap();
 			guard.video.renditions.clear();
 			guard.audio.renditions = BTreeMap::from([("audio".to_string(), audio_rendition())]);
 		}
 		await_pad(&element, "audio_");
 		{
-			let mut guard = room.catalog.modify(room.catalog.next_timestamp()).unwrap();
+			let mut guard = room.catalog.modify(None).unwrap();
 			guard.video.renditions = listed;
 			let mut again = audio_rendition();
 			again.track = Some("again".into());
@@ -5028,12 +5046,7 @@ mod session_tests {
 			)
 		});
 
-		room.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.clear();
+		room.catalog.modify(None).unwrap().video.renditions.clear();
 		for _ in 0..200 {
 			if recorder.seen().contains(&Seen::Eos(pad.clone())) {
 				break;
@@ -5099,19 +5112,8 @@ mod session_tests {
 			)
 		});
 
-		let listed = room
-			.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.clone();
-		room.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.clear();
+		let listed = room.catalog.modify(None).unwrap().video.renditions.clone();
+		room.catalog.modify(None).unwrap().video.renditions.clear();
 		for _ in 0..200 {
 			if recorder.seen().contains(&Seen::Eos(pad.clone())) {
 				break;
@@ -5122,11 +5124,7 @@ mod session_tests {
 			recorder.seen().contains(&Seen::Eos(pad.clone())),
 			"the idle pad never ended"
 		);
-		room.catalog
-			.modify(room.catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions = listed;
+		room.catalog.modify(None).unwrap().video.renditions = listed;
 
 		let mut second = Publisher::sibling(&origin, Default::default());
 		assert_ne!(recorder.written(&mut second, 2), pad, "the ended pad came back");
@@ -5192,7 +5190,7 @@ mod session_tests {
 		);
 		let mut left = room.video.replace(moved).unwrap();
 		room.catalog
-			.modify(room.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -5207,7 +5205,7 @@ mod session_tests {
 		let mut cam = Publisher::sibling(&origin, Default::default());
 		cam.start = room.start;
 		{
-			let mut guard = room.catalog.modify(room.catalog.next_timestamp()).unwrap();
+			let mut guard = room.catalog.modify(None).unwrap();
 			let config = guard.video.renditions.get_mut("video").unwrap();
 			config.track = None;
 			config.broadcast = Some(moq_net::path::Relative::new("./cam").unwrap());
@@ -5309,7 +5307,7 @@ mod session_tests {
 
 		publisher
 			.catalog
-			.modify(publisher.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -5329,7 +5327,7 @@ mod session_tests {
 
 		publisher
 			.catalog
-			.modify(publisher.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -5386,7 +5384,7 @@ mod session_tests {
 		for enabled in [false, true] {
 			publisher
 				.catalog
-				.modify(publisher.catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -5538,21 +5536,10 @@ mod session_tests {
 					hang::container::track_info(hang::catalog::PRIORITY.audio),
 				)
 				.unwrap();
-			let listed = next
-				.catalog
-				.modify(next.catalog.next_timestamp())
-				.unwrap()
-				.video
-				.renditions
-				.clone();
-			next.catalog
-				.modify(next.catalog.next_timestamp())
-				.unwrap()
-				.video
-				.renditions
-				.clear();
+			let listed = next.catalog.modify(None).unwrap().video.renditions.clone();
+			next.catalog.modify(None).unwrap().video.renditions.clear();
 			{
-				let mut catalog = next.catalog.modify(next.catalog.next_timestamp()).unwrap();
+				let mut catalog = next.catalog.modify(None).unwrap();
 				catalog.video.renditions = listed;
 				catalog.audio.renditions.insert(name, audio_rendition());
 			}

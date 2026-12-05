@@ -685,7 +685,11 @@ mod tests {
 		} else {
 			&[0x31, 0x00, 0x00][..]
 		};
-		moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), Bytes::copy_from_slice(payload)).with_keyframe(keyframe)
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(micros).unwrap(),
+			Bytes::copy_from_slice(payload),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	const TIMEOUT: Duration = Duration::from_secs(10);
@@ -882,7 +886,7 @@ mod tests {
 				|catalog| {
 					catalog.video.renditions.remove("video1");
 				},
-				publisher.catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		publisher.gop(5);

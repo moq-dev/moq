@@ -1384,7 +1384,7 @@ mod tests {
 
 		let mut output = moq_net::broadcast::Info::default().produce();
 		let mut derived = moq_mux::catalog::Producer::new(&mut output, moq_mux::catalog::Config::default()).unwrap();
-		let mut guard = derived.modify(derived.next_timestamp()).unwrap();
+		let mut guard = derived.modify(None).unwrap();
 		populate(&mut guard, &source.snapshot(), &[], None).unwrap();
 		guard.commit().unwrap();
 		let adopted = derived.clock();
@@ -1395,7 +1395,6 @@ mod tests {
 			.json_snapshot::<u32>(
 				output.create_track("status", info).unwrap(),
 				moq_mux::json::Config::default(),
-				moq_mux::json::Options::default(),
 			)
 			.unwrap();
 		let mut subscriber = status.consume();

@@ -401,7 +401,11 @@ mod tests {
 		} else {
 			&[0x31, 0x00, 0x00][..]
 		};
-		moq_mux::container::Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), bytes::Bytes::copy_from_slice(payload)).with_keyframe(keyframe)
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_micros(micros).unwrap(),
+			bytes::Bytes::copy_from_slice(payload),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	/// A catalog config declaring a two-second join interval up front, so its renditions are listed.

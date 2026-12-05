@@ -8,7 +8,7 @@
 
 mod import;
 
-pub use import::*;
+pub(crate) use import::*;
 
 use bytes::{Buf, BufMut, Bytes};
 
@@ -42,7 +42,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Typed FLAC configuration mirroring the fields of a STREAMINFO metadata block
 /// (RFC 9639 §8.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Config {
+pub(crate) struct Config {
 	/// Minimum block size in samples.
 	pub min_block_size: u16,
 	/// Maximum block size in samples.

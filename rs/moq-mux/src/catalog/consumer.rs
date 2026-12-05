@@ -63,7 +63,7 @@ impl<E: CatalogExt> Consumer<E> {
 }
 
 /// A catalog subscription awaiting its track: [`Consumer::new`] for a caller that polls.
-pub(crate) struct Subscribing<E: CatalogExt> {
+pub struct Subscribing<E: CatalogExt> {
 	pending: Pending<E>,
 }
 
@@ -77,7 +77,7 @@ enum Pending<E: CatalogExt> {
 
 impl<E: CatalogExt> Subscribing<E> {
 	/// Subscribe to the catalog track advertised by `format`.
-	pub(crate) fn new(broadcast: &moq_net::broadcast::Consumer, format: CatalogFormat) -> Self {
+	pub fn new(broadcast: &moq_net::broadcast::Consumer, format: CatalogFormat) -> Self {
 		let pending = match format {
 			CatalogFormat::Hang => match broadcast.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => Pending::Hang(Some(Box::new(super::hang::Consumer::new(track)))),
@@ -92,7 +92,7 @@ impl<E: CatalogExt> Subscribing<E> {
 	}
 
 	/// The catalog consumer, once the track subscription is confirmed.
-	pub(crate) fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<Result<Consumer<E>, crate::Error>> {
+	pub fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<Result<Consumer<E>, crate::Error>> {
 		let inner = match &mut self.pending {
 			Pending::Hang(consumer) => {
 				ready!(consumer.as_mut().expect("resolves once").poll_info(waiter))?;
@@ -105,10 +105,12 @@ impl<E: CatalogExt> Subscribing<E> {
 	}
 }
 
-impl<E: CatalogExt> From<super::hang::Consumer<E>> for Consumer<E> {
-	fn from(consumer: super::hang::Consumer<E>) -> Self {
+impl<E: CatalogExt> Consumer<E> {
+	/// Read `track` as a hang catalog, without waiting for its subscription: a refused
+	/// subscription surfaces on the first read.
+	pub fn hang(track: moq_net::track::Consumer) -> Self {
 		Self {
-			inner: State::Hang(consumer),
+			inner: State::Hang(super::hang::Consumer::new(track)),
 		}
 	}
 }

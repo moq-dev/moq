@@ -115,7 +115,11 @@ mod tests {
 	use super::*;
 
 	fn frame(ms: u64, keyframe: bool) -> Frame {
-		Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), bytes::Bytes::from_static(b"encoded")).with_keyframe(keyframe)
+		Frame::new(
+			moq_net::Timestamp::from_millis(ms).unwrap(),
+			bytes::Bytes::from_static(b"encoded"),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	#[test]

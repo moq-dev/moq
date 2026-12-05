@@ -18,8 +18,8 @@ use moq_net::stats::{Presence, Traffic};
 use moq_net::{Identity, Path, Timestamp, broadcast, origin};
 
 use crate::{
-	Announced, Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, Totals, TotalsFrame, Usage,
-	parse_bucket_track, parse_node_path, prefix_track, presence_track, TOTALS_TRACK,
+	Announced, Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, TOTALS_TRACK, Totals,
+	TotalsFrame, Usage, parse_bucket_track, parse_node_path, prefix_track, presence_track,
 };
 
 /// Configuration for an [`Consumer`]. Construct with [`Config::new`] and chain

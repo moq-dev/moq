@@ -81,7 +81,11 @@ pub(crate) fn config_from_av1c(av1c: &[u8]) -> Result<hang::catalog::VideoConfig
 	let mut config = hang::catalog::VideoConfig::new(AV1 {
 		profile: (av1c[1] >> 5) & 0x07,
 		level: av1c[1] & 0x1f,
-		tier: if ((av1c[2] >> 7) & 0x01) == 1 { hang::catalog::Tier::High } else { hang::catalog::Tier::Main },
+		tier: if ((av1c[2] >> 7) & 0x01) == 1 {
+			hang::catalog::Tier::High
+		} else {
+			hang::catalog::Tier::Main
+		},
 		bit_depth: bitdepth(twelve_bit, high_bitdepth),
 		mono_chrome: ((av1c[2] >> 4) & 0x01) == 1,
 		chroma_subsampling_x: ((av1c[2] >> 3) & 0x01) == 1,
@@ -104,7 +108,11 @@ pub(crate) fn av1_from_av1c(av1c: &mp4_atom::Av1c) -> AV1 {
 	AV1 {
 		profile: av1c.seq_profile,
 		level: av1c.seq_level_idx_0,
-		tier: if av1c.seq_tier_0 { hang::catalog::Tier::High } else { hang::catalog::Tier::Main },
+		tier: if av1c.seq_tier_0 {
+			hang::catalog::Tier::High
+		} else {
+			hang::catalog::Tier::Main
+		},
 		bit_depth: bitdepth(av1c.twelve_bit, av1c.high_bitdepth),
 		mono_chrome: av1c.monochrome,
 		chroma_subsampling_x: av1c.chroma_subsampling_x,

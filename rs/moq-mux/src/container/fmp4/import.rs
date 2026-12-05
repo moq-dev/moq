@@ -1003,9 +1003,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			profile_idc: hvcc.general_profile_idc,
 			profile_compatibility_flags: hvcc.general_profile_compatibility_flags,
 			tier: match hvcc.general_tier_flag {
-			true => hang::catalog::Tier::High,
-			false => hang::catalog::Tier::Main,
-		},
+				true => hang::catalog::Tier::High,
+				false => hang::catalog::Tier::Main,
+			},
 			level_idc: hvcc.general_level_idc,
 			constraint_flags: hvcc.general_constraint_indicator_flags,
 		});

@@ -218,7 +218,6 @@ const PREFIX: &str = "prefix.json";
 const BUCKET_PREFIX: &str = "bucket.";
 const BUCKET_SUFFIX: &str = ".json";
 
-
 /// The presence track name for a stats label: `<label>/presence.json`, or
 /// `presence.json` for the empty label. Served only while requested, and keyed by
 /// wall-clock milliseconds: a hold opens its first group at the current time, past every
