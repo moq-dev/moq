@@ -394,7 +394,7 @@ accept it, and upstream cros-codecs is unmaintained (no release since June 2025)
 The unblock is [discord/cros-codecs](https://github.com/discord/cros-codecs), an
 actively-maintained fork (Discord ships it for Go Live) that bumps to cros-libva
 0.0.13 *and* hardens the H.264 VAAPI encoder (packed SPS/PPS + slice headers,
-`frame_num`, rate control). `rs/moq-vaapi` carries it in tree: a fork of
+`frame_num`, rate control). `kodecs-vaapi` (published from moq-dev/kodecs) forks
 discord's cros-libva and cros-codecs with the libva bindings checked in, so the
 build needs no git dependency or `[patch]`.
 
