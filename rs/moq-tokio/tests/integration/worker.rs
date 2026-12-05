@@ -115,7 +115,7 @@ fn bind_workers(
 /// Pinning is off throughout: a CI container may restrict which cores it may run
 /// on, and none of these tests are about placement.
 fn config(count: u16) -> worker::Config {
-	worker::Config::new(count)
+	worker::Config::new(std::num::NonZeroU16::new(count).unwrap())
 }
 
 /// Workers that outlive their owner are a leak with teeth: the threads keep

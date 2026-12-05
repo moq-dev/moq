@@ -21,7 +21,7 @@ use crate::{Error, Result, Server, abort::AbortOnDrop, listen::Socket as ShardSo
 ///
 /// let mut server = moq_tokio::server::Config::default();
 /// server.listen = listen;
-/// let workers = worker::Workers::bind(server, worker::Config::new(8))?;
+/// let workers = worker::Workers::bind(server, worker::Config::new(std::num::NonZeroU16::new(8).unwrap()))?;
 /// println!("listening on {}", workers.local_addr());
 ///
 /// // The group owns the threads, so keep it alive as long as you want the
@@ -81,11 +81,7 @@ impl Workers {
 		// the port before the first member binds and holds it until the group is
 		// dropped, refuses a size the steering filter could not address, and
 		// binds one member per slot in the order the kernel numbers them by.
-		let count = std::num::NonZeroU16::new(config.count).ok_or(Error::WorkerCount {
-			count: 0,
-			max: kuic_sock::shard::MAX_SHARDS,
-		})?;
-		let group = kuic_sock::shard::bind(requested, count).map_err(|err| group_error(err, requested))?;
+		let group = kuic_sock::shard::bind(requested, config.count).map_err(|err| group_error(err, requested))?;
 		Self::from_group(server, group, config.pin)
 	}
 

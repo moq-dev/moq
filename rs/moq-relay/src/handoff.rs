@@ -386,8 +386,7 @@ mod imp {
 				Some(bind) => bind.resolve().context("failed to resolve listen.bind")?,
 				None => moq_tokio::server::DEFAULT_BIND,
 			};
-			let count = std::num::NonZeroU16::new(config.count).context("handoff needs at least one QUIC worker")?;
-			let group = self.group(addr, count)?.expect("handoff is on");
+			let group = self.group(addr, config.count)?.expect("handoff is on");
 			Ok(moq_tokio::worker::Workers::from_group(server, group, config.pin)?)
 		}
 

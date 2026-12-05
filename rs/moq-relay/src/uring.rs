@@ -213,10 +213,9 @@ impl Workers {
 		// concurrently-constructing same-UID group (the bind probe covers one
 		// that already holds it), refuses a size the steering filter could not
 		// address, and binds members in the order the kernel numbers them by.
-		let workers = std::num::NonZeroU16::new(config.count).context("io_uring needs at least one QUIC worker")?;
-		let mut group = match sockets.group(requested, workers)? {
+		let mut group = match sockets.group(requested, config.count)? {
 			Some(group) => group,
-			None => kuic_sock::shard::bind(requested, workers)
+			None => kuic_sock::shard::bind(requested, config.count)
 				.with_context(|| format!("failed to bind the reuseport group on {requested}"))?,
 		};
 		let count = group.count();
@@ -970,7 +969,7 @@ mod tests {
 				set(&mut server.listen);
 				let err = Workers::bind(
 					server,
-					moq_tokio::worker::Config::new(1),
+					moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 					&mut crate::handoff::Sockets::disabled(),
 				)
 				.expect_err("the workers cannot advertise a preferred address");
@@ -989,7 +988,7 @@ mod tests {
 		server.listen.lb.nonce = Some(8);
 		let err = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(1),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.expect_err("a QUIC-LB nonce without an id is refused");
@@ -1086,7 +1085,7 @@ mod tests {
 		server.quic.keylog = Some(std::path::PathBuf::new());
 		let err = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(1),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.expect_err("an empty keylog path must be refused");
@@ -1113,7 +1112,7 @@ mod tests {
 		server.listen.tls.generate = vec!["localhost".into()];
 		let workers = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(2),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(2).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.unwrap();
