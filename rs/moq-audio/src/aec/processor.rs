@@ -228,6 +228,9 @@ impl Processor {
 	}
 
 	/// Return the configured render-to-capture delay, zero until one is set.
+	///
+	/// Setting any delay, zero included, replaces Sonora's own delay estimate
+	/// with that hint, so copy this into another processor only once it was set.
 	pub fn stream_delay(&self) -> Duration {
 		self.stream_delay.unwrap_or_default()
 	}
@@ -261,12 +264,12 @@ impl Processor {
 		self.capture_processed.clear();
 	}
 
-	#[cfg(all(test, feature = "capture", feature = "playback"))]
+	#[cfg(test)]
 	pub(super) fn pending_samples(&self) -> usize {
 		self.capture_pending.len()
 	}
 
-	#[cfg(all(test, feature = "capture", feature = "playback"))]
+	#[cfg(test)]
 	pub(super) fn processed_samples(&self) -> usize {
 		self.capture_processed.len()
 	}
@@ -480,10 +483,10 @@ mod tests {
 			// samples the short capture buffer could not return yet.
 			let frame = format.sample_rate as usize / 100 * channels;
 			reset.process_render(&vec![0.9; frame + channels * 3]).unwrap();
-			let mut capture = vec![0.9; frame + channels * 5];
-			reset.process_capture(&mut capture).unwrap();
-			let mut short = vec![-0.7; channels];
-			reset.process_capture(&mut short).unwrap();
+			reset.process_capture(&mut vec![0.9; channels * 5]).unwrap();
+			reset.process_capture(&mut vec![-0.7; frame - channels * 2]).unwrap();
+			assert_eq!(reset.pending_samples(), channels * 3);
+			assert_eq!(reset.processed_samples(), channels * 2);
 			reset.reset();
 
 			assert_eq!(run(&mut reset, 7), run(&mut fresh, 7));
@@ -553,6 +556,52 @@ mod tests {
 			let before = energy(&echo);
 			processor.process_capture(&mut echo).unwrap();
 			if round >= 150 {
+				heard += before;
+				left += energy(&echo);
+			}
+		}
+
+		let attenuation = 10.0 * (heard / left.max(f64::MIN_POSITIVE)).log10();
+		assert!(attenuation > 20.0, "echo was only attenuated by {attenuation:.1} dB");
+	}
+
+	#[test]
+	fn cancels_echo_across_mismatched_rates() {
+		const DELAY: usize = 2;
+		let mut processor = Processor::new(
+			Config {
+				noise_suppression: false,
+				auto_gain: false,
+				..Default::default()
+			},
+			Stream::new(16_000, Layout::Stereo),
+			stream(48_000),
+		)
+		.unwrap();
+		let mut noise = Noise::default();
+		let mut history = VecDeque::new();
+		let mut heard = 0.0;
+		let mut left = 0.0;
+
+		for round in 0..300 {
+			let played: Vec<f32> = (0..160).map(|_| noise.next()).collect();
+			let render: Vec<f32> = played.iter().flat_map(|sample| [*sample, *sample]).collect();
+			processor.process_render(&render).unwrap();
+			history.push_back(played);
+			if history.len() <= DELAY {
+				continue;
+			}
+
+			// Hold each 16 kHz sample for three 48 kHz samples: a linear echo path.
+			let mut echo: Vec<f32> = history
+				.pop_front()
+				.unwrap()
+				.into_iter()
+				.flat_map(|sample| [sample * 0.5; 3])
+				.collect();
+			let before = energy(&echo);
+			processor.process_capture(&mut echo).unwrap();
+			if round >= 250 {
 				heard += before;
 				left += energy(&echo);
 			}
