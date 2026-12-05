@@ -778,6 +778,11 @@ pub(crate) struct TrackState {
 	// Every group written into the track meters against it, whether the publisher wrote
 	// it live or it answers a fill. Empty (no-op) for an untagged broadcast.
 	ingress: stats::Scope,
+	// The track's timeline at ingest, which the live groups metered against `ingress`
+	// sample. Empty until an ingress scope is attached.
+	timing: stats::Timing,
+	// Counts the track among its broadcast's ingesting ones while `ingress` is attached.
+	ingesting: stats::Ingesting,
 	// The publisher's properties, once known; always Some for Subscriber/Producer.
 	// Copied by value into each group it creates.
 	info: Option<Info>,
@@ -3955,6 +3960,15 @@ impl TrackState {
 	/// track must not keep open. The groups already written keep their own meters.
 	fn release_ingress(&mut self) {
 		self.ingress = stats::Scope::default();
+		self.timing = stats::Timing::default();
+		self.ingesting = stats::Ingesting::default();
+	}
+
+	/// Meter ingress against `scope`, whose live groups sample one timeline for the track.
+	fn attach_ingress(&mut self, scope: stats::Scope) {
+		self.timing = scope.timing();
+		self.ingesting = self.timing.ingesting();
+		self.ingress = scope;
 	}
 
 	/// No producer remains: stop protecting the live edge, so the pool's idle expiry
@@ -4221,13 +4235,18 @@ impl TrackState {
 	}
 
 	/// A new group of this track, charged to its cache and metered as ingress: a metadata
-	/// copy's holds each frame's header alone.
-	fn new_group(&self, info: group::Info, track: Info) -> group::Producer {
+	/// copy's holds each frame's header alone. A `live` group, one the publisher sends
+	/// rather than one answering a fill, samples the track's timeline too.
+	fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Producer {
 		let group = match self.meta {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
 			false => group::Producer::new(info, track, self.cache.clone()),
 		};
-		group.with_meter(self.ingress.meter())
+		let group = group.with_meter(self.ingress.meter());
+		match live {
+			true => group.with_timing(self.timing.clone()),
+			false => group,
+		}
 	}
 
 	/// Record a written key. It raises the largest too, so a later group below it never
@@ -5687,7 +5706,7 @@ impl TrackState {
 			self.displace(key);
 		}
 
-		let mut group = self.new_group(group::Info { start: key }, info);
+		let mut group = self.new_group(group::Info { start: key }, info, false);
 		if let Some(content) = content {
 			group.handle().share_content(content);
 		}
@@ -5759,7 +5778,7 @@ impl TrackState {
 			self.install(info.unwrap_or_else(|| Info::default().with_max_age(None)));
 		}
 		let info = self.info.clone().unwrap();
-		let mut group = self.new_group(group::Info { start: key }, info.clone());
+		let mut group = self.new_group(group::Info { start: key }, info.clone(), false);
 		// A compressed flight inflates from frame 0 with a decoder of its own, so it keeps
 		// its own content rather than the cached copy's, whose inflated copy is further on.
 		if !info.compressed() {
@@ -6424,7 +6443,7 @@ impl Writer<'_> {
 		let track = state.info.clone().unwrap();
 		// Whatever holds the key lets it go; readers draining it keep their own handle.
 		state.displace(info.start);
-		let mut group = state.new_group(info, track);
+		let mut group = state.new_group(info, track, true);
 		if start != 0 {
 			group.bound(group::Bounds { start, end: None })?;
 		}
@@ -6667,7 +6686,7 @@ impl Producer {
 	pub(super) fn with_stats(self, scope: stats::Scope) -> Self {
 		self.alive.publish(Some(&scope));
 		if let Ok(mut state) = self.state.write() {
-			state.ingress = scope;
+			state.attach_ingress(scope);
 		}
 		self
 	}
@@ -6812,7 +6831,7 @@ impl Producer {
 
 		let track = state.info.clone().unwrap();
 
-		let group = state.new_group(group::Info { start }, track);
+		let group = state.new_group(group::Info { start }, track, true);
 		state.cap(&group.handle())?;
 		state.commit_group(&group.handle());
 		state.appended(start);
@@ -17453,7 +17472,7 @@ impl Request {
 	/// fills answered before accept. Set by a tagged [`broadcast::Producer::reserve_track`].
 	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {
 		if let Ok(mut state) = self.state.write() {
-			state.ingress = scope.clone();
+			state.attach_ingress(scope.clone());
 		}
 		self.stats = scope;
 		self
@@ -28585,6 +28604,62 @@ mod test {
 		reoffer.finish().unwrap();
 		assert_eq!(reader.next_frame().await.unwrap().unwrap().size, 1);
 		assert!(reader.next_frame().await.unwrap().is_none());
+	}
+
+	/// A live copy whose frame disagrees with the content a fetched copy of its group holds is
+	/// refused, whole or streamed, and sets no bar for the group after it.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_conflicting_live_copy_sets_no_bar_for_the_next_group() {
+		let at = |millis| Timestamp::from_millis(millis).unwrap();
+		for streamed in [false, true] {
+			let registry = stats::Registry::new(stats::Config::new());
+			let scope = registry
+				.tier(stats::Tier::default())
+				.session(stats::SessionInfo::new(crate::Path::from_static("root")))
+				.ingress(crate::Path::from_static("demo"));
+			let producer = received_producer(Info::timed()).with_stats(scope);
+			let mut fetched = producer
+				.state
+				.write()
+				.ok()
+				.unwrap()
+				.insert_group_request(0, group::Bounds { start: 0, end: Some(1) }, None)
+				.unwrap()
+				.expect("a fresh group");
+			fetched.write_frame(Frame::new(at(0), &b"key"[..])).unwrap();
+			let _fetched = fetched.finish().unwrap();
+
+			let Ok(Received::Group(mut live)) = producer.create_group_at(group::Info { start: 0 }, 0, 0..0) else {
+				panic!("the live copy opens");
+			};
+			assert!(
+				live.handle().content().is_some(),
+				"it shares the fetched copy's content"
+			);
+			let conflict = frame::Info {
+				size: 5,
+				timestamp: at(90_000),
+			};
+			match streamed {
+				false => {
+					live.write_frame(Frame::new(conflict.timestamp, &b"other"[..]))
+						.expect_err("frame 0 is `key`");
+				}
+				true => assert!(live.create_frame(conflict).is_err(), "frame 0 is `key`"),
+			}
+			let Ok(Received::Group(mut next)) = producer.create_group_at(group::Info { start: 1 }, 0, 0..0) else {
+				panic!("the next group opens");
+			};
+			next.write_frame(Frame::new(at(40), &b"next"[..])).unwrap();
+			let regressions = registry
+				.snapshot()
+				.traffic()
+				.into_iter()
+				.find(|(_, role, _)| *role == stats::Role::Subscriber)
+				.map_or(0, |(_, _, traffic)| traffic.timestamp_regressions);
+			assert_eq!(regressions, 0, "streamed: {streamed}");
+		}
 	}
 
 	/// A failed copy's end follows its frame reads: it waits out a held re-offer rather than
