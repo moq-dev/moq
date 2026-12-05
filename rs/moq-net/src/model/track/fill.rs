@@ -523,12 +523,15 @@ impl FillState {
 		self.generation
 	}
 
-	/// Retire every handler as a renewal hands the track to the next producer. What they never
-	/// took stays queued for the next producer's handles, the renewal's own among them, and ends
-	/// as at any last handler leaving if those go too, or with the track if the renewal fails.
-	pub(super) fn retire(&mut self) {
+	/// Retire every handler as a renewal hands the track to the next producer, counting in the
+	/// renewal request's own handle of the generation returned: a fetch never finds the track
+	/// without a handler in between, which would leave it unqueued. What the retired handlers
+	/// never took stays queued for the next producer's handles, and ends as at any last handler
+	/// leaving if those go too, or with the track if the renewal fails.
+	pub(super) fn retire(&mut self) -> u64 {
 		self.generation += 1;
-		self.handlers = 0;
+		self.handlers = 1;
+		self.generation
 	}
 
 	/// Count a handler of `generation` out. The last one leaving drops what it never took, so

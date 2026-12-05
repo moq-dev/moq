@@ -8067,10 +8067,14 @@ impl Drop for Alive {
 		state.handoff = resume;
 		// The outgoing producer's handlers go with it: one still waiting would otherwise take a
 		// fill meant for the next producer, from a source that already stopped.
-		state.fills.lock().retire();
+		let generation = state.fills.lock().retire();
+		let cache = state.cache.clone();
 		drop(state);
+		// As a first handler appearing does (`Requests::new`): reads parked on their drift budget
+		// look again now a handler counts in.
+		cache.wakes().wake_all();
 		// A track a handler served was never listed, so its renewal isn't either.
-		let request = Request::renew(self.name.clone(), self.state.clone(), home.clone());
+		let request = Request::renew(self.name.clone(), self.state.clone(), home.clone(), generation);
 		let Err(request) = home.request(request) else {
 			return open.abort();
 		};
@@ -17210,19 +17214,32 @@ impl Request {
 
 	/// Ask for a track again on the state its last producer left, so the readers still
 	/// waiting on it are served by the producer accepting this.
-	fn renew(name: Arc<str>, state: kio::Producer<TrackState>, home: broadcast::Home) -> Self {
+	/// Ask for a dropped track again, its handle of `generation` already counted in by
+	/// [`FillState::retire`](fill::FillState::retire).
+	fn renew(name: Arc<str>, state: kio::Producer<TrackState>, home: broadcast::Home, generation: u64) -> Self {
+		let fills = state.read().fills.clone();
+		let dynamic = Requests {
+			name: name.clone(),
+			state: state.clone(),
+			fills,
+			generation,
+		};
 		let request = Self {
 			renewed: true,
-			..Self::with_state(name, state).homed(home)
+			..Self::with_requests(name, state, dynamic).homed(home)
 		};
 		request.alive.renewal.store(true, Ordering::Relaxed);
 		request
 	}
 
 	fn with_state(name: Arc<str>, state: kio::Producer<TrackState>) -> Self {
+		let dynamic = Requests::new(name.clone(), state.clone());
+		Self::with_requests(name, state, dynamic)
+	}
+
+	fn with_requests(name: Arc<str>, state: kio::Producer<TrackState>, dynamic: Requests) -> Self {
 		let broadcast = state.read().broadcast.clone();
 		let alive = Alive::new(name.clone(), state.clone());
-		let dynamic = Requests::new(name.clone(), state.clone());
 		Self {
 			name,
 			broadcast,
