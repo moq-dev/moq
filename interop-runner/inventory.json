@@ -208,5 +208,17 @@
     "role": "client",
     "image": "ghcr.io/endel/quic-zig-moq-client:latest",
     "status": "selected"
+  },
+  {
+    "implementation": "moq-wasm",
+    "role": "relay",
+    "image": "ghcr.io/nttcom/moq-wasm/interop-relay:latest",
+    "status": "selected"
+  },
+  {
+    "implementation": "moq-wasm",
+    "role": "client",
+    "image": "ghcr.io/nttcom/moq-wasm/interop-client:latest",
+    "status": "selected"
   }
 ]

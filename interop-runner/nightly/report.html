@@ -21,7 +21,7 @@
             padding: 2rem;
             line-height: 1.6;
         }
-        .container { max-width: 1200px; margin: 0 auto; }
+        .container { max-width: none; }
         h1 { margin-bottom: 0.5rem; }
         .meta { color: var(--muted); margin-bottom: 2rem; }
         .summary {
@@ -98,6 +98,7 @@
         .matrix { margin-bottom: 2rem; }
         .matrix th, .matrix td { text-align: center; min-width: 80px; }
         .matrix td:first-child { text-align: left; }
+        .matrix td { white-space: nowrap; }
         .matrix .status { font-size: 0.875rem; }
         .cell.none { color: var(--muted); }
         .matrix .version-tag {
@@ -120,27 +121,27 @@
 <body>
     <div class="container">
         <h1>MoQT Interop Test Results</h1>
-        <p class="meta"><a href="../index.html">&larr; All Runs</a> | Generated: 2026-12-04T17:01:28Z | Interop target: <code>draft-18</code></p>
+        <p class="meta"><a href="../index.html">&larr; All Runs</a> | Generated: 2026-12-05T10:04:09Z | Interop target: <code>draft-18</code></p>
         
 
         <div class="summary">
             <div class="stat">
-                <div class="stat-value">36</div>
+                <div class="stat-value">41</div>
                 <div class="stat-label">Total Runs</div>
             </div>
             <div class="stat">
-                <div class="stat-value pass">26</div>
+                <div class="stat-value pass">30</div>
                 <div class="stat-label">Passed</div>
             </div>
             <div class="stat">
-                <div class="stat-value fail">10</div>
+                <div class="stat-value fail">11</div>
                 <div class="stat-label">Failed</div>
             </div>
 
         </div>
         <p class="classification-summary">
             Version breakdown:
-            <span class="count at">8</span> at target &middot;
+            <span class="count at">13</span> at target &middot;
             <span class="count ahead">28</span> ahead &middot;
             <span class="count behind">0</span> behind
         </p>
@@ -154,6 +155,7 @@
                     <th>moq-dev-rs</th>
                     <th>moq-go</th>
                     <th>moq-rs-draft-18</th>
+                    <th>moq-wasm</th>
                     <th>moqlivemock</th>
                     <th>quic-zig</th>
                     <th>quiche-moq</th>
@@ -170,10 +172,12 @@
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
                 </tr>
                 <tr><td><strong>imquic</strong></td>
                     <td><span class="cell none">-</span></td>
                     <td><a href="#detail-imquic_to_moq-dev-rs" class="matrix-link"><span class="status pass">7/7</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
+                    <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
@@ -186,6 +190,7 @@
                     <td><a href="#detail-moq-dev-js_to_moq-dev-rs" class="matrix-link"><span class="status pass">8/8</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
                     <td><a href="#detail-moq-dev-js_to_moq-go" class="matrix-link"><span class="status pass">8/8</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
                     <td><a href="#detail-moq-dev-js_to_moq-rs-draft-18" class="matrix-link"><span class="status pass">8/8</span><span class="version-tag at predicted" title="Predicted draft-18; the client reported no negotiated version">18</span></a></td>
+                    <td><a href="#detail-moq-dev-js_to_moq-wasm" class="matrix-link"><span class="status partial">8/16</span><span class="version-tag at predicted" title="Predicted draft-18; the client reported no negotiated version">18</span></a></td>
                     <td><a href="#detail-moq-dev-js_to_moqlivemock" class="matrix-link"><span class="status fail">0/8</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
                     <td><a href="#detail-moq-dev-js_to_quic-zig" class="matrix-link"><span class="status partial">8/16</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
                     <td><a href="#detail-moq-dev-js_to_quiche-moq" class="matrix-link"><span class="status pass">8/8</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
@@ -196,6 +201,7 @@
                     <td><a href="#detail-moq-dev-rs_to_moq-dev-rs" class="matrix-link"><span class="status pass">6/8</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
                     <td><a href="#detail-moq-dev-rs_to_moq-go" class="matrix-link"><span class="status pass">6/8</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
                     <td><a href="#detail-moq-dev-rs_to_moq-rs-draft-18" class="matrix-link"><span class="status pass">6/8</span><span class="version-tag at predicted" title="Predicted draft-18; the client reported no negotiated version">18</span></a></td>
+                    <td><a href="#detail-moq-dev-rs_to_moq-wasm" class="matrix-link"><span class="status pass">12/16</span><span class="version-tag at predicted" title="Predicted draft-18; the client reported no negotiated version">18</span></a></td>
                     <td><a href="#detail-moq-dev-rs_to_moqlivemock" class="matrix-link"><span class="status pass">6/8</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
                     <td><a href="#detail-moq-dev-rs_to_quic-zig" class="matrix-link"><span class="status pass">12/16</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
                     <td><a href="#detail-moq-dev-rs_to_quiche-moq" class="matrix-link"><span class="status pass">6/8</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
@@ -210,8 +216,10 @@
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
                 </tr>
                 <tr><td><strong>moq-mbt</strong></td>
+                    <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
@@ -230,10 +238,12 @@
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
                 </tr>
                 <tr><td><strong>moq-playa</strong></td>
                     <td><span class="cell none">-</span></td>
                     <td><a href="#detail-moq-playa_to_moq-dev-rs" class="matrix-link"><span class="status pass">6/6</span><span class="version-tag at predicted" title="Predicted draft-18; the client reported no negotiated version">18</span></a></td>
+                    <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
@@ -250,10 +260,23 @@
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
+                </tr>
+                <tr><td><strong>moq-wasm</strong></td>
+                    <td><span class="cell none">-</span></td>
+                    <td><a href="#detail-moq-wasm_to_moq-dev-rs" class="matrix-link"><span class="status pass">9/9</span><span class="version-tag at predicted" title="Predicted draft-18; the client reported no negotiated version">18</span></a></td>
+                    <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
                 </tr>
                 <tr><td><strong>moq5</strong></td>
                     <td><span class="cell none">-</span></td>
                     <td><a href="#detail-moq5_to_moq-dev-rs" class="matrix-link"><span class="status pass">6/6</span><span class="version-tag at predicted" title="Predicted draft-18; the client reported no negotiated version">18</span></a></td>
+                    <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
@@ -270,10 +293,12 @@
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
                 </tr>
                 <tr><td><strong>moqtopus</strong></td>
                     <td><span class="cell none">-</span></td>
                     <td><a href="#detail-moqtopus_to_moq-dev-rs" class="matrix-link"><span class="status fail">0/6</span><span class="version-tag at predicted" title="Predicted draft-18; the client reported no negotiated version">18</span></a></td>
+                    <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
@@ -290,10 +315,12 @@
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
                 </tr>
                 <tr><td><strong>moxygen</strong></td>
                     <td><span class="cell none">-</span></td>
                     <td><a href="#detail-moxygen_to_moq-dev-rs" class="matrix-link"><span class="status pass">7/7</span><span class="version-tag at mismatch" title="Negotiated draft-18; predicted draft-22">18</span></a></td>
+                    <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
@@ -310,10 +337,12 @@
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
                 </tr>
                 <tr><td><strong>stitcher-moq</strong></td>
                     <td><span class="cell none">-</span></td>
-                    <td><a href="#detail-stitcher-moq_to_moq-dev-rs" class="matrix-link"><span class="status pass">5/7</span><span class="version-tag ahead predicted" title="Predicted draft-22; the client reported no negotiated version">22</span></a></td>
+                    <td><a href="#detail-stitcher-moq_to_moq-dev-rs" class="matrix-link"><span class="status pass">5/7</span><span class="version-tag ahead " title="Negotiated draft-22; predicted draft-22">22</span></a></td>
+                    <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
@@ -330,10 +359,12 @@
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
+                    <td><span class="cell none">-</span></td>
                 </tr>
                 <tr><td><strong>xquic-client</strong></td>
                     <td><span class="cell none">-</span></td>
                     <td><a href="#detail-xquic-client_to_moq-dev-rs" class="matrix-link"><span class="status partial">8/40</span><span class="version-tag ahead " title="Negotiated draft-22; predicted draft-22">22</span></a></td>
+                    <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
                     <td><span class="cell none">-</span></td>
@@ -364,9 +395,14 @@
 <tr id="detail-moq5_to_moq-dev-rs"><td>moq5</td><td>moq-dev-rs</td><td><code class="at predicted" title="Predicted; the client reported no negotiated version. At interop target (draft-18)">draft-18</code></td><td>docker</td><td><span class="status pass">6/6</span></td><td><a href="moq5_to_moq-dev-rs_docker.log">log</a></td></tr>
 <tr id="detail-moqtopus_to_moq-dev-rs"><td>moqtopus</td><td>moq-dev-rs</td><td><code class="at predicted" title="Predicted; the client reported no negotiated version. At interop target (draft-18)">draft-18</code></td><td>docker</td><td><span class="status fail">0/6</span></td><td><a href="moqtopus_to_moq-dev-rs_docker.log">log</a></td></tr>
 <tr id="detail-moq-playa_to_moq-dev-rs"><td>moq-playa</td><td>moq-dev-rs</td><td><code class="at predicted" title="Predicted; the client reported no negotiated version. At interop target (draft-18)">draft-18</code></td><td>docker</td><td><span class="status pass">6/6</span></td><td><a href="moq-playa_to_moq-dev-rs_docker.log">log</a></td></tr>
+<tr id="detail-moq-wasm_to_moq-dev-rs"><td>moq-wasm</td><td>moq-dev-rs</td><td><code class="at predicted" title="Predicted; the client reported no negotiated version. At interop target (draft-18)">draft-18</code></td><td>docker</td><td><span class="status pass">9/9</span></td><td><a href="moq-wasm_to_moq-dev-rs_docker.log">log</a></td></tr>
 <tr id="detail-moxygen_to_moq-dev-rs"><td>moxygen</td><td>moq-dev-rs</td><td><code class="at mismatch" title="Negotiated draft-18; predicted draft-22. At interop target (draft-18)">draft-18</code></td><td>docker</td><td><span class="status pass">7/7</span></td><td><a href="moxygen_to_moq-dev-rs_docker.log">log</a></td></tr>
 <tr id="detail-moq-dev-js_to_moq-rs-draft-18"><td>moq-dev-js</td><td>moq-rs-draft-18</td><td><code class="at predicted" title="Predicted; the client reported no negotiated version. At interop target (draft-18)">draft-18</code></td><td>docker</td><td><span class="status pass">8/8</span></td><td><a href="moq-dev-js_to_moq-rs-draft-18_docker.log">log</a></td></tr>
+<tr id="detail-moq-dev-js_to_moq-wasm"><td>moq-dev-js</td><td>moq-wasm</td><td><code class="at predicted" title="Predicted; the client reported no negotiated version. At interop target (draft-18)">draft-18</code></td><td>docker-quic</td><td><span class="status fail">0/8</span></td><td><a href="moq-dev-js_to_moq-wasm_docker-quic.log">log</a></td></tr>
+<tr><td>moq-dev-js</td><td>moq-wasm</td><td><code class="at predicted" title="Predicted; the client reported no negotiated version. At interop target (draft-18)">draft-18</code></td><td>docker-webtransport</td><td><span class="status pass">8/8</span></td><td><a href="moq-dev-js_to_moq-wasm_docker-webtransport.log">log</a></td></tr>
 <tr id="detail-moq-dev-rs_to_moq-rs-draft-18"><td>moq-dev-rs</td><td>moq-rs-draft-18</td><td><code class="at predicted" title="Predicted; the client reported no negotiated version. At interop target (draft-18)">draft-18</code></td><td>docker</td><td><span class="status pass">6/8</span></td><td><a href="moq-dev-rs_to_moq-rs-draft-18_docker.log">log</a></td></tr>
+<tr id="detail-moq-dev-rs_to_moq-wasm"><td>moq-dev-rs</td><td>moq-wasm</td><td><code class="at predicted" title="Predicted; the client reported no negotiated version. At interop target (draft-18)">draft-18</code></td><td>docker-quic</td><td><span class="status pass">6/8</span></td><td><a href="moq-dev-rs_to_moq-wasm_docker-quic.log">log</a></td></tr>
+<tr><td>moq-dev-rs</td><td>moq-wasm</td><td><code class="at predicted" title="Predicted; the client reported no negotiated version. At interop target (draft-18)">draft-18</code></td><td>docker-webtransport</td><td><span class="status pass">6/8</span></td><td><a href="moq-dev-rs_to_moq-wasm_docker-webtransport.log">log</a></td></tr>
                 <tr class="section-header"><td colspan="6">Ahead of Target</td></tr>
 <tr id="detail-aiomoqt_to_moq-dev-rs"><td>aiomoqt</td><td>moq-dev-rs</td><td><code class="ahead" title="Negotiated draft-22. Ahead of interop target (draft-18)">draft-22</code></td><td>docker</td><td><span class="status partial">11/37</span></td><td><a href="aiomoqt_to_moq-dev-rs_docker.log">log</a></td></tr>
 <tr id="detail-imquic_to_moq-dev-rs"><td>imquic</td><td>moq-dev-rs</td><td><code class="ahead predicted" title="Predicted; the client reported no negotiated version. Ahead of interop target (draft-18)">draft-22</code></td><td>docker</td><td><span class="status pass">7/7</span></td><td><a href="imquic_to_moq-dev-rs_docker.log">log</a></td></tr>
@@ -375,7 +411,7 @@
 <tr id="detail-moq-go_to_moq-dev-rs"><td>moq-go</td><td>moq-dev-rs</td><td><code class="ahead predicted" title="Predicted; the client reported no negotiated version. Ahead of interop target (draft-18)">draft-22</code></td><td>docker</td><td><span class="status pass">8/8</span></td><td><a href="moq-go_to_moq-dev-rs_docker.log">log</a></td></tr>
 <tr id="detail-moqlivemock_to_moq-dev-rs"><td>moqlivemock</td><td>moq-dev-rs</td><td><code class="ahead predicted" title="Predicted; the client reported no negotiated version. Ahead of interop target (draft-18)">draft-22</code></td><td>docker</td><td><span class="status pass">6/6</span></td><td><a href="moqlivemock_to_moq-dev-rs_docker.log">log</a></td></tr>
 <tr id="detail-moqx_to_moq-dev-rs"><td>moqx</td><td>moq-dev-rs</td><td><code class="ahead" title="Negotiated draft-22. Ahead of interop target (draft-18)">draft-22</code></td><td>docker</td><td><span class="status pass">7/7</span></td><td><a href="moqx_to_moq-dev-rs_docker.log">log</a></td></tr>
-<tr id="detail-stitcher-moq_to_moq-dev-rs"><td>stitcher-moq</td><td>moq-dev-rs</td><td><code class="ahead predicted" title="Predicted; the client reported no negotiated version. Ahead of interop target (draft-18)">draft-22</code></td><td>docker</td><td><span class="status pass">5/7</span></td><td><a href="stitcher-moq_to_moq-dev-rs_docker.log">log</a></td></tr>
+<tr id="detail-stitcher-moq_to_moq-dev-rs"><td>stitcher-moq</td><td>moq-dev-rs</td><td><code class="ahead" title="Negotiated draft-22. Ahead of interop target (draft-18)">draft-22</code></td><td>docker</td><td><span class="status pass">5/7</span></td><td><a href="stitcher-moq_to_moq-dev-rs_docker.log">log</a></td></tr>
 <tr id="detail-stitcher-moq-media_to_moq-dev-rs"><td>stitcher-moq-media</td><td>moq-dev-rs</td><td><code class="ahead" title="Negotiated draft-22. Ahead of interop target (draft-18)">draft-22</code></td><td>docker</td><td><span class="status pass">11/11</span></td><td><a href="stitcher-moq-media_to_moq-dev-rs_docker.log">log</a></td></tr>
 <tr id="detail-moq-net-media-ts_to_moq-dev-rs"><td>moq-net-media-ts</td><td>moq-dev-rs</td><td><code class="ahead" title="Negotiated draft-22. Ahead of interop target (draft-18)">draft-22</code></td><td>docker</td><td><span class="status pass">21/21</span></td><td><a href="moq-net-media-ts_to_moq-dev-rs_docker.log">log</a></td></tr>
 <tr id="detail-xquic-client_to_moq-dev-rs"><td>xquic-client</td><td>moq-dev-rs</td><td><code class="ahead" title="Negotiated draft-22. Ahead of interop target (draft-18)">draft-22</code></td><td>docker</td><td><span class="status partial">8/40</span></td><td><a href="xquic-client_to_moq-dev-rs_docker.log">log</a></td></tr>

@@ -4,11 +4,11 @@ Running interop tests...
   Relay:  ghcr.io/endel/quic-zig-moq-relay:latest
   Client: ghcr.io/englishm/moq-interop-runner-moq-dev-js-client:latest
   URL:    moqt://relay:4443
-time="2026-12-04T17:08:58Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
-time="2026-12-04T17:08:58Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
-time="2026-12-04T17:08:58Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
-time="2026-12-04T17:08:58Z" level=warning msg="The \"HEX\" variable is not set. Defaulting to a blank string."
-time="2026-12-04T17:08:58Z" level=warning msg="The \"HEX\" variable is not set. Defaulting to a blank string."
+time="2026-12-05T10:12:17Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
+time="2026-12-05T10:12:17Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
+time="2026-12-05T10:12:17Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
+time="2026-12-05T10:12:17Z" level=warning msg="The \"HEX\" variable is not set. Defaulting to a blank string."
+time="2026-12-05T10:12:17Z" level=warning msg="The \"HEX\" variable is not set. Defaulting to a blank string."
  Container runner-upstream-relay-1 Recreate 
  Container runner-upstream-relay-1 Recreated 
  Container runner-upstream-test-client-1 Recreate 
@@ -19,7 +19,7 @@ Attaching to relay-1, test-client-1
  Container runner-upstream-relay-1 Waiting 
 relay-1  | 
 relay-1  | === MoQ Relay (drafts 17, 18, 22; WebTransport + QUIC) ===
-relay-1  | Certificate SHA-256: 5b008760950bb2b7cc756aff229af9a4f2a27e81a7e3cd5897605ea4b00bfc52
+relay-1  | Certificate SHA-256: f3d9c32d3c6729a338141b64009eaf69fed9d0e96fc0577ad843941bb4b1da07
 relay-1  | 
 relay-1  | Listening on https://0.0.0.0:4443
 relay-1  | Video demo: https://127.0.0.1:4443/moq_video.html
@@ -34,7 +34,7 @@ test-client-1  | # Relay: moqt://relay:4443
 test-client-1  | 1..8
 test-client-1  | not ok 1 - setup-only
 test-client-1  |   ---
-test-client-1  |   duration_ms: 506
+test-client-1  |   duration_ms: 504
 test-client-1  |   message: ""
 test-client-1  |   ...
 test-client-1  | not ok 2 - announce-only
@@ -44,7 +44,7 @@ test-client-1  |   message: ""
 test-client-1  |   ...
 test-client-1  | not ok 3 - publish-namespace-done
 test-client-1  |   ---
-test-client-1  |   duration_ms: 503
+test-client-1  |   duration_ms: 502
 test-client-1  |   message: ""
 test-client-1  |   ...
 test-client-1  | not ok 4 - subscribe-namespace-lifecycle
@@ -55,12 +55,12 @@ test-client-1  |   message: ""
 test-client-1  |   ...
 test-client-1  | not ok 5 - subscribe-error
 test-client-1  |   ---
-test-client-1  |   duration_ms: 502
+test-client-1  |   duration_ms: 501
 test-client-1  |   message: ""
 test-client-1  |   ...
 test-client-1  | not ok 6 - announce-subscribe
 test-client-1  |   ---
-test-client-1  |   duration_ms: 502
+test-client-1  |   duration_ms: 503
 test-client-1  |   message: ""
 test-client-1  |   ...
 test-client-1  | not ok 7 - subscribe-before-announce
@@ -70,7 +70,7 @@ test-client-1  |   message: ""
 test-client-1  |   ...
 test-client-1  | not ok 8 - data-subgroup-basic
 test-client-1  |   ---
-test-client-1  |   duration_ms: 503
+test-client-1  |   duration_ms: 502
 test-client-1  |   test_spec_revision: 2
 test-client-1  |   message: ""
 test-client-1  |   ...
