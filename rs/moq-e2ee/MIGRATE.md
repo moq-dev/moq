@@ -9,14 +9,14 @@ How to update your code for each breaking change, newest first.
 The payload, physical name, and path derivations follow the finished profile `moq-e2ee-01` of [draft-lcurley-moq-e2ee](https://datatracker.ietf.org/doc/draft-lcurley-moq-e2ee/).
 They do not interoperate with `moq-e2ee-00`: upgrade every publisher and subscriber of a broadcast together.
 
-The credential names its profile, and `Config` is built with `new`:
+The credential names its profile, `Config` is built with `new`, and the key ID and secret travel together as a `credential::Key`:
 
 ```rust
 // Before
 let credential = Credential::new(credential::Config { context, kid, secret })?;
 
 // After
-let credential = Credential::new(credential::Config::new(Profile::E2ee01, context, kid, secret))?;
+let credential = Credential::new(credential::Config::new(Profile::E2ee01, context, credential::Key { kid, secret }))?;
 ```
 
 `Epoch` and `Generation` are gone, and the instance is no longer a path suffix.
@@ -77,7 +77,9 @@ Renames:
 - `track::Consumer` is now `track::Subscriber`; `track::Consumer` is the lazy handle `broadcast::Consumer::track` returns.
 - `group::Frame.plaintext` is `payload`, and a group's `sequence()` is `start()`.
 - `name()` is the semantic name on every handle; `physical()` is the name on the wire.
-- `track::Producer::abort` and `datagram::Producer::abort` take a `moq_net::Error`; `group::Producer::abort` takes none, as moq-net's does.
+<!-- pending #10616 -->
+- `track::Producer::abort` is gone: drop the producer to end its track unfinished, which readers see as a drop. To refuse with an error, reject a reserved or requested track before accepting it (`track::Request::reject`).
+<!-- /pending -->
 - `credential::Config`, `group::Frame`, and `datagram::Datagram` are `#[non_exhaustive]`: build them with `new`.
 
 `generation::Producer::{produce, produce_datagrams}` and `generation::Consumer::{consume, consume_datagrams}` protect a single track you already hold under a semantic name both ends agree on, whatever its wire name.

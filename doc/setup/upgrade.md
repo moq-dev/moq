@@ -30,9 +30,10 @@ replaces it.
 - **Rust:** [hang](https://github.com/moq-dev/moq/blob/main/rs/hang/MIGRATE.md), [kio](https://github.com/moq-dev/moq/blob/main/rs/kio/MIGRATE.md), [kio-macros](https://github.com/moq-dev/moq/blob/main/rs/kio/macros/MIGRATE.md), [kodecs-nvenc (was moq-nvenc)](https://github.com/moq-dev/kodecs/blob/main/kodecs-nvenc/MIGRATE.md), [kodecs-v4l (was moq-v4l)](https://github.com/moq-dev/kodecs/blob/main/kodecs-v4l/MIGRATE.md), [kodecs-vaapi (was moq-vaapi)](https://github.com/moq-dev/kodecs/blob/main/kodecs-vaapi/MIGRATE.md), [kuic-sock (was moq-sock)](https://github.com/moq-dev/moq/blob/main/rs/kuic-sock/MIGRATE.md), [moq-archive](https://github.com/moq-dev/moq/blob/main/rs/moq-archive/MIGRATE.md), [moq-audio](https://github.com/moq-dev/moq/blob/main/rs/moq-audio/MIGRATE.md), [moq-auth](https://github.com/moq-dev/moq/blob/main/rs/moq-auth/MIGRATE.md), [moq-e2ee](https://github.com/moq-dev/moq/blob/main/rs/moq-e2ee/MIGRATE.md), [moq-hls](https://github.com/moq-dev/moq/blob/main/rs/moq-hls/MIGRATE.md), [moq-json](https://github.com/moq-dev/moq/blob/main/rs/moq-json/MIGRATE.md), [moq-msf](https://github.com/moq-dev/moq/blob/main/rs/moq-msf/MIGRATE.md), [moq-mux](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/MIGRATE.md), [moq-net](https://github.com/moq-dev/moq/blob/main/rs/moq-net/MIGRATE.md), [moq-rtmp](https://github.com/moq-dev/moq/blob/main/rs/moq-rtmp/MIGRATE.md), [moq-srt](https://github.com/moq-dev/moq/blob/main/rs/moq-srt/MIGRATE.md), [moq-stats](https://github.com/moq-dev/moq/blob/main/rs/moq-stats/MIGRATE.md), [moq-tokio](https://github.com/moq-dev/moq/blob/main/rs/moq-tokio/MIGRATE.md), [moq-transcode](https://github.com/moq-dev/moq/blob/main/rs/moq-transcode/MIGRATE.md), [moq-uring](https://github.com/moq-dev/moq/blob/main/rs/moq-uring/MIGRATE.md), [moq-video](https://github.com/moq-dev/moq/blob/main/rs/moq-video/MIGRATE.md), [moq-webrtc (was moq-rtc)](https://github.com/moq-dev/moq/blob/main/rs/moq-webrtc/MIGRATE.md), [qmux](https://github.com/moq-dev/moq/blob/main/rs/qmux/MIGRATE.md)
 - **JavaScript:** [`@moq/auth`](https://github.com/moq-dev/moq/blob/main/js/auth/MIGRATE.md), [`@moq/clock`](https://github.com/moq-dev/moq/blob/main/js/clock/MIGRATE.md), [`@moq/hang`](https://github.com/moq-dev/moq/blob/main/js/hang/MIGRATE.md), [`@moq/json`](https://github.com/moq-dev/moq/blob/main/js/json/MIGRATE.md), [`@moq/msf`](https://github.com/moq-dev/moq/blob/main/js/msf/MIGRATE.md), [`@moq/net`](https://github.com/moq-dev/moq/blob/main/js/net/MIGRATE.md), [`@moq/publish`](https://github.com/moq-dev/moq/blob/main/js/publish/MIGRATE.md), [`@moq/qmux`](https://github.com/moq-dev/moq/blob/main/js/qmux/MIGRATE.md), [`@moq/room`](https://github.com/moq-dev/moq/blob/main/js/room/MIGRATE.md), [`@moq/signals`](https://github.com/moq-dev/moq/blob/main/js/signals/MIGRATE.md), [`@moq/watch`](https://github.com/moq-dev/moq/blob/main/js/watch/MIGRATE.md)
 
-## Unreleased
+## 0.22
 
-These land with the next breaking release.
+Older protocol versions still negotiate with 0.22, so relays and clients can
+mostly be upgraded in any order, apart from these:
 
 - **Grants are prefixes.** A token, key scope, `moq auth serve` rule, relay
   public rule, origin scope, and auth-server grant lists path prefixes, each
@@ -42,13 +43,22 @@ These land with the next breaking release.
   auth-server grants work in any upgrade order: new issuers and auth servers
   spell each prefix as `foo/**` or `**`, which a released relay or verifier reads
   as the same subtree, and an upgraded one reads what released ones write,
-  `put`/`get` and those subtree patterns alike. A bare `foo` minted since grants
-  became patterns widens from one broadcast to its subtree, and any other
-  wildcard, such as `*/chat`, is refused, so re-mint those tokens first. The
-  next breaking release writes bare prefixes, which only this release onward
-  reads. Released verifiers refuse a role with a `rate` cap, and a relay
-  refuses one on a session with no QUIC pacer, such as WebSocket: upgrade
-  verifiers first, and issue capped grants only to QUIC clients.
+  `put`/`get` and those subtree patterns alike. Any other wildcard, such as
+  `*/chat`, is refused, so re-mint those tokens first. The next breaking
+  release writes bare prefixes, which only this release onward reads. Released
+  verifiers refuse a role with a `rate` cap, and a relay refuses one on a
+  session with no QUIC pacer, such as WebSocket: upgrade verifiers first, and
+  issue capped grants only to QUIC clients.
+
+  **Audit exact-only grants before upgrading verifiers.** A bare `foo` minted
+  since grants became patterns is exact to a released verifier, the one
+  broadcast `foo`, but an upgraded verifier reads it as `foo` and everything
+  beneath it. A prefix has no exact-only spelling, so re-minting the same text
+  keeps the widening. Before upgrading verifiers, find such grants, and where
+  one must stay exact, isolate its broadcast so nothing else is published
+  beneath that path (a root or namespace of its own), or enforce the
+  restriction in your application. Subtree grants (`foo/**`) mean the same on
+  both sides.
 
 - **WebRTC moves to `moq-webrtc`.** The `moq-rtc` crate is renamed
   `moq-webrtc`: replace `moq_rtc::` with `moq_webrtc::`. Its last release stays
@@ -59,40 +69,108 @@ These land with the next breaking release.
   `moq_sock::` with `kuic_sock::`. Its last release stays on crates.io.
   Nothing changes on the wire.
 
-- **The default priority byte moves again.** Priorities are signed in every
-  API, -128 to 127 with 0 unset, so nobody has to know that 127 is the middle
-  of a byte. The wire keeps one byte and one urgency on both protocols, so an
-  unset priority now goes out as 128 on moq-lite (was 127) and 127 on
-  moq-transport (was 128); the previous release moved it to match moxygen.
-  hang's media priorities now sit above that default rather than below it.
-  Mixed versions only differ in how an unset priority ranks against a set one,
-  so upgrade publishers and players in either order.
+- **The default priority byte moves again** (#6142). Priorities are signed in
+  every API, -128 to 127 with 0 unset, so nobody has to know that 127 is the
+  middle of a byte. The wire keeps one byte and one urgency on both protocols
+  (moq-lite carries `p + 128` and moq-transport `127 - p`), so an unset
+  priority now goes out as 128 on moq-lite (was 127) and 127 on moq-transport
+  (was 128); the previous release moved it to match moxygen. hang's media
+  priorities now sit above that default rather than below it. Mixed versions
+  only differ in how an unset priority ranks against a set one, so upgrade
+  publishers and players in either order.
 
-- **moq-lite 07 is final and the default.** Replace `moq-lite-07-wip` with
-  `moq-lite-07` in `listen.version`, `connect.version`, and the
-  `--listen-version`/`--connect-version` flags before upgrading, or drop a list
-  that only opted in: a relay still naming `moq-lite-07-wip` fails to load its
-  config. A wip peer and a final peer refuse each other, so keep `moq-lite-06`
-  in any pinned list while the fleet rolls. An application that relays between
-  sessions through one origin must set `origin::Config::proxy`, as moq-relay does.
+- **moq-lite 07 is final and the default** (#10595). Replace
+  `moq-lite-07-wip` with `moq-lite-07` in `listen.version`, `connect.version`,
+  the `--listen-version`/`--connect-version` flags, and a `@moq/net`
+  `versions` list before upgrading, or drop a list that only opted in: a relay
+  still naming `moq-lite-07-wip` fails to load its config, and `@moq/net`
+  throws on it. A wip peer and a final peer refuse each other, so keep
+  `moq-lite-06` in any pinned list while the fleet rolls. An application that
+  relays between sessions through one origin must set `origin::Config::proxy`,
+  as moq-relay does.
 
-- **moq-transport drafts 14 through 17, 19, and 21 are dropped.** Rust and
-  JavaScript speak moq-transport drafts 18, 20, and 22, and the `moql` SETUP
-  negotiates moq-lite only. Before upgrading, move peers that offer only
-  dropped drafts to draft 18, 20, or 22, or a moq-lite version, so they can
+- **moq-transport drafts 14 through 17, 19, and 21 are dropped**
+  (#6753, #6754). Rust and JavaScript offer moq-transport drafts 18, 20, and
+  22 by default, and draft 23 only when named (`moq-transport-23`), since its port is
+  incomplete. The `moq-00`, `moqt-15`, `moqt-16`, `moqt-17`, `moqt-19`, and
+  `moqt-21` ALPNs are no longer offered or accepted, and a SETUP without a
+  version ALPN (`moql`, or WebTransport with no subprotocol) negotiates moq-lite
+  only, where it used to accept draft 14 too. A peer that offers only removed
+  drafts fails the handshake, and a version list naming one
+  (`moq-transport-14` and so on) is refused at parse in Rust and with a
+  `TypeError` in `@moq/net`. Before upgrading relays, move peers pinned to a
+  dropped draft to draft 18, 20, or 22, or a moq-lite version, so they can
   still connect.
 
+- **A protocol-less session also negotiates newer moq-lite** (#6828). A
+  session with no version ALPN now also offers and accepts moq-lite 03 to 07 in
+  SETUP. A released `@moq/net` `accept` server stalls a new protocol-less client
+  that offers them until the connect timeout: list only `moq-lite-02` and older
+  on such a client, or upgrade the server first.
+
+- **Group IDs are group starts** (#8638, #9848, #8918). A 0.22 publisher keys
+  each group by its first frame's timestamp in the track's timescale (or a
+  growing number on an untimed track), and puts that key on the wire as the
+  group sequence on moq-lite 01 to 06 and as the Group ID on moq-transport, so
+  IDs are sparse, not consecutive. The keys between two groups are reported as
+  dropped on moq-lite 05 and 06 (`SUBSCRIBE_DROP`), carried as a Prior Group ID
+  Gap (`0x3c`) on object 0 over moq-transport, and not reported on moq-lite 01
+  to 04. A peer must not count groups by subtracting IDs; a released
+  `@moq/hang` player logs the gaps as drops until it upgrades. A moq-transport
+  subscriber's relative start filter or relative joining FETCH is served for
+  the current or next group and refused with `NOT_SUPPORTED` for one counting
+  further back (#9265).
+
 - **Timed tracks carry timestamps in their Object IDs on every moq-transport
-  draft.** A timed track declares `ID_TIMESCALE` (`0x40B70`) and numbers its
-  objects by [moq-timestamp](/draft/moq-timestamp) on drafts 18, 20, and 22 as
-  well as 23, and `TIMESCALE` (`0x08`) is LOC's, which a Rust relay passes
-  through opaquely and a JavaScript republisher drops. A
-  0.3.24 peer still declares `0x08` with consecutive Object IDs on those drafts,
-  so its timed tracks arrive untimed at a 0.22 node, and a 0.3.24 subscriber
-  stamps a 0.22 node's objects with their arrival time. It also expects
-  consecutive Object IDs, so a 0.22 node's timed group, whose IDs skip ticks,
-  may fail or end early. Relays interconnect over moq-lite, so upgrade moq-transport
+  draft** (#10632, #9794). A timed track declares `ID_TIMESCALE` (`0x40B70`)
+  and numbers its objects by [moq-timestamp](/draft/moq-timestamp) on drafts
+  18, 20, and 22 as well as 23: each object's time is
+  `Group ID + Object ID - TIMESTAMP_TIE` (`0x40B72`). A 0.22 node no longer
+  writes or reads the per-object Timestamp property (`0x10`) or the `TIMESCALE`
+  Track Property (`0x08`), which are LOC's; a Rust relay passes them through
+  opaquely and a JavaScript republisher drops them. A 0.3.24 peer still
+  declares `0x08` with consecutive Object IDs on those drafts, so its timed
+  tracks arrive untimed at a 0.22 node, and a 0.3.24 subscriber stamps a 0.22
+  node's objects with their arrival time. It also expects consecutive Object
+  IDs, so a 0.22 node's timed group, whose IDs skip ticks, may fail or end
+  early, and on draft 18 it refuses a bounded FETCH that ends before its End
+  Location. Relays interconnect over moq-lite, so upgrade moq-transport
   publishers and subscribers together with the relays they use.
+
+- **moq-lite 05 and 06 drop FETCH** (#10590). Upgraded Rust and JavaScript
+  endpoints refuse a moq-lite 05 or 06 `FETCH` with `NOT_SUPPORTED` and never
+  send one: over those versions an upgraded client asks a SUBSCRIBE instead,
+  which released relays serve too. A released client that fetches over them,
+  such as `moq fetch`, moq-ffi's `fetch_group`, or `@moq/net`'s `fetchGroup`,
+  is refused by an upgraded relay or publisher, so upgrade such clients before
+  relays.
+
+- **Datagrams are keyed by timestamp** (#9965, #7752, #7846, #7959, #4982). A
+  datagram track is a track kind apart from a stream track of the same name,
+  with its own keys. moq-lite 05 and 06 keep their datagram format and carry
+  both kinds of a name on one SUBSCRIBE, and moq-transport carries datagrams as
+  `OBJECT_DATAGRAM` with Object ID 0. A datagram a 0.22 node originates goes out
+  with its timestamp value as the moq-lite sequence or moq-transport Group ID;
+  a relayed one keeps the sequence it arrived with. So a subscriber of a name
+  with both kinds can see a datagram and a group with the same sequence, and
+  datagram sequences are sparse. A subscriber's group range bounds the stream
+  groups only, so a peer needing the same bounds on datagrams filters them
+  itself. A FETCH never returns a datagram, and moq-lite 01 to 04 refuse
+  datagram requests.
+
+- **Stricter paths and bounds** (#6648, #7037, #6927, #8962, #4820). A
+  released node collapsed malformed paths; a 0.22 node refuses them. On every
+  moq-lite version, a path with an empty segment (leading, trailing, or doubled
+  `/`), a `\` that escapes neither `\` nor `/`, or more than 4096 bytes closes
+  the session with `PROTOCOL_VIOLATION`, and a control message longer than
+  65,535 bytes is refused (it was 64 MiB), except moq-lite 01 and 02's
+  `ANNOUNCE_INIT`. On moq-transport, a namespace tuple field ending in `/`
+  closes the session with `PROTOCOL_VIOLATION`, a namespace whose escaped path
+  exceeds 4096 bytes is refused on decode, and a SUBSCRIBE, TRACK\_STATUS,
+  FETCH, or PUBLISH whose namespace and track name exceed 4096 bytes together
+  fails that request. A peer past the session's announcement cap (100,000 by
+  default) loses the session with `TOO_MANY_REQUESTS` (`0x7`). Fix publishers
+  of such paths before upgrading relays.
 
 - **Refused tokens close with their own codes** (#6612). A relay closes a
   session whose token expired with `EXPIRED_AUTH_TOKEN` (`0x18`) and one it
@@ -108,6 +186,17 @@ These land with the next breaking release.
   supplied separately, so change or remove it and reconnect. Replace separate
   tokens on the live handle (Rust `Connection::tokens()`, the JS `tokens`
   signal) or through the client's dial signer.
+
+- **An unservable request resets with `NOT_SUPPORTED`** (#9848). A request a
+  0.22 publisher cannot serve resets its stream with `NOT_SUPPORTED` (`0x30`)
+  instead of `INTERNAL`. A released `@moq/net` reads `0x30` as `NoCapacity` and
+  tries another route once; released Rust reads it as an unknown code.
+  <!-- pending #10682 -->
+  A relay forwarding a track its upstream refused for an unsupported mandatory
+  property answers its moq-transport subscribers `NOT_SUPPORTED` (`0x3`)
+  instead of `UNSUPPORTED_EXTENSION` (`0x33`); the publisher that sent the
+  property still gets `0x33`.
+  <!-- /pending -->
 
 - **WebSocket needs a QMux subprotocol** (#6231). Relays answer a WebSocket
   upgrade that offers no `qmux-NN` subprotocol with 400 instead of falling back
@@ -126,13 +215,65 @@ These land with the next breaking release.
   `archive` section is gone, and the root `clock` moved to `sync.clock`. The
   catalog's `sync.interval`, the longest GOP of any track, is the grid an
   HLS exporter numbers segments on from the media tracks themselves; Rust
-  publishers and `@moq/publish` declare it. Neither side reads the other's
-  shape, so upgrade HLS exporters and their publishers together.
+  publishers and `@moq/publish` declare it. A 0.22 publisher writes no root
+  `archive` or record tracks, so a released HLS gateway or archive reader finds
+  nothing to serve, and a 0.22 HLS or DASH export lists no renditions for a
+  released publisher, which never writes `sync.interval`. Neither side reads
+  the other's shape, so upgrade HLS exporters and their publishers together.
+
+- **hang-04 catalogs are not a drop-in for hang-03 peers.** Upgrade
+  publishers and readers together, or accept these losses:
+  - Wall clock: a released publisher writes a root `clock`, which a 0.22 reader
+    ignores, and a 0.22 publisher writes `sync.clock`, which a released reader
+    ignores. Either way the reader has no wall-clock mapping (latency display,
+    wall-clock sync).
+  - Disabled renditions: a released publisher writes video `stalled: true`,
+    which 0.22 ignores. 0.22 writes `enabled: false` on video and audio, which
+    a released reader ignores, so it may select a disabled rendition.
+  - Compressed catalog: `catalog.json.z` is gone. A released reader configured
+    for it (Rust `catalog::Consumer::compressed`, JS `Catalog.TRACK_COMPRESSED`,
+    `@moq/watch` `catalog-format="hangz"`) finds no track; switch it to
+    `catalog.json`, which is compressed in transport on moq-lite 07 only and
+    served inflated to older versions.
+  - Data track compression: a released publisher's JSON or binary track with
+    `"compression": "deflate"` keeps app-level DEFLATE frames that a 0.22
+    reader neither recognizes nor inflates. Move those publishers to track
+    compression before upgrading readers.
+  - `track` and entry `version`: a 0.22 publisher whose entry names a track
+    other than its ID writes `track` and `version: 4` on that entry. A released
+    reader ignores both and subscribes to the ID, so don't publish a differing
+    `track` while released readers remain. A 0.22 reader refuses a root
+    `version` above 4 and skips an entry whose `version` is above 4.
+  - Strict parsing: a 0.22 reader refuses the whole catalog for a malformed
+    rendition, a `null` or mistyped section, a repeated member, or one ID used
+    for both video and audio, where a released reader skipped or defaulted it.
+    Released JS also accepted the legacy `{ track, config }` section forms and
+    released Rust read `displayRatioWidth`/`displayRatioHeight`; 0.22 refuses
+    the former and ignores the latter. Fix such publishers before upgrading
+    readers.
+  - New container kinds: a released reader sees `raw` and `cts` as unknown
+    containers and skips the rendition; publish another container alongside
+    for released readers.
+  - Catalog timing: a 0.22 catalog track is timed in milliseconds with a 30 s
+    max age, and each frame's timestamp is when it takes effect. A released
+    reader reads the newest as before.
+  - Catalogs from `main` builds between the releases may carry `media`,
+    `identity`, `instance`, video `warmup`, `contributions`, or a root `m2ts`;
+    none is hang-04, and a 0.22 reader ignores them. Upgrade those publishers.
+
+- **moq-archive writes format version 2** (#8932). The released moq-archive
+  wrote version 1, and a 0.22 reader accepts only version 2. Before switching
+  an archive writer, keep a released (version 1) reader to serve the
+  recordings you retain, and point the version 2 writer at a fresh prefix
+  rather than one holding version 1 objects. Archives from `main` builds of the
+  earlier experimental layouts need a fresh prefix too.
 
 - **Announce restarts.** On moq-lite 07 another identity at a path starts
   before the one it replaces ends, and `ANNOUNCE_UPDATE` carries a higher epoch
   of the same one. lite-06's `ANNOUNCE_RESTART` is named `ANNOUNCE_UPDATE`, as
-  it always meant. Elsewhere, a restart is still an end then a start.
+  it always meant. Elsewhere, a restart is still an end then a start
+  (`PUBLISH_NAMESPACE_DONE` then `PUBLISH_NAMESPACE` on moq-transport), where a
+  released node sent an update, or nothing for an identical reconnect.
 
 - **Publisher identities ride the route.** moq-lite 07 carries the identity and
   epoch after the path in `ANNOUNCE_START`, and the
@@ -147,19 +288,29 @@ These land with the next breaking release.
   tie-break and ends once the fleet is upgraded.
 
 - **A track is timed or untimed, and nothing fills in a timestamp on
-  receive.** Tracks from moq-lite before 05, and moq-transport tracks without
-  `ID_TIMESCALE` arrive untimed instead of
-  stamped with their arrival time. moq-lite 05 and 06 can't encode absence, so
-  an untimed track goes out there declared in milliseconds with every frame stamped 0,
-  and their receivers drop every timestamp: a track received over moq-lite 05
-  or 06 arrives untimed, timed ones included; see [untimed tracks](/concept/moq-lite#subscriptions). A new subscriber with no
-  start on an untimed track starts at the latest group.
+  receive** (#9954, #4822). Tracks from moq-lite before 05, and moq-transport
+  tracks without `ID_TIMESCALE` arrive untimed instead of
+  stamped with their arrival time. moq-lite 05 and 06 number groups by
+  sequence and can't encode absence, so an untimed track goes out there
+  declared in milliseconds with every frame stamped 0, and their receivers
+  drop every frame and datagram timestamp: a track received over moq-lite 05
+  or 06 arrives untimed, timed ones included, keyed by its wire sequence; see
+  [untimed tracks](/concept/moq-lite#subscriptions). That includes every track
+  a 0.22 relay received over moq-lite 01 to 06 or over moq-transport without a
+  timescale, which a released relay forwarded with their original or
+  arrival-stamped times. A raw track that relies on the transport timestamp
+  (raw `moq-ffi` tracks, hang's `raw` and `cts` containers) loses it across any
+  moq-lite 05 or 06 hop, while containers that carry their own time (legacy,
+  LOC, CMAF) are unaffected: keep publishers and every relay hop on moq-lite
+  07, the default, to keep transport time. A new subscriber with no start on
+  an untimed track starts at the latest group.
 
-- **Max age and max delay count wall-clock time too.** A superseded group is
-  stale once its successor arrived a full budget ago, as well as by media
-  time, so an untimed track is no longer exempt. With the default zero
-  `max_delay`, an untimed subscriber starts at the latest group and skips each
-  superseded one; give it a budget to replay or tolerate reordering.
+- **Max age and max delay count wall-clock time too** (#5548). A superseded
+  group is stale once its successor arrived a full budget ago, as well as by
+  media time, so an untimed track is no longer exempt. With the default zero
+  budget (a live range's `max` in the APIs), an untimed subscriber starts at
+  the latest group and skips each superseded one; give it a budget to replay
+  or tolerate reordering.
 
 ## Released
 
