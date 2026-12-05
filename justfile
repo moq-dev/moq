@@ -87,6 +87,11 @@ bench-profile $MODES $WORKLOAD="fanout" $WORKERS="1 4 16" $RUNTIME="tokio-worker
 bench-fanout $BASE="" $SCENARIOS="model session" $SUBSCRIBERS="1 64 512":
     BENCH_BASE="$BASE" BENCH_FANOUT_SCENARIOS="$SCENARIOS" BENCH_FANOUT_SUBSCRIBERS="$SUBSCRIBERS" bench/run.sh --fanout
 
+# Compare Linux's in-kernel QUIC with kuic in a VM: bulk throughput and media latency under a
+# shrinking bottleneck. ONLY is a regex over case names. See bench/kernel-quic/README.md.
+bench-kernel-quic $ONLY=".":
+    KQ_ONLY="$ONLY" bench/kernel-quic/run.sh
+
 # Real-browser transport, CMAF, and publish/watch costs, optionally against a base:
 # `just bench-browser origin/main`. `--smoke` is the bounded correctness lane.
 [positional-arguments]
