@@ -28,7 +28,7 @@ or building a custom player.
 
 A catalog's `sync` section may carry a `clock` that maps PTS zero to wall time.
 `Catalog.wallClockTime(clock, pts, ptsTimescale)` turns a frame's timestamp
-into a `Date`. It takes integer ticks at a timescale, so pass a frame's
+into a `@moq/clock` `Wall` (`asUnixMillis()` for a `Date`). It takes integer ticks at a timescale, so pass a frame's
 `Duration` timestamp as whole microseconds with `1_000_000`.
 
 ```ts
