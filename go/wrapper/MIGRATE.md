@@ -129,8 +129,8 @@ for {
 - `TrackConsumer.Info()` returns only the `TrackInfo`, and `Update(subscription)` returns an error.
 - `TrackConsumer.RecvGroup` and `GroupsAsArrived` hand out groups already held in the subscription's order, newest first by default; 0.7 gave them in arrival order. Ask `Order: &asc` on the range, or read `Groups` / `NextGroup`, for oldest first.
 - Reads skip past a group that failed for any reason, a publisher's group abort included, instead of ending the track.
-- <!-- pending #10616 -->`TrackProducer.Abort(code)` is gone: call `Close()` to stop a track unfinished. To refuse a requested track with a code, call `TrackRequest.Reject(code)` before accepting it.<!-- /pending -->
-- A track whose producer is <!-- pending #10616 -->closed or released without `Finish`<!-- /pending --> ends its readers with `ErrDropped`; closing the broadcast still ends its open tracks `Unroutable`. A finished track stays listed, with its rendition and demand, until its broadcast closes.
+- `TrackProducer.Abort(code)` is gone: call `Close()` to stop a track unfinished. To refuse a requested track with a code, call `TrackRequest.Reject(code)` before accepting it.
+- A track whose producer is closed or released without `Finish` ends its readers with `ErrDropped`; closing the broadcast still ends its open tracks `Unroutable`. A finished track stays listed, with its rendition and demand, until its broadcast closes.
 - `BroadcastProducer.Finish()` is gone: call `Close()`, or `media.CatalogProducer.Finish()` to end the content first.
 
 ### Groups, frames, and timestamps

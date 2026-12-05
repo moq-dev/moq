@@ -138,12 +138,10 @@ let finished = programs.finish()?;
 moq_mux::Linger::new(finished.broadcasts(), finished, moq_mux::Linger::DEFAULT).wait().await;
 ```
 
-<!-- pending #10616 -->
 ### `abort(err)` is removed ([#10616](https://github.com/moq-dev/moq/pull/10616))
 
 The importers' (`codec::*::Import`, `codec::legacy::Import`, `container::{mkv, fmp4, flv, ts}::Import`, `ts::Programs`, `import::{Track, TrackStream, Demuxer}`), `container::Producer`'s, and the `Finished` handles' `abort(err)` are removed: drop the producer or importer instead. Its tracks end unfinished, and no error code reaches readers.
 Dropping an importer leaves its tracks unfinished: call `finish()` to end them cleanly.
-<!-- /pending -->
 
 ### Importers keep the source's timestamps
 

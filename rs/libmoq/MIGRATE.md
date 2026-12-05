@@ -185,11 +185,9 @@ A group request may name a reader's time start where no group starts: `moq_group
 `moq_publish_group_abort(group, error_code)` is `moq_publish_group_abort(group)`: drop the code. An object built against the 0.6 header still links and runs, the extra argument ignored, but recompile.
 An abort now gives the group up for now: its readers end with a cancel, and a reader still owed the group asks the track's request handler (`moq_publish_track_requests`) for it again. For a group that will never exist, call the new `moq_publish_group_skip(group)` instead: its readers end with a skip, and creating it again fails. Both consume the handle.
 
-<!-- pending #10616 -->
 ### `moq_publish_track_abort` is removed ([#10616](https://github.com/moq-dev/moq/pull/10616))
 
 Replace `moq_publish_track_abort(track, error_code)` with `moq_publish_track_free(track)`, which releases the handle without finishing the track: its readers end with a drop, or as unroutable once the broadcast closed. No code reaches them. To refuse with a code, reject the track request before accepting it with `moq_track_request_abort(request, error_code)`. A `moq_publish_track_requests` handler keeps no track open: it ends with code 0 once the track is freed.
-<!-- /pending -->
 
 ### Timestamps are exact ([#6946](https://github.com/moq-dev/moq/pull/6946))
 
@@ -245,7 +243,7 @@ Publish a replacement under a new name, and expect a finished track's demand ter
 
 ### Separate datagram tracks ([#7847](https://github.com/moq-dev/moq/pull/7847), [#9965](https://github.com/moq-dev/moq/pull/9965))
 
-`moq_publish_track_datagram(track, payload, size, timestamp_us, &sequence)` is gone. Create a datagram producer with `moq_publish_datagrams(broadcast, name, name_len, &info)` and a `moq_datagram_info` (`priority`, `timescale`; zeroed is untimed, as a zeroed `moq_track_info` now is too), then write with `moq_publish_datagrams_write(producer, payload, size, &timestamp)`. A datagram is keyed by its timestamp, and the same timestamp must always carry the same payload. <!-- pending #10616 -->Finish it with `moq_publish_datagrams_finish`, or release it unfinished with `moq_publish_datagrams_free`, separately from any stream track of the same name.<!-- /pending --> Use `moq_publish_datagrams_demand` and `moq_datagram_demand_priority` for aggregate subscriber priority, and `moq_publish_datagrams_requests` / `moq_datagram_request_accept` to publish on demand.
+`moq_publish_track_datagram(track, payload, size, timestamp_us, &sequence)` is gone. Create a datagram producer with `moq_publish_datagrams(broadcast, name, name_len, &info)` and a `moq_datagram_info` (`priority`, `timescale`; zeroed is untimed, as a zeroed `moq_track_info` now is too), then write with `moq_publish_datagrams_write(producer, payload, size, &timestamp)`. A datagram is keyed by its timestamp, and the same timestamp must always carry the same payload. Finish it with `moq_publish_datagrams_finish`, or release it unfinished with `moq_publish_datagrams_free`, separately from any stream track of the same name. Use `moq_publish_datagrams_demand` and `moq_datagram_demand_priority` for aggregate subscriber priority, and `moq_publish_datagrams_requests` / `moq_datagram_request_accept` to publish on demand.
 
 `moq_consume_datagrams` takes an `int8_t` subscriber priority before its callback and never subscribes to a stream track. `moq_datagram.timestamp_us` is `const moq_timestamp *timestamp`, never NULL. `moq_datagram.sequence` is gone, since datagrams no longer carry sequences: read the datagram's key from `timestamp` (`timestamp->value`) instead. A key names a datagram but doesn't count them, so code that counted loss from gaps between sequences has no direct replacement. `moq_consume_datagrams` returns a negative code at once when the broadcast has neither the datagram track nor a datagram request handler, and a remote name without one ends its callback with a not-found error.
 

@@ -451,14 +451,13 @@ A caller that holds the group behind `&mut` can write a whole frame with `write_
 `group::Producer::abort(err)` and `frame::Producer::abort(err)` are `abort()`, with no error and no `Result`. The group's readers end with `StreamError::Cancel`, and a reader still owed the group asks the track's `track::Requests` handler for it again, or reads it as not found once no handler is left. To give a group up for good, call `group::Producer::skip()` instead. A `group::Finished` has no `abort`: drop it, and the cache decides when to evict the group.
 
 `track::Producer::abort_unused(err)`, which aborted a track nobody used and handed the producer back otherwise, is removed, and nothing replaces its conditional abort: a reader may join between an idle notification and the drop. Where delivery must continue uninterrupted, keep the producer and pause work while `demand()` reports it unwanted. Otherwise drop the producer, and delete the `Err(producer)` retry loop.
-<!-- pending #10616 -->
+
 `track::Producer::abort(err)` is removed too: stop a track by dropping every `track::Producer` and `track::Finished` clone, including those moved into spawned tasks. To refuse a requested track with a code, refuse it before accepting: `request.reject(err)`.
-<!-- /pending -->
 
 Dropping the last `track::Producer` without a finish ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`.
-<!-- pending #10616 -->
+
 While a reader still wants it, a track a `broadcast::Requests` handler handed out is asked for again through that handler; one created with `create_track` or `reserve_track` is not, so serve a track from `broadcast::Requests` if it should renew. Otherwise the reader reads `Error::Dropped`, or `Unroutable` once the broadcast closed.
-<!-- /pending -->
+
 A re-requested track accepted with an `Info` other than the one it was first accepted with aborts with `MalformedTrack`.
 
 ### Creating a track whose name is taken returns `None` ([#9150](https://github.com/moq-dev/moq/pull/9150))
@@ -594,11 +593,9 @@ A group a subscription or fetch handed out keeps its track wanted until the grou
 `track::Dynamic::requested_group()`, which yielded one `group::Request` per missed group, is `track::Requests::requested_fill()`, which yields a `track::FillGroups`: a run of group keys readers miss, from `start()` (group and frame) to the exclusive `end()`. `group::Request` is gone.
 Serve a fill one group at a time: `accept(key, info)` inserts that group and returns `Result<Option<group::Producer>>` (`None` if it was already answered or cached), `drop_groups(range)` says the source no longer has those groups, and `refuse_groups(range, err)` fails the readers waiting now without recording a loss. `priority()` and `order()` follow the readers as they change, and `frame_start(key)` replaces `group::Request::frame_start()`.
 Loop on `while let Some(key) = fill.wanted_changed().await`, which yields the next group once the one served before reached a reader, so a handler writes at its fastest reader's pace and a bounded cache never evicts a group before it is read. `wanted()` names the next group owed without waiting. Serve the fills you take concurrently, since each waits on its own readers, and don't block that loop on `group::Producer::ready`: a reader reading in another order picks a group up but reads none of it until its older groups arrive. Dropping a fill names what is left dropped while a reader still waits.
-<!-- pending #10616 -->
-`requested_fill()` returns `Result<Option<FillGroups>>`: `None` once the track's last producer dropped, finished or not, and the error only for a session reset. A handler never keeps its track open, so its loop ends with the track.
-<!-- /pending -->
 
-<!-- pending #10616 -->
+`requested_fill()` returns `Result<Option<FillGroups>>`: `None` once the track's last producer dropped, finished or not, and the error only for a session reset. A handler never keeps its track open, so its loop ends with the track.
+
 ```rust
 // Before
 while let Ok(request) = dynamic.requested_group().await {
@@ -618,7 +615,6 @@ while let Ok(Some(mut fill)) = requests.requested_fill().await {
     });
 }
 ```
-<!-- /pending -->
 
 ### Readers at a shed frame ask a `track::Requests` handler for a flight ([#7944](https://github.com/moq-dev/moq/pull/7944))
 

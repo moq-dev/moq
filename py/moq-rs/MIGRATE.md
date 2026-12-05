@@ -161,11 +161,9 @@ A publisher whose timeline restarts publishes a new broadcast instead.
 
 `GroupProducer.abort(error_code)` is `abort()`: its readers end with a `Protocol` error of kind `CANCEL`, and a reader still owed the group asks the track's requests for it again. Call the new `skip()` instead for a group that will never exist.
 
-<!-- pending #10616 -->
 ### `TrackProducer.abort` is `close` ([#10616](https://github.com/moq-dev/moq/pull/10616))
 
 `TrackProducer.abort(error_code)` is removed. Call `close()` to release the track without finishing it: a track nobody wants ends cleanly, and a reader that still wants it reads `Dropped`. Nothing carries an error code to a track's readers any more; to refuse a track with a code, call `TrackRequest.reject(code)` before accepting it.
-<!-- /pending -->
 
 ### Releasing a track producer ends it cleanly ([#9550](https://github.com/moq-dev/moq/pull/9550))
 
@@ -211,7 +209,7 @@ A subscription reads only the groups its own ranges cover. `TrackConsumer.update
 
 ### Track requests hand out fills ([#6171](https://github.com/moq-dev/moq/pull/6171), [#8915](https://github.com/moq-dev/moq/pull/8915))
 
-`TrackDynamic` is `TrackRequests` (from `TrackProducer.requests()` or `TrackRequest.requests()`), and `await requested_group()` returning a `GroupRequest` is `await requested_fill()` returning `Fill | None`<!-- pending #10616 -->, `None` once the track ends<!-- /pending -->; `async for` iterates it. A fill names a run of groups readers miss: `start` (a `moq.Position` with `group` and `frame`), the exclusive `end`, `priority`, and `order`.
+`TrackDynamic` is `TrackRequests` (from `TrackProducer.requests()` or `TrackRequest.requests()`), and `await requested_group()` returning a `GroupRequest` is `await requested_fill()` returning `Fill | None`, `None` once the track ends; `async for` iterates it. A fill names a run of groups readers miss: `start` (a `moq.Position` with `group` and `frame`), the exclusive `end`, `priority`, and `order`.
 
 - `GroupRequest.sequence` is the key you pass to `Fill.accept(start)`, which returns the `GroupProducer`; on a timed track, frame 0 must be stamped at `start`.
 - `GroupRequest.abort(code)` for a missing group is `Fill.drop_groups(start, end)`.

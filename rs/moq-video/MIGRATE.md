@@ -13,7 +13,7 @@ The 0.1 `encode::Producer`, which published encoded access units, is `encode::Pu
 - `publish` takes one `&Encoded`; call it once per access unit.
 - `tick`, `idle`, and `observe_lag` are gone: delete the calls, and disable a rendition with `Publisher::set_enabled(false)`.
 - `finish(&mut self)` is `finish(self) -> Result<encode::Finished, Error>`; hold the `Finished` while the track should stay published.
-- <!-- pending #10616 -->`abort(err)` is gone. Drop the `Publisher`, or the `Finished` it returned, to end the track unfinished; nothing can attach an error to an accepted track any more.<!-- /pending -->
+- `abort(err)` is gone. Drop the `Publisher`, or the `Finished` it returned, to end the track unfinished; nothing can attach an error to an accepted track any more.
 
 ```rust
 let reserved = catalog.reserve().with_interval(join);

@@ -163,11 +163,9 @@ A publisher whose timeline restarts publishes a new broadcast instead.
 
 `GroupProducer.abort(errorCode)` is `abort()`: its readers end with a `Protocol` exception of kind `CANCEL`, and a reader still owed the group asks the track's requests for it again. Call the new `skip()` instead for a group that will never exist.
 
-<!-- pending #10616 -->
 ### `TrackProducer.abort` is `end` ([#10616](https://github.com/moq-dev/moq/pull/10616))
 
 `TrackProducer.abort(errorCode)` and `DatagramProducer.abort(errorCode)` are removed. Call `end()` to stop the track without finishing it, as `BroadcastProducer.end()` does for a broadcast (`close()` still only releases the handle): a track nobody wants ends cleanly, and a reader that still wants it reads `Dropped`. Nothing carries an error code to a track's readers any more; to refuse a track with a code, call `TrackRequest.reject(code)` before accepting it.
-<!-- /pending -->
 
 ### Closing a track producer ends it cleanly ([#9550](https://github.com/moq-dev/moq/pull/9550))
 
@@ -209,7 +207,7 @@ A subscription reads only the groups its own ranges cover. `TrackConsumer.update
 
 ### Track requests hand out fills ([#6171](https://github.com/moq-dev/moq/pull/6171), [#8915](https://github.com/moq-dev/moq/pull/8915))
 
-`TrackDynamic` is `TrackRequests` (from `TrackProducer.requests()` or `TrackRequest.requests()`), and `requestedGroup()` returning a `GroupRequest` is `requestedFill()` returning `Fill?`<!-- pending #10616 -->, null once the track ends<!-- /pending -->; the `requestedGroups()` flow is `requestedFills()`. A fill names a run of groups readers miss: `start()` (a `Position` with `group` and `frame`), the exclusive `end()`, `priority()`, and `order()`; `priority()` and `order()` throw `MoqException.Cancelled` once you `cancel()` the fill.
+`TrackDynamic` is `TrackRequests` (from `TrackProducer.requests()` or `TrackRequest.requests()`), and `requestedGroup()` returning a `GroupRequest` is `requestedFill()` returning `Fill?`, null once the track ends; the `requestedGroups()` flow is `requestedFills()`. A fill names a run of groups readers miss: `start()` (a `Position` with `group` and `frame`), the exclusive `end()`, `priority()`, and `order()`; `priority()` and `order()` throw `MoqException.Cancelled` once you `cancel()` the fill.
 
 - `GroupRequest.sequence()` is the key you pass to `Fill.accept(start)`, which returns the `GroupProducer`; on a timed track, frame 0 must be stamped at `start`.
 - `GroupRequest.abort(code)` for a missing group is `Fill.dropGroups(start, end)`.

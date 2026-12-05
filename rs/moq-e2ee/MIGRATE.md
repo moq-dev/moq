@@ -77,9 +77,9 @@ Renames:
 - `track::Consumer` is now `track::Subscriber`; `track::Consumer` is the lazy handle `broadcast::Consumer::track` returns.
 - `group::Frame.plaintext` is `payload`, and a group's `sequence()` is `start()`.
 - `name()` is the semantic name on every handle; `physical()` is the name on the wire.
-<!-- pending #10616 -->
+
 - `track::Producer::abort` is gone: drop the producer to end its track unfinished, which readers see as a drop. To refuse with an error, reject a reserved or requested track before accepting it (`track::Request::reject`).
-<!-- /pending -->
+
 - `credential::Config`, `group::Frame`, and `datagram::Datagram` are `#[non_exhaustive]`: build them with `new`.
 
 `generation::Producer::{produce, produce_datagrams}` and `generation::Consumer::{consume, consume_datagrams}` protect a single track you already hold under a semantic name both ends agree on, whatever its wire name.

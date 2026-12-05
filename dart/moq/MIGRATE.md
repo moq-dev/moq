@@ -89,7 +89,7 @@ A value the native side cannot use throws `ConfigMoqException`, a bad bind addre
 - `TrackDemand.isUsed()`, `used()`, and `unused()` are `wanted()` and `wantedChanged()`, returning `bool`; await `refresh()` where you refreshed on a join.
 - `FetchGroupOptions.priority` is signed.
 - `recvGroup()` hands out groups already held in the subscription's order, newest first by default: ask `Range(order: Order.ascending)`, or read in order, for oldest first.
-- Reads skip past a group that failed, a publisher's abort included, instead of ending the track. <!-- pending #10616 -->`TrackProducer.abort(errorCode:)` is gone: call `close()` to stop a track unfinished, and refuse a requested track with a code through `TrackRequest.reject(errorCode:)` before accepting it.<!-- /pending --> A track whose producer is <!-- pending #10616 -->closed or released<!-- /pending --> unfinished ends its readers with `DroppedMoqException`; a broadcast's close still ends them unroutable. A finished track stays listed until its broadcast closes.
+- Reads skip past a group that failed, a publisher's abort included, instead of ending the track. `TrackProducer.abort(errorCode:)` is gone: call `close()` to stop a track unfinished, and refuse a requested track with a code through `TrackRequest.reject(errorCode:)` before accepting it. A track whose producer is closed or released unfinished ends its readers with `DroppedMoqException`; a broadcast's close still ends them unroutable. A finished track stays listed until its broadcast closes.
 - `BroadcastProducer.finish()` is gone: call `close()`, or `CatalogProducer.finish()` to end the content first.
 
 ### Datagrams are their own tracks

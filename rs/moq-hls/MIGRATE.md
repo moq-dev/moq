@@ -161,12 +161,10 @@ moq_mux::Linger::new([broadcast], finished, moq_mux::Linger::DEFAULT).wait().awa
 `run` used to retry it, then evict the rendition and rejoin it as fresh tracks.
 Treat the error as final and import the restarted source as a new broadcast.
 
-<!-- pending #10616 -->
 ### `import::Import::abort` is removed ([#10616](https://github.com/moq-dev/moq/pull/10616))
 
 Drop the `Import` instead of calling `abort(err)`: its tracks and catalog end unfinished, so readers see the publisher go rather than your error.
 A rendition that fails to finish makes `Import::finish` fail, dropping every track and the catalog unfinished in the same way.
-<!-- /pending -->
 
 ### `import::Config::client` is removed ([#6374](https://github.com/moq-dev/moq/pull/6374))
 

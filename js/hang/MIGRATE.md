@@ -89,9 +89,8 @@ Pass `frame.timestamp` after the payload. `Cmaf.decodeTimestamp` is gone.
 ### `Legacy.Producer` finishes instead of closing ([#6750](https://github.com/moq-dev/moq/pull/6750), [#8395](https://github.com/moq-dev/moq/pull/8395))
 
 `Container.Legacy.Producer`'s constructor takes no `props` (`ProducerProps.timeline` went with the archive).
-<!-- pending #10616 -->
+
 `close()` is `finish()`, which ends the track cleanly and returns a `Legacy.Finished`. `close(err)` is `close()`, which gives up the open group and releases the track unfinished; no error reaches readers.
-<!-- /pending -->
 
 ### `cut` is `discontinuity` ([#4141](https://github.com/moq-dev/moq/pull/4141))
 

@@ -150,11 +150,7 @@ Write literals with an `n` and compare bigints with `===` against another bigint
 `Group.Producer.close(abort?)` and `Track.Producer.close(abort?)` split by meaning.
 On a group, `finish()` is terminal and returns a `Group.Finished`; `abort()` takes no error and gives the copy up for now (its readers end with `StreamCode.Cancel`), `skip()` declares it never produced (its readers end with `StreamCode.Skip`), and either is a no-op after `finish()`.
 
-<!-- pending #10616 -->
-
 On a track, `finish()` declares the end and returns a `Track.Finished`, whose `requests()` can still create a late group below it, so groups below the end stay writable; then call `close()` to release the producer. A track has no `abort(err)`: `close()` without a declared end stops it, and its readers end with a `StreamCode.Cancel` stream error. Neither `Track.Producer` nor `Track.Finished` passes an error of yours to readers.
-
-<!-- /pending -->
 
 `Track.Producer.finishAt(end)` takes a `Track.Position` (`{ group, frame }`), the first position never produced, instead of a sequence number.
 `Group.Consumer.close()` takes no error and releases only that handle.
@@ -391,7 +387,7 @@ const datagrams = broadcast.createDatagrams("telemetry", { timescale: Time.Times
 datagrams?.write({ timestamp: Time.Timestamp.fromMillis(Date.now()), payload });
 ```
 
-A stream track and a datagram track may share a name. Datagram consumers start live, have only a priority (`setPriority`), and have no range, order, fetch, or cache, so a range never filters them. <!-- pending #10616 -->`finish()` drains existing readers, and `close()` without it ends them at once with a `StreamCode.Cancel` stream error; a datagram producer has no `abort(error)`.<!-- /pending --> Close consumers when done. A datagram consumer binds to the broadcast's serving source when opened and does not move to a replacement route.
+A stream track and a datagram track may share a name. Datagram consumers start live, have only a priority (`setPriority`), and have no range, order, fetch, or cache, so a range never filters them. `finish()` drains existing readers, and `close()` without it ends them at once with a `StreamCode.Cancel` stream error; a datagram producer has no `abort(error)`. Close consumers when done. A datagram consumer binds to the broadcast's serving source when opened and does not move to a replacement route.
 moq-lite-05/06 keep their datagram format and carry both kinds of a name on one SUBSCRIBE, so create a datagram track before or with its same-name stream track there. moq-lite-01 to 04 refuse datagram requests. A datagram received over moq-lite-05/06 or moq-transport arrives untimed, keyed by its sequence.
 
 ### moq-transport datagram tracks

@@ -18,11 +18,11 @@ let (publication, driver) = moq_audio::encode::publish_capture(broadcast, catalo
 tokio::try_join!(capture.run(), driver.run())?;
 ```
 
-- `Publication::{start, stop, replace}` are gone. Drop the `Driver` to stop, <!-- pending #10616 -->which drops the track unfinished.<!-- /pending --> To switch input, publish a new consumer as a new track; subscribers follow it through the catalog.
+- `Publication::{start, stop, replace}` are gone. Drop the `Driver` to stop, which drops the track unfinished. To switch input, publish a new consumer as a new track; subscribers follow it through the catalog.
 - `Driver<E>` has no type parameter.
 - `Status::Stopped` is gone, `Status::Failed` is `Failed(Error)`, and `Status::Cancelled` is new (the `Driver` or its `run` future was dropped). `State::failure()` is gone and `State::status()` returns `&Status`; `Status` is no longer `Copy` or `Eq`, so compare with `matches!`.
 - `Capture::on_demand` (default `false`) encodes continuously, where 0.1 encoded only while subscribed. Set it `true` for 0.1's behavior: the microphone stays open, raw audio is retained up to the track's `max_age`, and each subscriber encodes the retained past before continuing live. No mode closes the device between subscribers any more.
-- A capture failure is terminal: the driver sets `Status::Failed`, <!-- pending #10616 -->drops the track unfinished at once<!-- /pending --> (discarding retained audio), and returns the failure. There is no automatic reopen; open a new capture and publish again. Dropping the capture producer stops every consumer; dropping one consumer leaves the others running.
+- A capture failure is terminal: the driver sets `Status::Failed`, drops the track unfinished at once (discarding retained audio), and returns the failure. There is no automatic reopen; open a new capture and publish again. Dropping the capture producer stops every consumer; dropping one consumer leaves the others running.
 - Device channel counts above stereo are `Layout::Discrete`, since a microphone array declares no speaker positions. `publish_capture` refuses such a consumer under the default stereo config (and Opus in any config): request mono or stereo through `capture::Config::channels`, or set `encode.config.layout` to that same `Layout::Discrete` for a codec that carries it.
 
 ### `encode::Settings` is `encode::Config`, and codec choice is `Backend` ([#6517](https://github.com/moq-dev/moq/pull/6517), [#9000](https://github.com/moq-dev/moq/pull/9000))
@@ -38,11 +38,7 @@ tokio::try_join!(capture.run(), driver.run())?;
 `encode::Producer<E>` is `encode::Producer`; `Producer::new` stays generic over the catalog it takes, so only named types change.
 `Producer::finish(&mut self)` is `finish(self) -> Result<encode::Finished, Error>`. Hold the `Finished` (it keeps `track_name` and `demand`) as long as you held the producer; a producer kept in a field moves out with `Option::take`.
 
-<!-- pending #10616 -->
-
 `Producer::abort(err)` is gone. Drop the producer, or the `Finished` it returned, to end the track unfinished; nothing can attach an error to an accepted track any more.
-
-<!-- /pending -->
 
 ### Codecs return zero or more outputs ([#8270](https://github.com/moq-dev/moq/pull/8270))
 

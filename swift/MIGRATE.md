@@ -148,8 +148,8 @@ let sub = Subscription(delay: Delay(min: nil, max: 0.5), ranges: [Subscription.R
 - `TrackConsumer.info()` no longer throws.
 - `recvGroup()` and `groupsAsArrived` return groups already held in the subscription's group order, newest first by default, instead of arrival order. A reader that keeps up sees no change; ask `order: .ascending` on its range, or iterate the consumer, for oldest first.
 - `TrackConsumer.readFrame()` reads past a group that failed, a publisher's group abort included, instead of ending the track with its error.
-- <!-- pending #10616 -->`TrackProducer.abort(errorCode:)` is gone: call `close()`, or release the producer, to stop a track unfinished. To refuse a requested track with a code, call `TrackRequest.reject(errorCode:)` before accepting it.<!-- /pending -->
-- A track handle <!-- pending #10616 -->closed or released without `finish()`<!-- /pending --> ends its readers with `MoqError.Dropped` (protocol `Internal` across a session). `BroadcastProducer.close()` ends every track still open on it with `Unroutable`, and their later calls throw `Closed`: finish each track, and the catalog, first for a clean end.
+- `TrackProducer.abort(errorCode:)` is gone: call `close()`, or release the producer, to stop a track unfinished. To refuse a requested track with a code, call `TrackRequest.reject(errorCode:)` before accepting it.
+- A track handle closed or released without `finish()` ends its readers with `MoqError.Dropped` (protocol `Internal` across a session). `BroadcastProducer.close()` ends every track still open on it with `Unroutable`, and their later calls throw `Closed`: finish each track, and the catalog, first for a clean end.
 - A finished track stays listed, with its catalog rendition and demand, until its broadcast closes; publish a replacement under a new name.
 
 ### Datagrams are their own tracks

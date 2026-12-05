@@ -39,9 +39,9 @@ The path is an `impl Into<moq_net::Path>`: pass a `Path`, from `moq_net::Path::n
 
 `Client::publish(url, source)` and `Client::pull(url, &broadcast, &catalog)` resolve once the session ends, instead of once it negotiates.
 `publish` takes a resolved `moq_mux::Source` instead of an origin and path, and `pull` (formerly `subscribe(url, broadcast)`) takes the broadcast and the `moq_mux::catalog::Producer` its renditions are published on.
-<!-- pending #10616 -->
+
 When the session ends, `pull` drops every media track unfinished; the caller owns the catalog and ends it.
-<!-- /pending -->
+
 Spawn or select on the future to run other work alongside it, and drop it to end the session.
 A peer disconnect resolves `Ok(())`. A `publish` whose source publisher leaves fails, as does a WHEP server session's `Response::run`.
 

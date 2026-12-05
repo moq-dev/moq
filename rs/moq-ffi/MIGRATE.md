@@ -156,11 +156,9 @@ On a timed track, `write_frame` on a `MoqTrackProducer` or `MoqGroupProducer`, a
 
 `MoqGroupProducer::abort(error_code)` is `abort()`: its readers end with a `Protocol` error of kind `Cancel`, and a reader still owed the group asks the track's requests for it again. Call the new `skip()` instead for a group that will never exist.
 
-<!-- pending #10616 -->
 ### Track `abort` is `close` ([#10616](https://github.com/moq-dev/moq/pull/10616))
 
 `MoqTrackProducer::abort(error_code)` is removed. Call `close()` to release the track without finishing it: a track nobody wants ends cleanly, and a reader that still wants it reads `Dropped`. Nothing carries an error code to a track's readers any more; to refuse a track with a code, call `MoqTrackRequest::reject(code)` before accepting it.
-<!-- /pending -->
 
 ### Releasing a track producer ends it cleanly ([#9550](https://github.com/moq-dev/moq/pull/9550))
 
@@ -206,7 +204,7 @@ A subscription now reads only the groups its own ranges cover. `MoqTrackConsumer
 
 ### Track requests hand out fills ([#6171](https://github.com/moq-dev/moq/pull/6171), [#8915](https://github.com/moq-dev/moq/pull/8915), [#9228](https://github.com/moq-dev/moq/pull/9228))
 
-`MoqTrackDynamic` is `MoqTrackRequests` (from `MoqTrackProducer::requests()` or `MoqTrackRequest::requests()`), and `requested_group()` returning a `MoqGroupRequest` is `requested_fill()` returning `Option<Arc<MoqFill>>`<!-- pending #10616 -->, null once the track ends<!-- /pending -->. A fill names a run of groups readers miss: `start()` (a `MoqPosition { group, frame }`), the exclusive `end()`, `priority()` (`i8`), and `order()`; `priority()` and `order()` fail with `Cancelled` once you `cancel()` the fill.
+`MoqTrackDynamic` is `MoqTrackRequests` (from `MoqTrackProducer::requests()` or `MoqTrackRequest::requests()`), and `requested_group()` returning a `MoqGroupRequest` is `requested_fill()` returning `Option<Arc<MoqFill>>`, null once the track ends. A fill names a run of groups readers miss: `start()` (a `MoqPosition { group, frame }`), the exclusive `end()`, `priority()` (`i8`), and `order()`; `priority()` and `order()` fail with `Cancelled` once you `cancel()` the fill.
 
 - `MoqGroupRequest::sequence()` is the key you pass to `MoqFill::accept(start)`, which returns the `MoqGroupProducer`. On a timed track, frame 0 must be stamped at `start`.
 - `MoqGroupRequest::abort(code)` for a missing group is `MoqFill::drop_groups(start, end)`.

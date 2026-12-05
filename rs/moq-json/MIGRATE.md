@@ -66,18 +66,16 @@ An `Encoder` user restates with `Encoder::snapshot()` each time the track's `Dem
 ### Finishing a producer returns a `Finished` handle ([#8395](https://github.com/moq-dev/moq/pull/8395))
 
 `snapshot::Producer::finish`, `stream::Producer::finish`, and `window::Producer::finish` take `self` and return `Result<Finished<T>>`, where they took `&mut self` and returned `Result<()>`.
-<!-- pending #10616 -->
+
 Keep the `Finished` to read the ended track (`consume()`, `demand()`, and for a window `window()` and `range()`); drop it otherwise.
-<!-- /pending -->
+
 The producers are `Clone` and share state: a holder that keeps its producer finishes a clone, `producer.clone().finish()?`.
 
-<!-- pending #10616 -->
 ### `snapshot::Producer::abort` is removed ([#10616](https://github.com/moq-dev/moq/pull/10616))
 
 Drop the producer and every clone of it instead of calling `abort(err)`: the track ends unfinished, and no error code reaches readers.
 To refuse a track with a code, reject its request before accepting it.
 `stream` and `window` tracks have a single incarnation: don't drop a producer and create another under the same name while a reader may still want it. Keep it while idle, or publish under a new name or broadcast.
-<!-- /pending -->
 
 ### `stream::Pending` is gone ([#10686](https://github.com/moq-dev/moq/pull/10686))
 
