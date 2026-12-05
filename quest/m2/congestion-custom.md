@@ -51,7 +51,7 @@ Decided 2026-12-04 (maintainer, `/quest-plan`):
   delivery metrics, now `kongest::Delivery` and `Packet`'s public fields
   (rejected: shipping `Custom` with a documented "no per-packet state" limit,
   which leaves outside controllers unable to sample delivery rate, since
-  `kongest::Packet`'s fields are `pub(crate)` and its sampler is private).
+  `kongest::Packet`'s fields were `pub(crate)` and its sampler private).
 
 Guidance for the PR:
 

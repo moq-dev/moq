@@ -1987,6 +1987,11 @@ impl Controller for Bbr3 {
         self.inflight = ack.in_flight;
         // An ACK that delivered no packet has no sample, and a finished one is never folded
         // twice.
+        // The transport's report starts an application-limited phase, which a skip needs.
+        if ack.app_limited {
+            delivery.mark_app_limited(ack.in_flight);
+            self.probe_rtt_skip_app_limited = true;
+        }
         self.ack_rs = Sample::from_ack(delivery, &ack, self.min_rtt);
         self.delivered = delivery.delivered();
         // Linux marks an ACK's losses after counting its deliveries, so the rounds they start
@@ -2001,10 +2006,6 @@ impl Controller for Bbr3 {
             if marks.loss_round {
                 self.loss_round_delivered = delivered;
             }
-        }
-        // The accounting marks C.app_limited from the transport's report, which a skip needs
-        if ack.app_limited && delivery.is_app_limited() {
-            self.probe_rtt_skip_app_limited = true;
         }
         if let Some(rs) = self.ack_rs {
             self.rs = Some(rs);

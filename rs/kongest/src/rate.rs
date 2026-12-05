@@ -102,9 +102,9 @@ impl Delivery {
         }
     }
 
-    /// equivalent to UpdateRateSample's counting, for one ACK: counts its packets delivered,
-    /// ends an application-limited phase they passed, and marks a new one from
-    /// [`Ack::app_limited`].
+    /// equivalent to UpdateRateSample's counting, for one ACK: counts its packets delivered and
+    /// ends an application-limited phase they passed. Whether [`Ack::app_limited`] starts a new
+    /// one is the controller's call, made in its [`Controller::on_ack`](crate::Controller::on_ack).
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-4.1.2.3>
     pub fn on_ack(&mut self, ack: &Ack<'_>) {
         for acked in ack.packets {
@@ -113,9 +113,6 @@ impl Delivery {
         }
         if self.app_limited != 0 && self.delivered > self.app_limited {
             self.app_limited = 0;
-        }
-        if ack.app_limited {
-            self.mark_app_limited(ack.in_flight);
         }
         if let Some(newest) = newest(ack) {
             self.first_send_time = Some(newest.sent);
@@ -141,8 +138,9 @@ impl Delivery {
         self.delivered
     }
 
-    /// equivalent to C.delivered_time: when [`Delivery::delivered`] last grew, or `None` before
-    /// the first send.
+    /// equivalent to C.delivered_time: the start of the interval the next stamp measures from,
+    /// which is when [`Delivery::delivered`] last grew, or the send time of the first packet
+    /// after an idle period, or `None` before the first send.
     pub fn delivered_time(&self) -> Option<Instant> {
         self.delivered_time
     }
@@ -164,10 +162,9 @@ impl Delivery {
     }
 }
 
-/// The most recently sent packet an ACK acknowledged. The packets come in send order, and
-/// `max_by_key` keeps the last of equal keys, so a tie on send time goes to the packet sent later.
+/// The most recently sent packet an ACK acknowledged: the last, since they come in send order.
 fn newest<'a>(ack: &Ack<'a>) -> Option<&'a crate::Acked> {
-    ack.packets.iter().max_by_key(|acked| acked.sent)
+    ack.packets.last()
 }
 
 /// A rate sample from one ACK, equivalent to the draft's `RS`.
