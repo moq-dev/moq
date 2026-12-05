@@ -575,8 +575,8 @@ impl MoqTrackRequests {
 	///
 	/// `None` once the track's last producer closed or dropped, finished or not: this handler
 	/// doesn't keep the track open, so a fill loop ends with it. Errors with the abort once the
-	/// track is aborted, and with `Cancelled` once its broadcast closes. Call `cancel()` to stop
-	/// serving it sooner.
+	/// track is aborted. Once its broadcast closes, it ends with `Cancelled` or `None`, whichever
+	/// it sees first. Call `cancel()` to stop serving it sooner.
 	pub async fn requested_fill(&self) -> Result<Option<Arc<MoqFill>>, MoqError> {
 		let fill = self
 			.reads

@@ -1363,12 +1363,12 @@ impl MoqMediaTrackProducer {
 	/// Finish this track and finalize encoding.
 	///
 	/// The broadcast keeps the finished track until it ends, so its finish still holds it. A
-	/// failed finish ends the track with its error instead.
+	/// failed finish drops the track unfinished instead.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut guard = self.inner.lock().unwrap();
 		let media = guard.take().ok_or(MoqError::Closed)?;
-		// A failed finish already ended the track with its cause.
+		// A failed finish already dropped the track unfinished.
 		let finished = media.import.finish().map_err(|err| MoqError::Codec {
 			reason: format!("finish failed: {err}"),
 		})?;
@@ -1423,7 +1423,7 @@ impl MoqMediaContainerProducer {
 	/// Finish every track this container publishes.
 	///
 	/// The broadcast keeps the finished tracks until it ends, so its finish still holds them. A
-	/// failed finish ends the tracks with its error instead. A track that failed on its own (a
+	/// failed finish drops the tracks unfinished instead. A track that failed on its own (a
 	/// text cue the input never ended) also returns an error naming it, while the rest stay
 	/// finished.
 	pub fn finish(&self) -> Result<(), MoqError> {
@@ -1491,12 +1491,12 @@ impl MoqMediaTrackStreamProducer {
 	/// Finalize the track, publishing the last access unit still waiting for a following start code.
 	///
 	/// The broadcast keeps the finished track until it ends, so its finish still holds it. A
-	/// failed finish ends the track with its error instead.
+	/// failed finish drops the track unfinished instead.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut guard = self.inner.lock().unwrap();
 		let media = guard.take().ok_or(MoqError::Closed)?;
-		// A failed finish already ended the track with its cause.
+		// A failed finish already dropped the track unfinished.
 		let finished = media.import.finish().map_err(|err| MoqError::Codec {
 			reason: format!("finish failed: {err}"),
 		})?;

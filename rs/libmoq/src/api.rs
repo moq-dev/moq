@@ -3284,7 +3284,7 @@ pub extern "C" fn moq_publish_media_cut(media: u32) -> i32 {
 /// Finish a media track, flushing any buffered frames. No more frames can be written.
 ///
 /// The broadcast keeps the finished track, catalog rendition included, until it closes, so a
-/// late subscriber can still drain it. A failed finish ends the track with its error instead.
+/// late subscriber can still drain it. A failed finish drops the track unfinished instead.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -3437,7 +3437,7 @@ pub extern "C" fn moq_publish_container_cut(container: u32) -> i32 {
 /// Finish every track the container publishes and release the handle.
 ///
 /// The broadcast keeps the finished tracks, catalog renditions included, until it closes, so a
-/// late subscriber can still drain them. A failed finish ends the tracks with its error instead.
+/// late subscriber can still drain them. A failed finish drops the tracks unfinished instead.
 /// A text track whose last cue the input never ended fails on its own, returning a mux error
 /// while the other tracks stay finished.
 ///

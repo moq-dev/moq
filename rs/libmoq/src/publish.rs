@@ -634,7 +634,7 @@ impl Publish {
 				children.keep(Child::Media(media), finished);
 				Ok(())
 			}
-			// A failed finish already ended the track with its cause.
+			// A failed finish already dropped the track unfinished.
 			Err(err) => {
 				children.forget(Child::Media(media));
 				Err(err.into())

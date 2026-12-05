@@ -54,7 +54,8 @@ const MAX_CONCURRENT_FETCHES: usize = 4;
 /// than finishes because only a source finish ends a rung for good (see [`serve`]).
 /// A reader still wanting the track asks for it again, and the ladder refuses the
 /// retired name with [`moq_net::StreamError::NotFound`], so a reader (an HLS
-/// segment, say) answers it as missing rather than as a failure. The drop waits on
+/// segment, say) answers it as missing rather than as a failure. One that already spent
+/// its renewal since joining reads `Dropped` instead, and asking again gets the NotFound. The drop waits on
 /// the fetches still in flight, so a group a consumer asked for before retirement
 /// still reaches it.
 ///

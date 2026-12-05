@@ -326,7 +326,7 @@ type TrackRequests struct {
 }
 
 // RequestedFill waits for the next fill, failing with the track's cause once it is aborted, and
-// as cancelled once its broadcast closes. (nil, nil) once the track's producer closed, finished
+// as cancelled or (nil, nil), whichever comes first, once its broadcast closes. (nil, nil) once the track's producer closed, finished
 // or not: this handler doesn't keep the track open, so a fill loop ends with it. Cancel it to
 // stop serving sooner.
 func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {

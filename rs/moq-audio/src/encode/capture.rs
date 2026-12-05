@@ -298,7 +298,7 @@ impl Driver {
 			// The track closed, or encoding or publishing failed.
 			end => {
 				let ended = match end.and_then(|_| producer.set_active(false, now)) {
-					// A finish that fails ends the track with an error itself.
+					// A finish that fails drops the track unfinished itself.
 					Ok(()) => producer.finish().map(|track| finished = Some(track)),
 					Err(err) => {
 						drop(producer);

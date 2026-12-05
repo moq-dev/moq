@@ -462,7 +462,7 @@ impl<T: Serialize> Inner<T> {
 		// writing a delta with no group to hold it.
 		self.encoder.reset();
 		if let Err(err) = self.track.finish() {
-			// Half-finished, the track could still take groups, so it ends with the cause instead.
+			// Half-finished, the track could still take groups, so it is released unfinished instead.
 			self.fail(err.clone());
 			return Err(err);
 		}

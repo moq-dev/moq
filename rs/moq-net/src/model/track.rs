@@ -7995,7 +7995,10 @@ impl Drop for Alive {
 				Self::drop_wanted(state, &self.name);
 			} else if let Ok(mut state) = self.state.write() {
 				// Closed here, as `Request::reject` does: a `Requests` taken from it keeps none open.
+				// A fill served before the accept may have cached a group, which the closed-track
+				// sweep then reclaims.
 				state.release_fills();
+				state.close_cache();
 				state.close();
 			}
 			return;

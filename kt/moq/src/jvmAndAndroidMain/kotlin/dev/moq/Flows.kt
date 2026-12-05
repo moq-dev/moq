@@ -49,8 +49,8 @@ fun BroadcastRequests.requestedTracks(): Flow<TrackRequest> =
 
 /**
  * Stream of the fills readers of one track need; an aborted track throws its cause, and a closed
- * broadcast throws [MoqException.Cancelled]. It completes once the track's producer closes,
- * finished or not: the handler doesn't keep the track open.
+ * broadcast throws [MoqException.Cancelled] or completes. It completes once the track's producer
+ * closes, finished or not: the handler doesn't keep the track open.
  */
 fun TrackRequests.requestedFills(): Flow<Fill> = pull({ cancel() }) { requestedFill() }
 
