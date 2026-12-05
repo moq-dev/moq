@@ -1310,8 +1310,7 @@ mod tests {
 					.unwrap();
 					let mut producers: Vec<_> = (0..tracks)
 						.map(|_| {
-							Producer::new(&broadcast, catalog.clone(), Input::default(), &Options::default())
-								.unwrap()
+							Producer::new(&broadcast, catalog.clone(), Input::default(), &Options::default()).unwrap()
 						})
 						.collect();
 					for producer in &mut producers {
