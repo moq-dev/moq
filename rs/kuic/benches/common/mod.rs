@@ -23,7 +23,7 @@ use criterion::{
 	measurement::{Measurement, ValueFormatter, WallTime},
 };
 use kio::clock::Instant;
-use kongest::{Ack, Ce, Controller, Factory, Init, Loss, Metrics, Packet, Sent};
+use kongest::{Ack, Ce, Controller, Delivery, Factory, Init, Loss, Metrics, Packet, Sent};
 use kuic::{
 	ConnectionId, ConnectionIdGenerator, RandomConnectionIdGenerator, VarInt, client,
 	connection::Connection,
@@ -903,13 +903,11 @@ struct Unlimited {
 }
 
 impl Controller for Unlimited {
-	fn on_sent(&mut self, _sent: Sent) -> Packet {
-		Packet::default()
-	}
+	fn on_sent(&mut self, _sent: Sent, _packet: &mut Packet) {}
 
-	fn on_ack(&mut self, _ack: Ack<'_>) {}
+	fn on_ack(&mut self, _ack: Ack<'_>, _delivery: &mut Delivery) {}
 
-	fn on_loss(&mut self, _loss: Loss<'_>) {}
+	fn on_loss(&mut self, _loss: Loss<'_>, _delivery: &Delivery) {}
 
 	fn on_ce(&mut self, _ce: Ce) {}
 

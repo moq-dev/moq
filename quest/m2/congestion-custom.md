@@ -14,9 +14,9 @@ form), no moq-ffi binding constructor (a per-packet callback across FFI costs
 too much), and no new moq-uring API: its config already takes a factory
 (`rs/moq-uring/src/quic/transport.rs`), so the relay's io_uring runtime
 carries `Custom` through unchanged. An outside controller gets the same
-per-packet inputs as the built-in ones once
-[public delivery metrics](/quest/m2/kongest-delivery-metrics.md) land, so a
-delivery-rate (BBR-family) controller can be built. Two limits stay for now
+per-packet inputs as the built-in ones (`kongest::Delivery` and the public
+`kongest::Packet` stamp), so a delivery-rate (BBR-family) controller can be
+built. Two limits stay for now
 and are documented on the variant: moq-tokio never enables peer receive
 timestamps, so a custom
 controller sees `kongest::Acked::received` as `None` (the
@@ -36,9 +36,7 @@ Decided 2026-12-04 (maintainer, `/quest-plan`):
   [moq-dev/moq#7467](https://github.com/moq-dev/moq/pull/7467) because it
   published `kongest::Controller` as a plugin interface while that trait was
   still moving and nothing used it. kongest now publishes it at 0.1, its
-  per-packet inputs settle in
-  [kongest-delivery-metrics](/quest/m2/kongest-delivery-metrics.md) before
-  `Custom` ships, and kuic's `transport::Config::congestion` already takes any
+  per-packet inputs are public (`kongest::Delivery`, `Packet`), and kuic's `transport::Config::congestion` already takes any
   factory; a downstream user now vendors moq-tokio to run their own.
 - ✅ No kuic in moq-tokio's API for this (rejected: accepting a whole
   `kuic::transport::Config`, which couples moq-tokio to every kuic knob).
@@ -50,7 +48,7 @@ Decided 2026-12-04 (maintainer, `/quest-plan`):
   the enum loses `Copy` and its derived `Eq`/`Hash`, so it lands before the
   `0.22.0` cut.
 - ✅ Publish `Custom` only after kongest hands every controller public raw
-  delivery metrics ([kongest-delivery-metrics](/quest/m2/kongest-delivery-metrics.md))
+  delivery metrics, now `kongest::Delivery` and `Packet`'s public fields
   (rejected: shipping `Custom` with a documented "no per-packet state" limit,
   which leaves outside controllers unable to sample delivery rate, since
   `kongest::Packet`'s fields are `pub(crate)` and its sampler is private).
@@ -91,10 +89,6 @@ Guidance for the PR:
   Rust-only option next to the existing congestion-control lines, and
   `rs/kongest/README.md` says applications may implement `Factory` and
   install it as `Custom`, beside picking a named algorithm.
-
-## Required
-
-- [Public delivery metrics](/quest/m2/kongest-delivery-metrics.md) - outside controllers need the same per-packet inputs as built-in ones
 
 ## Related
 
