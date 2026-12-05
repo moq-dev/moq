@@ -1941,17 +1941,21 @@ mod tests {
 	// with no listed segment has at once, and not only until the catalog closes.
 	#[tokio::test(start_paused = true)]
 	async fn the_first_video_wait_needs_a_listable_video() {
-		// The inline `video0` lists a segment; `video1`'s init builds from the catalog alone, but
-		// it lists nothing.
+		// The inline `video0` lists nothing while its open group holds its segment; `video1`'s init
+		// builds from the catalog alone, but it lists nothing either.
 		let (origin, broadcast, mut catalog, _video1) = inline_pair("video0").await;
-		// Its earlier groups already left the cache, so the open one is the only candidate.
+		// Its earlier groups already left the cache, and the open one lists nothing until it ends.
 		let (_media, open) = open_tail(broadcast.broadcast(), "video0", 1);
 
 		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, Config::default());
 		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
-		until_listed(&broadcaster.rendition(Kind::Video, "video0").unwrap(), 1).await;
 		catalog.finish().unwrap();
 		settle().await;
+		let video0 = broadcaster.rendition(Kind::Video, "video0").unwrap();
+		assert!(
+			video0.snapshot().segments.is_empty(),
+			"the open group holds its segment"
+		);
 
 		let mut waiting = std::pin::pin!(broadcaster.video_init());
 		assert!(
@@ -4459,9 +4463,11 @@ mod tests {
 		video1.at(0);
 		video1.at(7_000);
 		video1.finish();
-		test.finished("video0").await;
-		// Group 2 fails once listed, so segment 1, from groups 1 to 3, can't be served whole.
+		// Group 2 fails once the watch read it, so segment 1, from groups 1 to 3, can't be served
+		// whole.
+		kio::clock::sleep(Duration::from_millis(10)).await;
 		lost.abort();
+		test.finished("video0").await;
 
 		let rendition = test.rendition("video0");
 		let mut cursor = rendition.segments();
@@ -4504,8 +4510,8 @@ mod tests {
 		for pts in [2_000, 4_000, 6_000] {
 			video0.at(pts);
 		}
-		test.listed("video0", 2).await;
 		lost.abort();
+		test.listed("video0", 2).await;
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 1);
@@ -4521,13 +4527,15 @@ mod tests {
 		let mut video0 = test.publish("video0");
 		let dropped = video0.open(0);
 		let lost = video0.open(2_000);
+		// A segment is listed once its last group ended, here by failing once the watch read it.
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		dropped.abort();
 		test.listed("video0", 0).await;
 		let mut cursor = test.rendition("video0").segments();
 		video0.at(4_000);
+		lost.abort();
 		video0.finish();
 		test.finished("video0").await;
-		dropped.abort();
-		lost.abort();
 
 		assert!(matches!(
 			cursor.next().await,
@@ -4535,20 +4543,23 @@ mod tests {
 		));
 	}
 
-	// A publisher dropping a listed group, before the read or while a cursor already waits on its
-	// remaining frames, with the broadcast still live, is a missing row: one listed before the
+	// A publisher dropping a listed group it must fetch again, before the read or while a cursor
+	// already waits on it, with the broadcast still live, is a missing row: one listed before the
 	// cursor opened is skipped rather than failing the recording, whatever error the drop names.
 	#[tokio::test(start_paused = true)]
 	async fn a_dropped_group_is_a_missing_row() {
 		for mid_read in [false, true] {
 			let test = Groups::with(&["video0"], &[]);
 			let mut video0 = test.publish("video0");
-			let lost = video0.open(0);
+			// A copy that can fetch the group again, as a relay's can upstream.
+			let requests = video0.track.requests();
+			let lost = video0.open(0).finish().unwrap();
 			video0.at(2_000);
 			video0.at(4_000);
 			video0.finish();
 			test.finished("video0").await;
-			let drop = || video0.track.requests().drop_groups(lost.start..lost.start + 1);
+			moq_net::fuzz::evict(lost);
+			let drop = || requests.drop_groups(0..1);
 			if !mid_read {
 				drop().unwrap();
 			}
@@ -4556,7 +4567,7 @@ mod tests {
 			let next = tokio::spawn(async move { cursor.next().await.map(|segment| segment.map(|s| s.segment)) });
 			if mid_read {
 				kio::clock::sleep(Duration::from_millis(10)).await;
-				assert!(!next.is_finished(), "the read waits on the open group");
+				assert!(!next.is_finished(), "the read waits on the evicted group");
 				drop().unwrap();
 			}
 			let got = next.await.unwrap();
@@ -4571,13 +4582,14 @@ mod tests {
 	async fn a_group_cancelled_mid_read_is_fetched_again() {
 		let test = Groups::with(&["video0"], &[]);
 		let mut video0 = test.publish("video0");
-		let cut = video0.open(0);
+		// A copy that can fetch the group again, as a relay's can upstream.
+		let requests = video0.track.requests();
+		let evicted = video0.open(0).finish().unwrap();
 		video0.at(2_000);
 		video0.at(4_000);
 		video0.finish();
 		test.finished("video0").await;
-		// A copy that can fetch the group again, as a relay's can upstream.
-		let requests = video0.track.requests();
+		moq_net::fuzz::evict(evicted);
 		let mut cursor = test.rendition("video0").segments();
 		let next = tokio::spawn(async move {
 			cursor
@@ -4585,21 +4597,17 @@ mod tests {
 				.await
 				.map(|segment| segment.map(|s| (s.segment, s.media.is_some())))
 		});
-		kio::clock::sleep(Duration::from_millis(10)).await;
-		assert!(!next.is_finished(), "the read waits on the open group");
-		cut.abort();
 
 		// Other readers ask for the keys between groups, which this test leaves unanswered.
 		let mut others = Vec::new();
-		let fill = loop {
+		let mut fill = async || loop {
 			let fill = requests.requested_fill().await.expect("the group is fetched again");
 			match fill.start().group {
-				0 => break fill,
+				0 => break fill.accept(0, timed()).unwrap().expect("a fresh copy"),
 				_ => others.push(fill),
 			}
 		};
-		let mut group = fill.accept(0, timed()).unwrap().expect("a fresh copy");
-		for (ms, keyframe) in [(0, true), (1_000, false)] {
+		let write = |group: &mut moq_net::group::Producer, ms: u64, keyframe: bool| {
 			let frame = vp8_frame(ms * 1_000, keyframe);
 			let mut buf = bytes::BytesMut::new();
 			hang::container::Frame {
@@ -4609,7 +4617,16 @@ mod tests {
 			.encode(&mut buf)
 			.unwrap();
 			group.write_frame(Frame::new(frame.timestamp, buf.freeze())).unwrap();
-		}
+		};
+		let mut cut = fill().await;
+		write(&mut cut, 0, true);
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		assert!(!next.is_finished(), "the read waits on the rest of the group");
+		cut.abort();
+
+		let mut group = fill().await;
+		write(&mut group, 0, true);
+		write(&mut group, 1_000, false);
 		group.finish().unwrap();
 		let got = next.await.unwrap();
 		assert!(matches!(got, Ok(Some((0, true)))), "{got:?}");
@@ -4647,8 +4664,9 @@ mod tests {
 		assert_eq!(test.rendition("video0").snapshot().segments.len(), 2);
 	}
 
-	// A segment's bytes never depend on whether its last group's GROUP_END or its successor arrives
-	// first: the last sample runs to the declared end either way.
+	// A segment's bytes and its DASH `S@d` never depend on whether its last group's GROUP_END or
+	// its successor arrives first: the last sample runs to the declared end either way, so the
+	// segment waits for that end to be listed.
 	#[tokio::test(start_paused = true)]
 	async fn a_group_end_times_the_last_sample_whatever_arrives_first() {
 		let mut bytes = Vec::new();
@@ -4669,13 +4687,34 @@ mod tests {
 			} else {
 				video0.at(2_100);
 				kio::clock::sleep(Duration::from_millis(100)).await;
+				assert!(
+					test.rendition("video0").snapshot().segments.is_empty(),
+					"listing waits for the group's end"
+				);
 				group.finish_at(2_000).unwrap();
 			}
 			test.listed("video0", 0).await;
-			let segment = test.rendition("video0").listed_segment(0).await.unwrap().unwrap();
+			let rendition = test.rendition("video0");
+			let dash = rendition.representation().unwrap().expect("an out-of-band init");
+			assert_eq!(dash.segments, [(0, 2_000)], "end_first={end_first}");
+			let segment = rendition.listed_segment(0).await.unwrap().unwrap();
 			bytes.push(segment);
 		}
 		assert_eq!(bytes[0], bytes[1]);
+	}
+
+	// A group left open while later ones arrive holds listing only until the watch's budget gives
+	// it up: its successors wait unread in the subscription, which skips those given up with it, so
+	// the rendition lists on from the groups still worth reading rather than stalling or failing.
+	#[tokio::test(start_paused = true)]
+	async fn a_group_left_open_holds_listing_until_given_up() {
+		let test = Groups::with(&["video0"], &[]);
+		let mut video0 = test.publish("video0");
+		let _open = video0.open(0);
+		for pts in [2_000, 4_000, 40_000, 42_000, 44_000] {
+			video0.at(pts);
+		}
+		test.listed("video0", 21).await;
 	}
 
 	// A publisher giving its track up mid-playlist with NotFound, as a retired transcode rung
@@ -4687,8 +4726,19 @@ mod tests {
 		for sequence in 0..2 {
 			video0.gop(sequence);
 		}
-		// Segment 2's group is still being written as segment 3 starts and lists it.
-		let open = video0.open(4_000);
+		// Segment 2's group ended, as a listed segment's always has, and the cache let it go, so
+		// serving it asks the track that gives up, as a relay's copy asks upstream.
+		let _requests = video0.track.requests();
+		let frame = vp8_frame(4_000_000, true);
+		let lost = create_with(
+			&video0.track,
+			hang::container::Frame {
+				timestamp: frame.timestamp,
+				payload: frame.payload,
+			},
+		)
+		.finish()
+		.unwrap();
 		let _next = video0.open(6_000);
 		let listed = numbers(&test.listed("video0", 2).await);
 		assert_eq!(listed, [0, 1, 2]);
@@ -4699,12 +4749,12 @@ mod tests {
 			tag: rendition.tag().to_string(),
 			at: segments::At::Sequence(segment),
 		};
+		moq_net::fuzz::evict(lost);
 		video0
 			.track
 			.clone()
 			.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound))
 			.unwrap();
-		drop(open);
 		for segment in listed {
 			let got = rendition.segment(&id(segment)).await;
 			match segment {

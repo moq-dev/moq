@@ -2213,7 +2213,8 @@ fn poll_retired(claim: &kio::Consumer<Claim>, waiter: &kio::Waiter) -> Poll<()> 
 /// A segment is listed once a later one starts, which bounds its groups and its `EXTINF`, once its
 /// newest group's GROUP_END reaches the next line, or once the track ends. A later one starts with
 /// the group after it, as soon as a frame of that group passes the next line, so the newest group's
-/// frames are read as they arrive. A watcher joining mid-segment can't know the groups before its
+/// frames are read as they arrive. That group is taken only once the one before it ended or was
+/// given up, so a segment it completes has the content end its fragment reads. A watcher joining mid-segment can't know the groups before its
 /// first, so it lists nothing before the first segment it knows whole (see [`grid::Slot::Media`]):
 /// another edge lists that segment whole, and the same URL must name the same bytes everywhere.
 struct WatchMedia {
@@ -2362,8 +2363,10 @@ impl Follow {
 
 	/// Wait for the newest group to end, so its GROUP_END may complete its segment before its
 	/// successor starts; the segments that completes. A group that failed or declared no end leaves
-	/// its segment to its successor. The fragment's bytes take its end from the group itself when
-	/// fetched (see [`Fetch`]), so they never depend on which arrived first.
+	/// its segment to its successor. Its successor is placed only after this, so the content end
+	/// listed is the one the fragment reads from the group when fetched (see [`Fetch`]): its
+	/// GROUP_END, else the successor's start. An untimed group has no end to wait for, so it is
+	/// left to its successor at once.
 	///
 	/// A segment holding an in-band resize is not completed early: the catalog update declaring
 	/// it may still follow, and a retire hands over only groups no listed segment holds (see
@@ -2641,9 +2644,13 @@ impl WatchMedia {
 							return Poll::Ready(done);
 						}
 					}
-					// Its end may complete its segment before any later group starts.
-					if let Poll::Ready(slots) = follow.poll_end(waiter)
-						&& !slots.is_empty()
+					// It ends before its successor is taken, so a segment that successor completes
+					// knows whether a GROUP_END stops its content, as the fragment's last sample
+					// reads it. A fetch of that group waits for its end too, so listing waits no
+					// longer than serving would. Its end may complete its segment on its own. The
+					// successor waits in the subscription meanwhile, which skips it if given up on.
+					let slots = ready!(follow.poll_end(waiter));
+					if !slots.is_empty()
 						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
 					{
 						return Poll::Ready(done);
@@ -2667,14 +2674,6 @@ impl WatchMedia {
 						return Poll::Ready(Ok(()));
 					}
 					let first = ready!(group.poll_read_frame(waiter))?;
-					// The group before it is placed by this group's start whether or not its own end
-					// arrived: one left open may never end. Its end only completes a segment early.
-					if let Poll::Ready(slots) = follow.poll_end(waiter)
-						&& !slots.is_empty()
-						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
-					{
-						return Poll::Ready(done);
-					}
 					let Step::First(group) = std::mem::replace(&mut self.step, Step::Next) else {
 						unreachable!("reading the first frame");
 					};
@@ -2683,12 +2682,6 @@ impl WatchMedia {
 					}
 				}
 				Step::End(group, reach) => {
-					let slots = ready!(follow.poll_end(waiter));
-					if !slots.is_empty()
-						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
-					{
-						return Poll::Ready(done);
-					}
 					// A declared end says where its content ends without decoding its frames, once
 					// the group is placed: one off the grid is placed by its last frame, as on an edge
 					// without GROUP_END, and its content still stops at the declared end.
@@ -3616,9 +3609,9 @@ mod tests {
 		assert!(matches!(got, Ok(Err(_))), "a dropped group is a missing row");
 	}
 
-	// On a live timeline, a segment's span refuses a cached group that declared its end once it
-	// is past the track's max age, as a `fetch_group` of it does, rather than serving media no
-	// live reader may get.
+	// On a live timeline, a segment's span refuses a cached group once it is past the track's
+	// max age, as a `fetch_group` of it does, rather than serving media no live reader may get:
+	// whether it declared its end or only its successor past the span bounds it.
 	#[tokio::test(start_paused = true)]
 	async fn a_span_refuses_a_group_past_max_age_as_a_fetch_does() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
@@ -3660,6 +3653,25 @@ mod tests {
 		})
 		.await;
 		assert!(matches!(fresh, Ok(Ok(_))), "{:?}", fresh.map(|got| got.map(|_| ())));
+
+		// A segment's last group without a GROUP_END, as a lite-06 publisher's, ages by its
+		// successor past the span's end: served within the max age, refused once past it.
+		track.append_group(at(7_000)).unwrap().finish().unwrap();
+		track.append_group(at(8_000)).unwrap().finish().unwrap();
+		let spanned = async || {
+			let mut span = source.span(7_000, 7_000);
+			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 7_000, &source.broadcast))
+				.await
+		};
+		let got = spanned().await;
+		assert!(matches!(got, Ok(Ok(_))), "{:?}", got.map(|got| got.map(|_| ())));
+		kio::clock::sleep(Duration::from_secs(2)).await;
+		let got = spanned().await;
+		assert!(
+			matches!(got, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			got.map(|got| got.map(|_| ()))
+		);
 	}
 
 	#[test]

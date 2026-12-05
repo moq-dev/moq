@@ -626,6 +626,8 @@ export interface ReadGroupFrame {
 export interface Within {
 	contains: (key: bigint) => boolean;
 	end: () => bigint | undefined;
+	/** Where the reader's window runs past every group from (see `Window.openFrom`). */
+	openFrom: () => bigint | undefined;
 	/** How long each group stays worth delivering, as the logical reader's own ranges set it. */
 	budget: () => Budget;
 	/** What can change either. */
