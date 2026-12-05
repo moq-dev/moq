@@ -143,6 +143,12 @@ FILES = {
     "js/pkg/package.json": '{"scripts": {"test": "bun test"}}',
     "js/pkg/src/found.test.ts": "",
     "test/peers/explicit.test.ts": "",
+    # sh/js/workers.sh runs `bun test` only for a Worker with a `src/*.test.ts`.
+    "infra/flat/bun.lock": "",
+    "infra/flat/src/a.test.ts": "",
+    "infra/flat/src/unit/b.test.ts": "",
+    "infra/nested/bun.lock": "",
+    "infra/nested/src/unit/c.test.ts": "",
     "sh/gh/test-inventory.allow": "ignore rs/media/src/lib.rs::renders /quest/m2/gpu.md\n",
 }
 
@@ -178,6 +184,7 @@ class InventoryTest(unittest.TestCase):
                 "bench other::table",
                 "script sh/gh/a.test.py",
                 "script test/peers/explicit.test.ts",
+                "script infra/nested/src/unit/c.test.ts",
                 "fuzz header",
                 "script js/net/bench/stray.ts",
                 "script sh/b.test.py",

@@ -241,7 +241,7 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
     ] + [
         str(Path(name).parent)
         for name in tracked(root, "*/bun.lock")
-        if tracked(root, str(Path(name).parent / "src/*.test.ts"))
+        if tracked(root, f":(glob){Path(name).parent}/src/*.test.ts")
     ]
     scripts = [
         name
