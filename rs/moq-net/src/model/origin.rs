@@ -947,22 +947,39 @@ impl<'a> Epochs<'a> {
 	}
 }
 
-/// Whether `entry` is one of the route layer's other ways to a showing of a claim whose
-/// closest way ([`Lane::primary`]) is among `candidates`, which then never yields the path to
-/// it. The route layer keeps that way at least as available and as undrained as every other
-/// way to the showing, but each way changes as its own session applies it, so mid-change
-/// another way can look better and win the path for a moment: a detour to the dearer way
-/// and back, which a reader sees as two moves. Once the closest way leaves the candidates,
-/// as when its session closes, the others rank as usual.
-fn standby<'a>(entry: &RouteEntry, mut candidates: impl Iterator<Item = &'a RouteEntry>) -> bool {
-	entry.node.is_some()
-		&& !entry.lane.primary
-		&& candidates.any(|closest| {
-			closest.node.is_some()
-				&& closest.lane.primary
-				&& closest.lane.lifecycle == entry.lane.lifecycle
-				&& closest.identity == entry.identity
-		})
+/// The showings of claims among a set of candidates whose closest way ([`Lane::primary`]) is
+/// one of them, by [`Lane::lifecycle`] (unique on its node) and identity. Their other ways then
+/// never yield the path. The route layer keeps that way at least as available and as undrained
+/// as every other way to the showing, but each way changes as its own session applies it, so
+/// mid-change another way can look better and win the path for a moment: a detour to the
+/// dearer way and back, which a reader sees as two moves. Once the closest way leaves the
+/// candidates, as when its session closes, the others rank as usual. Built in linear time, like
+/// [`Epochs`], so ranking stays linear; a set with no other way allocates nothing.
+struct Closest<'a>(HashMap<u64, &'a Identity>);
+
+impl<'a> Closest<'a> {
+	fn of(candidates: impl Iterator<Item = &'a RouteEntry> + Clone) -> Self {
+		match candidates
+			.clone()
+			.any(|entry| entry.node.is_some() && !entry.lane.primary)
+		{
+			true => Self(
+				candidates
+					.filter(|entry| entry.node.is_some() && entry.lane.primary)
+					.map(|entry| (entry.lane.lifecycle, &entry.identity))
+					.collect(),
+			),
+			false => Self(HashMap::new()),
+		}
+	}
+
+	/// Whether `entry` is another way to a showing whose closest way is a candidate.
+	fn standby(&self, entry: &RouteEntry) -> bool {
+		!self.0.is_empty()
+			&& entry.node.is_some()
+			&& !entry.lane.primary
+			&& self.0.get(&entry.lane.lifecycle) == Some(&&entry.identity)
+	}
 }
 
 /// Ordering key for an eligible route entry resolving `path` (see [`Epochs`]), among the
@@ -1031,7 +1048,7 @@ fn route_rank(entry: &RouteEntry) -> RouteRank {
 		// route change moves its closest way to another session. Below the drain, since the
 		// route layer ranks a draining claim below every other, so its closest way drains
 		// only once every way does. Within one showing the closest way leads whatever its
-		// flags, while it is a candidate ([`standby`]).
+		// flags, while it is a candidate ([`Closest`]).
 		!entry.lane.primary,
 		Reverse(entry.link_priority()),
 		anonymous,
@@ -2116,8 +2133,9 @@ impl TableCursor {
 		let visible = candidates.filter(|entry| self.visible(entry) && entry.authorizes(at));
 		let epochs = Epochs::of(visible.clone());
 		let eligible = visible.filter(|entry| !epochs.superseded(entry));
-		(eligible.clone())
-			.filter(|entry| !standby(entry, eligible.clone()))
+		let closest = Closest::of(eligible.clone());
+		eligible
+			.filter(|entry| !closest.standby(entry))
 			.min_by_key(|entry| (Reverse(entry.specificity()), !entry.serves(at), route_order(at, entry)))
 	}
 
@@ -6470,8 +6488,9 @@ impl RouteTable {
 		let tier = (candidates.filter(|(specific, _)| *specific == specificity)).map(|(_, entry)| entry);
 		let epochs = Epochs::of(tier.clone());
 		let eligible = (tier.filter(|entry| entry.serves(path))).filter(|entry| !epochs.superseded(entry));
-		(eligible.clone())
-			.filter(|entry| !standby(entry, eligible.clone()))
+		let closest = Closest::of(eligible.clone());
+		eligible
+			.filter(|entry| !closest.standby(entry))
 			.min_by_key(|entry| route_order(path, entry))
 	}
 
@@ -6851,7 +6870,8 @@ impl OriginState {
 						.filter(|entry| cursor.visible(entry));
 					let epochs = Epochs::of(visible.clone());
 					let eligible = visible.filter(|entry| !epochs.superseded(entry));
-					let best = eligible.clone().find(|entry| !standby(entry, eligible.clone()));
+					let closest = Closest::of(eligible.clone());
+					let best = eligible.clone().find(|entry| !closest.standby(entry));
 					cursor.update(&presented, best, gone);
 				}
 			}
