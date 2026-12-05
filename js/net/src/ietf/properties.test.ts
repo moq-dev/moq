@@ -164,7 +164,7 @@ test("ingress refuses what no hop may carry", () => {
 });
 
 // 0x06 means something else between draft-18 and later drafts, as in Rust's `track_properties`.
-test("egress drops a mutable 0x06 across draft-18 and refuses a sealed one", () => {
+test("egress drops a mutable 0x06 across draft-18 and refuses a sealed one or a sealed DYNAMIC_GROUPS", () => {
 	const [d18, d22] = [Version.DRAFT_18, Version.DRAFT_22];
 	const loc: Property = { id: 0x08n, value: 90000n };
 	const six: Property = { id: 0x06n, value: 3n };
@@ -173,6 +173,13 @@ test("egress drops a mutable 0x06 across draft-18 and refuses a sealed one", () 
 	expect(forwarded([six, loc], d18, d22)).toEqual([loc]);
 	expect(forwarded([six, loc], d22, d18)).toEqual([loc]);
 	expect(forwarded([sealed], d18, d18)).toEqual([sealed]);
+	// A sealed DYNAMIC_GROUPS=1 promises refreshes this hop cannot relay, on any pair of drafts.
+	const dynamic = (value: number): Property => ({
+		id: 0x0bn,
+		value: concat([encodeVarint(0x30, d22), encodeVarint(value, d22)]),
+	});
+	expect(forwarded([dynamic(0)], d22, d22)).toEqual([dynamic(0)]);
+	expect(() => forwarded([dynamic(1)], d22, d22)).toThrow("DYNAMIC_GROUPS");
 	try {
 		forwarded([sealed], d18, d22);
 		throw new Error("not refused");

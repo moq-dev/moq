@@ -3,7 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import type * as announce from "../announced.ts";
-import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
+import { ProtocolViolation, Retry, retry, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
@@ -874,7 +874,10 @@ test.each(VERSIONS)("%p: a track with a Mandatory Track Property is refused", as
 	const sealed = { id: 0x0bn, value: concat([varint(0x4000), varint(1)]) };
 	for (const unknown of [[{ id: 0x4000n, value: 1n }], [sealed]]) {
 		const { track, pair } = await subscribeTrack({ version, properties: { unknown } });
-		expect(await track.closed).toBeInstanceOf(UnsupportedExtension);
+		const refused = await track.closed;
+		expect(refused).toBeInstanceOf(UnsupportedExtension);
+		// Final, as Rust's: asking again gets the same track.
+		expect(retry(refused)).toBe(Retry.Never);
 		await expect(track.info()).rejects.toBeInstanceOf(UnsupportedExtension);
 		track.close();
 		pair.client.close();

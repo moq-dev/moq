@@ -241,15 +241,15 @@ function sealed(values: readonly Property[], version: StreamVersion): Property[]
 
 /**
  * A track this endpoint must neither process nor forward, because it holds a Mandatory Track
- * Property (or a negotiated extension) it does not understand: Rust's `UnsupportedExtension`. No
- * stream code says so, so it resets as internal, and a moq-transport hop refuses with
- * UNSUPPORTED_EXTENSION.
+ * Property (or a negotiated extension) it does not understand: Rust's `UnsupportedExtension`. Final,
+ * so never retried; no stream code says so, so it resets as internal, and a moq-transport hop
+ * refuses with UNSUPPORTED_EXTENSION.
  *
  * @internal
  */
-export class UnsupportedExtension extends StreamError {
+export class UnsupportedExtension extends Error {
 	constructor(message: string) {
-		super(StreamCode.Internal, { message: `unsupported extension: ${message}` });
+		super(`unsupported extension: ${message}`);
 		this.name = "UnsupportedExtension";
 	}
 }
@@ -306,8 +306,9 @@ export function refused(properties: Properties, info: Described): Error | undefi
 
 // Whether a sealed property this package understands holds another value than the `restated` one.
 // MAX_CACHE_DURATION and DEFAULT_PUBLISHER_GROUP_ORDER are advisory, forwarded as sent, and so is
-// DYNAMIC_GROUPS: this package ignores NEW_GROUP_REQUEST on every track, as the draft allows, so a
-// track Rust accepts still plays here. A sealed COMPRESSION was refused before this.
+// DYNAMIC_GROUPS: a local reader never asks for a refresh, so a track Rust accepts still plays
+// here, and egress refuses to serve it onward ({@link forwarded}). A sealed COMPRESSION was refused
+// before this.
 function contradicts(seal: readonly Property[], restated: Properties): boolean {
 	return seal.some(
 		({ id, value }) =>
@@ -333,11 +334,19 @@ function fits(values: readonly Property[], from: IetfVersion): boolean {
 /**
  * The unknown Track Properties, received from a `from` publisher, that egress forwards to a `to`
  * subscriber: Rust's `track_properties`. Between draft-18 and a later draft, 0x06 means something
- * else, so a mutable one is dropped and a sealed one is refused with NOT_SUPPORTED.
+ * else, so a mutable one is dropped and a sealed one is refused with NOT_SUPPORTED. A sealed
+ * DYNAMIC_GROUPS=1 is refused too: this hop cannot carry NEW_GROUP_REQUEST upstream, so serving it
+ * would promise refreshes nobody answers. Ingress accepts it, so a local reader still plays.
  */
 export function forwarded(values: readonly Property[], from: IetfVersion, to: IetfVersion): Property[] {
+	const refuse = (message: string): never => {
+		throw new StreamError(StreamCode.NotSupported, { message });
+	};
+	const seal = sealed(values, from);
+	if (seal.some(({ id, value }) => id === DYNAMIC_GROUPS && value === 1n))
+		refuse("a sealed DYNAMIC_GROUPS cannot be served without relaying NEW_GROUP_REQUEST");
 	if (hasDeliveryTimeout(from) === hasDeliveryTimeout(to)) return [...values];
-	if (sealed(values, from).some((property) => property.id === DELIVERY_TIMEOUT))
-		throw new StreamError(StreamCode.NotSupported, { message: "a sealed 0x06 changes meaning across drafts" });
+	if (seal.some((property) => property.id === DELIVERY_TIMEOUT))
+		refuse("a sealed 0x06 changes meaning across drafts");
 	return values.filter((property) => property.id !== DELIVERY_TIMEOUT);
 }
