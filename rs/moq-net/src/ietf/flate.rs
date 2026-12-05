@@ -31,7 +31,7 @@ pub(crate) fn egress(info: &crate::track::Info, compression: bool) -> Result<(),
 			.as_ref()
 			.is_some_and(|p| p.sealed().any(|id| id == COMPRESSION))
 	{
-		return Err(crate::Error::Unsupported);
+		return Err(crate::Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(())
 }
@@ -45,7 +45,11 @@ pub(crate) fn egress_object(
 	let Some(block) = properties.block.as_ref().filter(|b| !compression && b.immutable) else {
 		return Ok(());
 	};
-	super::object::compression(block.bytes.to_vec(), source.ok_or(crate::Error::MalformedTrack)?, None)?;
+	super::object::compression(
+		block.bytes.to_vec(),
+		source.ok_or(crate::StreamError::MalformedTrack)?,
+		None,
+	)?;
 	Ok(())
 }
 

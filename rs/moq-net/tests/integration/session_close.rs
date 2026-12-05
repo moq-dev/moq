@@ -221,7 +221,7 @@ async fn an_unconfirmed_close_still_ends_the_session() {
 				Some(send)
 			}
 			false => {
-				pair.client.abort(Error::GoawayTimeout);
+				pair.client.abort(Error::Session(moq_net::SessionError::GoawayTimeout));
 				None
 			}
 		};
@@ -238,11 +238,15 @@ async fn an_unconfirmed_close_still_ends_the_session() {
 			true => assert!(
 				!matches!(
 					err,
-					Error::GoawayTimeout | Error::Session(moq_net::SessionError::Cancel)
+					Error::Session(moq_net::SessionError::GoawayTimeout)
+						| Error::Session(moq_net::SessionError::Cancel)
 				),
 				"{err:?}"
 			),
-			false => assert!(matches!(err, Error::GoawayTimeout), "{err:?}"),
+			false => assert!(
+				matches!(err, Error::Session(moq_net::SessionError::GoawayTimeout)),
+				"{err:?}"
+			),
 		}
 	}
 }
@@ -508,7 +512,7 @@ async fn unsupported_abort_uses_the_negotiated_session_registry() {
 	] {
 		let version: Version = protocol.parse().unwrap();
 		let pair = connect_mock(MockConnectOptions::new(version)).await;
-		pair.client.abort(Error::Unsupported);
+		pair.client.abort(Error::Stream(moq_net::StreamError::NotSupported));
 		let _ = pair.server.closed().await;
 		let (code, _) = pair.server_transport.close_reason().expect("transport closed");
 		assert_eq!(code, if version.is_lite() { 0x30 } else { 0x1 }, "{protocol}");
@@ -598,14 +602,20 @@ async fn a_session_records_how_it_ended() {
 		assert_eq!(failed, Failures::default(), "{version}");
 
 		// A drain that gave up is still this side ending the session on purpose.
-		let (err, failed) = ended(version, |pair| pair.server.abort(Error::GoingAway)).await;
+		let (err, failed) = ended(version, |pair| {
+			pair.server.abort(Error::Stream(moq_net::StreamError::GoingAway))
+		})
+		.await;
 		assert!(
 			matches!(err, Error::Session(moq_net::SessionError::Cancel)),
 			"{version}: {err:?}"
 		);
 		assert_eq!(failed, Failures::default(), "{version}");
 
-		let (_, failed) = ended(version, |pair| pair.client.abort(Error::App(7))).await;
+		let (_, failed) = ended(version, |pair| {
+			pair.client.abort(Error::Stream(moq_net::StreamError::App(7)))
+		})
+		.await;
 		assert_eq!(failed.application, 1, "{version}: {failed:?}");
 
 		let (_, failed) = ended(version, |pair| pair.server.abort(Error::Expired)).await;

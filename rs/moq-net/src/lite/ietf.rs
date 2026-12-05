@@ -60,7 +60,7 @@ pub(crate) fn decode_state(state: u64, frame_start: u64) -> Result<Option<group:
 		return Ok(None);
 	}
 	if state & RELAYED == 0 || state & !(RELAYED | FIRST_OBJECT | EXTENSIONS | END_OF_GROUP) != 0 {
-		return Err(Error::ProtocolViolation);
+		return Err(Error::Session(crate::SessionError::ProtocolViolation));
 	}
 	Ok(Some(group::Wire {
 		sparse: false,
@@ -81,7 +81,7 @@ pub(crate) fn encode_object(prior: Option<u64>, id: u64, end: bool) -> Result<u6
 		Some(prior) => id
 			.checked_sub(prior)
 			.and_then(|step| step.checked_sub(1))
-			.ok_or(Error::MalformedTrack)?,
+			.ok_or(Error::Stream(crate::StreamError::MalformedTrack))?,
 	};
 	if delta > u64::MAX >> 1 {
 		return Err(Error::BoundsExceeded(crate::coding::BoundsExceeded));
@@ -96,7 +96,10 @@ pub(crate) fn decode_object(prior: Option<u64>, code: u64) -> Result<(u64, bool)
 		None => Some(delta),
 		Some(prior) => prior.checked_add(1).and_then(|next| next.checked_add(delta)),
 	};
-	Ok((id.ok_or(Error::ProtocolViolation)?, code & 1 != 0))
+	Ok((
+		id.ok_or(Error::Session(crate::SessionError::ProtocolViolation))?,
+		code & 1 != 0,
+	))
 }
 
 /// Track Properties delta-encoded as the publisher's draft encodes them, as moq-transport
@@ -385,7 +388,10 @@ mod tests {
 		}
 		// A plain frame after its predecessor costs one byte.
 		assert_eq!(encode_object(Some(4), 5, false).unwrap(), 0);
-		assert!(matches!(encode_object(Some(4), 4, false), Err(Error::MalformedTrack)));
+		assert!(matches!(
+			encode_object(Some(4), 4, false),
+			Err(Error::Stream(crate::StreamError::MalformedTrack))
+		));
 		assert!(decode_object(Some(u64::MAX), 0).is_err());
 	}
 
@@ -997,7 +1003,7 @@ mod hop_tests {
 		] {
 			let res = subscribe_across(values.clone()).await;
 			assert!(
-				matches!(res, Err(crate::Error::UnsupportedExtension)),
+				matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
 				"{values:?}: {res:?}"
 			);
 		}
@@ -1019,7 +1025,10 @@ mod hop_tests {
 			.await;
 			match ok {
 				true => assert!(res.is_ok(), "{timescale}: {res:?}"),
-				false => assert!(matches!(res, Err(crate::Error::Unsupported)), "{timescale}: {res:?}"),
+				false => assert!(
+					matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
+					"{timescale}: {res:?}"
+				),
 			}
 		}
 	}
@@ -1048,7 +1057,7 @@ mod hop_tests {
 			match ok {
 				true => assert!(res.is_ok(), "{refresh:?} {value}: {res:?}"),
 				false => assert!(
-					matches!(res, Err(crate::Error::Unsupported)),
+					matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
 					"{refresh:?} {value}: {res:?}"
 				),
 			}
@@ -1064,7 +1073,10 @@ mod hop_tests {
 			let res = subscribe_across((0..count as u64).map(|i| property(0x40 + 2 * i, 1)).collect()).await;
 			match ok {
 				true => assert!(res.is_ok(), "{count}: {res:?}"),
-				false => assert!(matches!(res, Err(crate::Error::Unsupported)), "{count}: {res:?}"),
+				false => assert!(
+					matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
+					"{count}: {res:?}"
+				),
 			}
 		}
 	}
@@ -1206,7 +1218,7 @@ mod hop_tests {
 			let mut rewound = track.append_group(Frame::new(ts(200), b"frame".to_vec())).unwrap();
 			assert!(matches!(
 				rewound.write_frame(Frame::new(ts(50), b"frame".to_vec())),
-				Err(crate::Error::TimestampMismatch)
+				Err(crate::Error::Stream(crate::StreamError::TimestampMismatch))
 			));
 			drop(sessions);
 		}

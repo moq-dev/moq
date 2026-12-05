@@ -152,11 +152,11 @@ impl<E: CatalogExt> IntoRendition<E, JsonConfig> for Config {
 /// Fix `config`'s mode.
 ///
 /// Errors on a `broadcast` reference, which would point consumers away from the track this
-/// publishes, and with [`moq_net::Error::TimestampMismatch`] on a track without a timescale, which
+/// publishes, and with [`moq_net::StreamError::TimestampMismatch`] on a track without a timescale, which
 /// would refuse every timestamped write.
 fn prepare(track: &moq_net::track::Producer, config: &mut impl AsMut<JsonConfig>, mode: Mode) -> crate::Result<()> {
 	if track.info().timescale.is_none() {
-		return Err(moq_net::Error::TimestampMismatch.into());
+		return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 	}
 	let json = config.as_mut();
 	if json.broadcast.is_some() {
@@ -296,8 +296,8 @@ impl<T: Serialize> Stream<T> {
 	///
 	/// A record that cannot be written ends the track (see [`moq_json::stream::Producer::append`])
 	/// and retires the catalog entry with it. A record refused with
-	/// [`moq_net::Error::FrameTooLarge`], [`moq_net::Error::GroupTooLarge`], or
-	/// [`moq_net::Error::TimestampMismatch`] leaves both intact, since nothing was written. A catalog
+	/// [`moq_net::StreamError::FrameTooLarge`], [`moq_net::StreamError::GroupTooLarge`], or
+	/// [`moq_net::StreamError::TimestampMismatch`] leaves both intact, since nothing was written. A catalog
 	/// error publishing the measured bitrate is returned after the record was written, so the track
 	/// stays open and a retry would duplicate it.
 	pub fn append(&mut self, value: &T, timestamp: moq_net::Timestamp) -> crate::Result<()> {
@@ -306,7 +306,9 @@ impl<T: Serialize> Stream<T> {
 			// Refused before anything was written, so the log and its entry carry on.
 			Err(
 				err @ moq_json::Error::Net(
-					moq_net::Error::FrameTooLarge | moq_net::Error::GroupTooLarge | moq_net::Error::TimestampMismatch,
+					moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)
+					| moq_net::Error::Stream(moq_net::StreamError::GroupTooLarge)
+					| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
 				),
 			) => {
 				return Err(err.into());
@@ -968,7 +970,9 @@ mod test {
 		let oversized = Value::String("x".repeat(crate::jitter::MAX_BYTES));
 		assert!(matches!(
 			chat.append(&oversized, catalog.clock().now()),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			))))
 		));
 		assert!(catalog.snapshot().json.tracks.contains_key("chat"));
 
@@ -988,11 +992,15 @@ mod test {
 
 		assert!(matches!(
 			catalog.json_stream::<Value>(untimed(&mut broadcast, "chat"), Config::default()),
-			Err(crate::Error::Moq(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		assert!(matches!(
 			catalog.json_snapshot::<Value>(untimed(&mut broadcast, "status"), Config::default(), Options::default()),
-			Err(crate::Error::Moq(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		assert!(catalog.snapshot().json.tracks.is_empty());
 	}

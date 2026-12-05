@@ -38,7 +38,7 @@ async fn close_by(session: moq_net::Session, deadline: kio::clock::Instant) -> R
 	tokio::select! {
 		res = &mut close => res,
 		_ = kio::clock::sleep_until(deadline) => {
-			abort.abort(moq_net::Error::GoawayTimeout);
+			abort.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 			close.await
 		}
 	}
@@ -1269,7 +1269,7 @@ impl Connection {
 	/// route of their claim that is not, and keeps serving it, so its readers can move to another
 	/// route and the session go idle; with no such route, they stay until `timeout`.
 	///
-	/// At `timeout` the session is closed with [`moq_net::Error::GoawayTimeout`] on
+	/// At `timeout` the session is closed with [`moq_net::SessionError::GoawayTimeout`] on
 	/// this side's own timer, so a peer stalling the GOAWAY's write, or still reading
 	/// through the session, cannot hold it open. A predecessor still finishing a
 	/// handover closes as in [`close`](Self::close), aborted by `timeout` if its
@@ -1277,7 +1277,7 @@ impl Connection {
 	/// the session that serves. Tokens stay presented until both end. Returns `Ok`
 	/// when nothing was live or the peer left before `timeout`, whatever its close
 	/// code, the close's result when the session went idle first, and
-	/// [`moq_net::Error::GoawayTimeout`] when `timeout` closed the session.
+	/// [`moq_net::SessionError::GoawayTimeout`] when `timeout` closed the session.
 	pub async fn drain(self, timeout: Duration) -> crate::Result<()> {
 		let running = self.task.running.upgrade();
 		let deadline = kio::clock::now().saturating_add(timeout);
@@ -1302,9 +1302,9 @@ impl Connection {
 				biased;
 				_ = session.closed() => Ok(()),
 				() = kio::clock::sleep_until(deadline) => {
-					session.abort(moq_net::Error::GoawayTimeout);
+					session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 					session.closed().await;
-					Err(moq_net::Error::GoawayTimeout)
+					Err(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout))
 				}
 				() = kio::wait(|waiter| poll_released(&holds, waiter, |waiter| session.poll_idle(waiter))) => {
 					tracing::debug!("drained session carries nothing; closing");
@@ -2253,7 +2253,7 @@ mod tests {
 	fn a_loop_ending_on_an_aborted_session_is_still_a_clean_stop() {
 		let shared = shared();
 		let state = shared.state.consume();
-		*shared.closed.lock().unwrap() = Some(moq_net::Error::App(9));
+		*shared.closed.lock().unwrap() = Some(moq_net::Error::Stream(moq_net::StreamError::App(9)));
 		shared.end(Some(Error::MoqNet(moq_net::Error::Stream(
 			moq_net::StreamError::Cancel,
 		))));
@@ -2646,13 +2646,18 @@ mod tests {
 
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
 		outlast_fast().await;
-		connection.auth().abort(moq_net::Error::App(9));
+		connection
+			.auth()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::App(9)));
 		session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		let closed = kio::clock::timeout(WAIT, connection.closed())
 			.await
 			.expect("the loop kept redialing on an ended auth handle");
 		assert!(
-			matches!(closed, Err(Error::MoqNet(moq_net::Error::App(9)))),
+			matches!(
+				closed,
+				Err(Error::MoqNet(moq_net::Error::Stream(moq_net::StreamError::App(9))))
+			),
 			"{closed:?}"
 		);
 	}
@@ -2673,7 +2678,7 @@ mod tests {
 
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
 		let (woken, _waiter) = Woken::watch(&monitor);
-		session.abort(moq_net::Error::App(7));
+		session.abort(moq_net::Error::Stream(moq_net::StreamError::App(7)));
 		let closed = kio::clock::timeout(WAIT, connection.closed())
 			.await
 			.expect("the connection did not close");
@@ -2707,7 +2712,7 @@ mod tests {
 		let connection = once().connect(url(&format!("tcp://{addr}/")));
 		let connection = kio::clock::timeout(WAIT, connection).await.unwrap().unwrap();
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
-		session.abort(moq_net::Error::App(7));
+		session.abort(moq_net::Error::Stream(moq_net::StreamError::App(7)));
 		let closed = kio::clock::timeout(WAIT, connection.closed()).await.unwrap();
 		assert!(closed.is_err(), "{closed:?}");
 	}
@@ -2761,7 +2766,9 @@ mod tests {
 			Verdict::Settled
 		);
 		assert_eq!(
-			verdict(Error::MoqNet(moq_net::Error::ProtocolViolation)),
+			verdict(Error::MoqNet(moq_net::Error::Session(
+				moq_net::SessionError::ProtocolViolation
+			))),
 			Verdict::Retry
 		);
 		assert_eq!(verdict(Error::MoqNet(moq_net::Error::Expired)), Verdict::Retry);
@@ -3452,7 +3459,7 @@ mod tests {
 		assert!(accepted.try_recv().is_err(), "redialed while the session served");
 
 		outlast_fast().await;
-		session.abort(moq_net::Error::GoawayTimeout);
+		session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 		kio::clock::timeout(WAIT, reaches(&connection, disconnected))
 			.await
 			.unwrap()

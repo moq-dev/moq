@@ -360,7 +360,7 @@ impl Producer {
 	/// This is how an on-demand publisher serves a track asked for again after its last producer
 	/// dropped while read: serve it with the options it was first published with. Its readers
 	/// hold the track info they set, so options that change it end the track with
-	/// [`MalformedTrack`](moq_net::Error::MalformedTrack) and fail here. Nothing checks the rest: its
+	/// [`MalformedTrack`](moq_net::Error::Stream(moq_net::StreamError::MalformedTrack)) and fail here. Nothing checks the rest: its
 	/// readers also decode with the codec settings they were first given, so keep those too. The
 	/// request names the track, so [`Options::track`] must be `None`. A config the codec refuses
 	/// rejects the request with [`NotFound`](moq_net::StreamError::NotFound), or ends the
@@ -1156,7 +1156,11 @@ mod tests {
 		assert!(catalog.snapshot().audio.renditions.contains_key(&name));
 
 		// Another handle ends the track, so the next packet has nowhere to go.
-		producer.track().clone().abort(moq_net::Error::App(1)).unwrap();
+		producer
+			.track()
+			.clone()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::App(1)))
+			.unwrap();
 		let err = producer.write(&pcm_frame(&[0.5; 1920], 0)).unwrap_err();
 		assert!(!catalog.snapshot().audio.renditions.contains_key(&name));
 		let again = producer.write(&pcm_frame(&[0.5; 1920], 20_000)).unwrap_err();
@@ -1191,9 +1195,15 @@ mod tests {
 
 		let request = requests.requested_track().await.unwrap();
 		let refused = Producer::requested(request, catalog.clone(), input, &options);
-		assert!(matches!(refused, Err(Error::Net(moq_net::Error::MalformedTrack))));
+		assert!(matches!(
+			refused,
+			Err(Error::Net(moq_net::Error::Stream(moq_net::StreamError::MalformedTrack)))
+		));
 		assert!(!catalog.snapshot().audio.renditions.contains_key("audio"));
-		assert!(matches!(reader.recv_group().await, Err(moq_net::Error::MalformedTrack)));
+		assert!(matches!(
+			reader.recv_group().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::MalformedTrack))
+		));
 	}
 
 	/// A rendition the catalog refuses after the request was accepted, here a name another

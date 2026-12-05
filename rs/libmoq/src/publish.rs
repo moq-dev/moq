@@ -159,7 +159,7 @@ impl Children {
 			Family::Closed => {}
 		}
 		if let Some(value) = slab.remove(id) {
-			value.abort(moq_net::Error::Unroutable);
+			value.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 		}
 		Err(Error::BroadcastNotFound)
 	}
@@ -1192,7 +1192,9 @@ impl Publish {
 	/// Reject a track request, failing every subscriber waiting on it with `error_code`.
 	pub fn track_request_abort(&mut self, request: Id, error_code: u16) -> Result<(), Error> {
 		let request = self.track_request.remove(request).ok_or(Error::NotFound)?;
-		request.request.reject(moq_net::Error::App(error_code));
+		request
+			.request
+			.reject(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
 		Ok(())
 	}
 
@@ -1354,7 +1356,7 @@ impl Publish {
 		let id = track;
 		let raw = self.tracks.remove(id).ok_or(Error::TrackNotFound)?;
 		raw.children.forget(Child::Track(id));
-		let err = moq_net::Error::App(error_code);
+		let err = moq_net::Error::Stream(moq_net::StreamError::App(error_code));
 		raw.inner.abort(err)?;
 		Ok(())
 	}
@@ -1683,7 +1685,7 @@ impl State {
 			.broadcasts
 			.remove(broadcast)
 			.ok_or(Error::BroadcastNotFound)?;
-		let err = moq_net::Error::Unroutable;
+		let err = moq_net::Error::Stream(moq_net::StreamError::Unroutable);
 		let mut encoders: Vec<Box<dyn FnOnce(moq_net::Error) + Send>> = Vec::new();
 		for child in broadcast.children.close() {
 			match child {
@@ -1729,7 +1731,7 @@ impl Closing {
 	/// End the released encoders, waiting out any call in flight on them, then the broadcast.
 	pub fn run(self) -> Result<(), Error> {
 		for abort in self.encoders {
-			abort(moq_net::Error::Unroutable);
+			abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 		}
 		Publish::close(self.broadcast)
 	}
@@ -1774,7 +1776,7 @@ mod children_tests {
 			let read = kio::clock::timeout(TIMEOUT, reader.recv_group()).await;
 			assert!(matches!(
 				read.expect("the track carried on"),
-				Err(moq_net::Error::Unroutable)
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 			));
 		}
 		assert!(matches!(state.publish.track_finish(track), Err(Error::TrackNotFound)));
@@ -1807,7 +1809,7 @@ mod children_tests {
 			let read = kio::clock::timeout(TIMEOUT, reader.recv_group()).await;
 			assert!(matches!(
 				read.expect("the track carried on"),
-				Err(moq_net::Error::Unroutable)
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 			));
 		}
 		let json = serde_json::Value::Null;
@@ -1859,7 +1861,10 @@ mod children_tests {
 			children.insert(&mut tracks, kept, Child::Track),
 			Err(Error::BroadcastNotFound)
 		));
-		assert!(matches!(reader.recv_group().await, Err(moq_net::Error::Unroutable)));
+		assert!(matches!(
+			reader.recv_group().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
+		));
 		let mut producers = NonZeroSlab::default();
 		let datagrams = Datagrams {
 			producer: datagrams,
@@ -1870,7 +1875,10 @@ mod children_tests {
 			children.insert(&mut producers, datagrams, Child::Datagrams),
 			Err(Error::BroadcastNotFound)
 		));
-		assert!(matches!(datagram_reader.recv().await, Err(moq_net::Error::Unroutable)));
+		assert!(matches!(
+			datagram_reader.recv().await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
+		));
 	}
 }
 
@@ -2015,7 +2023,7 @@ impl Publish {
 	pub fn datagrams_abort(&mut self, id: Id, code: u16) -> Result<(), Error> {
 		let entry = self.datagrams.remove(id).ok_or(Error::TrackNotFound)?;
 		entry.children.forget(Child::Datagrams(id));
-		entry.abort(moq_net::Error::App(code));
+		entry.abort(moq_net::Error::Stream(moq_net::StreamError::App(code)));
 		Ok(())
 	}
 
@@ -2054,7 +2062,7 @@ impl Publish {
 			.remove(id)
 			.ok_or(Error::NotFound)?
 			.request
-			.reject(moq_net::Error::App(code));
+			.reject(moq_net::Error::Stream(moq_net::StreamError::App(code)));
 		Ok(())
 	}
 

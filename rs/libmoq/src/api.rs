@@ -1048,7 +1048,7 @@ pub enum moq_order {
 fn parse_range_time(timestamp: &moq_timestamp) -> Result<u64, Error> {
 	match timestamp.has_scale {
 		false => Ok(timestamp.value),
-		true => Err(moq_net::Error::TimestampMismatch.into()),
+		true => Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into()),
 	}
 }
 
@@ -2735,7 +2735,7 @@ pub extern "C" fn moq_broadcast_request_reject(request: u32, error_code: u16) ->
 		let request = ffi::parse_id(request)?;
 		let (pending, driver) = State::lock().origin.broadcast_request_take(request)?;
 		driver.check()?;
-		pending.reject(moq_net::Error::App(error_code));
+		pending.reject(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
 		driver.check()?;
 		Ok(())
 	})

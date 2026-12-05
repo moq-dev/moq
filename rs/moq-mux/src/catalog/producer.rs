@@ -361,9 +361,15 @@ impl<E: CatalogExt> Outputs<E> {
 			let info = self.hang_track.info();
 			let floor = info.rescale(floor)?;
 			if info.rescale(at)?.value() <= floor.value() {
-				let scale = floor.scale().ok_or(moq_net::Error::TimestampMismatch)?;
-				let bumped = floor.value().checked_add(1).ok_or(moq_net::Error::TimestampMismatch)?;
-				at = moq_net::Timestamp::new(bumped, scale).map_err(|_| moq_net::Error::TimestampMismatch)?;
+				let scale = floor
+					.scale()
+					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+				let bumped = floor
+					.value()
+					.checked_add(1)
+					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+				at = moq_net::Timestamp::new(bumped, scale)
+					.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 			}
 		}
 		let (_, at) = crate::start::next(&self.hang_track, at)?;
@@ -1183,7 +1189,7 @@ impl<E: CatalogExt> Producer<E> {
 	///
 	/// Errors if the entry's section already carries that name, for example an entry seeded
 	/// through [`Config::with_catalog`] or one pointing at a sibling broadcast, if the entry
-	/// references another broadcast, or with [`moq_net::Error::TimestampMismatch`] if `track` has no
+	/// references another broadcast, or with [`moq_net::StreamError::TimestampMismatch`] if `track` has no
 	/// timescale.
 	pub fn json_snapshot<T: serde::Serialize>(
 		&self,
@@ -2272,17 +2278,19 @@ mod test {
 
 		assert!(matches!(
 			catalog.modify(catalog.next_timestamp()),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			))))
 		));
 		let waiter = kio::Waiter::noop();
 		assert!(matches!(
 			hang.poll_next_group(&waiter),
-			Poll::Ready(Err(moq_net::Error::FrameTooLarge))
+			Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)))
 		));
 		assert!(
 			matches!(
 				msf.poll_next_group(&waiter),
-				Poll::Ready(Err(moq_net::Error::FrameTooLarge))
+				Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)))
 			),
 			"a track the publish never reached must not outlive the others"
 		);
@@ -2300,7 +2308,9 @@ mod test {
 			.unwrap();
 		assert!(matches!(
 			guard.commit(),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			))))
 		));
 
 		// The caller got the error, so the tracks stay usable once the catalog fits again.
@@ -2405,7 +2415,12 @@ mod test {
 		let wire = crate::catalog::hang::Wire::try_from(&config).unwrap();
 		let err = catalog.audio(net, wire, config.clone()).err();
 		assert!(
-			matches!(err, Some(crate::Error::Moq(moq_net::Error::Unsupported))),
+			matches!(
+				err,
+				Some(crate::Error::Moq(moq_net::Error::Stream(
+					moq_net::StreamError::NotSupported
+				)))
+			),
 			"{err:?}"
 		);
 		assert!(audio(&catalog).is_empty());

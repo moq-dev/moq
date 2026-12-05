@@ -112,7 +112,7 @@ pub struct PrefixConsumer {
 impl PrefixConsumer {
 	/// The next frame, or `None` once the track ends (the producer went away).
 	/// Fails with
-	/// [`FrameTooLarge`](moq_net::Error::FrameTooLarge) once the frame outgrows
+	/// [`FrameTooLarge`](moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)) once the frame outgrows
 	/// the cache.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<PrefixFrame>>> {
@@ -130,7 +130,7 @@ pub(crate) struct BucketConsumer {
 impl BucketConsumer {
 	/// The next frame, or `None` once the track ends (the producer went away
 	/// or the bucket lingered out of the listing). Fails with
-	/// [`FrameTooLarge`](moq_net::Error::FrameTooLarge) once the frame outgrows
+	/// [`FrameTooLarge`](moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)) once the frame outgrows
 	/// the cache.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub(crate) fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::BucketFrame>>> {

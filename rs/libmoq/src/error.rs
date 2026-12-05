@@ -484,7 +484,6 @@ fn protocol_of_net(err: &moq_net::Error) -> Option<moq_protocol_error> {
 		moq_net::Error::Transport(_) => None,
 		moq_net::Error::Session(err) => Some(from_session(err)),
 		moq_net::Error::Stream(err) => Some(from_stream(err)),
-		moq_net::Error::App(app) => Some(from_stream(&moq_net::StreamError::App(*app))),
 		_ => None,
 	}
 }
@@ -562,7 +561,7 @@ impl ffi::ReturnCode for Error {
 		match self {
 			// A refused request's expiry has no session or stream code, so it gets its own status.
 			Error::Moq(moq_net::Error::Expired) => MOQ_ERROR_EXPIRED,
-			Error::Moq(moq_net::Error::Unsupported) => MOQ_ERROR_UNSUPPORTED,
+			Error::Moq(moq_net::Error::Stream(moq_net::StreamError::NotSupported)) => MOQ_ERROR_UNSUPPORTED,
 			Error::Moq(_) => MOQ_ERROR_MOQ,
 			Error::Url(_) => MOQ_ERROR_URL,
 			Error::Utf8(_) => MOQ_ERROR_UTF8,
@@ -722,7 +721,10 @@ mod tests {
 	fn retry_follows_moq_net() {
 		use super::moq_retry::*;
 		for (err, retry) in [
-			(super::Error::Moq(moq_net::Error::Unroutable), MOQ_RETRY_REROUTE),
+			(
+				super::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
+				MOQ_RETRY_REROUTE,
+			),
 			(
 				super::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 				MOQ_RETRY_NEVER,

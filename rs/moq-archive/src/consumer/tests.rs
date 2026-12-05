@@ -556,7 +556,7 @@ async fn a_live_group_with_a_pruned_head_is_dropped() {
 fn refused(result: &moq_net::Result<Vec<String>>) -> bool {
 	matches!(
 		result,
-		Err(moq_net::Error::TimestampMismatch | moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+		Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
 	)
 }
 

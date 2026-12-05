@@ -95,7 +95,7 @@ impl Content {
 				// release removes its weak record through `forget_frame`.
 				drop(state);
 				if !matches {
-					return Err(Error::ProtocolViolation);
+					return Err(Error::Session(crate::SessionError::ProtocolViolation));
 				}
 				let payload = match input {
 					Input::Whole(payload) => Some(payload),
@@ -118,7 +118,7 @@ impl Content {
 		// Retained bytes/frame limits remain per delivery. Combining valid disjoint
 		// ranges must not introduce a stricter aggregate admission policy.
 		if size > MAX_CACHE_BYTES || inflated.is_some_and(|size| size > MAX_CACHE_BYTES) {
-			return Err(Error::FrameTooLarge);
+			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		let shared = match input {
 			Input::Whole(payload) => frame::Shared::from_payload(payload),
@@ -128,7 +128,7 @@ impl Content {
 		};
 		if !shared.identify(self.clone(), key) {
 			drop(state);
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(crate::SessionError::ProtocolViolation));
 		}
 		shared.bill_content(transferred.unwrap_or_else(|| charge.extra()));
 		insert(

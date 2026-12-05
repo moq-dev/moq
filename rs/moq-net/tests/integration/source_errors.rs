@@ -176,7 +176,7 @@ async fn withdrawn_broadcast_keeps_the_source_error() {
 			.unwrap();
 		setup.broadcast.withdraw();
 		kio::clock::sleep(Duration::from_secs(1)).await;
-		track.abort(Error::App(7)).unwrap();
+		track.abort(Error::Stream(StreamError::App(7))).unwrap();
 		let result = kio::clock::timeout(TIMEOUT, async {
 			while sub.recv_group().await?.is_some() {}
 			Ok(())

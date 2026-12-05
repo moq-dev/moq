@@ -80,6 +80,10 @@ async fn disjoint_versions_are_refused() {
 		&downstream,
 	)
 	.await;
-	assert!(matches!(server, Err(moq_net::Error::Version)), "{:?}", server.err());
+	assert!(
+		matches!(server, Err(moq_net::Error::Session(moq_net::SessionError::Version))),
+		"{:?}",
+		server.err()
+	);
 	assert!(client.is_err());
 }

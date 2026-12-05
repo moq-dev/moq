@@ -146,7 +146,7 @@ pub enum MoqOrder {
 fn range_time(timestamp: MoqTimestamp) -> Result<u64, MoqError> {
 	match timestamp.scale {
 		None => Ok(timestamp.value),
-		Some(_) => Err(moq_net::Error::TimestampMismatch.into()),
+		Some(_) => Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into()),
 	}
 }
 
@@ -406,7 +406,8 @@ impl MoqBroadcastConsumer {
 pub(crate) fn map_fetch_error(err: moq_net::Error) -> MoqError {
 	match err {
 		moq_net::Error::Stream(moq_net::StreamError::NotFound) => MoqError::NotFound,
-		moq_net::Error::Unsupported | moq_net::Error::Version => MoqError::Unsupported,
+		moq_net::Error::Stream(moq_net::StreamError::NotSupported)
+		| moq_net::Error::Session(moq_net::SessionError::Version) => MoqError::Unsupported,
 		err => err.into(),
 	}
 }

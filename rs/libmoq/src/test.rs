@@ -635,7 +635,9 @@ fn last_error_retry_set_before_callback() {
 
 	let mut captured = 0;
 	let cb = unsafe { OnStatus::new(&mut captured as *mut _ as *mut c_void, Some(capture)) }.unwrap();
-	cb.call(Err::<(), Error>(Error::Moq(moq_net::Error::Unroutable)));
+	cb.call(Err::<(), Error>(Error::Moq(moq_net::Error::Stream(
+		moq_net::StreamError::Unroutable,
+	))));
 	assert_eq!(captured, moq_retry::MOQ_RETRY_REROUTE as i32);
 }
 
@@ -654,7 +656,9 @@ fn last_error_records_a_message_with_a_nul() {
 
 	let mut captured = (String::new(), 0);
 	let cb = unsafe { OnStatus::new(&mut captured as *mut _ as *mut c_void, Some(capture)) }.unwrap();
-	cb.call(Err::<(), Error>(Error::Moq(moq_net::Error::Unroutable)));
+	cb.call(Err::<(), Error>(Error::Moq(moq_net::Error::Stream(
+		moq_net::StreamError::Unroutable,
+	))));
 	let cb = unsafe { OnStatus::new(&mut captured as *mut _ as *mut c_void, Some(capture)) }.unwrap();
 	cb.call(Err::<(), Error>(Error::UnknownFormat("a\0b".into())));
 	assert_eq!(captured.0, "unknown format: a\\0b");

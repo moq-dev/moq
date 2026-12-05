@@ -799,7 +799,7 @@ async fn fetch(rung: &Rung, fill: &moq_net::track::FillGroups, sequence: u64, li
 	let frame = fill.frame_start(sequence);
 	if frame != 0 {
 		tracing::debug!(sequence, frame, "refusing a fetch that starts mid-group");
-		refuse(moq_net::Error::Unsupported);
+		refuse(moq_net::Error::Stream(moq_net::StreamError::NotSupported));
 		return Ok(());
 	}
 

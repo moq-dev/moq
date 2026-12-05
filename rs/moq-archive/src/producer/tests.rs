@@ -737,7 +737,9 @@ async fn markers_wait_for_the_listing_to_end() {
 	assert_eq!(end(&store, "video").await, None);
 	assert!(!complete(&store).await);
 
-	audio.abort(moq_net::Error::App(7)).unwrap();
+	audio
+		.abort(moq_net::Error::Stream(moq_net::StreamError::App(7)))
+		.unwrap();
 	settle().await;
 	assert_eq!(end(&store, "audio").await, None);
 
@@ -763,7 +765,9 @@ async fn an_aborted_run_stores_no_end() {
 	group(&video, &[(0, "a")]);
 	group(&video, &[(1000, "b")]);
 	settle().await;
-	video.abort(moq_net::Error::App(7)).unwrap();
+	video
+		.abort(moq_net::Error::Stream(moq_net::StreamError::App(7)))
+		.unwrap();
 	settle().await;
 	broadcast.close();
 	finished(task).await;
@@ -798,7 +802,9 @@ async fn a_refused_run_keeps_the_end_it_had() {
 	// Listed again, but gone before the recorder subscribes to it.
 	let video = broadcast.create_track("video", timed()).unwrap();
 	settle().await;
-	video.abort(moq_net::Error::App(3)).unwrap();
+	video
+		.abort(moq_net::Error::Stream(moq_net::StreamError::App(3)))
+		.unwrap();
 	settle().await;
 	store.inner().release();
 	settle().await;
@@ -826,7 +832,9 @@ async fn a_re_added_track_continues_and_its_marker_records_the_last_run() {
 	subscribed(&second).await;
 	group(&second, &[(2000, "c")]);
 	settle().await;
-	second.abort(moq_net::Error::App(3)).unwrap();
+	second
+		.abort(moq_net::Error::Stream(moq_net::StreamError::App(3)))
+		.unwrap();
 	settle().await;
 	broadcast.close();
 	finished(task).await;

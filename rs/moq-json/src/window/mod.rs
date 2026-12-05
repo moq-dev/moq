@@ -107,7 +107,9 @@ mod test {
 		let (mut producer, mut track) = producer_on(Config::default(), timed());
 		assert!(matches!(
 			producer.push(&json!({ "n": 0 }), key()),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		assert_eq!(
 			track.largest().now_or_never().flatten().map(|position| position.group),
@@ -141,7 +143,9 @@ mod test {
 		let refused = |result: crate::Result<()>| {
 			assert!(matches!(
 				result,
-				Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+				Err(crate::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::TimestampMismatch
+				)))
 			));
 		};
 

@@ -994,7 +994,7 @@ impl Recovery {
 						// A second START or END, or a START for a range it never asked.
 						Recv::Message(msg) => {
 							tracing::warn!(?msg, "unexpected recovery subscribe response");
-							return Poll::Ready(Err(Error::ProtocolViolation));
+							return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
 						}
 						// The publisher FINs in reply to ours. On one-shot SUBSCRIBE+FIN, QUIC does
 						// not order the bidi FIN behind uni Group Streams, so wait for any stream
@@ -1028,12 +1028,12 @@ impl Recovery {
 
 						Recv::Ended => {
 							tracing::warn!("recovery subscribe ended without SUBSCRIBE_END");
-							return Poll::Ready(Err(Error::ProtocolViolation));
+							return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
 						}
 						// Malformed bytes are a violation, as on the subscription itself.
 						Recv::Malformed(err) => {
 							tracing::warn!(%err, "malformed recovery subscribe response");
-							return Poll::Ready(Err(Error::ProtocolViolation));
+							return Poll::Ready(Err(Error::Session(crate::SessionError::ProtocolViolation)));
 						}
 						// A reset, or a FIN inside a message, gives up what is left with its reason.
 						Recv::Reset(err) => {

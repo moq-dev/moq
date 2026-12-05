@@ -3122,7 +3122,9 @@ async fn track_read_frame_passes_an_aborted_group() {
 		.expect("the group after the abort");
 	assert_eq!(frame.payload, b"next");
 
-	track.abort(moq_net::Error::App(410)).unwrap();
+	track
+		.abort(moq_net::Error::Stream(moq_net::StreamError::App(410)))
+		.unwrap();
 	assert!(consumer.read_frame().await.is_err(), "the track's abort ends the read");
 }
 
@@ -6089,7 +6091,7 @@ async fn cancel_retracts_the_route_synchronously() {
 	dynamic.cancel();
 	let mut verdict = inner.request("y", None).into_inner();
 	match verdict.poll_ok(&kio::Waiter::noop()) {
-		std::task::Poll::Ready(Err(moq_net::Error::Unroutable)) => {}
+		std::task::Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))) => {}
 		std::task::Poll::Ready(Err(err)) => panic!("unexpected error: {err}"),
 		std::task::Poll::Ready(Ok(_)) => panic!("resolved through a retracted route"),
 		std::task::Poll::Pending => panic!("queued on a route that cancel should have retracted"),

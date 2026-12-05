@@ -235,7 +235,7 @@ impl Client {
 					.collect();
 				let accepted: Vec<String> = supported.iter().map(ToString::to_string).collect();
 				tracing::warn!(?offered, ?accepted, "client shares no MoQ version with this server");
-				Err(crate::Error::Version)
+				Err(crate::Error::Session(crate::SessionError::Version))
 			}
 		}
 	}

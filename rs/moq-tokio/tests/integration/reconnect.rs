@@ -187,7 +187,7 @@ async fn a_protocol_violation_reconnects() {
 		.unwrap();
 	let first = sessions.recv().await.unwrap();
 	kio::clock::sleep(HEALTHY).await;
-	first.abort(moq_net::Error::ProtocolViolation);
+	first.abort(moq_net::Error::Session(moq_net::SessionError::ProtocolViolation));
 	tokio::select! {
 		session = sessions.recv() => {
 			assert!(session.is_some(), "the server stopped before a replacement connected");

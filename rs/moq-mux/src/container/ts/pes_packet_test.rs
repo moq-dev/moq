@@ -1020,9 +1020,11 @@ async fn a_private_stream_dropped_before_the_media_clock_refuses_the_import() {
 		matches!(&err, super::Error::Malformed(msg) if msg.contains("without a media timestamp")),
 		"{err:#}"
 	);
-	imported.import.abort(moq_net::Error::Unsupported);
+	imported
+		.import
+		.abort(moq_net::Error::Stream(moq_net::StreamError::NotSupported));
 	let (_, end) = held.await.unwrap();
-	assert!(end.as_ref().is_err_and(|err| err.contains("unsupported")), "{end:?}");
+	assert!(end.as_ref().is_err_and(|err| err.contains("not supported")), "{end:?}");
 }
 
 /// A PMT dropping a private stream past a lone PCR ends it as end of input would: the PES no

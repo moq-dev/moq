@@ -1650,7 +1650,10 @@ mod rung_tests {
 			_ => unreachable!("idle before the call"),
 		};
 		let held = ladder.low.lease().unwrap();
-		crate::producer::Child::abort(&*ladder.low.phase, moq_net::Error::Unroutable);
+		crate::producer::Child::abort(
+			&*ladder.low.phase,
+			moq_net::Error::Stream(moq_net::StreamError::Unroutable),
+		);
 		assert!(track.is_closed(), "the track ended before the call returned");
 		assert!(matches!(ladder.low.write(picture()).await, Err(MoqError::Closed)));
 		assert!(matches!(ladder.low.demand(), Err(MoqError::Closed)));

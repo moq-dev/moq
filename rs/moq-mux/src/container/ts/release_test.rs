@@ -596,8 +596,10 @@ async fn a_withdrawn_stitch_target_does_not_discard_old_runs() {
 			.unwrap();
 		kio::clock::sleep(Duration::from_millis(10)).await;
 		second.withdraw();
-		track.abort(moq_net::Error::Unroutable).unwrap();
-		catalog.abort(moq_net::Error::Unroutable);
+		track
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
+			.unwrap();
+		catalog.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 	};
 	let read = async {
 		let mut packets = Vec::new();
@@ -664,7 +666,11 @@ async fn a_departure_before_the_first_pcr_preserves_the_retryable_error() {
 					.await
 					.is_err()
 			);
-			super::follower::sealed::Followed::depart(&mut release, moq_net::Error::Unroutable.into()).unwrap();
+			super::follower::sealed::Followed::depart(
+				&mut release,
+				moq_net::Error::Stream(moq_net::StreamError::Unroutable).into(),
+			)
+			.unwrap();
 		}
 		let Err(err) = kio::clock::timeout(STALL, release.next()).await.unwrap() else {
 			panic!("expected the track to end with an error");
@@ -1382,7 +1388,7 @@ async fn an_unstitched_release_stays_on_the_identity_it_started_on() {
 #[tokio::test(start_paused = true)]
 async fn the_same_identity_returning_resumes_the_release() {
 	let identity = moq_net::Identity::random();
-	let gone = Ending::Abort(moq_net::Error::Unroutable);
+	let gone = Ending::Abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 	let (released, end, head, tail) = follow(identity.clone(), gone, Restart::new(identity), false).await;
 	assert_paced(&released, &[&head, &tail]);
 	assert!(matches!(end, Some(Ok(()))), "the return's finish ends it: {end:?}");
@@ -1395,7 +1401,7 @@ async fn the_same_identity_returning_resumes_the_release() {
 #[tokio::test(start_paused = true)]
 async fn the_same_identity_returning_carries_on_within_the_group_it_was_reading() {
 	let identity = moq_net::Identity::random();
-	let gone = Ending::Abort(moq_net::Error::Unroutable);
+	let gone = Ending::Abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 	let again = Restart {
 		identity: identity.clone(),
 		after: Duration::from_millis(300),

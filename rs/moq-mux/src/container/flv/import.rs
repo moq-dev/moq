@@ -600,8 +600,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			)?),
 			offset => Some(
 				timestamp.checked_add(
-					Timestamp::from_millis(offset.unsigned_abs() as u64)?
-						.convert(timestamp.scale().ok_or(moq_net::Error::TimestampMismatch)?)?,
+					Timestamp::from_millis(offset.unsigned_abs() as u64)?.convert(
+						timestamp
+							.scale()
+							.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?,
+					)?,
 				)?,
 			),
 		};

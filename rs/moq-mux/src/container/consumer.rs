@@ -358,7 +358,9 @@ impl Pictures {
 /// A gap from the delivered `edge` to `resume`, in the resume's scale. Refused for an unscaled
 /// `resume`, which has no time to resume at.
 fn gap(edge: std::time::Duration, resume: Timestamp) -> Result<Item, moq_net::Error> {
-	let scale = resume.scale().ok_or(moq_net::Error::TimestampMismatch)?;
+	let scale = resume
+		.scale()
+		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 	// A next group may start before the edge (an overlapping endpoint), so the span bottoms out at zero.
 	let start = edge
 		.as_nanos()
@@ -927,7 +929,7 @@ impl<F: Container> Consumer<F> {
 					Poll::Ready(Ok(Some(Event::Frame { frame, arrived }))) => {
 						let seq = group.group.start;
 						let ts = frame.timestamp;
-						let first = time(ts).ok_or(moq_net::Error::TimestampMismatch)?;
+						let first = time(ts).ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 						if let Some(floor) = self.floor
 							&& time(floor).is_some_and(|floor| first.as_micros() < floor.as_micros())
 						{
@@ -947,7 +949,7 @@ impl<F: Container> Consumer<F> {
 					}
 					Poll::Ready(Ok(Some(Event::FrameEnd { end, opens }))) => {
 						self.group = group.group.start;
-						let at = time(end).ok_or(moq_net::Error::TimestampMismatch)?;
+						let at = time(end).ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 						let bound = self.presented_end.map(|end| end + self.cadence.slack);
 						if std::mem::take(&mut self.unproven) && !pts_contiguous(bound, at) {
 							self.lose();
@@ -1736,7 +1738,7 @@ impl<F: Container> GroupBuffer<F> {
 		let mut views = 0;
 		let first = self.buffered.len();
 		// Media is timed: a scale-less track's unscaled keys carry no time to present at.
-		let unscaled = || Failure::Decode(moq_net::Error::TimestampMismatch.into());
+		let unscaled = || Failure::Decode(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 		for mut frame in frames {
 			if let Some(bound) = format.end(&frame) {
 				let end = time(bound).ok_or_else(unscaled)?;

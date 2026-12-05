@@ -3567,7 +3567,7 @@ mod tests {
 	fn a_real_failure_is_not_a_cache_miss() {
 		for err in [
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
-			moq_net::Error::ProtocolViolation,
+			moq_net::Error::Session(moq_net::SessionError::ProtocolViolation),
 			moq_net::Error::Timeout,
 			moq_net::Error::from(moq_net::SessionError::Unauthorized),
 			moq_net::Error::from(moq_net::StreamError::DeliveryTimeout),

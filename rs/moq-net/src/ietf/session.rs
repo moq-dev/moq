@@ -711,7 +711,7 @@ impl SetupAccept {
 					let (setup, size) = ready!(reader.poll_decode_sized::<setup::Setup>(waiter))?;
 					let options = decode_peer_setup(&setup.parameters, self.version, false)?;
 					if session.address() == crate::transport::Address::Uri && options.path.is_some() {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 					}
 					let SetupStep::Decode(stream) = std::mem::replace(&mut self.step, SetupStep::Yield) else {
 						unreachable!("matched above");
@@ -929,7 +929,7 @@ impl SendSetup {
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 					}
 					if *untriggered {
 						return Poll::Pending;
@@ -975,7 +975,7 @@ impl SendSetup {
 						return Poll::Ready(Ok(()));
 					}
 					if writer.poll_closed(waiter).is_ready() {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 					}
 					return Poll::Pending;
 				}
@@ -1206,7 +1206,7 @@ impl UniServe {
 					// declared identity mid-session, silently re-attributing every route
 					// already built from the first.
 					if ty == UniType::Setup && self.uni.seen_setup.swap(true, std::sync::atomic::Ordering::Relaxed) {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 					}
 
 					let UniStep::Peek(mut reader) = std::mem::replace(&mut self.step, UniStep::Done) else {
@@ -1578,7 +1578,9 @@ impl BidiServe {
 		) {
 			let request_id = RequestId::decode(&mut data.decoder(version), version)?;
 			match publisher.control.accept(request_id) {
-				Err(Error::GoingAway) => return Ok(BidiStep::Refuse(refuse_going_away(stream, version))),
+				Err(Error::Stream(StreamError::GoingAway)) => {
+					return Ok(BidiStep::Refuse(refuse_going_away(stream, version)));
+				}
 				result => {
 					result?;
 				}
@@ -1624,9 +1626,12 @@ fn poll_header(
 		Some(id) => id,
 		None => *id.insert(ready!(stream.reader.poll_varint(waiter))?),
 	};
-	// The type arrived, so a body cut short by FIN is malformed, not the stream dying.
+	// The type arrived, so a body cut short by FIN is malformed, not the stream dying: a
+	// session-scoped violation, which [`died_before_header`] does not take for a reset.
 	let body = match ready!(stream.reader.poll_decode::<ietf::Body>(waiter)) {
-		Err(Error::Decode(DecodeError::Short)) => return Poll::Ready(Err(Error::WrongSize)),
+		Err(Error::Decode(DecodeError::Short)) => {
+			return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+		}
 		body => body?,
 	};
 	Poll::Ready(Ok((id, body)))
@@ -1637,7 +1642,7 @@ fn refuse_going_away(stream: Stream<Transport, Version>, version: Version) -> Re
 	let kind = super::error::request::Kind::Subscribe;
 	Reject::new(
 		stream,
-		ietf::RequestError::refuse(&Error::GoingAway, kind, "going away", version),
+		ietf::RequestError::refuse(&Error::Stream(StreamError::GoingAway), kind, "going away", version),
 	)
 }
 
@@ -1647,7 +1652,7 @@ pub(super) fn control_stream_error(err: Error) -> Error {
 	if is_protocol_violation(&err) || matches!(err, Error::Session(_) | Error::Encode(_) | Error::IdleTimeout) {
 		err
 	} else {
-		Error::ProtocolViolation
+		Error::Session(SessionError::ProtocolViolation)
 	}
 }
 
@@ -1691,12 +1696,14 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 				Some(id) => id,
 				None => match ready!(self.reader.poll_varint_maybe(waiter))? {
 					Some(id) => *self.id.insert(id),
-					None => return Poll::Ready(Err(Error::ProtocolViolation)),
+					None => return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation))),
 				},
 			};
 			// The type arrived, so a body cut short by FIN is malformed, not the stream dying.
 			let body = match ready!(self.reader.poll_decode::<ietf::Body>(waiter)) {
-				Err(Error::Decode(DecodeError::Short)) => return Poll::Ready(Err(Error::WrongSize)),
+				Err(Error::Decode(DecodeError::Short)) => {
+					return Poll::Ready(Err(Error::Stream(StreamError::WrongSize)));
+				}
 				body => body?,
 			};
 			self.id = None;
@@ -1713,7 +1720,9 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			// Draft-18 names the first of our own Request IDs it did not process: even for a
 			// client, odd for a server. The field is required here, on the control stream.
 			match msg.request_id {
-				None if version == Version::Draft18 => return Poll::Ready(Err(Error::ProtocolViolation)),
+				None if version == Version::Draft18 => {
+					return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
+				}
 				Some(request_id) if request_id.0 % 2 != u64::from(!self.client) => {
 					return Poll::Ready(Err(DecodeError::Session(
 						crate::ietf::error::session::INVALID_REQUEST_ID,
@@ -1727,7 +1736,7 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			// Caught before the GOAWAY surfaces: the application acting on it can close the
 			// session first, without our code.
 			if let Poll::Ready(Ok(true)) = self.reader.poll_has_more(&kio::Waiter::noop()) {
-				return Poll::Ready(Err(Error::ProtocolViolation));
+				return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 			}
 
 			let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
@@ -1874,7 +1883,7 @@ mod tests {
 		);
 		let err = stop_on_error(&mut reader, Err(SessionError::ProtocolViolation.into())).unwrap_err();
 		assert_eq!(SessionError::from(&err), SessionError::ProtocolViolation);
-		assert!(stop_on_error(&mut reader, Err(Error::Unsupported)).is_ok());
+		assert!(stop_on_error(&mut reader, Err(Error::Stream(StreamError::NotSupported))).is_ok());
 		// A malformed property overflows too, but costs only its stream.
 		assert!(stop_on_error(&mut reader, Err(Error::Decode(DecodeError::BoundsExceeded))).is_ok());
 	}
@@ -3570,7 +3579,10 @@ mod tests {
 			let sent = goaway(VERSION, Some(first + 6));
 			assert_eq!(occurrences(&log, &sent), 1, "client={client}");
 			control.accept(RequestId(first + 2)).unwrap();
-			assert!(matches!(control.accept(RequestId(first + 6)), Err(Error::GoingAway)));
+			assert!(matches!(
+				control.accept(RequestId(first + 6)),
+				Err(Error::Stream(StreamError::GoingAway))
+			));
 		}
 	}
 

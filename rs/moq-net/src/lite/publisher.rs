@@ -467,7 +467,7 @@ impl Control {
 					let Some(kind) = kind else {
 						// A type this version does not know is an extension stream opened without
 						// negotiating it: the draft refuses the stream and keeps the session.
-						stream.writer.abort(&Error::Unsupported);
+						stream.writer.abort(&Error::Stream(StreamError::NotSupported));
 						return Poll::Ready(Ok(()));
 					};
 					self.state = match kind {
@@ -511,7 +511,7 @@ impl Control {
 					tracing::info!(uri_len = uri.len(), "received goaway");
 
 					if !self.shared.client && !uri.is_empty() {
-						return Poll::Ready(Err(Error::ProtocolViolation));
+						return Poll::Ready(Err(Error::Session(SessionError::ProtocolViolation)));
 					}
 					let goaway = crate::goaway::Goaway {
 						uri: uri.clone(),
@@ -564,12 +564,12 @@ impl AuthServe {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let res = ready!(self.poll_serve(waiter)).map_err(crate::auth::protocol_error);
 		let err = match res {
-			Ok(()) if self.unsupported => Error::Unsupported,
+			Ok(()) if self.unsupported => Error::Stream(StreamError::NotSupported),
 			Ok(()) => Error::Stream(StreamError::Cancel),
 			Err(err) => {
 				match &err {
 					Error::Stream(StreamError::Cancel)
-					| Error::Unsupported
+					| Error::Stream(StreamError::NotSupported)
 					| Error::Stream(_)
 					| Error::Session(_)
 					| Error::Transport(_)
@@ -587,7 +587,7 @@ impl AuthServe {
 		if let Some(serving) = &self.serving {
 			serving.end(err.clone());
 		}
-		if matches!(err, Error::ProtocolViolation) {
+		if matches!(err, Error::Session(SessionError::ProtocolViolation)) {
 			self.shared.auth.close(err.clone());
 			return Poll::Ready(Err(err));
 		}
@@ -613,7 +613,7 @@ impl AuthServe {
 						let mut state = issue.lock();
 						state.queue(crate::auth::Reply::Refuse {
 							code: crate::SessionError::Unsupported,
-							reason: Error::Unsupported.to_string(),
+							reason: Error::Stream(StreamError::NotSupported).to_string(),
 						});
 						state.finish();
 						self.unsupported = true;
@@ -641,7 +641,7 @@ impl AuthServe {
 			if let Poll::Ready(res) = stream.reader.poll_read_chunk(waiter, 1).map(|res| {
 				res.and_then(|chunk| match chunk {
 					None => Ok(()),
-					Some(_) => Err(Error::ProtocolViolation),
+					Some(_) => Err(Error::Session(SessionError::ProtocolViolation)),
 				})
 			}) {
 				match res {
@@ -707,7 +707,7 @@ impl AuthServe {
 			tracing::debug!(%err, "auth reply cannot be encoded; refusing the token");
 			stream.writer.buffer(&lite::AuthReply::Error(lite::AuthError {
 				code: crate::lite::error::to_session_code(&crate::SessionError::Unsupported).into(),
-				reason: Error::Unsupported.to_string(),
+				reason: Error::Stream(StreamError::NotSupported).to_string(),
 			}))?;
 			return Ok(false);
 		}
@@ -1964,7 +1964,7 @@ impl<R: Request> RequestServe<R> {
 							self.shared
 								.poll_node_filter(origin, &path, R::identity(msg), R::node(msg), waiter);
 						let Some(origin) = ready!(filtered) else {
-							return Poll::Ready(Err(Error::Unroutable));
+							return Poll::Ready(Err(Error::Stream(StreamError::Unroutable)));
 						};
 						*requesting = Some(origin.lookup(path, R::identity(msg)).into_inner());
 					}
@@ -3555,7 +3555,10 @@ mod announce_test {
 		first.request(false, Vec::new(), vec![(path("a"), false)]).unwrap();
 		for more in [false, true] {
 			let refused = first.request(more, Vec::new(), vec![(path("z"), false)]);
-			assert!(matches!(refused, Err(Error::ProtocolViolation)), "{refused:?}");
+			assert!(
+				matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
+				"{refused:?}"
+			);
 		}
 		let oks = |answers: &[lite::AnnounceBroadcast]| {
 			let oks = answers.iter().filter(|msg| **msg == lite::AnnounceBroadcast::Ok);
@@ -3575,7 +3578,10 @@ mod announce_test {
 		] {
 			let add: Vec<_> = add.into_iter().map(|path| (path, false)).collect();
 			let refused = first.request(false, remove.clone(), add.clone());
-			assert!(matches!(refused, Err(Error::ProtocolViolation)), "{remove:?} {add:?}");
+			assert!(
+				matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
+				"{remove:?} {add:?}"
+			);
 		}
 
 		// A set past one message.
@@ -3583,7 +3589,10 @@ mod announce_test {
 		let long = "p".repeat(crate::Path::MAX_BYTES - 8);
 		let add: Vec<_> = (0..80).map(|i| (path(&format!("{i:02}/{long}")), false)).collect();
 		let refused = wide.request(false, Vec::new(), add.clone());
-		assert!(matches!(refused, Err(Error::ProtocolViolation)), "{refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
+			"{refused:?}"
+		);
 
 		// An edit in parts takes effect, and is answered, only at its last.
 		let mut parts = answer();
@@ -3596,17 +3605,26 @@ mod announce_test {
 		// Its parts remove only what the set held before it, so not a prefix one adds.
 		parts.request(true, vec![0], vec![(path("c"), false)]).unwrap();
 		let refused = parts.request(false, vec![2], Vec::new());
-		assert!(matches!(refused, Err(Error::ProtocolViolation)), "{refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
+			"{refused:?}"
+		);
 
 		// Parts fail as soon as their Adds alone pass the limit, or they remove more
 		// prefixes than the set holds, before the last arrives.
 		let mut wide = answer();
 		wide.request(true, Vec::new(), add[..10].to_vec()).unwrap();
 		let refused = wide.request(true, Vec::new(), add[10..].to_vec());
-		assert!(matches!(refused, Err(Error::ProtocolViolation)), "{refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
+			"{refused:?}"
+		);
 		let mut few = answer();
 		let refused = few.request(true, vec![0, 1], Vec::new());
-		assert!(matches!(refused, Err(Error::ProtocolViolation)), "{refused:?}");
+		assert!(
+			matches!(refused, Err(Error::Session(SessionError::ProtocolViolation))),
+			"{refused:?}"
+		);
 	}
 
 	/// A lite-07 prefix wider than the grant is answered region by region: a claim above a
@@ -4588,7 +4606,7 @@ impl Stamp {
 			});
 		}
 		// A timed timestamp on a track declared scale-less: the model never writes one.
-		let timescale = self.timescale.ok_or(Error::TimestampMismatch)?;
+		let timescale = self.timescale.ok_or(Error::Stream(StreamError::TimestampMismatch))?;
 		timestamp
 			.convert(timescale)
 			.map(|time| time.value())
@@ -7996,7 +8014,9 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 		return Ok(None);
 	}
 	// A group never ends below a frame of its own (see `group::Producer::finish_at`).
-	let delta = clock.end_delta(end).ok_or(Error::TimestampMismatch)?;
+	let delta = clock
+		.end_delta(end)
+		.ok_or(Error::Stream(StreamError::TimestampMismatch))?;
 	writer.buffer_varint(0)?;
 	writer.buffer_varint(delta)?;
 	Ok(Some(end))
@@ -14098,7 +14118,7 @@ mod serve_group_test {
 		assert!(run.answer.resolved().is_some());
 
 		let group = track.create_empty(group::Info { start: 1 }).unwrap();
-		group.handle().abort(Error::App(1)).unwrap();
+		group.handle().abort(Error::Stream(StreamError::App(1))).unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 
@@ -15015,7 +15035,7 @@ mod serve_group_test {
 		assert!(run.answer.resolved().is_some());
 
 		let group = track.create_empty(group::Info { start: 1 }).unwrap();
-		group.handle().abort(Error::App(1)).unwrap();
+		group.handle().abort(Error::Stream(StreamError::App(1))).unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 
@@ -15140,7 +15160,7 @@ mod serve_group_test {
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 
 		// Given up and re-created whole after its DROP, it stays dropped.
-		headless.handle().abort(Error::App(1)).unwrap();
+		headless.handle().abort(Error::Stream(StreamError::App(1))).unwrap();
 		write_group(&mut track, 1, 1);
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(

@@ -443,7 +443,7 @@ impl PeerSetupState {
 	/// Record the peer's SETUP, refusing a second one.
 	fn set(&mut self, setup: Setup) -> Result<(), crate::Error> {
 		if let Peer::Received(_) = self.peer {
-			return Err(crate::Error::ProtocolViolation);
+			return Err(crate::Error::Session(crate::SessionError::ProtocolViolation));
 		}
 		self.implementation.set(setup.implementation.clone());
 		self.peer = Peer::Received(Box::new(setup));
@@ -506,7 +506,7 @@ impl PeerSetup {
 		if ((state.client || state.address == crate::transport::Address::Uri) && received.setup.path.is_some())
 			|| (state.client && (received.role_present || received.setup.token.is_some()))
 		{
-			return Err(crate::Error::ProtocolViolation);
+			return Err(crate::Error::Session(crate::SessionError::ProtocolViolation));
 		}
 		state.set(received.setup)?;
 		let accept = state.accept.take();
@@ -555,7 +555,7 @@ impl PeerSetup {
 				state.peer = Peer::Claimed;
 				Ok(())
 			}
-			Peer::Claimed | Peer::Received { .. } => Err(crate::Error::ProtocolViolation),
+			Peer::Claimed | Peer::Received { .. } => Err(crate::Error::Session(crate::SessionError::ProtocolViolation)),
 		}
 	}
 
@@ -819,7 +819,7 @@ mod tests {
 		let client = PeerSetup::new(true, crate::transport::Address::Setup);
 		assert!(matches!(
 			client.receive(received(&buf)),
-			Err(crate::Error::ProtocolViolation)
+			Err(crate::Error::Session(crate::SessionError::ProtocolViolation))
 		));
 		let server = PeerSetup::new(false, crate::transport::Address::Setup);
 		server.receive(received(&buf)).unwrap();

@@ -319,7 +319,7 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 	let mut totals = consumer.totals().unwrap();
 	for (index, error) in [
 		moq_net::Error::Stream(moq_net::StreamError::Cancel),
-		moq_net::Error::App(42),
+		moq_net::Error::Stream(moq_net::StreamError::App(42)),
 	]
 	.into_iter()
 	.enumerate()

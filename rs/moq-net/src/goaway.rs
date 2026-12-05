@@ -35,7 +35,7 @@ pub struct Goaway {
 	pub(crate) uri: String,
 
 	/// How long the sender waits before force-closing with
-	/// [`Error::GoawayTimeout`]. `None` means no deadline.
+	/// [`SessionError::GoawayTimeout`]. `None` means no deadline.
 	///
 	/// Only moq-transport carries this on the wire. Elsewhere it still
 	/// applies locally, so the sender enforces a deadline the peer cannot see.
@@ -68,7 +68,7 @@ impl Goaway {
 		}
 	}
 
-	/// Force-close the session with [`Error::GoawayTimeout`] if the peer is still
+	/// Force-close the session with [`SessionError::GoawayTimeout`] if the peer is still
 	/// around after `timeout`, or never with `None` (the default).
 	///
 	/// Zero closes the session at once, without waiting for the GOAWAY to be written, so
@@ -263,13 +263,13 @@ impl Protocol {
 	///
 	/// # Errors
 	///
-	/// Returns [`Error::ProtocolViolation`] on a second GOAWAY, which both drafts
+	/// Returns [`SessionError::ProtocolViolation`] on a second GOAWAY, which both drafts
 	/// require the session be closed over (draft-22 section 9.2). Keeping the first
 	/// payload instead would leave an observer acting on a URI the peer has since
 	/// replaced, with no way to tell.
 	pub fn record(&self, goaway: Goaway) -> Result<()> {
 		if !self.going_away.set() {
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(crate::SessionError::ProtocolViolation));
 		}
 		if let Ok(mut state) = self.received.write() {
 			*state = Some(goaway);
@@ -369,13 +369,13 @@ impl Handle {
 	/// Send this session's GOAWAY; see `crate::Session::goaway`.
 	pub fn send(&self, goaway: Goaway) -> Result<()> {
 		if !self.redirect && !goaway.uri.is_empty() {
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(crate::SessionError::ProtocolViolation));
 		}
 		// Both wires cap the URI, so sending a longer one would just get the session
 		// closed by the peer. Refuse it here, the one chokepoint both wires funnel
 		// through, rather than at each encoder.
 		if goaway.uri.len() > MAX_URI {
-			return Err(Error::ProtocolViolation);
+			return Err(Error::Session(crate::SessionError::ProtocolViolation));
 		}
 		// The session closing first is not an error: there is nothing left to drain.
 		if let Ok(mut state) = self.trigger.write() {
@@ -466,7 +466,7 @@ mod tests {
 				..Default::default()
 			})
 			.unwrap_err();
-		assert!(matches!(err, Error::ProtocolViolation));
+		assert!(matches!(err, Error::Session(crate::SessionError::ProtocolViolation)));
 
 		// An empty URI ("I am going away") is still allowed.
 		let (handle, _protocol) = Handle::new(false);
@@ -507,7 +507,7 @@ mod tests {
 	fn oversized_uri_is_refused() {
 		let (handle, _protocol) = Handle::new(true);
 		let err = handle.send(Goaway::redirect("x".repeat(MAX_URI + 1))).unwrap_err();
-		assert!(matches!(err, Error::ProtocolViolation));
+		assert!(matches!(err, Error::Session(crate::SessionError::ProtocolViolation)));
 
 		let (handle, _protocol) = Handle::new(true);
 		handle
@@ -521,7 +521,7 @@ mod tests {
 		let (_handle, protocol) = Handle::new(true);
 		protocol.record(Goaway::default()).unwrap();
 		let err = protocol.record(Goaway::default()).unwrap_err();
-		assert!(matches!(err, Error::ProtocolViolation));
+		assert!(matches!(err, Error::Session(crate::SessionError::ProtocolViolation)));
 	}
 
 	/// The consumer reports the recorded GOAWAY once it arrives.

@@ -2568,10 +2568,7 @@ mod session_tests {
 	#[test]
 	fn a_verdict_is_not_a_lost_source() {
 		for err in [
-			moq_net::Error::ProtocolViolation,
-			moq_net::Error::WrongSize,
-			moq_net::Error::Stream(moq_net::StreamError::NotFound),
-			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
+			moq_net::Error::Stream(moq_net::StreamError::WrongSize),
 			moq_net::Error::Stream(moq_net::StreamError::NotFound),
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
@@ -2582,7 +2579,7 @@ mod session_tests {
 		for err in [
 			moq_net::Error::Closed,
 			moq_net::Error::Stream(moq_net::StreamError::Cancel),
-			moq_net::Error::Unroutable,
+			moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 			moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel)),
 			moq_net::Error::Session(moq_net::SessionError::ProtocolViolation),
 			moq_net::Error::Session(moq_net::SessionError::from_code(0x6)),
@@ -5974,7 +5971,10 @@ mod session_tests {
 		block(Duration::from_secs(1));
 		let held = pipeline.by_name("src").unwrap().src_pads();
 		*relay.admit.lock().unwrap() = Admit::Down;
-		relay.close.send(moq_net::Error::GoingAway).unwrap();
+		relay
+			.close
+			.send(moq_net::Error::Stream(moq_net::StreamError::GoingAway))
+			.unwrap();
 		// Two refused redials from each element, so each retried past a failed attempt.
 		let mut dropped = relay.dropped.subscribe();
 		super::RUNTIME
@@ -6008,7 +6008,10 @@ mod session_tests {
 		// Past the healthy bar, so the refusals are redials rather than a first session's.
 		block(Duration::from_secs(1));
 		*relay.admit.lock().unwrap() = Admit::Refuse;
-		relay.close.send(moq_net::Error::GoingAway).unwrap();
+		relay
+			.close
+			.send(moq_net::Error::Stream(moq_net::StreamError::GoingAway))
+			.unwrap();
 		let mut refused = relay.dropped.subscribe();
 		super::RUNTIME
 			.block_on(async {
@@ -6031,7 +6034,10 @@ mod session_tests {
 		let mut publisher = Publisher::new(&relay.origin, Default::default(), video_rendition());
 		let (pipeline, sink) = pipeline(&relay.url);
 		rendered(&sink, &mut publisher, 1);
-		relay.close.send(moq_net::Error::ProtocolViolation).unwrap();
+		relay
+			.close
+			.send(moq_net::Error::Session(moq_net::SessionError::ProtocolViolation))
+			.unwrap();
 		rendered(&sink, &mut publisher, 2);
 		assert_played_cleanly(pipeline);
 		relay.stop();

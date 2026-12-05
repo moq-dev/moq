@@ -24,12 +24,12 @@ fn timestamp_before(left: moq_net::Timestamp, right: moq_net::Timestamp) -> bool
 	}
 }
 
-/// Refuse a frame without a time with [`TimestampMismatch`](moq_net::Error::TimestampMismatch):
+/// Refuse a frame without a time with [`TimestampMismatch`](moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch)):
 /// media is timed, and a scale-less track's [unscaled](moq_net::Timestamp::unscaled) key is not.
 fn timed(timestamp: moq_net::Timestamp, duration: Option<moq_net::Timestamp>) -> Result<(), moq_net::Error> {
 	match timestamp.scale().is_some() && duration.is_none_or(|duration| duration.scale().is_some()) {
 		true => Ok(()),
-		false => Err(moq_net::Error::TimestampMismatch),
+		false => Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch)),
 	}
 }
 
@@ -44,12 +44,19 @@ fn moved(frame: &mut Frame, source: moq_net::Timestamp, at: moq_net::Timestamp) 
 	if at == source && at.scale() == source.scale() {
 		return Ok(());
 	}
-	let scale = at.scale().ok_or(moq_net::Error::TimestampMismatch)?;
-	let moved = |t: moq_net::Timestamp| t.convert(scale).map_err(|_| moq_net::Error::TimestampMismatch);
+	let scale = at
+		.scale()
+		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+	let moved = |t: moq_net::Timestamp| {
+		t.convert(scale)
+			.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+	};
 	let offset = moved(frame.timestamp)?
 		.checked_sub(moved(decode)?)
-		.map_err(|_| moq_net::Error::TimestampMismatch)?;
-	frame.timestamp = at.checked_add(offset).map_err(|_| moq_net::Error::TimestampMismatch)?;
+		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+	frame.timestamp = at
+		.checked_add(offset)
+		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 	Ok(())
 }
 
@@ -225,7 +232,9 @@ impl Streamed {
 		match &mut self.payload {
 			Payload::Written(writer) => writer.write(chunk)?,
 			Payload::Dropped(remaining) => {
-				*remaining = remaining.checked_sub(chunk.len()).ok_or(moq_net::Error::WrongSize)?;
+				*remaining = remaining
+					.checked_sub(chunk.len())
+					.ok_or(moq_net::Error::Stream(moq_net::StreamError::WrongSize))?;
 			}
 		}
 		Ok(())
@@ -297,7 +306,7 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 			.and_then(|group| group.latest());
 		let transport = match latest {
 			Some(latest) if timestamp < latest => match self.container.decode_order() {
-				true => return Err(moq_net::Error::TimestampMismatch.into()),
+				true => return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into()),
 				false => latest,
 			},
 			_ => timestamp,
@@ -305,7 +314,10 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		let prefix = (self.container.prefix(frame.timestamp)?)
 			.ok_or_else(|| crate::Error::UnsupportedContainer("a streamed frame".into()))?;
 		let open = self.group.take().expect("prepare opens a group");
-		let total = prefix.len().checked_add(size).ok_or(moq_net::Error::FrameTooLarge)?;
+		let total = prefix
+			.len()
+			.checked_add(size)
+			.ok_or(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))?;
 		let info = moq_net::frame::Info {
 			timestamp: transport,
 			size: total as u64,
@@ -333,7 +345,7 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		let writer = match frame.payload {
 			Payload::Written(writer) => writer,
 			Payload::Dropped(0) => return Ok(()),
-			Payload::Dropped(_) => return Err(moq_net::Error::WrongSize.into()),
+			Payload::Dropped(_) => return Err(moq_net::Error::Stream(moq_net::StreamError::WrongSize).into()),
 		};
 		let group = writer.finish()?;
 		self.group = Some(Open {
@@ -1967,7 +1979,9 @@ mod tests {
 			unreachable!("two renditions")
 		};
 		failed.write(frame(1_000_000, true)).unwrap();
-		failed.end_with(Some(moq_net::Error::App(7))).unwrap();
+		failed
+			.end_with(Some(moq_net::Error::Stream(moq_net::StreamError::App(7))))
+			.unwrap();
 		let renditions = catalog.snapshot().video.renditions;
 		assert!(!renditions.contains_key("failed"));
 		assert!(renditions.contains_key("live"));
@@ -2157,7 +2171,7 @@ mod tests {
 				.iter()
 				.any(|f| f.timestamp.as_micros().unwrap() == self.0 as u128)
 			{
-				true => Err(moq_net::Error::FrameTooLarge.into()),
+				true => Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into()),
 				false => Ok(()),
 			}
 		}
@@ -2197,7 +2211,7 @@ mod tests {
 				.iter()
 				.any(|f| f.timestamp.as_micros().unwrap() == self.0 as u128)
 			{
-				true => Err(moq_net::Error::FrameTooLarge.into()),
+				true => Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into()),
 				false => Wire::legacy(crate::container::Kind::Video).write(group, frames),
 			}
 		}

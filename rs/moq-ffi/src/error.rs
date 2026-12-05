@@ -502,14 +502,14 @@ impl From<moq_net::Error> for MoqError {
 			// The session behind a track or group ended, here or at a peer: a clean session
 			// close, or a SESSION_CLOSED reset, which carries no reason to report.
 			moq_net::Error::Closed
-			| moq_net::Error::GoingAway
+			| moq_net::Error::Stream(moq_net::StreamError::GoingAway)
 			| moq_net::Error::Session(moq_net::SessionError::Cancel)
 			| moq_net::Error::Stream(moq_net::StreamError::Session(_)) => Self::Closed,
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized) => Self::Unauthorized,
 			moq_net::Error::Expired => Self::Expired,
-			moq_net::Error::Unsupported | moq_net::Error::Version => Self::Unsupported,
+			moq_net::Error::Stream(moq_net::StreamError::NotSupported) => Self::Unsupported,
 			// The session's own close code, which this side sends when the drain runs out.
-			moq_net::Error::GoawayTimeout => Self::Protocol {
+			moq_net::Error::Session(moq_net::SessionError::GoawayTimeout) => Self::Protocol {
 				details: MoqProtocolError::from_session(&moq_net::SessionError::GoawayTimeout),
 			},
 			moq_net::Error::Session(err) => Self::Protocol {
@@ -517,10 +517,6 @@ impl From<moq_net::Error> for MoqError {
 			},
 			moq_net::Error::Stream(err) => Self::Protocol {
 				details: MoqProtocolError::from_stream(&err),
-			},
-			// Local abort/cancel uses `App` without a registry; abort APIs are stream-scoped.
-			moq_net::Error::App(app) => Self::Protocol {
-				details: MoqProtocolError::from_stream(&moq_net::StreamError::App(app)),
 			},
 			other => {
 				// Local stream conditions have a defined outgoing code. A failure without
@@ -757,8 +753,8 @@ mod tests {
 
 	#[test]
 	fn received_known_codes_keep_their_registry() {
-		// A clean session close and SESSION_CLOSED read as `Closed` instead, and the stream
-		// codes with a variant of their own (not found, unauthorized) as that.
+		// A clean session close, SESSION_CLOSED, and GOING_AWAY read as `Closed` instead, and
+		// the stream codes with a variant of their own (not found, unauthorized) as that.
 		for code in [1, 2, 3, 6, 0x10, 0x11, 0x15, 0x20, 468, u32::MAX] {
 			let MoqError::Protocol { details } =
 				MoqError::from(moq_net::Error::from(moq_net::SessionError::from_code(code)))
@@ -768,7 +764,7 @@ mod tests {
 			assert_eq!(details.scope, MoqErrorScope::Session);
 			assert_eq!(details.code, code);
 		}
-		for code in [0, 2, 4, 5, 0x12, 0x20, 468, u32::MAX] {
+		for code in [0, 2, 5, 0x12, 0x20, 468, u32::MAX] {
 			let MoqError::Protocol { details } =
 				MoqError::from(moq_net::Error::from(moq_net::StreamError::from_code(code)))
 			else {
@@ -924,7 +920,7 @@ mod tests {
 
 	#[test]
 	fn local_app_abort_is_a_stream_protocol_error() {
-		let err = MoqError::from(moq_net::Error::App(404));
+		let err = MoqError::from(moq_net::Error::Stream(moq_net::StreamError::App(404)));
 		match err {
 			MoqError::Protocol { details: protocol } => {
 				assert_eq!(protocol.scope, MoqErrorScope::Stream);
@@ -942,26 +938,16 @@ mod tests {
 		let mut errors = vec![
 			Error::Transport("reset".into()),
 			Error::IdleTimeout,
-			Error::Version,
 			Error::UnexpectedStream,
 			Error::Duplicate,
 			Error::Skipped,
 			Error::Timeout,
-			Error::App(3),
 			Error::InvalidRange,
-			Error::Unroutable,
-			Error::WrongSize,
-			Error::ProtocolViolation,
 			Error::Expired,
 			Error::UnexpectedMessage,
-			Error::Unsupported,
-			Error::TooManyRequests,
 			Error::UnknownAlpn("x".into()),
 			Error::Closed,
-			Error::GoingAway,
-			Error::GoawayTimeout,
 			Error::Lagged,
-			Error::FrameTooLarge,
 			Error::Remote(0x7),
 			Error::Dropped,
 		];
@@ -1005,7 +991,9 @@ mod tests {
 	#[test]
 	fn shutdown_is_cancelled_or_closed() {
 		assert!(moq_error_is_shutdown(MoqError::Cancelled));
-		assert!(moq_error_is_shutdown(moq_net::Error::GoingAway.into()));
+		assert!(moq_error_is_shutdown(
+			moq_net::Error::Stream(moq_net::StreamError::GoingAway).into()
+		));
 		assert!(!moq_error_is_shutdown(MoqError::Busy));
 		assert!(!moq_error_is_shutdown(moq_net::Error::Transport("reset".into()).into()));
 	}

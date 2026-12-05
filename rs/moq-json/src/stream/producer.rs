@@ -75,10 +75,10 @@ impl<T: Serialize> Producer<T> {
 	/// Append one record to the log at `at` (see [`Timed::at`](crate::Timed::at)).
 	///
 	/// The log accepts appends for its track's life. A record larger than a frame may be is refused
-	/// with [`moq_net::Error::FrameTooLarge`] before anything is written, leaving the log intact. A
+	/// with [`moq_net::StreamError::FrameTooLarge`] before anything is written, leaving the log intact. A
 	/// timestamp that doesn't match the track's timescale (unscaled on a timed track, scaled on a
 	/// scale-less one, or beyond what its scale can hold) is refused with
-	/// [`moq_net::Error::TimestampMismatch`] the same way, so a corrected append carries on.
+	/// [`moq_net::StreamError::TimestampMismatch`] the same way, so a corrected append carries on.
 	///
 	/// Any other failure ends the track. A log missing a record is not the lossless log a stream
 	/// promises, and that holds whether the group rejected the record or it never encoded at all, so
@@ -180,7 +180,9 @@ impl<T: Serialize> Inner<T> {
 		let record = match encoder.encode(value) {
 			Ok(record) => record,
 			// Refused before encoding, so nothing is missing from the log and nothing desynced.
-			Err(err @ crate::Error::Net(moq_net::Error::FrameTooLarge)) => return Err(err),
+			Err(err @ crate::Error::Net(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))) => {
+				return Err(err);
+			}
 			Err(err) => {
 				// A record that can't be encoded is as lost as one the group rejects: the log is
 				// missing it either way, and carrying on would present that gap as a complete log.

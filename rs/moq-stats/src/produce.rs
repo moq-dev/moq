@@ -2074,7 +2074,9 @@ mod tests {
 		publish(oversized_paths(""), 2);
 		assert!(matches!(
 			next(),
-			Err(moq_json::Error::Net(moq_net::Error::FrameTooLarge))
+			Err(moq_json::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
 		));
 	}
 
@@ -3925,7 +3927,9 @@ mod tests {
 		assert!(
 			matches!(
 				end,
-				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+				Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::FrameTooLarge
+				))))
 			),
 			"{end:?}"
 		);
