@@ -4073,6 +4073,10 @@ impl Publisher {
 			if current && now < *deadline {
 				break;
 			}
+			// One this pass left queued may hold its answer, so it is read before it is late.
+			if current && woken.suffixes.lock().unwrap().contains(suffix) {
+				break;
+			}
 			let (_, suffix) = inflight.pop_front().expect("just peeked");
 			if current {
 				return Poll::Ready((suffix, Ok(Answer::Late)));
