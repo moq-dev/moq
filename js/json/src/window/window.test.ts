@@ -101,15 +101,20 @@ test("reset makes the next edit a header", () => {
 	expect(encoder.push({ n: 2 }).keyframe).toBe(true);
 });
 
-test("concurrent consumer reads are rejected", async () => {
+test("overlapping consumer reads take turns", async () => {
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
 	const first = consumer.next();
+	const second = consumer.next();
+	const third = consumer.next();
 
-	expect(() => consumer.next()).toThrow("multiple calls to next not supported");
-	track.finish();
-	track.close();
-	expect(await first).toBeUndefined();
+	producer.push({ n: 0 }, key());
+	producer.push({ n: 1 }, key());
+	producer.finish();
+	expect((await first)?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
+	expect((await second)?.value).toEqual({ push: { index: 1, value: { n: 1 } } });
+	expect(await third).toBeUndefined();
 });
 
 test("writes after finish are rejected before encoding", () => {
@@ -631,17 +636,14 @@ test("events on a scale-less track carry their keys", async () => {
 	expect(events.every((event) => event.at.scale === undefined)).toBeTrue();
 });
 
-// Mirrors the Rust `window::Finished` doctest: the window `finish` returns still reads, but takes
-// no edit, at compile time and at run time.
-test("finishing returns a window that reads but takes no edit", () => {
+test("a finished window still reads but takes no edit", () => {
 	const producer = new Producer<Rec>({ track: new Track.Producer("test") });
 	producer.push({ n: 1 }, key());
-	const finished = producer.finish();
-	expect(finished.window).toEqual([{ n: 1 }]);
-	expect(finished.offset).toBe(0);
-	expect(finished.range).toEqual({ start: 0, end: 1 });
-	// @ts-expect-error a finished window takes no record
-	expect(() => finished.push({ n: 2 }, key())).toThrow("track is closed");
+	producer.finish();
+	expect(producer.window).toEqual([{ n: 1 }]);
+	expect(producer.offset).toBe(0);
+	expect(producer.range).toEqual({ start: 0, end: 1 });
+	expect(() => producer.push({ n: 2 }, key())).toThrow("track is closed");
 });
 
 // Mirrors the Rust `aborting_a_finished_window_still_drains`: an abort after finish changes nothing a
@@ -654,7 +656,8 @@ test("aborting a finished window still drains", async () => {
 	producer.push({ n: 1 }, key());
 	expect((await consumer.next())?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
 
-	producer.finish().abort(new NetError.Stream(StreamCode.Cancel));
+	producer.finish();
+	producer.abort(new NetError.Stream(StreamCode.Cancel));
 	expect((await consumer.next())?.value).toEqual({ push: { index: 1, value: { n: 1 } } });
 	expect(await consumer.next()).toBeUndefined();
 });

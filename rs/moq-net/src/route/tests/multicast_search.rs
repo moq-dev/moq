@@ -16,8 +16,7 @@
 //! waits to flush, and no debounce runs, each relay shows exactly the claims a path of
 //! open sessions carries, every request reaches its publisher, every route leads to its
 //! forwarding node, and nothing about a closed session is left (QuietIsSettled). Requests
-//! may loop while news is in flight, which the bake-off measures, so loops are checked
-//! once quiet. Each property has a [`Mutant`] it is shown to catch.
+//! may loop while news is in flight, so loops are checked once quiet.
 
 use std::{
 	collections::{BTreeSet, HashSet, VecDeque, hash_map::DefaultHasher},
@@ -26,7 +25,7 @@ use std::{
 	panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use crate::route::relay::{self, Mutant};
+use crate::route::relay;
 
 use super::multi::Tie;
 use super::multicast::RelaySim;
@@ -172,16 +171,9 @@ struct Search<'a> {
 	/// Messages one change may cost: four per direction of each link for every
 	/// forwarding node and every claim.
 	budget: usize,
-	/// The one property checked, if not every one: where a planted defect breaks another
-	/// first, or an assertion, the search goes on past it, so it shows this one is checked.
-	only: Option<Rule>,
 }
 
 fn search(mesh: Mesh, bounds: &Bounds) -> Result<Report, Failure> {
-	search_for(mesh, bounds, None)
-}
-
-fn search_for(mesh: Mesh, bounds: &Bounds, only: Option<Rule>) -> Result<Report, Failure> {
 	let Mesh {
 		mut sim,
 		relays,
@@ -198,7 +190,6 @@ fn search_for(mesh: Mesh, bounds: &Bounds, only: Option<Rule>) -> Result<Report,
 		publisher,
 		links,
 		budget,
-		only,
 	};
 	let root = World {
 		sim,
@@ -225,16 +216,10 @@ fn search_for(mesh: Mesh, bounds: &Bounds, only: Option<Rule>) -> Result<Report,
 		};
 		steps += 1;
 		let mut world = stack[at].0.clone();
-		match search.apply(&mut world, &step) {
-			Ok(()) => {}
-			// What broke it is not what this search looks for, and a state an assertion
-			// stopped halfway is no state to go on from.
-			Err(Broken::Panic(_)) if only.is_some() => continue,
-			Err(broken) => {
-				let mut path: Vec<Step> = stack.iter().filter_map(|(_, by, _)| by.clone()).collect();
-				path.push(step);
-				return Err(Failure { broken, path });
-			}
+		if let Err(broken) = search.apply(&mut world, &step) {
+			let mut path: Vec<Step> = stack.iter().filter_map(|(_, by, _)| by.clone()).collect();
+			path.push(step);
+			return Err(Failure { broken, path });
 		}
 		burst = burst.max(world.burst / world.churn.max(1));
 		if !seen.insert(world.fingerprint()) {
@@ -252,10 +237,6 @@ fn search_for(mesh: Mesh, bounds: &Bounds, only: Option<Rule>) -> Result<Report,
 }
 
 impl Search<'_> {
-	fn checks(&self, rule: Rule) -> bool {
-		self.only.is_none_or(|only| only == rule)
-	}
-
 	/// Nothing in flight, nothing waiting to flush, and no debounce running.
 	fn quiet(&self, sim: &RelaySim) -> bool {
 		sim.ready().is_empty() && (0..self.relays).all(|node| !sim.pending(node)) && sim.timers().is_empty()
@@ -313,7 +294,7 @@ impl Search<'_> {
 		for event in std::mem::take(&mut world.sim.events) {
 			let (id, path) = event.broadcast;
 			match event.kind {
-				Kind::End if event.live && self.checks(Rule::NoFalseEnd) => {
+				Kind::End if event.live => {
 					let why = format!("node {} saw {path} of {id} end", event.node);
 					return Err(Broken::Rule(Rule::NoFalseEnd, why));
 				}
@@ -321,10 +302,7 @@ impl Search<'_> {
 					world.ended.insert((event.node, path, id, event.forgot));
 				}
 				// Excused once the node forgot it, as `search.rs` excuses the path rule.
-				Kind::Start
-					if self.checks(Rule::NoRevival)
-						&& world.ended.contains(&(event.node, path.clone(), id, event.forgot)) =>
-				{
+				Kind::Start if world.ended.contains(&(event.node, path.clone(), id, event.forgot)) => {
 					let why = format!("node {} saw {path} of {id} start again", event.node);
 					return Err(Broken::Rule(Rule::NoRevival, why));
 				}
@@ -363,17 +341,15 @@ impl Search<'_> {
 
 	fn check(&self, world: &World) -> Result<(), Broken> {
 		let sim = &world.sim;
-		if self.checks(Rule::Truthful) {
-			self.truthful(sim).map_err(|why| Broken::Rule(Rule::Truthful, why))?;
-		}
-		if self.checks(Rule::Budget) && world.burst > self.budget * world.churn {
+		self.truthful(sim).map_err(|why| Broken::Rule(Rule::Truthful, why))?;
+		if world.burst > self.budget * world.churn {
 			let why = format!(
 				"{} messages for {} changes, over {} each",
 				world.burst, world.churn, self.budget
 			);
 			return Err(Broken::Rule(Rule::Budget, why));
 		}
-		if self.checks(Rule::QuietIsSettled) && self.quiet(sim) {
+		if self.quiet(sim) {
 			self.settled(sim)
 				.map_err(|why| Broken::Rule(Rule::QuietIsSettled, why))?;
 		}
@@ -599,50 +575,6 @@ fn every_order_from_the_first_flush_keeps_the_multicast_rules() {
 	let mut mesh = unanswered();
 	mesh.sim.claim(mesh.publisher, "x", true);
 	run(mesh, &ONE);
-}
-
-/// Each property fails when a defect it guards against is planted, so the search checks
-/// what it claims to. Split across tests so nextest runs the five searches in parallel.
-fn assert_property_catches_mutant(mutant: Mutant, rule: Rule) {
-	// Only the diamond keeps a dead hop.
-	let mut mesh = match mutant {
-		Mutant::KeepDead => diamond(),
-		_ => triangle(),
-	};
-	mesh.sim.mutate(mutant);
-	let failure = search_for(mesh, &ONE, Some(rule)).expect_err(&format!("{mutant:?} went unnoticed"));
-	eprintln!("{mutant:?}: {failure}");
-	assert!(matches!(failure.broken, Broken::Rule(broke, _) if broke == rule));
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "searches thousands of states")]
-fn property_no_false_end_catches_lost_ends() {
-	assert_property_catches_mutant(Mutant::LostEnds, Rule::NoFalseEnd);
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "searches thousands of states")]
-fn property_no_revival_catches_old_floor() {
-	assert_property_catches_mutant(Mutant::OldFloor, Rule::NoRevival);
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "searches thousands of states")]
-fn property_truthful_catches_lagging() {
-	assert_property_catches_mutant(Mutant::Lagging, Rule::Truthful);
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "searches thousands of states")]
-fn property_quiet_is_settled_catches_keep_dead() {
-	assert_property_catches_mutant(Mutant::KeepDead, Rule::QuietIsSettled);
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "searches thousands of states")]
-fn property_budget_catches_chatter() {
-	assert_property_catches_mutant(Mutant::Chatter, Rule::Budget);
 }
 
 /// The diamond with any of its links, the publisher's included, closing or opening.

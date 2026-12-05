@@ -449,12 +449,12 @@ export class Decoder {
 			// abandoned, so building against its name would throw. Gate on the race result, not
 			// `context.state`, because `AudioContext.close()` only flips `.state` to "closed" synchronously
 			// on Chrome (Firefox/Safari report "suspended").
-			const loaded = await effect.race(
+			const loaded = await effect.race([
 				RenderWorklet(hosted.url).then(async (url) => {
 					await context.audioWorklet.addModule(url);
 					return true;
 				}),
-			);
+			]);
 			if (!loaded) return;
 
 			// Create the worklet node. outputChannelCount must be set explicitly
@@ -1062,7 +1062,7 @@ export class Decoder {
 		for (;;) {
 			const ring = this.#ring.peek();
 			if (ring) return ring;
-			await effect.race(Signal.race(this.#ring));
+			await effect.race([Signal.race(this.#ring)]);
 			if (effect.abort.aborted) return undefined;
 		}
 	}

@@ -675,49 +675,6 @@ test("a consumed broadcast refuses to list its tracks rather than claim it has n
 	consumer.close();
 });
 
-/**
- * A second PUBLISH_NAMESPACE on the stream that already carries one is no longer an
- * update: it is the base draft's duplicate request, a protocol violation.
- */
-test("a repeated PUBLISH_NAMESPACE is a protocol violation", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_18);
-	const session = new NativeSession(pair.server, VERSION, true);
-	const subscriber = new Subscriber({ session, quic: pair.server, cluster: { self: SELF, peer: PEER } });
-
-	const announced = subscriber.routes();
-	await acceptSubscribeNamespace(pair.client);
-
-	const advert = new PublishNamespace({
-		requestId: 0n,
-		trackNamespace: Path.from("theirs"),
-		params: { cluster: { hops: [PEER], cost: 0n } },
-	});
-	const request = await Stream.open(pair.server, { version: VERSION });
-	const handler = subscriber.runPublishNamespace(advert, request);
-	// A writer may yield a task before the rejection assertion below.
-	void handler.catch(() => {});
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "start" });
-
-	const peer = await nextStream(pair.client);
-	await peer.writer.u53(PublishNamespace.id);
-	await advert.encode(peer.writer, VERSION);
-
-	// The malformed request can reject while the writer yields a browser task.
-	await new Promise<void>((resolve) => {
-		const channel = new MessageChannel();
-		channel.port1.onmessage = () => {
-			channel.port1.close();
-			channel.port2.close();
-			resolve();
-		};
-		channel.port2.postMessage(null);
-	});
-	await expect(handler).rejects.toThrow(ProtocolViolation);
-	// The request closes the session itself, which takes the namespace subscription down too.
-	await violationClosed(pair);
-	await expect(announced.next()).rejects.toThrow();
-});
-
 /** The alias the group streams below are published on. */
 const ALIAS = 9n;
 

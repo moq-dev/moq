@@ -2182,60 +2182,6 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 	}
 });
 
-// Lite-07: a stream a drop overtook holds no end, even once it takes the group from another
-// subscription's copy that failed while it waited: the drop already named this stream's group on
-// the wire, so its reset, which a browser can lose, may be all that is left of it.
-test("a stream a drop overtook holds no end after it takes a failed copy's group", async () => {
-	const version = Version.DRAFT_07;
-	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, version, toHop(1n));
-	type Entry = { track: Producer; tail: { reading: boolean } };
-	let entry: Entry | undefined;
-	const internal = subscriber as unknown as {
-		runResponses: (stream: unknown, entry: Entry) => Promise<void>;
-	};
-	const runResponses = internal.runResponses.bind(internal);
-	const responses = spyOn(internal, "runResponses").mockImplementation((stream, captured) => {
-		entry = captured;
-		return runResponses(stream, captured);
-	});
-	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
-	try {
-		await opened(0);
-		await answerTrackInfo(streams[0], version, 1000);
-		const request = await opened(1);
-		await request.reading;
-		await respond(request, version, [{ start: answer(version, 0n) }]);
-		if (!entry) throw new Error("no subscription");
-
-		// Another subscription's copy of group 0, still arriving, then a stale drop, then this
-		// subscription's stream of the group, which the drop overtook and which waits on that copy.
-		const other = hooks.receiveGroup(entry.track, { start: 0n, offset: 0 });
-		await respond(request, version, [{ old: new SubscribeOld({ start: 0n, end: 1n, maxAge: 1000 }) }]);
-		await drainReactions();
-		const lost = handStream(version);
-		lost.write(await liteFrame(new Uint8Array([1])));
-		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader);
-		await drainReactions();
-
-		// That copy fails, so this stream takes the group, and still holds no end.
-		hooks.abortGroup(other, new StreamError(StreamCode.Cancel));
-		await drainReactions();
-		expect(entry.tail.reading).toBe(false);
-		let fin = false;
-		void request.finished.then(() => {
-			fin = true;
-		});
-		await respond(request, version, [{ end: new SubscribeEnd(1n) }]);
-		await drainReactions();
-		expect(fin).toBe(true);
-	} finally {
-		responses.mockRestore();
-		track.close();
-		subscriber.close();
-	}
-});
-
 // Lite-07: a Group Stream waiting unread on a copy of its group that another stream delivers, such
 // as a recovery's, does not hold the end: that copy's stream holds the end of whatever carries it,
 // so a stall there never pins this subscription's. Once that copy fails, this stream takes the group

@@ -10,14 +10,6 @@ const platform = await workflow("platform");
 const dart = await workflow("release-dart-ffi");
 const nightly = await workflow("nightly");
 
-function condition(expression: string, event: string, selected: boolean): unknown {
-	const source = expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "");
-	const outputs = Object.fromEntries(
-		["needed", "rs", "swift", "cpp", "obs", "moq_sh"].map((key) => [key, String(selected)]),
-	);
-	return new Function("github", "needs", `return (${source});`)({ event_name: event }, { scope: { outputs } });
-}
-
 // No workflow lands around the merge queue.
 assert.equal(
 	await Bun.file(".github/workflows/land.yml").exists(),
@@ -255,18 +247,12 @@ assert.ok(!enqueue.run.includes("quest land"), "Dependabot must not run the land
 assert.ok(!JSON.stringify(request).includes("gh pr merge"));
 
 // Platform runs its native suites over every package, and Nightly runs it on main.
-assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "scope", "windows"]);
-// The selector runs before any toolchain, through the same query as the merge queue.
-assert.equal(platform.jobs.scope.steps.at(-1).run, 'just ci-select-platform --all >> "$GITHUB_OUTPUT"');
-for (const job of [platform.jobs.macos, platform.jobs.windows]) {
-	assert.equal(condition(job.if, "schedule", false), false);
-	assert.equal(condition(job.if, "schedule", true), true);
-}
+assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
 assert.equal(nightly.jobs.platform.uses, "./.github/workflows/platform.yml");
 assert.deepEqual(platform.on.push.branches, ["release"]);
 
 // Nightly covers what the merge queue skips.
-for (const name of ["x11", "android", "cpp", "audio-quality", "oss-scanner", "runner-vm", "features"]) {
+for (const name of ["x11", "android", "cpp", "oss-scanner", "runner-vm", "features"]) {
 	assert.ok(
 		Object.values(nightly.jobs).some(
 			(job) => (job as { uses?: string }).uses === `./.github/workflows/${name}.yml`,
