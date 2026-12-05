@@ -37,7 +37,7 @@ fn sent(registry: &stats::Registry) -> u64 {
 
 #[kio::test]
 async fn a_half_read_frame_refetches_whole_and_skips_what_was_read() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = produce_origin(1);
 	let relay_a = produce_origin(2);
 	let relay_b = produce_origin(3);

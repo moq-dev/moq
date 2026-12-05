@@ -1975,6 +1975,13 @@ impl Subscriber {
 		route.poll_largest(seen, bounds, waiter)
 	}
 
+	/// The first group the logical track's declared end excludes whole, reached or not.
+	pub(super) fn final_key(&self) -> Option<u64> {
+		let mut reader = self.reader();
+		reader.learn_end(None);
+		reader.declared?.final_key()
+	}
+
 	/// The local group filter, as [`track::Subscriber::poll_largest`] reports within it.
 	pub(super) fn bounds(&self) -> track::Bounds {
 		let mut reader = self.reader();
@@ -3944,8 +3951,10 @@ impl Reader {
 				}
 				self.received_checked = Some(current);
 			}
+			// The live edge is judged once; the rest are the runs that judgement gave up.
+			let mut probe = probe;
 			loop {
-				let polled = match probe {
+				let polled = match std::mem::take(&mut probe) {
 					true => sub.poll_drop(waiter),
 					false => sub.poll_queued_drop(waiter),
 				};
@@ -8794,6 +8803,76 @@ mod test {
 		assert!(!late.is_skipped(1..3));
 		assert_eq!(late.skipped_below(3), 0);
 		assert_eq!(drain_skips(&mut late), []);
+	}
+
+	/// A shed skip is no verdict: a reader joining later asks the serving route for the run and
+	/// waits for its answer, rather than naming the run not found, and reads whatever the route
+	/// answers, whether it repeats the skip or drops the run.
+	#[test]
+	fn a_shed_skip_waits_for_the_serving_route() {
+		for skip in [true, false] {
+			let routes = Producer::new();
+			let logical = logical(&routes);
+			let a = wire_copy();
+			routes.serve(a.consume());
+			let _first = unlimited(&logical);
+			write(&a, 0);
+			a.skip_groups(1..3);
+			write(&a, 3);
+			let mut b = wire_copy();
+			let requests = b.requests();
+			write(&b, 3);
+			write(&b, 4);
+			routes.serve(b.consume());
+			routes.skips.forget();
+			let mut late = history(&logical).ordered();
+			b.finish_at(Position::group(5)).unwrap();
+			let mut items = drain_items(&mut late);
+			assert_eq!(items, [] as [&str; 0], "waits for the route, naming nothing");
+			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) else {
+				panic!("the serving route is asked");
+			};
+			assert_eq!((fill.start().group, fill.end()), (0, 3), "asked for what it lacks");
+			let mut group = fill.accept(0, None).unwrap().expect("a fresh group");
+			group.write_frame(Frame::new(ts(0), b"x".as_ref())).unwrap();
+			group.finish().unwrap();
+			match skip {
+				// The session records a SUBSCRIBE_SKIP answering the fill on the copy.
+				true => {
+					b.skip_groups(1..3);
+					drop(fill);
+				}
+				false => fill.drop_groups(1..3),
+			}
+			items.extend(drain_items(&mut late));
+			let expected: &[&str] = match skip {
+				true => &["group 0", "group 3", "group 4", "end"],
+				false => &["group 0", "gap 1..3 not found", "group 3", "group 4", "end"],
+			};
+			assert_eq!(items, expected, "skip {skip}");
+		}
+	}
+
+	/// What an ordered reader returns now, described.
+	fn drain_items(sub: &mut track::Ordered) -> Vec<String> {
+		let mut items = Vec::new();
+		loop {
+			match sub.poll_next_item(&kio::Waiter::noop()) {
+				Poll::Ready(Ok(Some(track::Item::Group(group)))) => items.push(format!("group {}", group.start)),
+				Poll::Ready(Ok(Some(track::Item::Gap { range, error, .. }))) => {
+					items.push(format!("gap {}..{} {error}", range.start, range.end))
+				}
+				Poll::Ready(Ok(None)) => {
+					items.push("end".to_string());
+					return items;
+				}
+				Poll::Ready(Err(err)) => {
+					items.push(format!("error {err}"));
+					return items;
+				}
+				Poll::Pending => return items,
+			}
+		}
 	}
 
 	/// A copy the front serves after the clean end only continues group reads and fetches: a
@@ -17089,8 +17168,8 @@ mod test {
 			Some(Err(Error::Unsupported))
 		));
 
-		// A half-read dense Draft-22 frame 1 (timestamp = group start, dense ID 1) resumes
-		// onto a healthy whole Draft-23 copy whose frame 1 carries sparse moq-timestamp ID 33.
+		// A half-read frame 1 of a local copy (timestamp = group start) resumes onto a healthy
+		// whole relayed copy whose frame 1 carries sparse moq-timestamp ID 33.
 		let routes = Producer::new();
 		let front = logical(&routes);
 		let dense = copy();
@@ -17115,7 +17194,7 @@ mod test {
 		drop(frame);
 		dense.clone().abort(Error::Dropped).unwrap();
 
-		// Relayed from a draft-23 publisher, whose Object IDs are timestamps.
+		// Relayed from a moq-transport publisher, whose Object IDs are timestamps.
 		let mut info = crate::track::Info::timed();
 		info.properties = Some(Arc::new(crate::model::object::TrackProperties {
 			version: crate::ietf::Version::Draft23,

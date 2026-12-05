@@ -175,7 +175,7 @@ function oldest({ time, until, join }: Case): Subscription {
 
 // A lite-07 session pulling from `origin`, and the broadcast it receives.
 async function copyOf(origin: OriginProducer, cleanup: (() => void)[]): Promise<() => BroadcastConsumer> {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const [client, server] = await Promise.all([
 		connectSession({ url, transport: pair.client }),
 		acceptSession({ transport: pair.server, url, publish: origin.consume() }),

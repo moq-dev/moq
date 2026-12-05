@@ -60,7 +60,7 @@ impl Target for Fixed {
 }
 
 fn version() -> crate::Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 /// Run an in-memory MoQ handshake, returning the client and server sessions.
@@ -497,7 +497,7 @@ async fn an_early_goaway_establishes_the_session_it_drains() {
 	drop(server);
 }
 
-/// On a version that answers the connection credential (moq-lite-07-wip), uptime is no
+/// On a version that answers the connection credential (moq-lite-07), uptime is no
 /// answer: a session up well past the healthy bar without its AUTH_OK is never established,
 /// and its close ends the policy as a refusal.
 #[kio::test]

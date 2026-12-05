@@ -29,9 +29,11 @@ pub enum MoqDecodeStart {
 	/// an export, or anything reading a finished track wants.
 	#[default]
 	Oldest,
-	/// The newest group, skipping the cached backlog. What a live player wants, so reopening
-	/// a decoder does not replay what it already played. Opening waits for the track's live
-	/// edge, or its end.
+	/// The group covering the live edge less the playout delay (and an audio track's warmup),
+	/// as far back as the max delay and the track's max age keep groups, skipping the older
+	/// cached backlog. What a live player wants. A reopened decoder reaches back over media it
+	/// may already have played, which a player switching renditions trims at what it played
+	/// last. Opening waits for the track's live edge, or its end.
 	Latest,
 }
 

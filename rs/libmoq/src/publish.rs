@@ -1290,7 +1290,7 @@ impl Publish {
 	/// Declare through track request handler `dynamic` that its track will not produce groups
 	/// `start..end`, below the newest group or not: each drops as not found.
 	pub fn requests_drop(&mut self, dynamic: Id, start: u64, end: u64) -> Result<(), Error> {
-		self.writer(dynamic)?.drop_groups(start..end);
+		self.writer(dynamic)?.drop_groups(start..end)?;
 		Ok(())
 	}
 

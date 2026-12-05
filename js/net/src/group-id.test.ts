@@ -35,7 +35,7 @@ const WIRES: Wire[] = [
 	{ name: "lite-04", protocol: Lite.ALPN_04 },
 	{ name: "lite-05", protocol: Lite.ALPN_05 },
 	{ name: "lite-06", protocol: Lite.ALPN_06 },
-	{ name: "lite-07-wip", protocol: Lite.ALPN_07_WIP },
+	{ name: "lite-07", protocol: Lite.ALPN_07 },
 	{ name: "ietf-18", protocol: Ietf.ALPN.DRAFT_18 },
 	{ name: "ietf-20", protocol: Ietf.ALPN.DRAFT_20 },
 	{ name: "ietf-22", protocol: Ietf.ALPN.DRAFT_22 },

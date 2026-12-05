@@ -226,7 +226,7 @@ group.finish()?;
 
 #### Tracks received over moq-lite-05/06 are untimed ([#9954](https://github.com/moq-dev/moq/pull/9954))
 
-A raw or datagram track received over moq-lite-05/06 arrives untimed: `MoqTrackConsumer::info()` reports a null `timescale`, and each frame and datagram carries `MoqTimestamp::unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Sessions negotiate moq-lite-06 by default, so this covers default connections. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected; `Raw` and `Cts` renditions read the transport timestamp and need moq-lite-07. A scale-less track you publish writes timestamp 0 on moq-lite-05/06.
+A raw or datagram track received over moq-lite-05/06 arrives untimed: `MoqTrackConsumer::info()` reports a null `timescale`, and each frame and datagram carries `MoqTimestamp::unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Default sessions negotiate moq-lite-07, so this covers only a hop pinned to or falling back to moq-lite-05/06. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected; `Raw` and `Cts` renditions read the transport timestamp and need every hop on moq-lite-07, or on moq-transport between 0.22 endpoints (`ID_TIMESCALE`). A scale-less track you publish writes timestamp 0 on moq-lite-05/06.
 
 ### Auto-trait changes
 
@@ -482,7 +482,7 @@ The top-level media names are gone from `moq` and `moq.types`:
 
 #### Tracks received over moq-lite-05/06 are untimed ([#9954](https://github.com/moq-dev/moq/pull/9954))
 
-Not in this package's input list, but #9954's Impact names `py/moq-rs`. A raw or datagram track received over moq-lite-05/06 arrives untimed: `TrackConsumer.info().timescale` is `None`, and each `Frame` and `Datagram` carries `moq.Timestamp.unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Sessions negotiate moq-lite-06 by default, so this covers default connections. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected.
+Not in this package's input list, but #9954's Impact names `py/moq-rs`. A raw or datagram track received over moq-lite-05/06 arrives untimed: `TrackConsumer.info().timescale` is `None`, and each `Frame` and `Datagram` carries `moq.Timestamp.unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Default sessions negotiate moq-lite-07, so this covers only a hop pinned to or falling back to moq-lite-05/06. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected.
 
 ### Auto-trait changes
 
@@ -656,7 +656,7 @@ The root `AudioProducer`, `AudioConsumer`, `AudioFrame`, `AudioCodec`, `AudioSam
 
 #### Tracks received over moq-lite-05/06 are untimed ([#9954](https://github.com/moq-dev/moq/pull/9954))
 
-Not in this package's input list, but #9954's Impact covers every SDK on `moq-ffi`. A raw or datagram track received over moq-lite-05/06 arrives untimed: `TrackConsumer.info().timescale` is null, and each `Frame` and `Datagram` carries `Timestamp.unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Sessions negotiate moq-lite-06 by default, so this covers default connections. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected.
+Not in this package's input list, but #9954's Impact covers every SDK on `moq-ffi`. A raw or datagram track received over moq-lite-05/06 arrives untimed: `TrackConsumer.info().timescale` is null, and each `Frame` and `Datagram` carries `Timestamp.unscaled(key)` (its group key, or a datagram's sequence) instead of the publisher's timestamp. Default sessions negotiate moq-lite-07, so this covers only a hop pinned to or falling back to moq-lite-05/06. Media in the Legacy, LOC, or CMAF containers carries its own time and is unaffected.
 
 ### Auto-trait changes
 

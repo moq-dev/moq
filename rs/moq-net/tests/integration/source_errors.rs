@@ -14,7 +14,7 @@ use std::time::Duration;
 use moq_net::{Error, StreamError, Version};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
-const VERSIONS: [&str; 3] = ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"];
+const VERSIONS: [&str; 3] = ["moq-lite-05", "moq-lite-06", "moq-lite-07"];
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 

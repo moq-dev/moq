@@ -17,7 +17,7 @@ use support::harness::{MockConnectOptions, connect_mock};
 use support::mock::MockSession;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const LITE07: &str = "moq-lite-07-wip";
+const LITE07: &str = "moq-lite-07";
 const SUBSCRIBE: u8 = 2;
 const FETCH: u8 = 3;
 

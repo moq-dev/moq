@@ -24,7 +24,7 @@ fn origin(hop: u64) -> origin::Producer {
 
 #[kio::test]
 async fn one_stream_credit_serves_every_backlogged_group() {
-	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -93,7 +93,7 @@ async fn one_stream_credit_serves_every_backlogged_group() {
 /// for it to finish, on each protocol.
 #[kio::test]
 async fn a_newer_group_resets_an_unfinished_older_one() {
-	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -153,7 +153,7 @@ async fn a_newer_group_resets_an_unfinished_older_one() {
 /// `ietf` extension changes nothing for a moq-lite track.
 #[kio::test]
 async fn a_reset_group_is_fetched_whole() {
-	for (version, ietf) in [("moq-lite-07-wip", false), ("moq-lite-07-wip", true)] {
+	for (version, ietf) in [("moq-lite-07", false), ("moq-lite-07", true)] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -252,7 +252,7 @@ async fn a_subscription_past_the_credit_is_served_once_credit_returns() {
 	// live join on an empty track leaves for its first group.
 	// moq-transport needs 2: SUBSCRIBE_NAMESPACE and the first SUBSCRIBE. The second
 	// subscription waits for the first's credit.
-	for (version, credit) in [("moq-lite-07-wip", 3), ("moq-transport-22", 2)] {
+	for (version, credit) in [("moq-lite-07", 3), ("moq-transport-22", 2)] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -316,7 +316,7 @@ async fn a_subscription_past_the_credit_is_served_once_credit_returns() {
 async fn an_abandoned_setup_returns_credit_with_the_publisher_still_live() {
 	// lite-07 needs 3: session-long AUTH plus TRACK held until SUBSCRIBE answers, which a
 	// live join on an empty track leaves for its first group.
-	for (version, credit) in [("moq-lite-07-wip", 3)] {
+	for (version, credit) in [("moq-lite-07", 3)] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -395,7 +395,7 @@ async fn an_abandoned_setup_returns_credit_with_the_publisher_still_live() {
 /// resets it, on each protocol.
 #[kio::test]
 async fn a_waiting_late_group_lets_a_newer_group_through() {
-	for version in ["moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-06", "moq-lite-07"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -459,7 +459,7 @@ async fn a_waiting_late_group_lets_a_newer_group_through() {
 		// copy can land once the reset returns the credit, and the reader takes the lowest
 		// group across copies first.
 		let mut next = next!("the newer group waits behind the late one");
-		if next.start == 0 && version.to_string() == "moq-lite-07-wip" {
+		if next.start == 0 && version.to_string() == "moq-lite-07" {
 			next = next!("the newer group waits behind the late one");
 		}
 		assert_eq!(next.start, 3, "{version}");
@@ -472,7 +472,7 @@ async fn a_waiting_late_group_lets_a_newer_group_through() {
 /// protocol.
 #[kio::test]
 async fn a_shed_late_group_lets_a_newer_group_through() {
-	for version in ["moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-06", "moq-lite-07"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -547,7 +547,7 @@ async fn a_shed_late_group_lets_a_newer_group_through() {
 /// the stream holding the credit finishes, on each protocol.
 #[kio::test]
 async fn an_ascending_backlog_waits_behind_a_waiting_group() {
-	for version in ["moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-06", "moq-lite-07"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -617,7 +617,7 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 	const LATENCY: Duration = Duration::from_millis(100);
 	const SETTLE: Duration = Duration::from_millis(10);
 
-	for version in ["moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-06", "moq-lite-07"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);

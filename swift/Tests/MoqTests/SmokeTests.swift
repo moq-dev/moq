@@ -247,7 +247,7 @@ final class SmokeTests: XCTestCase {
     /// Both sides read the grant their peer gave them, and a peer that verifies no
     /// tokens of its own refuses another one as unsupported.
     func testSessionAuthReadsTheGrant() async throws {
-        let version = ["moq-lite-07-wip"]
+        let version = ["moq-lite-07"]
         let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
         defer { server.cancel() }
         let addr = try await server.listen()
@@ -294,7 +294,7 @@ final class SmokeTests: XCTestCase {
 
     /// A credential is answered by the peer, names a route and a claim, and cancels.
     func testSessionCredentialLifecycle() async throws {
-        let version = ["moq-lite-07-wip"]
+        let version = ["moq-lite-07"]
         let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
         defer { server.cancel() }
         let addr = try await server.listen()

@@ -19,7 +19,7 @@ use support::harness::{MockConnectOptions, MockPair, connect_mock};
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 const VERSIONS: &[&str] = &[
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 	"moq-transport-23",
@@ -112,7 +112,7 @@ async fn fetch_ahead(
 		.expect("the info request arrives")
 		.unwrap();
 	let requests = request.requests();
-	let ask = match version == "moq-lite-07-wip".parse::<Version>().unwrap() {
+	let ask = match version == "moq-lite-07".parse::<Version>().unwrap() {
 		true => {
 			while request.subscription().is_none() {
 				kio::clock::timeout(TIMEOUT, request.subscription_changed())

@@ -206,12 +206,16 @@ class TrackProducer:
     def finish(self) -> None:
         """Finish publishing and flush a clean end to subscribers.
 
-        The handle remains for groups below the end until :meth:`close`.
+        The end lands past the highest group ``requests().drop_groups`` gave up above the
+        newest one. The handle remains for groups below the end until :meth:`close`.
         """
         self._inner.finish()
 
     def finish_at(self, final_start: int) -> None:
-        """Declare the exclusive final group start ahead of the live edge."""
+        """Declare the exclusive final group start ahead of the live edge.
+
+        Fails at or below a group ``requests().drop_groups`` gave up.
+        """
         self._inner.finish_at(final_start)
 
 
@@ -375,7 +379,9 @@ class TrackRequests(_Stream[Fill]):
 
         Below the newest group or not: each drops as not found, so readers move past it. Unlike a
         skip it says nothing of whether a group ever existed, and a drop is not final:
-        :meth:`create_group` may create one again. A group already written keeps what it is.
+        :meth:`create_group` may create one again, though a reader the drop already moved past
+        never sees it. A group already written keeps what it is. Once the track's end is
+        declared, naming a group at or past it raises and records nothing.
         """
         self._inner.drop_groups(start, end)
 

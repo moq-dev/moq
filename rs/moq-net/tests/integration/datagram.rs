@@ -112,7 +112,7 @@ async fn recv(consumer: &mut datagram::Consumer) -> Result<Option<moq_net::datag
 #[kio::test]
 async fn a_datagram_track_crosses_a_session() {
 	for timescale in [Some(Timescale::MILLI), None] {
-		let chain = Chain::new(&["moq-lite-07-wip"]).await;
+		let chain = Chain::new(&["moq-lite-07"]).await;
 		let info = datagram::Info::default().with_timescale(timescale).with_priority(3);
 		let mut producer = chain.publication.broadcast().create_datagrams(TRACK, info).unwrap();
 		// A scale-less datagram's timestamp is its bare key.
@@ -140,7 +140,7 @@ async fn a_datagram_track_crosses_a_session() {
 /// rather than a clean end.
 #[kio::test]
 async fn a_dropped_datagram_track_ends_its_remote_consumer() {
-	let chain = Chain::new(&["moq-lite-07-wip"]).await;
+	let chain = Chain::new(&["moq-lite-07"]).await;
 	let producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 	let mut consumer = chain.consume(&producer, 0).await;
 	drop(producer);
@@ -152,7 +152,7 @@ async fn a_dropped_datagram_track_ends_its_remote_consumer() {
 /// made after the request reached the publisher but before its answer came back.
 #[kio::test]
 async fn a_consumer_priority_reaches_the_publisher() {
-	let chain = Chain::with_latency(&["moq-lite-07-wip"], Duration::from_millis(10)).await;
+	let chain = Chain::with_latency(&["moq-lite-07"], Duration::from_millis(10)).await;
 	let producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 	let mut consumer = chain.remote().await.datagrams(TRACK).unwrap();
 	kio::clock::timeout(TIMEOUT, datagram_priority(&producer, Some(0)))
@@ -169,7 +169,7 @@ async fn a_consumer_priority_reaches_the_publisher() {
 /// Dropping the last remote consumer ends the subscription upstream.
 #[kio::test]
 async fn the_last_consumer_leaving_ends_the_subscription() {
-	let chain = Chain::new(&["moq-lite-07-wip"]).await;
+	let chain = Chain::new(&["moq-lite-07"]).await;
 	let producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 	let consumer = chain.consume(&producer, 0).await;
 	drop(consumer);
@@ -181,7 +181,7 @@ async fn the_last_consumer_leaving_ends_the_subscription() {
 /// A relay carries datagrams, priority, and the end across both of its lite-07 hops.
 #[kio::test]
 async fn a_relay_carries_a_datagram_track() {
-	let chain = Chain::new(&["moq-lite-07-wip", "moq-lite-07-wip"]).await;
+	let chain = Chain::new(&["moq-lite-07", "moq-lite-07"]).await;
 	let mut producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 	let mut consumer = chain.consume(&producer, 2).await;
 
@@ -205,7 +205,7 @@ async fn a_relay_carries_a_datagram_track() {
 /// only its own data and ends on its own.
 #[kio::test]
 async fn a_stream_track_and_a_datagram_track_share_a_name_independently() {
-	let chain = Chain::new(&["moq-lite-07-wip"]).await;
+	let chain = Chain::new(&["moq-lite-07"]).await;
 	let mut track = chain
 		.publication
 		.broadcast()
@@ -254,7 +254,7 @@ async fn a_stream_track_and_a_datagram_track_share_a_name_independently() {
 /// On lite-07 a name that has only a datagram track has no stream track to subscribe to.
 #[kio::test]
 async fn a_lite07_stream_subscription_never_takes_datagrams() {
-	let chain = Chain::new(&["moq-lite-07-wip"]).await;
+	let chain = Chain::new(&["moq-lite-07"]).await;
 	let _datagrams = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 	let remote = chain.remote().await;
 	let result = kio::clock::timeout(TIMEOUT, remote.track(TRACK).unwrap().subscribe(None))
@@ -604,7 +604,7 @@ async fn lite06_asks_a_late_datagram_handler_once_the_stream_track_is_not_found(
 /// once the stream track is not found there, as one asks a lite-07 upstream.
 #[kio::test]
 async fn an_old_subscriber_reaches_a_datagram_track_through_a_lite07_relay() {
-	let chain = Chain::new(&["moq-lite-07-wip", "moq-lite-06"]).await;
+	let chain = Chain::new(&["moq-lite-07", "moq-lite-06"]).await;
 	let mut producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 	let mut consumer = chain.consume(&producer, 2).await;
 	producer
@@ -621,7 +621,7 @@ async fn an_old_subscriber_reaches_a_datagram_track_through_a_lite07_relay() {
 /// Datagrams Stream, lite-06 upstream shares the stream track's subscription.
 #[kio::test]
 async fn a_relayed_datagram_track_parks_while_only_passive_readers_remain() {
-	for upstream in ["moq-lite-07-wip", "moq-lite-06"] {
+	for upstream in ["moq-lite-07", "moq-lite-06"] {
 		let chain = Chain::new(&[upstream, "moq-lite-06"]).await;
 		let _track = chain
 			.publication
@@ -675,7 +675,7 @@ async fn a_relayed_datagram_track_parks_while_only_passive_readers_remain() {
 #[kio::test]
 async fn an_old_subscriber_keeps_a_stream_track_across_mixed_hops() {
 	for hops in [
-		&["moq-lite-06", "moq-lite-07-wip", "moq-lite-06"][..],
+		&["moq-lite-06", "moq-lite-07", "moq-lite-06"][..],
 		&["moq-lite-06", "moq-lite-06"],
 	] {
 		let chain = Chain::new(hops).await;
@@ -710,7 +710,7 @@ async fn a_datagram_track_needs_datagrams() {
 	for (version, transport) in [
 		("moq-lite-03", true),
 		("moq-lite-04", true),
-		("moq-lite-07-wip", false),
+		("moq-lite-07", false),
 		("moq-transport-22", false),
 	] {
 		let chain = Chain::new(&[version]).await;
@@ -766,7 +766,7 @@ async fn a_datagram_sent_right_behind_its_answer_arrives() {
 	for version in [
 		"moq-lite-05",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-20",
 		"moq-transport-22",
@@ -816,7 +816,7 @@ async fn a_datagram_sent_right_behind_its_answer_arrives() {
 /// subscriber routes the datagram before it ends the track.
 #[kio::test]
 async fn a_datagram_sent_right_before_its_end_arrives() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let chain = Chain::new(&[version]).await;
 		let mut producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 		let mut consumer = chain.consume(&producer, 1).await;

@@ -198,7 +198,7 @@ fn publish(
 				// What the relay neither delivered nor skipped below this group it lost.
 				let from = track.largest().map_or(0, |largest| largest.group + 1);
 				if from < object.group {
-					requests.drop_groups(from..object.group);
+					requests.drop_groups(from..object.group).unwrap();
 				}
 				group = Some((object.group, Lazy::creating(&track, &requests)));
 			}

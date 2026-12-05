@@ -31,7 +31,7 @@ fn origin(hop: u64) -> moq_net::origin::Producer {
 }
 
 async fn link(from: &moq_net::origin::Producer, to: &moq_net::origin::Producer) -> MockPair {
-	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 	options.server_publish = Some(from.consume());
 	options.client_subscribe = Some(to.clone());
 	connect_mock(options).await

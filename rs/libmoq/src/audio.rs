@@ -121,8 +121,9 @@ pub struct moq_audio_decoder_output {
 	/// How far behind the live edge to play. Same knob as `moq_consume_audio`'s
 	/// `delay`. A stated `min_us` floors the playout delay, which is otherwise measured
 	/// from arrival timing, and sets where a cold join starts. `max_us` bounds
-	/// group staleness and adds no buffering. Zeroed: start at the newest group
-	/// and skip aggressively (the moq-mux default).
+	/// group staleness and adds no buffering. Zeroed: a `MOQ_DECODE_START_LATEST`
+	/// join reaches back by the estimate's cold start plus the warmup, and skips
+	/// aggressively (the moq-mux default).
 	pub delay: crate::api::moq_delay,
 	/// `moq_decode_start` discriminant: where to start on a track that already
 	/// holds groups. 0 = the oldest, decoding everything cached; a live player

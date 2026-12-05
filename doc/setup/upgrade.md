@@ -68,11 +68,31 @@ These land with the next breaking release.
   Mixed versions only differ in how an unset priority ranks against a set one,
   so upgrade publishers and players in either order.
 
+- **moq-lite 07 is final and the default.** Replace `moq-lite-07-wip` with
+  `moq-lite-07` in `listen.version`, `connect.version`, and the
+  `--listen-version`/`--connect-version` flags before upgrading, or drop a list
+  that only opted in: a relay still naming `moq-lite-07-wip` fails to load its
+  config. A wip peer and a final peer refuse each other, so keep `moq-lite-06`
+  in any pinned list while the fleet rolls. An application that relays between
+  sessions through one origin must set `origin::Config::proxy`, as moq-relay does.
+
 - **moq-transport drafts 14 through 17, 19, and 21 are dropped.** Rust and
   JavaScript speak moq-transport drafts 18, 20, and 22, and the `moql` SETUP
   negotiates moq-lite only. Before upgrading, move peers that offer only
   dropped drafts to draft 18, 20, or 22, or a moq-lite version, so they can
   still connect.
+
+- **Timed tracks carry timestamps in their Object IDs on every moq-transport
+  draft.** A timed track declares `ID_TIMESCALE` (`0x40B70`) and numbers its
+  objects by [moq-timestamp](/draft/moq-timestamp) on drafts 18, 20, and 22 as
+  well as 23, and `TIMESCALE` (`0x08`) is LOC's, which a Rust relay passes
+  through opaquely and a JavaScript republisher drops. A
+  0.3.24 peer still declares `0x08` with consecutive Object IDs on those drafts,
+  so its timed tracks arrive untimed at a 0.22 node, and a 0.3.24 subscriber
+  stamps a 0.22 node's objects with their arrival time. It also expects
+  consecutive Object IDs, so a 0.22 node's timed group, whose IDs skip ticks,
+  may fail or end early. Relays interconnect over moq-lite, so upgrade moq-transport
+  publishers and subscribers together with the relays they use.
 
 - **Refused tokens close with their own codes** (#6612). A relay closes a
   session whose token expired with `EXPIRED_AUTH_TOKEN` (`0x18`) and one it
@@ -118,8 +138,8 @@ These land with the next breaking release.
   epoch after the path in `ANNOUNCE_START`, and the
   pinned identity in `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS`. Older wires
   carry none, so the receiving session mints an identity per announcement:
-  default lite-06 sessions, including cluster GOAWAY redials, lose seamless
-  cross-route failover until lite-07 is the default.
+  lite-06 sessions, including cluster GOAWAY redials, lose seamless
+  cross-route failover, which lite-07, now the default, restores.
 
 - **Route cost is one value** (#4661). Upgraded nodes write lite-06's cold
   cost at 2^62-1, so an older relay that still ranks on `(warm, cold)` breaks
@@ -128,7 +148,7 @@ These land with the next breaking release.
 
 - **A track is timed or untimed, and nothing fills in a timestamp on
   receive.** Tracks from moq-lite before 05, and moq-transport tracks without
-  `TIMESCALE` arrive untimed instead of
+  `ID_TIMESCALE` arrive untimed instead of
   stamped with their arrival time. moq-lite 05 and 06 can't encode absence, so
   an untimed track goes out there declared in milliseconds with every frame stamped 0,
   and their receivers drop every timestamp: a track received over moq-lite 05

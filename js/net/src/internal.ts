@@ -867,6 +867,8 @@ export interface ResumeSource {
 	 * ranges stays open or without a serving copy.
 	 */
 	servingEnd(): bigint | undefined;
+	/** The first group the logical track's declared end excludes whole, undefined while it is open ended. */
+	finalKey(): bigint | undefined;
 	/** Resolve with the logical track's exclusive end once known. */
 	finished(): Promise<Position>;
 	/** The serving copy's newest buffered frame, which a wire answer names as its edge. */
@@ -890,6 +892,8 @@ export interface ResumeSource {
 	fork(options?: Subscription): Subscriber;
 	/** A fresh reader for a group still cached by one of this reader's copies. */
 	cachedGroup(key: bigint, from?: number): GroupConsumer | undefined;
+	/** As `hooks.cachedTimedId`, from the copies {@link cachedGroup} reads, without mirroring the group. */
+	cachedTimedId(key: bigint, index: number, timescale: Timescale): bigint | undefined;
 	/** As {@link cachedGroup} from its first frame, judged by the budget of the copy it comes from. */
 	judgedGroup(key: bigint): GroupConsumer | undefined;
 	/** When the latest group any copy caches in `[start, end)` landed; see `hooks.landed`. */
@@ -1514,6 +1518,13 @@ export const hooks: {
 	/** A group the subscriber's track still caches, as a fresh read handle. */
 	cachedGroup: (subscriber: Subscriber, key: bigint, from?: number) => GroupConsumer | undefined;
 	/**
+	 * The moq-timestamp Object ID of frame `index` of the group cached at `key`, as
+	 * {@link groupTimedId} reads it from {@link cachedGroup}'s copy, without mirroring the group:
+	 * a join reads it, so its cost must not grow with the group. Undefined when that copy cannot
+	 * prove it.
+	 */
+	cachedTimedId: (subscriber: Subscriber, key: bigint, index: number, timescale: Timescale) => bigint | undefined;
+	/**
 	 * As {@link cachedGroup} from its first frame, the reader given up once the subscription's
 	 * budget gives up on it, judged by the route copy it is read from when routed.
 	 */
@@ -1685,6 +1696,8 @@ export const hooks: {
 	 * Assigned by `group.ts`.
 	 */
 	groupTimedFrame: (group: GroupProducer, id: bigint, timescale: Timescale) => number | undefined;
+	/** As {@link groupTimedId}, read from the group itself rather than a mirror. Assigned by `group.ts`. */
+	groupSourceTimedId: (group: GroupProducer, index: number, timescale: Timescale) => bigint | undefined;
 	/**
 	 * Cap a group at `frames` for a track end inside it, so later writes past it throw.
 	 * Throws `ProtocolViolation` if a frame at or past the cap already exists.
@@ -2177,6 +2190,9 @@ export const hooks: {
 	cachedGroup: () => {
 		throw new Error("track.ts not loaded");
 	},
+	cachedTimedId: () => {
+		throw new Error("track.ts not loaded");
+	},
 	judgedGroup: () => {
 		throw new Error("track.ts not loaded");
 	},
@@ -2319,6 +2335,9 @@ export const hooks: {
 		throw new Error("group.ts not loaded");
 	},
 	groupTimedFrame: () => {
+		throw new Error("group.ts not loaded");
+	},
+	groupSourceTimedId: () => {
 		throw new Error("group.ts not loaded");
 	},
 	bindGroupTimed: () => {

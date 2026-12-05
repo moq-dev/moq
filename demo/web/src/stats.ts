@@ -78,7 +78,7 @@ const selectedNode = new Signals.Signal<string | undefined>(undefined);
 // The relay URL, editable at runtime (see the input binding below).
 const relayUrl = new Signals.Signal<URL | undefined>(new URL(RELAY_URL));
 // Stats tracks are found through the broadcast's track listing, which only moq-lite-07 carries.
-const connection = new Net.Connection({ url: relayUrl, versions: ["moq-lite-07-wip"] });
+const connection = new Net.Connection({ url: relayUrl, versions: ["moq-lite-07"] });
 
 // ---- Discover nodes + subscribe to each -----------------------------------
 

@@ -9,6 +9,8 @@ Baseline: `origin/release` source (moq-mux 0.10.25). Many PRs dated before the m
 - "Selection never holds a disabled rendition ([#7942](https://github.com/moq-dev/moq/pull/7942))": `select::Broadcast::retain(&mut catalog)` has the same signature as release, and `select::Selected` never shipped ([#7156](https://github.com/moq-dev/moq/pull/7156) added it, #7942 removed it). Replace with:
   > `select::Broadcast::retain` and `catalog::Select` never select a rendition the catalog marks `enabled: false`, and drop one already selected on the snapshot that disables it. No API change.
 
+- "Shared H.265 SPS parsing": drop. `codec::h265::Sps` and `VideoSignal` never shipped (release's `sps` module is private), and [#10179](https://github.com/moq-dev/moq/pull/10179) made them private on main, where `kodecs-h265` parses H.265.
+
 - "The async API is opt-in": `follow::Instances` is `follow::Identities` ([#9720](https://github.com/moq-dev/moq/pull/9720)), `rate::Follower` is `rate::Grant` ([#9923](https://github.com/moq-dev/moq/pull/9923)), and `timeline::Resume` never shipped ([#6517](https://github.com/moq-dev/moq/pull/6517) removed it on main). Replace `follow::Instances` with `follow::Identities` and `rate::Follower` with `rate::Grant` in the list, delete `timeline::Resume` from it, and delete the sentence "`timeline::Resume::ready` borrows the resume instead of consuming it, and".
 
 - "`follow::Instances` folds into `Following` ([#7678](https://github.com/moq-dev/moq/pull/7678))": drop. Release had no `follow` module; `Source::follow` returning `follow::Identities` is new API.

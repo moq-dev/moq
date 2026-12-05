@@ -2843,7 +2843,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn a_live_fmp4_import_serves_segments_over_lite07() {
-		live_fmp4_segments(Some("moq-lite-07-wip"), false).await;
+		live_fmp4_segments(Some("moq-lite-07"), false).await;
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -4548,14 +4548,14 @@ mod tests {
 			test.finished("video0").await;
 			let drop = || video0.track.requests().drop_groups(lost.start..lost.start + 1);
 			if !mid_read {
-				drop();
+				drop().unwrap();
 			}
 			let mut cursor = test.rendition("video0").segments();
 			let next = tokio::spawn(async move { cursor.next().await.map(|segment| segment.map(|s| s.segment)) });
 			if mid_read {
 				kio::clock::sleep(Duration::from_millis(10)).await;
 				assert!(!next.is_finished(), "the read waits on the open group");
-				drop();
+				drop().unwrap();
 			}
 			let got = next.await.unwrap();
 			assert!(matches!(got, Ok(Some(1))), "mid_read={mid_read}: {got:?}");

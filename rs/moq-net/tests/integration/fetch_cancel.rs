@@ -178,7 +178,7 @@ async fn abandoned_fetches_reach_the_publisher(version: &str) {
 
 #[kio::test]
 async fn abandoned_fetch_reaches_the_publisher_lite07() {
-	abandoned_fetches_reach_the_publisher("moq-lite-07-wip").await;
+	abandoned_fetches_reach_the_publisher("moq-lite-07").await;
 }
 
 /// A group fetched through a relay is still there for the next fetch shortly after the
@@ -243,7 +243,7 @@ async fn a_refetch_within_the_linger_stays_on_the_relay(version: &str) {
 
 #[kio::test]
 async fn a_refetch_within_the_linger_stays_on_the_relay_lite07() {
-	a_refetch_within_the_linger_stays_on_the_relay("moq-lite-07-wip").await;
+	a_refetch_within_the_linger_stays_on_the_relay("moq-lite-07").await;
 }
 
 #[kio::test]

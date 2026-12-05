@@ -247,14 +247,15 @@ func (t *TrackProducer) Consume(subscription *Subscription) (*TrackConsumer, err
 	return &TrackConsumer{inner: inner}, nil
 }
 
-// Finish ends the track at the live edge. The handle remains for groups below its end until
-// Close.
+// Finish ends the track at the live edge, or past the highest group a requests drop gave up
+// above it. The handle remains for groups below its end until Close.
 func (t *TrackProducer) Finish() error {
 	return t.inner.Finish()
 }
 
-// FinishAt declares the exclusive final group start ahead of the live edge.
-// The producer remains open for groups below the boundary.
+// FinishAt declares the exclusive final group start ahead of the live edge, failing at or
+// below a group a requests drop gave up. The producer remains open for groups below the
+// boundary.
 func (t *TrackProducer) FinishAt(finalStart uint64) error {
 	return t.inner.FinishAt(finalStart)
 }
@@ -366,7 +367,9 @@ func (d *TrackRequests) SkipGroups(start, end uint64) error {
 // DropGroups declares that groups start up to the exclusive end, below the newest group
 // or not, will not be produced: each drops as not found, so readers move past it. Unlike
 // a skip it says nothing of whether a group ever existed, and a drop is not final:
-// CreateGroup may create one again. A group already written keeps what it is.
+// CreateGroup may create one again, though a reader the drop already moved past never
+// sees it. A group already written keeps what it is. Once the track's end is declared,
+// naming a group at or past it returns an error and records nothing.
 func (d *TrackRequests) DropGroups(start, end uint64) error {
 	return d.inner.DropGroups(start, end)
 }

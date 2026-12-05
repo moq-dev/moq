@@ -32,7 +32,7 @@ func TestSessionAuthReadsTheGrant(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	const version = "moq-lite-07-wip"
+	const version = "moq-lite-07"
 	server, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerVersions(version))
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +108,7 @@ func TestSessionCredentialLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	const version = "moq-lite-07-wip"
+	const version = "moq-lite-07"
 	server, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerVersions(version))
 	if err != nil {
 		t.Fatal(err)

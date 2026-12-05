@@ -23,7 +23,7 @@ function after(clock: Manual, lengths: number): Promise<void> {
 
 /** Have `to` pull everything `from` publishes over a lite-07 link with {@link LATENCY}. */
 async function link(clock: Manual, from: OriginProducer, to: OriginProducer): Promise<() => void> {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP, { latency: LATENCY });
+	const pair = createMockTransportPair(Lite.ALPN_07, { latency: LATENCY });
 	const sessions = Promise.all([
 		connect({ url, transport: pair.client, consume: to }),
 		accept({ transport: pair.server, url, publish: from.consume() }),

@@ -1076,7 +1076,7 @@ class SmokeTest {
         Server.listen(
                 ServerConfig(
                     bind = "127.0.0.1:0",
-                    versions = listOf("moq-lite-07-wip"),
+                    versions = listOf("moq-lite-07"),
                     tls = ServerTls(generate = listOf("localhost")),
                 )
             )
@@ -1089,7 +1089,7 @@ class SmokeTest {
                 Moq.connect(
                         "https://${server.localAddr}",
                         ClientConfig(
-                            versions = listOf("moq-lite-07-wip"),
+                            versions = listOf("moq-lite-07"),
                             tls = ClientTls(insecure = true),
                             once = true,
                         ),
@@ -1401,7 +1401,7 @@ class SmokeTest {
      */
     @Test
     fun `session auth reads the grant`() = runTest {
-        val version = listOf("moq-lite-07-wip")
+        val version = listOf("moq-lite-07")
         Server.listen(
                 ServerConfig(
                     bind = "127.0.0.1:0",
@@ -1442,7 +1442,7 @@ class SmokeTest {
     /** A credential is answered by the peer, names a route and a claim, and cancels. */
     @Test
     fun `session credential lifecycle`() = runTest {
-        val version = listOf("moq-lite-07-wip")
+        val version = listOf("moq-lite-07")
         Server.listen(
                 ServerConfig(
                     bind = "127.0.0.1:0",

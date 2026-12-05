@@ -46,7 +46,7 @@ function write(sequence: bigint, requests?: Moq.Track.Requests): void {
 	group.finish();
 }
 
-const options = { versions: ["moq-lite-07-wip"], websocket: { enabled: transport === "websocket" } };
+const options = { versions: ["moq-lite-07"], websocket: { enabled: transport === "websocket" } };
 const publisher = await Moq.Connection.connect({ ...options, url: endpoint(publishUrl), publish: published.consume() });
 const readers = await Promise.all(
 	received.map((origin) => Moq.Connection.connect({ ...options, url: endpoint(subscribeUrl), consume: origin })),

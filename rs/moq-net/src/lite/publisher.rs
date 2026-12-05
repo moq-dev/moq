@@ -46,9 +46,10 @@ pub(super) struct PublisherConfig {
 	pub peer_setup: super::PeerSetup,
 	/// Receive-side GOAWAY signal: recorded when the peer's Goaway stream arrives.
 	pub goaway: crate::goaway::Protocol,
-	/// The origin (hop) id assigned to the peer, used whenever the peer doesn't
-	/// declare one itself. See `Client::with_peer_node`.
-	pub peer_node: Option<Hop>,
+	/// The node id this end assigned the peer, which `Session::peer_node` reports: every
+	/// route the session lands is attributed to it, and it stands in for split horizon
+	/// wherever the peer declares no id of its own. See `Client::with_peer_node`.
+	pub peer_node: crate::NodeId,
 	/// Our tokens' grants, which bound what we announce and serve, and the app's
 	/// claim on answering the peer's tokens.
 	pub auth: crate::auth::Link,
@@ -77,7 +78,7 @@ struct Shared {
 	// pinned with `with_peer_node`), standing in wherever the
 	// peer declines to declare one. Backs both the announce filter and the serving
 	// origin, so a peer that names itself nowhere on the wire is still split-horizoned.
-	peer_node: Option<Hop>,
+	peer_node: crate::NodeId,
 	// The excluded origin handle, resolved once: the peer sends exactly one
 	// SETUP, so its declared id never changes for the session.
 	serving: std::sync::OnceLock<origin::Consumer>,
@@ -190,7 +191,7 @@ impl Shared {
 		origin: origin::Consumer,
 		broadcast: &crate::Path,
 		identity: Option<&crate::Identity>,
-		node: Option<crate::route::NodeId>,
+		node: Option<crate::route::NodeName>,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<origin::Consumer>> {
 		let claim = origin.resolve(broadcast).zip(identity.cloned());
@@ -241,10 +242,7 @@ impl Shared {
 			true => ready!(self.peer_setup.poll_hop(waiter)),
 			false => None,
 		};
-		let origin = match declared.or(self.peer_node) {
-			Some(peer) => self.origin.clone().excluding(peer),
-			None => self.origin.clone(),
-		};
+		let origin = self.origin.clone().excluding(declared.unwrap_or(self.peer_node.into()));
 		// A concurrent first resolution may have won the race; either value is
 		// identical, so keep whichever landed.
 		Poll::Ready(self.serving.get_or_init(|| origin).clone())
@@ -998,7 +996,7 @@ impl AnnounceServe {
 		// announce stream; lite-06+ reads the session-wide SETUP Hop
 		// parameter, the same identity the subscribe path excludes. A peer that
 		// declares nothing falls back to the identity the session assigned it.
-		let assigned: Hop = self.shared.peer_node.unwrap_or(Hop::UNKNOWN);
+		let assigned: Hop = self.shared.peer_node.into();
 		let exclude_hop: Option<Hop> = match self.shared.version.has_exclude_hop() {
 			true => Some(match interest.exclude_hop {
 				Hop::UNKNOWN => assigned,
@@ -1622,7 +1620,7 @@ trait Request: Sized {
 	/// The origin node the request names (lite-07), or 0 to let this side select, and
 	/// how many leading segments of its broadcast make up the prefix of the route it
 	/// follows.
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId>;
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName>;
 
 	/// Start answering, once the broadcast resolves. `track` is the name [`Request::take_track`]
 	/// moved out of `msg`, which no longer holds it.
@@ -2185,7 +2183,7 @@ impl Request for TrackInfoServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -2301,7 +2299,7 @@ impl Request for TracksServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -2414,7 +2412,7 @@ impl Request for SubscribeServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -3115,7 +3113,7 @@ impl Request for DatagramServe {
 		msg.identity.as_ref()
 	}
 
-	fn node(msg: &Self::Message) -> Option<crate::route::NodeId> {
+	fn node(msg: &Self::Message) -> Option<crate::route::NodeName> {
 		msg.node
 	}
 
@@ -5610,6 +5608,10 @@ impl Ranges {
 	}
 }
 
+/// How many runs given up that go nowhere on the wire, held for the start or withheld below it,
+/// one step of [`TrackRun::poll_forward_drop`] takes before yielding.
+const QUIET_RUNS: usize = 32;
+
 /// A subscription's run loop: one subscriber cursor serving groups and SUBSCRIBE_UPDATE
 /// messages, with a machine per group it serves, one at a time
 /// waiting for stream credit.
@@ -6055,13 +6057,17 @@ impl TrackRun {
 	/// until a start lowered to them owes them, one per gap and stale group otherwise.
 	fn drop_floor(&self) -> Option<u64> {
 		match &self.answer {
-			Answer::Single(Single::Started(from))
-				if self.ctx.version.resolves_start() && self.requested.start().is_none() =>
-			{
-				Some(*from)
-			}
+			Answer::Single(Single::Started(from)) if self.live_join() => Some(*from),
 			_ => None,
 		}
+	}
+
+	/// Before lite-07, whether this is a live join, naming no start, whose start lite-06+
+	/// resolves: delivery starts where its budget reads, and no drop is owed below.
+	fn live_join(&self) -> bool {
+		matches!(self.answer, Answer::Single(_))
+			&& self.ctx.version.resolves_start()
+			&& self.requested.start().is_none()
 	}
 
 	/// Before lite-07: start delivery no higher than `group`, owing the drops the track holds
@@ -6893,11 +6899,19 @@ impl TrackRun {
 		}
 	}
 
-	/// Lite-05+ names a key as soon as this cursor gives it up; whether one was taken.
+	/// Lite-05+ names a key as soon as this cursor gives it up; whether the step went to it.
 	/// Before SUBSCRIBE_START there is no owed range yet, so the eventual start accounts
 	/// for it instead, including ranges skipped while finding the first servable group.
 	/// Without `probe`, only collects runs a read already gave up; see
 	/// [`track::Subscriber::poll_queued_drop`].
+	///
+	/// Only a run that goes out on the wire takes the step, which the subscriber's credit paces.
+	/// Runs held for the start or withheld below it cost the wire nothing, so they are taken in
+	/// bulk and leave the step to the group read once none is left, unless [`QUIET_RUNS`] of
+	/// them used it up: a lite-05/06 live join reads from group 0, and over a key-sparse track
+	/// (a lite-07 publisher's timestamp keys) every group and every gap below the join is a run
+	/// of its own, which one step each would hold the first group behind, resolving the start
+	/// below history the read has yet to pass, and then starve the live groups.
 	fn poll_forward_drop(
 		&mut self,
 		probe: bool,
@@ -6907,41 +6921,49 @@ impl TrackRun {
 		if !self.answer.emits_range() {
 			return Ok(false);
 		}
-		let polled = match probe {
-			true => self.track.poll_drop(waiter),
-			false => self.track.poll_queued_drop(waiter),
-		};
-		let Poll::Ready((mut range, hole)) = polled else {
-			return Ok(false);
-		};
-		// Below where delivery starts, only a final run reaching up to it is named, as
-		// [`Self::name_skipped`] names it at the join: one learned after the start resolved still
-		// tells the subscriber the start's group has nothing before it. The rest stays untold until
-		// a start lowered to it owes it, a stale one too, which a wider budget may still serve.
-		if let Some(floor) = self.drop_floor()
-			&& range.start < floor
-			&& (range.end < floor || hole.stale_budget().is_some())
-		{
-			self.track.untell(range.start..range.end.min(floor));
-			range.start = floor.min(range.end);
-		}
-		// A later update cannot attach a verdict to a group given up without a finite Max Age.
-		let hole = if self.ctx.version.has_ranges()
-			&& matches!(hole, Hole::Old { max_age: None, .. })
-			&& crate::track::max_of(self.track.subscription().narrowest()).is_none()
-		{
-			Hole::Drop
-		} else {
-			hole
-		};
-		match self.answer.is_unresolved() {
-			_ if range.is_empty() => {}
-			true => self.hold_hole(range, hole),
-			false => {
-				self.forward_range(range, hole, writer)?;
+		let mut taken = false;
+		for _ in 0..QUIET_RUNS {
+			// The live edge is judged once a step; the rest are what that judgement gave up.
+			let polled = match probe && !taken {
+				true => self.track.poll_drop(waiter),
+				false => self.track.poll_queued_drop(waiter),
+			};
+			let Poll::Ready((mut range, hole)) = polled else {
+				return Ok(false);
+			};
+			taken = true;
+			// Below where delivery starts, only a final run reaching up to it is named, as
+			// [`Self::name_skipped`] names it at the join: one learned after the start resolved
+			// still tells the subscriber the start's group has nothing before it. The rest stays
+			// untold until a start lowered to it owes it, a stale one too, which a wider budget
+			// may still serve.
+			if let Some(floor) = self.drop_floor()
+				&& range.start < floor
+				&& (range.end < floor || hole.stale_budget().is_some())
+			{
+				self.track.untell(range.start..range.end.min(floor));
+				range.start = floor.min(range.end);
+			}
+			// A later update cannot attach a verdict to a group given up without a finite Max Age.
+			let hole = if self.ctx.version.has_ranges()
+				&& matches!(hole, Hole::Old { max_age: None, .. })
+				&& crate::track::max_of(self.track.subscription().narrowest()).is_none()
+			{
+				Hole::Drop
+			} else {
+				hole
+			};
+			match self.answer.is_unresolved() {
+				_ if range.is_empty() => {}
+				true => self.hold_hole(range, hole),
+				false => {
+					if self.forward_range(range, hole, writer)? {
+						return Ok(true);
+					}
+				}
 			}
 		}
-		Ok(true)
+		Ok(taken)
 	}
 
 	/// Record `groups` as served, for [`Self::drop_unserved`]: a group's own start, or the
@@ -7243,6 +7265,15 @@ impl TrackRun {
 		source: Option<u64>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<(), Error> {
+		// Before lite-07 a live join with a bounded budget owes nothing that budget does not still
+		// read: it starts at the lowest group this read holds unread, never at where a relay's
+		// copy started its feed, which may be long ago and would owe every drop above, two per
+		// group on a key-sparse track (a lite-07 publisher's timestamp keys). A group arriving
+		// below later still lowers the start as it is served (see [`Self::lower_from`]). An
+		// unbounded join reads all the copy vouches for, so the feed start stands and the copy
+		// fills what it evicted.
+		let bounded = self.track.subscription().widest() != Duration::MAX;
+		let source = source.filter(|_| !(bounded && self.live_join()));
 		let (first, held, skipped) = match &mut self.answer {
 			Answer::Single(Single::Waiting { first, skipped, .. }) => {
 				let group = first.take().expect("a held group");
@@ -14803,6 +14834,112 @@ mod serve_group_test {
 		}
 	}
 
+	/// A lite-06 live join on a relay's copy fed by a lite-07 publisher, whose feed started long
+	/// before and whose timestamp keys leave a gap after every group, starts where its budget
+	/// reads and names only the gaps from there: not at the feed's start, owing every gap in the
+	/// history as a drop of its own, nor behind one step per run of it, holding the first group
+	/// back while live groups arrive. Polled as a session's request does, up to 32 steps a wake.
+	#[kio::test]
+	async fn a_lite06_join_on_a_sparse_copy_starts_where_its_budget_reads() {
+		const STEP: u64 = 20;
+		// Some copies learned the gaps only for their recent history, as one fed since before
+		// its upstream named every start.
+		let cases = [false, true]
+			.into_iter()
+			.flat_map(|routed| [(routed, None, 0), (routed, Some(5), 0), (routed, None, 800)]);
+		for (routed, cached, named_from) in cases {
+			let info = Arc::new(broadcast::Info {
+				cache_duration: cached.map(Duration::from_secs),
+				..Default::default()
+			});
+			let mut plain = None;
+			let mut front = None;
+			let track = match routed {
+				false => plain.insert(track::Producer::new(info, "test", crate::track::Info::timed())),
+				true => {
+					&mut front
+						.insert(track::Routed::new("test", crate::track::Info::timed()))
+						.copy
+				}
+			};
+			track.received();
+			track.start_resolved(0).unwrap();
+			let write = |track: &mut track::Producer, group: u64| {
+				write_group(track, group * STEP, group * 20);
+				if group >= named_from {
+					track.skip_groups(group * STEP + 1..(group + 1) * STEP);
+				}
+			};
+			// 18 s of 20 ms groups.
+			for group in 0..900 {
+				write(&mut *track, group);
+				kio::clock::sleep(Duration::from_millis(20)).await;
+			}
+			let budget = Duration::from_millis(400);
+			// As a lite-06 SUBSCRIBE naming no start asks.
+			let legacy = Bounds::legacy(Version::Lite06, Some(Duration::from_millis(300)));
+			let subscription = Bounds::new(&[lite::Range::span(None, 0, None, None)], legacy).groups();
+			let subscriber = match &front {
+				None => plain.as_ref().unwrap().subscribe(subscription),
+				Some(front) => front
+					.logical
+					.consume()
+					.subscribe(subscription)
+					.now_or_never()
+					.unwrap()
+					.unwrap(),
+			};
+			let (mut run, mut writer, log) = lite_run(Version::Lite06, SinkSession::new(Log::default()), subscriber);
+			// The player widens its budget before the start resolves.
+			run.replace(lite::SubscribeUpdate {
+				wanted_group: None,
+				order: crate::track::Order::Descending,
+				priority: 1,
+				max_delay: Some(budget),
+				ranges: vec![lite::Range::span(None, 0, None, None)],
+			});
+			let mut started = None;
+			for group in 900..1000 {
+				for _ in 0..32 {
+					if run.poll_step(&mut writer, &kio::Waiter::noop()).is_pending() {
+						break;
+					}
+				}
+				if started.is_none()
+					&& let Some(start) = run.answer.resolved()
+				{
+					started = Some((group, start));
+				}
+				let track = match routed {
+					false => plain.as_mut().unwrap(),
+					true => &mut front.as_mut().unwrap().copy,
+				};
+				write(track, group);
+				kio::clock::sleep(Duration::from_millis(20)).await;
+			}
+			let label = format!("routed {routed}, cached {cached:?}, gaps named from {named_from}");
+			let (at, start) = started.unwrap_or_else(|| panic!("{label}: the start never resolved"));
+			// The first group goes out within a budget of joining, at most a budget back.
+			assert!(at < 900 + 20, "{label}: started only at group {at}");
+			assert!(
+				start + 2 * 20 * STEP >= 900 * STEP - 20 * STEP,
+				"{label}: started at {start}"
+			);
+			// At most a group and its gap from the start up, and the gap reaching up to it, which
+			// the join names: never the history's, about two runs per group below.
+			let named = drops(&mut writer, &log, Version::Lite06).await;
+			assert!(
+				named.iter().all(|&(_, last)| last + 1 >= start),
+				"{label}: start {start}, named {named:?}"
+			);
+			assert!(
+				named.len() as u64 <= 2 * (1000 * STEP - start) / STEP + 1,
+				"{label}: start {start}, {} named",
+				named.len()
+			);
+		}
+	}
+
 	/// An upstream drop below the floor is forwarded once an update lowers the floor to it,
 	/// not only at the end.
 	#[kio::test]
@@ -16423,7 +16560,7 @@ mod tests {
 			version: Version::Lite06,
 			peer_setup,
 			goaway,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -16630,7 +16767,7 @@ mod tests {
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -16667,7 +16804,7 @@ mod tests {
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -17008,7 +17145,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -17145,7 +17282,7 @@ mod tests {
 				version,
 				peer_setup,
 				goaway,
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				subscriptions: Default::default(),
 				auth: crate::auth::Link::new(false),
 				peer_grant: Default::default(),
@@ -17212,7 +17349,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -17264,7 +17401,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -17507,7 +17644,7 @@ mod tests {
 						version,
 						peer_setup,
 						goaway,
-						peer_node: None,
+						peer_node: crate::NodeId::TEST_PEER,
 						subscriptions: Default::default(),
 						auth: crate::auth::Link::new(false),
 						peer_grant: Default::default(),
@@ -17657,7 +17794,7 @@ mod tests {
 						version,
 						peer_setup,
 						goaway,
-						peer_node: None,
+						peer_node: crate::NodeId::TEST_PEER,
 						auth: crate::auth::Link::new(false),
 						peer_grant: Default::default(),
 						client: false,
@@ -17790,7 +17927,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,
@@ -17955,7 +18092,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -18215,7 +18352,7 @@ mod tests {
 			version,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			subscriptions: Default::default(),
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
@@ -18712,7 +18849,7 @@ mod tests {
 			version: Version::Lite07,
 			peer_setup,
 			goaway,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			auth: crate::auth::Link::new(false),
 			peer_grant: Default::default(),
 			client: false,

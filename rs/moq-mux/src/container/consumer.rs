@@ -2183,7 +2183,7 @@ mod tests {
 		let key = crate::start::key(track, timestamp).unwrap();
 		let from = track.largest().map_or(0, |largest| largest.group + 1);
 		if from < key {
-			requests.drop_groups(from..key);
+			requests.drop_groups(from..key).unwrap();
 		}
 	}
 
@@ -7467,7 +7467,7 @@ mod tests {
 		let mut marker = Lazy::creating(&track, &requests);
 		marker.write_frame(ts(20_000), Bytes::new()).unwrap();
 		marker.finish().unwrap();
-		requests.drop_groups(10_001..20_000);
+		requests.drop_groups(10_001..20_000).unwrap();
 
 		// The reader gets to the track only after the hole before the marker has expired.
 		tokio::time::advance(2 * max_delay).await;
@@ -7501,8 +7501,8 @@ mod tests {
 		marker(&mut track, 5);
 		tokio::time::advance(Duration::from_millis(900)).await;
 		marker(&mut track, 3);
-		requests.drop_groups(1..30_000);
-		requests.drop_groups(30_001..50_000);
+		requests.drop_groups(1..30_000).unwrap();
+		requests.drop_groups(30_001..50_000).unwrap();
 		tokio::time::advance(Duration::from_millis(100)).await;
 
 		let mut consumer = container_max_delay_only(track.subscribe(None), Duration::from_millis(500));

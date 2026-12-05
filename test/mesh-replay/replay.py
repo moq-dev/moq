@@ -1529,7 +1529,7 @@ def main() -> int:
     run.add_argument("--shaper", required=True)
     run.add_argument("--new", required=True)
     run.add_argument("--new-label", default="", help="what the new build is, such as a commit")
-    run.add_argument("--new-versions", default="moq-lite-07-wip,moq-lite-06")
+    run.add_argument("--new-versions", default="moq-lite-07,moq-lite-06")
     run.add_argument("--old", default="")
     run.add_argument("--old-versions", default="")
     run.add_argument("--report", type=Path, required=True)

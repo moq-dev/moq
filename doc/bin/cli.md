@@ -353,21 +353,20 @@ moq ... fetch video/hd --group 42000 --json
 Writes one group of a track to stdout over MoQ, the counterpart of the relay's
 HTTP `/fetch`: the newest, or the one that starts at `--group` in the track's
 timescale. It exits non-zero when the broadcast or group is not found. A group
-past the live edge of a track fed over `moq-lite-07-wip` is waited for until it
+past the live edge of a track fed over `moq-lite-07` is waited for until it
 is produced, for up to 30 seconds. [Inspect a relay](/bin/inspect) walks through
 `announced` and `fetch` next to their `curl` equivalents.
 
 ## Archive
 
-Recording through our publishers and relays needs opt-in `moq-lite-07-wip`
+Recording through our publishers and relays needs `moq-lite-07`, the default,
 on every hop for track discovery. Older moq-lite versions cannot list tracks,
-and our moq-transport publishers refuse the listing. The publisher and each
-relay must enable it too; see [Archives](/concept/archives#discover-and-record)
-for how, and for storage and serving limits.
+and our moq-transport publishers refuse the listing. See
+[Archives](/concept/archives#discover-and-record) for storage and serving limits.
 
 ```bash
 # Record every broadcast announced under `event`
-moq --connect https://relay.example.com/anon --connect-version moq-lite-07-wip --broadcast event export archive s3://recordings
+moq --connect https://relay.example.com/anon --broadcast event export archive s3://recordings
 
 # Replay one recorded broadcast under another name
 moq --connect https://relay.example.com/anon --broadcast event-replay.hang import archive s3://recordings/event/@<token>
@@ -602,7 +601,7 @@ reports and catalog echo path. They refuse both `--report` and `--echo-path`.
 The `report`, `health`, and `echo` sinks print reports as JSON lines. `export report`
 follows one broadcast's report track until the broadcast ends; `export health`
 prints the same follow as [health](/concept/stats#health) instead, each report graded
-against the one before it over the time their `uptime`s span (a report without one, such as a browser publisher's today, has
+against the one before it over the time their `uptime`s span (a report without one has
 nothing to diff against); `export echo`
 prints `{"broadcast", "feedback"}` for every `.echo` broadcast under
 `--broadcast` as they come and go, reading one that ends for 5 s more for its
