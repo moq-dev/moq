@@ -173,15 +173,15 @@ impl Target {
 			.ok_or_else(|| crate::Error::Session("rtmp url is missing a host".into()))?
 			.to_owned();
 		if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
-			return Err(crate::Error::Session(format!(
-				"rtmp url must be scheme://host[:port]/<app>, with no credentials, query, or fragment"
-			)));
+			return Err(crate::Error::Session(
+				"rtmp url must be scheme://host[:port]/<app>, with no credentials, query, or fragment".into(),
+			));
 		}
 		let app = url.path().trim_matches('/');
 		if app.is_empty() || app.contains('/') {
-			return Err(crate::Error::Session(format!(
-				"rtmp url path must be the app alone, without the stream key: scheme://host[:port]/<app>"
-			)));
+			return Err(crate::Error::Session(
+				"rtmp url path must be the app alone, without the stream key: scheme://host[:port]/<app>".into(),
+			));
 		}
 		let port = url.port().unwrap_or(if secure { 443 } else { 1935 });
 		let tc_url = match url.port() {

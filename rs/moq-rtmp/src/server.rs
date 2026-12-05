@@ -492,9 +492,7 @@ impl<S: Stream> Request<S> {
 	/// `play`. The handshake must finish in five seconds; wrap the call in
 	/// [`kio::clock::timeout`] to also bound the wait for a publish or play request.
 	pub async fn handshake(stream: S, peer: SocketAddr) -> Result<Option<Self>> {
-		Ok(accept_until_request(stream, peer)
-			.await
-			.map_err(crate::Error::session)?)
+		accept_until_request(stream, peer).await.map_err(crate::Error::session)
 	}
 
 	/// The RTMP app name (the path component of `rtmp://host/<app>/<key>`).

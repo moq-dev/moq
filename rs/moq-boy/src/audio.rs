@@ -21,7 +21,7 @@ pub struct AudioEncoder {
 
 impl AudioEncoder {
 	pub fn new(
-		mut broadcast: moq_net::broadcast::Producer,
+		broadcast: moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::Producer,
 		input_sample_rate: u32,
 	) -> Result<Self> {

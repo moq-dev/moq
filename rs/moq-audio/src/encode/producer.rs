@@ -2113,7 +2113,7 @@ mod tests {
 			..Options::default()
 		};
 		let mut producer = Producer::new(
-			&mut broadcast,
+			&broadcast,
 			catalog,
 			Input {
 				layout: Layout::Mono,
