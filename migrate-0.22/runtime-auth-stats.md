@@ -1065,7 +1065,9 @@ tokio::spawn(publisher.run());
 - Covered by the Missing notes above: #6428, #7046, #5731, #8340, #7769, #9919, #7360, #9874, #9800, #8298, #8247, #4904 (folded into the per-node broadcast note: a returning bucket is a new epoch, each announcement a fresh identity)
 - No note needed: #9967, #9848, #9770, #9720, #9550, #9490, #9409, #9362, #9386, #9196, #9130, #9150, #9054, #8938, #8908, #8910, #8962, #8961, #8638, #8375, #8220, #8369, #8276, #8292, #8063, #8023, #7806, #7678, #7736, #7729, #7752, #7489, #7027, #7475, #7036, #6994, #7037, #7172, #6445, #6648, #6752, #6744, #6464, #6138, #6470, #6298, #6054, #6020, #5677, #5930, #5732, #5560, #5083, #5087, #4916, #4708, 8c62e88b27, #4384, #4032 (moq-stats changed only as a caller of moq-net, moq-json, or kio; moq-net, moq-json, and kio types reached through moq-stats are covered by their own guides), #9041 (behavior: the producer aborts on any encoder error), #9384 (additive `produce::Config::roots`, `root_prefix`; wire adds a `<prefix>/root/...` sibling category readers already skip), #9398, #9328 (additive presence fields), #8266 (`membership` refusal field new since release), #8392 (feature-gated test support only), #8088 (no moq-stats surface change), #5681 (internal timing)
 
-## js/stats (@moq/stats, new)
+## js/stats (@moq/stats, private)
+
+Never published: [#10683](https://github.com/moq-dev/moq/pull/10683) makes it a private package.
 
 ### Disposition
 

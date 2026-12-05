@@ -31,7 +31,6 @@ workspace-members = [
     "qmux-fuzz",
     "moq-auth-fuzz",
     "moq-archive-fuzz",
-    "moq-loc-fuzz",
 ]
 
 [final-excludes]

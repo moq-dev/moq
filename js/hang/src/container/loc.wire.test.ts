@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Time, Varint } from "@moq/net";
-import { decode, encode } from "./index.ts";
+import { decode, encode } from "./loc.ts";
 
 const PROP_TIMESCALE = 0x08;
 const PROP_TIMESTAMP = 0x10;

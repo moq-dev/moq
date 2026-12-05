@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { audioSpecificConfig } from "./aac";
+import * as Catalog from "@moq/hang/catalog";
 import { polyfill } from "./libav";
 
 const SAMPLE_RATE = 48000;
@@ -43,7 +43,7 @@ test("the fallback decodes AAC without a native AudioDecoder", async () => {
 		codec: "mp4a.40.2",
 		sampleRate: SAMPLE_RATE,
 		numberOfChannels: 2,
-		description: audioSpecificConfig(SAMPLE_RATE, 2),
+		description: Catalog.Aac.audioSpecificConfig(SAMPLE_RATE, 2),
 	};
 
 	// The polyfill library installs its own AudioDecoder, which refuses AAC, before its load

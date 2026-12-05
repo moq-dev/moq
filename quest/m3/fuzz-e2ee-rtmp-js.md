@@ -4,7 +4,7 @@
 
 Close the remaining untrusted-input parser, crypto, and protocol gaps not covered by [fuzz-gateway-parsers](/quest/m3/fuzz-gateway-parsers.md), the existing `mp4_repair`, `archive`, and `loc` fuzz targets, or [ts-verify/fuzz](/quest/m3/ts-verify/fuzz.md): fuzz and prove `moq-e2ee` / `js/e2ee` crypto framing and epoch rollovers, fuzz `moq-rtmp` and `moq-mux` exporters, fuzz `js/hang` binary media parsers, and verify `kodecs-srt`'s handshake/ARQ state machine once [srt-fork](/quest/m3/srt-fork.md) lands.
 
-Non-goals: duplicating the crates already listed in [fuzz-gateway-parsers](/quest/m3/fuzz-gateway-parsers.md) (`moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-hls`, `moq-json`, `moq-msf`, `hang` catalog) or the existing targets for `mp4::repair`, `moq-archive::layout`, and `moq-loc`.
+Non-goals: duplicating the crates already listed in [fuzz-gateway-parsers](/quest/m3/fuzz-gateway-parsers.md) (`moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-hls`, `moq-json`, `moq-msf`, `hang` catalog) or the existing targets for `mp4::repair`, `moq-archive::layout`, and LOC frames (moq-mux's `loc`).
 
 ## Plan
 

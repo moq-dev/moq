@@ -95,10 +95,17 @@ export namespace Legacy {
 export namespace Loc {
 	export class Format implements Format_1 {
 		constructor(kind?: "audio" | "video" | "data");
-		decode(frame: Uint8Array): Frame[];
-		end(frame: Frame): Net.Clock.Duration | undefined;
+		decode(frame: Uint8Array): import("@moq/hang/container").Frame[];
+		end(frame: import("@moq/hang/container").Frame): Net.Clock.Duration | undefined;
 		readonly kind: "audio" | "video" | "data";
 	}
+	export interface Frame {
+		payload: Uint8Array;
+		timescale?: Net.Time.Timescale;
+		timestamp: number;
+	}
+	export function decode(buf: Uint8Array): Loc.Frame;
+	export function encode(frame: Loc.Frame): Uint8Array;
 }
 
 export const MAX_AGE: Net.Clock.Duration;
