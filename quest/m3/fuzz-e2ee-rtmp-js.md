@@ -2,9 +2,9 @@
 
 ## Goal
 
-Close the remaining untrusted-input parser, crypto, and protocol gaps not covered by [fuzz-gateway-parsers](/quest/m3/fuzz-gateway-parsers.md), [fuzz-binary-parsers](/quest/m3/fuzz-binary-parsers.md), or [ts-verify/fuzz](/quest/m3/ts-verify/fuzz.md): fuzz and prove `moq-e2ee` / `js/e2ee` crypto framing and epoch rollovers, fuzz `moq-rtmp` and `moq-mux` exporters, fuzz `js/hang` binary media parsers, and verify `kodecs-srt`'s handshake/ARQ state machine once [srt-fork](/quest/m3/srt-fork.md) lands.
+Close the remaining untrusted-input parser, crypto, and protocol gaps not covered by [fuzz-gateway-parsers](/quest/m3/fuzz-gateway-parsers.md), the existing `mp4_repair`, `archive`, and `loc` fuzz targets, or [ts-verify/fuzz](/quest/m3/ts-verify/fuzz.md): fuzz and prove `moq-e2ee` / `js/e2ee` crypto framing and epoch rollovers, fuzz `moq-rtmp` and `moq-mux` exporters, fuzz `js/hang` binary media parsers, and verify `kodecs-srt`'s handshake/ARQ state machine once [srt-fork](/quest/m3/srt-fork.md) lands.
 
-Non-goals: duplicating the crates already listed in [fuzz-gateway-parsers](/quest/m3/fuzz-gateway-parsers.md) (`moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-hls`, `moq-json`, `moq-loc`, `moq-msf`, `hang` catalog) or [fuzz-binary-parsers](/quest/m3/fuzz-binary-parsers.md) (`mp4::repair`, `moq-archive::layout`).
+Non-goals: duplicating the crates already listed in [fuzz-gateway-parsers](/quest/m3/fuzz-gateway-parsers.md) (`moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-hls`, `moq-json`, `moq-msf`, `hang` catalog) or the existing targets for `mp4::repair`, `moq-archive::layout`, and `moq-loc`.
 
 ## Plan
 
@@ -31,8 +31,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fuzz gateway parsers](/quest/m3/fuzz-gateway-parsers.md) - covers `moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-hls`, `moq-json`, `moq-loc`, `moq-msf`, and `hang` catalog
-- [Fuzz binary parsers](/quest/m3/fuzz-binary-parsers.md) - covers `mp4::repair`, `moq-archive::layout`, and `moq-loc`
+- [Fuzz gateway parsers](/quest/m3/fuzz-gateway-parsers.md) - covers `moq-webrtc`, `moq-rtsp`, `moq-srt`, `moq-hls`, `moq-json`, `moq-msf`, and `hang` catalog
 - [MPEG-TS fuzzer](/quest/m3/ts-verify/fuzz.md) - covers MPEG-TS demuxer/muxer fuzzing
 - [JS fuzz corpus](/quest/m3/fuzz-corpus-js.md) - shared JS fuzz corpus infrastructure
 - [SRT fork](/quest/m3/srt-fork.md) - prerequisite for the `kodecs-srt` handshake/ARQ state-machine check

@@ -172,8 +172,8 @@ export interface Info {
 	 *
 	 * A timed track declares its scale, such as {@link Timescale | Timescale.MILLI}, or
 	 * {@link Timescale | Timescale.MICRO} for media that needs sub-millisecond timing. Reported in
-	 * TRACK_INFO on Lite05+ and as the TIMESCALE property on moq-transport. A track received
-	 * without one (moq-lite before Lite05, or moq-transport without TIMESCALE) is untimed,
+	 * TRACK_INFO on Lite05+ and as the ID_TIMESCALE (0x40B70) property on moq-transport. A track
+	 * received without one (moq-lite before Lite05, or moq-transport without ID_TIMESCALE) is untimed,
 	 * and stays untimed when served onward.
 	 */
 	timescale: Timescale | null;
@@ -998,6 +998,7 @@ interface CheckedStart {
 
 // A fresh read handle on a group the producer still caches; assigned in its static block.
 let cachedMirror: (producer: Producer, key: bigint, from: number) => GroupConsumer | undefined;
+let cachedSource: (producer: Producer, key: bigint) => GroupProducer | undefined;
 // Whether the producer still caches a group that has not failed, with `whole` only one held from
 // its first frame; assigned in its static block.
 let cachedHolds: (producer: Producer, key: bigint, whole?: boolean) => boolean;
@@ -2072,6 +2073,10 @@ export class Producer {
 				if (arrived && (!landed || arrived.gt(landed))) landed = arrived;
 			}
 			return landed;
+		};
+		cachedSource = (producer, key) => {
+			const entry = producer.#cached.get(key);
+			return entry && !(entry.group.closed.peek() instanceof Error) ? entry.group : undefined;
 		};
 		cachedMirror = (producer, key, from) => {
 			const entry = producer.#cached.get(key);
@@ -3883,6 +3888,10 @@ function opened<T>(group: GroupProducer, write: () => T): T {
 	}
 }
 
+// Why a reader gives up a group: past its own budget, which a wider one may overturn, or past
+// the track's max age, the publisher's, which none does. Mirrors the Rust `Stale`.
+type Stale = "budget" | "maxAge";
+
 // One read pass's view of the budget and the live edge; see Subscriber.#drift.
 type Drift = {
 	// How long each group stays worth delivering, clamped to the track's max age.
@@ -3897,7 +3906,22 @@ type Drift = {
 	end?: bigint;
 	// Judged within these groups rather than this reader's window, as a fetch is (every group).
 	scope?: Scope;
+	// Where the run reaching past every group starts, undefined when none does. Past a cap, or
+	// below a gap before that run, these groups stop short of the whole track, and the max age
+	// judges against the whole track too; see `Subscriber.#maxAgePast`.
+	openFrom?: bigint;
+	// The whole track's drift, resolved on the first candidate that needs it, so one walk answers
+	// a whole read, as the Rust `WholeEdge` does.
+	whole?: Drift;
 };
+
+// The budget `drift` names for group `key`, given up for `stale`: one past the track's max age
+// names at least that bound, so the verdict settles every reader, however wide. Mirrors the Rust
+// `Drift::named_for`.
+function namedFor(drift: Drift, key: bigint, stale: Stale): number {
+	const named = drift.named.at(key);
+	return stale === "maxAge" && drift.bound !== undefined ? Math.max(named, drift.bound) : named;
+}
 
 // Where a reader's fill floor walked (see `Subscriber.#pastBudget`): each step a key every key below
 // which, down to the floor it walked from and not handed out, media time put past the widest budget,
@@ -4170,7 +4194,13 @@ export class Subscriber {
 		return this.#fetch ? Budget.uniform(NO_MAX_DELAY) : this.#window.budget();
 	}
 
-	#drift(scope = this.#fetch ? WHOLE : undefined, end = scope ? undefined : this.#cursor.peek().end): Drift {
+	#drift(
+		scope = this.#fetch ? WHOLE : undefined,
+		end = scope ? undefined : this.#cursor.peek().end,
+		// Where the run reaching past every group starts: a scope's caller names its own, which may
+		// be none, so it is wrapped rather than defaulted when undefined.
+		open: { from: bigint | undefined } = { from: scope === undefined ? this.#window.openFrom() : 0n },
+	): Drift {
 		// A fetch judges its group against the whole track, as the Rust `fetch_group` does: a
 		// newer group outside its one-group window still supersedes it. A moved group's scope
 		// brings its own end, unbounded when its logical reader's is.
@@ -4193,7 +4223,15 @@ export class Subscriber {
 
 		const bound = info?.maxAge?.asMillis();
 		const named = this.#expiryBudget();
-		return { budget: named.clamped(bound), named, bound, presentation, end, scope };
+		return {
+			budget: named.clamped(bound),
+			named,
+			bound,
+			presentation,
+			end,
+			scope,
+			openFrom: open.from,
+		};
 	}
 
 	// {@link #drift} as a fetch judges its group, against the whole track, bounded by the track's
@@ -4296,7 +4334,39 @@ export class Subscriber {
 	// from another copy, or outliving this subscriber. Once closed, only the wall clock judges
 	// it, from the arrivals kept at close. `walked` finds what lies above `key` along a walk, and
 	// without its `own`, judges it as a key this track does not hold, so its own end bounds nothing.
+	//
+	// A group past the track's max age is stale too, judged against the whole track as a fetch
+	// judges it wherever this reader's drift stops short of it (see {@link #maxAgePast}), unless
+	// `walked` judges it along a walk.
 	#staleAt(key: bigint, drift: Drift, wake = false, held?: Superseded, walked?: Walked): boolean {
+		return this.#stale(key, drift, wake, held, walked) !== undefined;
+	}
+
+	// {@link #staleAt}, saying why: the max age first, whose verdict no wider budget overturns.
+	// Mirrors the Rust `TrackState::stale`.
+	#stale(key: bigint, drift: Drift, wake = false, held?: Superseded, walked?: Walked): Stale | undefined {
+		const whole = walked ? undefined : this.#maxAgePast(key, drift);
+		if (whole !== undefined && this.#driftedAt(key, whole, wake)) return "maxAge";
+		return this.#driftedAt(key, drift, wake, held, walked) ? "budget" : undefined;
+	}
+
+	// The track's max age against the whole track, as {@link #driftFetched} judges it, when `drift`
+	// stops short of it past `key`: a cap, a window that ends, such as a bounded range, or a gap
+	// between `key` and the run reaching past every group. Its own budget only
+	// ever judges within its window; the max age is the publisher's, and holds whatever follows the
+	// window. Within it, the reader's budget, never wider than the max age, already judges what this
+	// would. Mirrors the Rust `TrackState::aged_past`.
+	#maxAgePast(key: bigint, drift: Drift): Drift | undefined {
+		if (drift.bound === undefined) return undefined;
+		const short = drift.end !== undefined || drift.openFrom === undefined || key + 1n < drift.openFrom;
+		if (!short) return undefined;
+		drift.whole ??= this.#driftFetched();
+		return drift.whole;
+	}
+
+	// {@link #staleAt} within `drift` alone. A fill's stretches judge only this: a stretch shares
+	// one successor within the reader's window. Mirrors the Rust `TrackState::poll_drifted_wall`.
+	#driftedAt(key: bigint, drift: Drift, wake = false, held?: Superseded, walked?: Walked): boolean {
 		const walk = walked?.walk;
 		const arrival = this.#arrivals
 			? undefined
@@ -4656,7 +4726,7 @@ export class Subscriber {
 			// The group above must be stale too: keys stale only by the newest group's arrival stay
 			// owed, so a group landing late below it still restarts their clock for a fill to ask. Its
 			// verdict bounds none of theirs, though, so each is judged by its own.
-			if (!this.#staleAt(gap.end, judged)) break;
+			if (!this.#driftedAt(gap.end, judged)) break;
 			if (!scanned) {
 				scanned = true;
 				const producer = this.#state.producer;
@@ -5495,7 +5565,7 @@ export class Subscriber {
 			// keys below it, so each piece cut at such a group is judged by its own newest key.
 			for (const [stretch] of drift.budget.runs(covered.start, covered.end)) {
 				for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
-					if (this.#staleAt(run.end - 1n, drift, true)) stale.push(run);
+					if (this.#driftedAt(run.end - 1n, drift, true)) stale.push(run);
 					else owed ??= run.start;
 				}
 			}
@@ -5800,7 +5870,7 @@ export class Subscriber {
 	#askMiss(start: bigint, end: bigint, drift: Drift, asker: Asker): void {
 		for (const [stretch] of drift.budget.runs(start, end)) {
 			for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
-				if (!this.#staleAt(run.end - 1n, drift)) this.#askRun(run.start, run.end, asker);
+				if (!this.#driftedAt(run.end - 1n, drift)) this.#askRun(run.start, run.end, asker);
 			}
 		}
 	}
@@ -6058,7 +6128,7 @@ export class Subscriber {
 			for (const gap of runGaps(keptDone(kept), run.start, run.end)) {
 				for (const [stretch, budget] of drift.budget.runs(gap.start, gap.end)) {
 					for (const part of this.#splitRun(stretch.start, stretch.end, drift)) {
-						if (this.#staleAt(part.end - 1n, drift, true)) {
+						if (this.#driftedAt(part.end - 1n, drift, true)) {
 							giveUp(part, budget);
 							continue;
 						}
@@ -6073,7 +6143,7 @@ export class Subscriber {
 			for (const covered of [...fills.covered(run.start, run.end, kept.asker)]) {
 				for (const [stretch, budget] of drift.budget.runs(covered.start, covered.end)) {
 					for (const part of this.#splitRun(stretch.start, stretch.end, drift)) {
-						if (this.#staleAt(part.end - 1n, drift, true)) giveUp(part, budget);
+						if (this.#driftedAt(part.end - 1n, drift, true)) giveUp(part, budget);
 						else insertRun(out, part.start, part.end);
 					}
 				}
@@ -6401,7 +6471,7 @@ export class Subscriber {
 			if (within) {
 				// Judged under the logical reader's budget, as the Rust `Recover::poll_budget` gives it.
 				drift = () => {
-					const own = subscriber.#drift(within.contains, within.end());
+					const own = subscriber.#drift(within.contains, within.end(), { from: within.openFrom() });
 					const named = within.budget();
 					return { ...own, budget: named.clamped(own.bound), named };
 				};
@@ -6419,6 +6489,13 @@ export class Subscriber {
 			if (subscriber.#resume) return subscriber.#resume.cachedGroup(key, from);
 			const producer = subscriber.#state.producer;
 			return producer && cachedMirror(producer, key, from);
+		};
+		hooks.cachedTimedId = (subscriber, key, index, timescale) => {
+			if (subscriber.#resume) return subscriber.#resume.cachedTimedId(key, index, timescale);
+			// The group itself, not a mirror of it: mirroring replays every frame it holds.
+			const producer = subscriber.#state.producer;
+			const group = producer && cachedSource(producer, key);
+			return group && hooks.groupSourceTimedId(group, index, timescale);
 		};
 		hooks.judgedGroup = (subscriber, key) => {
 			if (subscriber.#resume) return subscriber.#resume.judgedGroup(key);
@@ -7010,8 +7087,9 @@ export class Subscriber {
 				group.close();
 				continue;
 			}
-			if (this.#staleAt(group.start, drift)) {
-				const dropped = this.#writeOff(group, drift, dispositions);
+			const stale = this.#stale(group.start, drift);
+			if (stale) {
+				const dropped = this.#writeOff(group, drift, stale, dispositions);
 				if (dropped) return dropped;
 				continue;
 			}
@@ -7080,18 +7158,25 @@ export class Subscriber {
 				group.close();
 				continue;
 			}
-			if (hooks.groupFailed(group) || !this.#staleAt(group.start, drift)) return undefined;
+			const stale = hooks.groupFailed(group) ? undefined : this.#stale(group.start, drift);
+			if (!stale) return undefined;
 			groups.splice(index, 1);
-			const dropped = this.#writeOff(group, drift, dispositions);
+			const dropped = this.#writeOff(group, drift, stale, dispositions);
 			if (dropped) return dropped;
 		}
 	}
 
-	// Skip `group`, stale under `drift`, and report it as this read reports what it gives up.
-	#writeOff(group: GroupConsumer, drift: Drift, dispositions: Dispositions): (Recv & { kind: "drop" }) | undefined {
+	// Skip `group`, stale under `drift` for `stale`'s reason, and report it as this read reports
+	// what it gives up.
+	#writeOff(
+		group: GroupConsumer,
+		drift: Drift,
+		stale: Stale,
+		dispositions: Dispositions,
+	): (Recv & { kind: "drop" }) | undefined {
 		group.close();
 		const budget = drift.budget.at(group.start);
-		const named = drift.named.at(group.start);
+		const named = namedFor(drift, group.start, stale);
 		let dropped: (Recv & { kind: "drop" }) | undefined;
 		if (dispositions) {
 			dropped = this.#report(group.start, group.start + 1n, staleHole(named));
@@ -7099,10 +7184,11 @@ export class Subscriber {
 			// A cursor #tryDrop reads reports it there.
 			this.#pending = insertDrop(this.#pending, group.start, group.start + 1n, staleHole(named));
 		}
-		// Stale at the bound is final: settled as handed out, compacted the same way, as the
-		// Rust `retire_written_off` does, so nothing counts on this reader to hand it out once
-		// what convicted it leaves.
-		if (drift.bound !== undefined && budget >= drift.bound) this.#handOut(group.start, false);
+		// Stale at the bound, or past the track's max age, is final: settled as handed out,
+		// compacted the same way, as the Rust `retire_written_off` does, so nothing counts on this
+		// reader to hand it out once what convicted it leaves.
+		if (stale === "maxAge" || (drift.bound !== undefined && budget >= drift.bound))
+			this.#handOut(group.start, false);
 		else this.#skip(group.start, budget);
 		return dropped;
 	}
@@ -7295,7 +7381,7 @@ export class Subscriber {
 					continue;
 				}
 				for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
-					if (this.#staleAt(run.end - 1n, drift, true)) {
+					if (this.#driftedAt(run.end - 1n, drift, true)) {
 						insertRun(this.#givenUp, run.start, run.end);
 						this.#giveUp(run, staleHole(budget));
 					} else waiting = true;
@@ -8053,14 +8139,18 @@ export class Subscriber {
 			}
 			// Every frame this group could still hold is past the budget, so keep
 			// scanning: one pass walks a whole backlog off rather than replaying it.
-			if (this.#staleAt(group.start, drift)) {
+			const stale = this.#stale(group.start, drift);
+			if (stale) {
 				// Passing it passes the owed keys below it too, which the budget gives up with it, but
 				// for one a wider budget still holds, and for the group a time start below it resolves
 				// to, judged by its own budget.
 				if (this.#waitTimeStart(start, group.start, drift)) return { kind: "idle" };
 				if (this.#waitWider(start, group.start, drift, drift.budget.at(group.start))) return { kind: "idle" };
 				this.#passOwed(start, group.start, drift);
-				this.#giveUp({ start: group.start, end: group.start + 1n }, staleHole(drift.named.at(group.start)));
+				this.#giveUp(
+					{ start: group.start, end: group.start + 1n },
+					staleHole(namedFor(drift, group.start, stale)),
+				);
 				const passed = this.#nextKey;
 				this.#pass(groups, index);
 				// The cursor passed what lies below it, which a fill no longer owes this reader.
