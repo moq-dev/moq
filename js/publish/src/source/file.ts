@@ -76,11 +76,18 @@ export class File {
 			this.#state.set({ kind: "prompting" });
 			effect.cleanup(() => this.#state.set(OFF));
 			const signal = effect.abort;
-			const onError = (err: unknown) => {
+			// The live tracks whose decode failed. One failing ends only itself; the file ends once all have.
+			const failed = new Set<keyof Media>();
+			const onError = (err: unknown, track?: keyof Media) => {
 				if (signal.aborted) return;
 				console.error("Failed to decode file:", err);
-				// A track that fails mid-stream ends only itself; the other keeps publishing.
-				if (this.#state.state.peek().kind !== "live") this.#state.set(ended(err));
+				const state = this.#state.state.peek();
+				if (state.kind === "live" && track) {
+					failed.add(track);
+					const tracks = (["video", "audio"] as const).filter((kind) => state.media[kind]);
+					if (!tracks.every((kind) => failed.has(kind))) return;
+				}
+				this.#state.set(ended(err));
 			};
 			const decode = file.type.startsWith("image/")
 				? this.#decodeImage(file, effect, onError)
@@ -104,7 +111,7 @@ export class File {
 		input.click();
 	}
 
-	async #decodeImage(file: globalThis.File, effect: Effect, onError: (error: unknown) => void) {
+	async #decodeImage(file: globalThis.File, effect: Effect, onError: (error: unknown, track?: keyof Media) => void) {
 		const signal = effect.abort;
 
 		const bitmap = await createImageBitmap(file);
@@ -129,13 +136,13 @@ export class File {
 					controller.enqueue(new VideoFrame(bitmap, { timestamp }));
 				},
 			},
-			onError,
+			(err) => onError(err, "video"),
 		);
 
 		this.#state.set({ kind: "live", media: { video: { frames, frameRate: IMAGE_FRAME_RATE } } });
 	}
 
-	async #decodeMedia(file: globalThis.File, effect: Effect, onError: (error: unknown) => void) {
+	async #decodeMedia(file: globalThis.File, effect: Effect, onError: (error: unknown, track?: keyof Media) => void) {
 		const signal = effect.abort;
 		// Keep the picker and image path available without downloading the media demuxers.
 		const { ALL_FORMATS, AudioSampleSink, BlobSource, Input, VideoSampleSink } = await import("mediabunny");
@@ -190,7 +197,9 @@ export class File {
 			video:
 				video && toFrame
 					? {
-							frames: pace(new VideoSampleSink(video), timeline, toFrame, signal, onError),
+							frames: pace(new VideoSampleSink(video), timeline, toFrame, signal, (err) =>
+								onError(err, "video"),
+							),
 							frameRate,
 						}
 					: undefined,
@@ -202,7 +211,7 @@ export class File {
 								timeline,
 								(sample) => sample.toAudioData(),
 								signal,
-								onError,
+								(err) => onError(err, "audio"),
 							),
 							// A file is whatever the user picked, so it carries no kind and the encoder
 							// leaves the Opus tuning to the browser.

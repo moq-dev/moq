@@ -104,7 +104,9 @@ export class Camera {
 		if (!this.#retry.begin(effect, [device, constraints])) {
 			// `failure` is set only when nothing remains, so a backoff stays prompting.
 			const failure = this.#retry.spent();
-			this.#state.set(failure ? ended(failure) : { kind: "prompting" });
+			if (!failure) this.#state.set({ kind: "prompting" });
+			else if (this.#retry.lost()) this.#state.set({ kind: "ended", reason: "stopped" });
+			else this.#state.set(ended(failure));
 
 			// Waiting out a backoff, or out of budget entirely, with the same settings. Either way
 			// a change to what is plugged in is new information worth acting on now, so watch the

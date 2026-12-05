@@ -92,9 +92,16 @@ export class Retry {
 		return this.#state.kind === "spent" ? this.#state.error : undefined;
 	}
 
-	/** Spend budget because the track ended. Reported via {@link spent} once nothing remains. */
+	/** Spend budget because the track ended. Reported via {@link spent} and {@link lost} once nothing remains. */
 	ended(): boolean {
-		return this.failed(new DOMException("The media track ended", "AbortError"));
+		const retry = this.failed(new DOMException("The media track ended", "AbortError"));
+		if (this.#state.kind === "spent") this.#state.lost = true;
+		return retry;
+	}
+
+	/** Whether the spent budget ran out on tracks that ended, as when the device went away. */
+	lost(): boolean {
+		return this.#state.kind === "spent" && this.#state.lost === true;
 	}
 
 	/**
@@ -139,7 +146,7 @@ type State =
 	// owes, set by `failed` and paid by `begin`.
 	| { kind: "trying"; failures: number; delay: number; wait?: DOMHighResTimeStamp }
 	// Out of budget until the settings, device list, or permission change.
-	| { kind: "spent"; error: Error };
+	| { kind: "spent"; error: Error; lost?: boolean };
 
 // No failures, and none of the pause they earn.
 function fresh(): State {

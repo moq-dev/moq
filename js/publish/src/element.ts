@@ -213,7 +213,7 @@ export default class MoqPublish extends HTMLElement {
 	 * the element and register your own encoders on a Broadcast via the JS API.
 	 */
 	readonly video: Video.Encoder;
-	/** The single audio encoder, tuned via its knobs (`codec`, `volume`, ...). */
+	/** The single audio encoder, tuned via `audio.config` (`codec`, `join`) and its `volume`. */
 	readonly audio: Audio.Encoder;
 
 	// The selected input sources: the Camera/Screen, Microphone/Screen, and File holders driving capture.
@@ -271,6 +271,7 @@ export default class MoqPublish extends HTMLElement {
 	 */
 	readonly signals = new Effect();
 	#unmount?: () => void;
+	#closed = false;
 	// Each mirrored attribute's value as the property currently formats it.
 	#mirrors = new Map<(typeof OBSERVED)[number], () => string | undefined>();
 
@@ -490,6 +491,8 @@ export default class MoqPublish extends HTMLElement {
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		// A closed element has nothing left to mount.
+		if (this.#closed) return;
 		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#root.set(this.getRootNode() as Document | ShadowRoot);
 		this.#update();
@@ -811,6 +814,7 @@ export default class MoqPublish extends HTMLElement {
 
 	/** Release the connection, capture, and broadcast for good; the element publishes nothing afterward. */
 	close(): void {
+		this.#closed = true;
 		this.signals.close();
 	}
 }

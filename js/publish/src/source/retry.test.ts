@@ -423,14 +423,13 @@ for (const [kind, create] of [
 			await settle();
 			expect(media.attempts).toBe(Retry.LIMIT + 1);
 			expect(source.out.source.peek()).toBeUndefined();
-			const error = ending(source) as Error | undefined;
-			expect(error?.name).toBe("AbortError");
-			expect(error?.message).toBe("The media track ended");
+			// A device that keeps going away reads as stopped, not as a failure to open it.
+			expect(ending(source)).toBe("stopped");
 
 			await time.advance(Duration.millis(Retry.SETTLED));
 			await settle();
 			expect(media.attempts).toBe(Retry.LIMIT + 1);
-			expect(ending(source)).toBe(error);
+			expect(ending(source)).toBe("stopped");
 
 			enabled.set(false);
 			await settle();

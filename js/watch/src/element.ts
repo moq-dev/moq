@@ -285,6 +285,7 @@ export default class MoqWatch extends HTMLElement {
 	 */
 	readonly signals = new Effect();
 	#unmount?: () => void;
+	#closed = false;
 	// Each mirrored attribute's value as the property currently formats it.
 	#mirrors = new Map<(typeof OBSERVED)[number], () => string | undefined>();
 
@@ -424,6 +425,8 @@ export default class MoqWatch extends HTMLElement {
 	// This wouldn't be so bad if there was a destructor for web components to clean up our effects.
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
+		// A closed element has nothing left to mount.
+		if (this.#closed) return;
 		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#connected = true;
 		this.#update();
@@ -768,6 +771,7 @@ export default class MoqWatch extends HTMLElement {
 
 	/** Release the connection, decoders, and feedback for good; the element plays nothing afterward. */
 	close(): void {
+		this.#closed = true;
 		this.signals.close();
 	}
 }
