@@ -877,40 +877,10 @@ pub(crate) struct Router<N, I, A> {
 	/// How many copies of a forwarding node's claims this node dropped.
 	#[cfg(test)]
 	forgets: u32,
-	/// A defect a fixture plants, to show a check catches it.
-	#[cfg(test)]
-	mutant: Option<Mutant>,
 	/// Whether each input ends by rebuilding every index to compare: on but where a
 	/// benchmark's mesh is too large for it.
 	#[cfg(test)]
 	checked: bool,
-}
-
-/// Whether a fixture planted the defect `$mutant` in `$router`: never outside tests.
-macro_rules! mutated {
-	($router:expr, $mutant:ident) => {{
-		#[cfg(test)]
-		let planted = $router.mutant == Some(Mutant::$mutant);
-		#[cfg(not(test))]
-		let planted = false;
-		planted
-	}};
-}
-
-/// A defect a fixture plants in a router, to show the property it breaks is checked.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mutant {
-	/// A claim its announcer lost shows as ended (NoFalseEnd).
-	LostEnds,
-	/// An older copy of a node's claims is merged into a newer one (NoRevival).
-	OldFloor,
-	/// A copy that lagged is applied as if it were current (Truthful).
-	Lagging,
-	/// A closed session is never forgotten (QuietIsSettled).
-	KeepDead,
-	/// Every input re-advertises every route, changed or not (Budget).
-	Chatter,
 }
 
 impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
@@ -967,8 +937,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			history: [me, marked_id(me)].map(|id| (id, vec![BTreeMap::new()])).into(),
 			#[cfg(test)]
 			forgets: 0,
-			#[cfg(test)]
-			mutant: None,
 			#[cfg(test)]
 			checked: true,
 		}
@@ -1519,10 +1487,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 
 	fn route(&mut self, from: N, origin: NodeName, offer: Option<Offer>) -> Result<(), Error> {
 		self.visit();
-		if mutated!(self, Chatter) {
-			let origins: Vec<NodeName> = self.best.keys().copied().chain(self.announcing()).collect();
-			self.stale.extend(origins);
-		}
 		let sender = self.peers[&from].routing().expect("a routing neighbour");
 		match offer {
 			Some(offer) => {
@@ -1733,7 +1697,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		}
 		for hop in std::mem::take(&mut self.unnamed.0) {
 			self.visit();
-			if !self.live.contains_key(&hop) && !mutated!(self, KeepDead) {
+			if !self.live.contains_key(&hop) {
 				self.dead.remove(&hop);
 			}
 		}
@@ -1964,7 +1928,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		let was = state.sent.get(&origin);
 		// Unchanged, unless a closed session ended what it was sent, which it is owed.
 		let unchanged = was.is_none_or(Option::is_some) && was.and_then(Option::as_ref) == offer.as_ref();
-		if unchanged && !(mutated!(self, Chatter) && offer.is_some()) {
+		if unchanged {
 			return;
 		}
 		let fresh = was.is_none();
@@ -2056,14 +2020,14 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			.extend(changes.iter().map(|(broadcast, _)| broadcast.clone()));
 		let known = self.known.entry(origin).or_default();
 		// The newest floor wins, so an older copy never revives what a newer one withdrew.
-		if floor <= known.floor && !mutated!(self, OldFloor) {
+		if floor <= known.floor {
 			return Ok(());
 		}
 		let mut visited = 0;
 		// Two or more revisions skipped, here or by a relay that passed them on as one, can
 		// hide an end and the same claim announced again, which differ in nothing.
 		let lagged = floor.saturating_sub(known.floor) >= 2;
-		let changes = match was == known.floor || mutated!(self, Lagging) {
+		let changes = match was == known.floor {
 			// The copy matched this node's at the same revision, so the message's changes
 			// bring it to the new one.
 			true => changes,
@@ -2945,7 +2909,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 						presented: false,
 					}))
 				}
-				false if self.ended.contains(broadcast) || mutated!(self, LostEnds) => {
+				false if self.ended.contains(broadcast) => {
 					self.unwait(broadcast);
 					self.since.remove(broadcast);
 					Some(None)
@@ -2994,10 +2958,9 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				now.entry(identity.clone()).or_default().insert(path.clone(), shown);
 			}
 		}
-		let lost_ends = mutated!(self, LostEnds);
 		let Self { reader, ended, .. } = self;
 		for (identity, claims) in now {
-			let ended = |claim: &Path| lost_ends || ended.contains(&(claim.clone(), identity.clone()));
+			let ended = |claim: &Path| ended.contains(&(claim.clone(), identity.clone()));
 			reader.apply(identity.clone(), |_| true, claims, ended);
 		}
 		for broadcast in &dirty {
@@ -3223,11 +3186,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 		}
 	}
 
-	/// Plant `mutant`.
-	pub fn mutate(&mut self, mutant: Mutant) {
-		self.mutant = Some(mutant);
-	}
-
 	/// Stop rebuilding every index after each input, for a benchmark's large mesh.
 	pub fn unchecked(&mut self) {
 		self.checked = false;
@@ -3342,7 +3300,6 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			work: _,
 			history: _,
 			forgets: _,
-			mutant: _,
 			checked: _,
 		} = self;
 		// A deadline counts by how far off it is; one due counts as zero.

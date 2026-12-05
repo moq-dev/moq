@@ -85,26 +85,59 @@ pub struct moq_audio_encoder_input {
 	pub channels: u32,
 }
 
-/// Codec-side configuration. `sample_rate` / `channels` = 0 means
-/// "match the input (snapping the rate up to a libopus-supported
-/// value if necessary)".
+/// Output audio codec for [`moq_encode_audio`].
 #[repr(C)]
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
+#[derive(Clone, Copy, Debug)]
+pub enum moq_audio_codec {
+	/// Opus (RFC 6716).
+	MOQ_AUDIO_CODEC_OPUS = 0,
+	/// Uncompressed interleaved little-endian 32-bit float PCM.
+	MOQ_AUDIO_CODEC_PCM = 1,
+	/// AAC-LC (`mp4a.40.2`), through the platform's encoder, so a host without one refuses it.
+	MOQ_AUDIO_CODEC_AAC = 2,
+}
+
+pub(crate) fn audio_codec_from_u32(value: u32) -> Result<moq_audio::encode::Codec, Error> {
+	use moq_audio::encode::Codec;
+	Ok(match value {
+		v if v == moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32 => Codec::Opus,
+		v if v == moq_audio_codec::MOQ_AUDIO_CODEC_PCM as u32 => Codec::Pcm,
+		v if v == moq_audio_codec::MOQ_AUDIO_CODEC_AAC as u32 => Codec::Aac,
+		_ => return Err(Error::InvalidCode),
+	})
+}
+
+/// Codec-side configuration for [`moq_encode_audio`]. Every knob spells "unset" as 0;
+/// `sample_rate` / `channels` = 0 match the input, snapping the rate up to a
+/// libopus-supported value if necessary.
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct moq_audio_encoder_output {
-	/// Codec id, UTF-8: "opus", "pcm", or "aac". AAC encodes through the
-	/// platform's encoder, so a host without one refuses it.
-	pub codec: *const c_char,
-	/// The length in bytes of `codec`.
-	pub codec_len: usize,
+	/// `moq_audio_codec` discriminant.
+	pub codec: u32,
 	/// 0 = derive from input.
 	pub sample_rate: u32,
 	/// 0 = derive from input.
 	pub channels: u32,
-	/// 0 = libopus default.
-	pub bitrate: u32,
+	/// Target bitrate in bits per second. 0 = the codec's default.
+	pub bitrate: u64,
 	/// Encoded frame duration in microseconds. Opus accepts exactly
 	/// 2500/5000/10000/20000/40000/60000 us. 0 = the codec's default: 20 ms for
 	/// Opus, which matches the JS publish path, and 1024 samples for AAC.
-	pub frame_duration_us: u32,
+	pub frame_duration_us: u64,
+}
+
+/// Rate control for [`moq_encode_audio`].
+///
+/// NULL or zeroed reserves no bandwidth share. New fields always append, so a zeroed struct
+/// keeps meaning the defaults.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct moq_audio_encode_options {
+	/// A handle from [`crate::moq_session_allocator`] the encoder reserves its bitrate
+	/// against, or 0 to leave the configured bitrate unclaimed.
+	pub bandwidth: u32,
 }
 
 /// PCM layout the caller wants out of [`moq_decode_audio`].
@@ -388,20 +421,18 @@ impl Audio {
 
 // ---- C entry points ----
 
-/// Open an audio track on a broadcast.
+/// Open an audio track on a broadcast, encoding the PCM frames you publish to it.
 ///
 /// The encoder configuration is fixed at construction; subsequent
 /// frame writes pass only payload + timestamp via
-/// [`moq_encode_audio_frame`].
+/// [`moq_encode_audio_frame`]. A NULL or empty `name` names the track after the codec.
 ///
 /// Returns a non-zero handle on success or a negative error code.
 ///
 /// # Safety
-/// - `name` must point to `name_len` bytes of UTF-8.
+/// - `name` must be NULL or point to `name_len` bytes of UTF-8.
 /// - `input` / `output` must point to fully populated structs.
-/// - `output->codec` must point to `output->codec_len` bytes of UTF-8.
-/// - `allocator` is a handle from [`crate::moq_session_allocator`], or 0 to leave the
-///   configured bitrate unclaimed.
+/// - `options` may be NULL, or must point at a readable [`moq_audio_encode_options`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_encode_audio(
 	broadcast: u32,
@@ -409,22 +440,21 @@ pub unsafe extern "C" fn moq_encode_audio(
 	name_len: usize,
 	input: *const moq_audio_encoder_input,
 	output: *const moq_audio_encoder_output,
-	allocator: u32,
+	options: *const moq_audio_encode_options,
 ) -> i32 {
 	ffi::enter(move || {
 		let broadcast = ffi::parse_id(broadcast)?;
-		let name = unsafe { ffi::parse_str(name, name_len)? }.to_string();
-		let (input, mut options) = unsafe { encode_options(input, output)? };
-		// The C ABI takes an explicit track name.
-		options.track = Some(name);
+		let name = unsafe { ffi::parse_str_optional(name, name_len)? }.map(str::to_string);
+		let (input, mut encode) = unsafe { encode_options(input, output)? };
+		encode.track = name;
 
-		let allocator = ffi::parse_id_optional(allocator)?;
+		let bandwidth = unsafe { encode_bandwidth(options)? };
 		let mut state = State::lock();
-		if let Some(id) = allocator {
-			options.bandwidth = state.bandwidth.allocator(id)?;
+		if let Some(id) = bandwidth {
+			encode.bandwidth = state.bandwidth.allocator(id)?;
 		}
 		let State { publish, audio, .. } = &mut *state;
-		audio.publish(publish.target(broadcast)?, input, options, allocator.is_some())
+		audio.publish(publish.target(broadcast)?, input, encode, bandwidth.is_some())
 	})
 }
 
@@ -440,31 +470,35 @@ pub unsafe extern "C" fn moq_encode_audio(
 /// release it with [moq_track_request_free](crate::moq_track_request_free).
 ///
 /// # Safety
-/// - As [moq_encode_audio], for `input`, `output`, and `allocator`.
+/// - As [moq_encode_audio], for `input`, `output`, and `options`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_track_request_encode_audio(
 	request: u32,
 	input: *const moq_audio_encoder_input,
 	output: *const moq_audio_encoder_output,
-	allocator: u32,
+	options: *const moq_audio_encode_options,
 ) -> i32 {
 	ffi::enter(move || {
 		let request = ffi::parse_id(request)?;
-		let (input, mut options) = unsafe { encode_options(input, output)? };
+		let (input, mut encode) = unsafe { encode_options(input, output)? };
 
-		let allocator = ffi::parse_id_optional(allocator)?;
+		let bandwidth = unsafe { encode_bandwidth(options)? };
 		let mut state = State::lock();
-		if let Some(id) = allocator {
-			options.bandwidth = state.bandwidth.allocator(id)?;
+		if let Some(id) = bandwidth {
+			encode.bandwidth = state.bandwidth.allocator(id)?;
 		}
 		let State { publish, audio, .. } = &mut *state;
-		audio.publish_requested(
-			publish.track_request_take(request)?,
-			input,
-			options,
-			allocator.is_some(),
-		)
+		audio.publish_requested(publish.track_request_take(request)?, input, encode, bandwidth.is_some())
 	})
+}
+
+/// The allocator `options` names, if any.
+///
+/// # Safety
+/// - As [moq_encode_audio], for `options`.
+unsafe fn encode_bandwidth(options: *const moq_audio_encode_options) -> Result<Option<Id>, Error> {
+	let options = unsafe { options.as_ref() }.copied().unwrap_or_default();
+	ffi::parse_id_optional(options.bandwidth)
 }
 
 /// The encoder input and options `input` and `output` describe, with no track name.
@@ -477,30 +511,35 @@ unsafe fn encode_options(
 ) -> Result<(moq_audio::encode::Input, moq_audio::encode::Options), Error> {
 	let raw_input = unsafe { input.as_ref() }.ok_or(Error::InvalidPointer)?;
 	let raw_output = unsafe { output.as_ref() }.ok_or(Error::InvalidPointer)?;
-	let codec_str = unsafe { ffi::parse_str(raw_output.codec, raw_output.codec_len)? };
 
 	let layout = moq_audio::Layout::from_channels(raw_input.channels)?;
 	let mut encoder_input = moq_audio::encode::Input::new(raw_input.sample_rate, layout);
 	encoder_input.format = audio_format_from_u32(raw_input.format)?;
 
+	let mut options = moq_audio::encode::Options::default();
+	options.config = encoder_config(raw_output, &encoder_input)?;
+	Ok((encoder_input, options))
+}
+
+/// The codec configuration `output` describes, matching `input` where it leaves a knob 0.
+pub(crate) fn encoder_config(
+	output: &moq_audio_encoder_output,
+	input: &moq_audio::encode::Input,
+) -> Result<moq_audio::encode::Config, Error> {
 	// The C ABI spells "unset" as 0, so map it onto the Rust options here rather than leaking
 	// the convention.
-	let mut options = moq_audio::encode::Options::default();
-	let codec = codec_str
-		.parse()
-		.map_err(|_| Error::UnknownFormat(codec_str.to_string()))?;
-	options.config = moq_audio::encode::Config::from_input(codec, &encoder_input);
-	if let Some(sample_rate) = zeroable(raw_output.sample_rate) {
-		options.config.sample_rate = sample_rate;
+	let mut config = moq_audio::encode::Config::from_input(audio_codec_from_u32(output.codec)?, input);
+	if let Some(sample_rate) = zeroable(output.sample_rate) {
+		config.sample_rate = sample_rate;
 	}
-	if let Some(channels) = zeroable(raw_output.channels) {
-		options.config.layout = moq_audio::Layout::from_channels(channels)?;
+	if let Some(channels) = zeroable(output.channels) {
+		config.layout = moq_audio::Layout::from_channels(channels)?;
 	}
-	options.config.bitrate = zeroable(raw_output.bitrate).map(|bps| moq_net::bandwidth::Rate::from_bps(bps.into()));
-	if let Some(micros) = zeroable(raw_output.frame_duration_us) {
-		options.config.frame_duration = Duration::from_micros(micros.into());
+	config.bitrate = zeroable(output.bitrate).map(moq_net::bandwidth::Rate::from_bps);
+	if let Some(micros) = zeroable(output.frame_duration_us) {
+		config.frame_duration = Duration::from_micros(micros);
 	}
-	Ok((encoder_input, options))
+	Ok(config)
 }
 
 /// This encoder's bandwidth reservation, or 0 if it was published without one.
@@ -565,8 +604,8 @@ pub extern "C" fn moq_encode_audio_free(producer: u32) -> i32 {
 
 /// The C ABI spells an unset `u32` knob as 0, which no field here accepts as a
 /// real value.
-fn zeroable(value: u32) -> Option<u32> {
-	(value != 0).then_some(value)
+fn zeroable<T: Default + PartialEq>(value: T) -> Option<T> {
+	(value != T::default()).then_some(value)
 }
 
 /// Push one audio frame.

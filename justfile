@@ -162,12 +162,6 @@ oss-scanner *args:
 version TARGET="":
     python3 sh/version.py {{ if TARGET == "" { "" } else { quote(TARGET) } }}
 
-# Build the packages.
-build:
-    just js build
-    just rs build
-    just py build
-
 # Delete this checkout's build artifacts and caches; `all` includes agent worktrees.
 clean SCOPE="here":
     sh/clean.sh {{ SCOPE }}

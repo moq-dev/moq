@@ -84,8 +84,11 @@ typedef struct {
 #define SERVED_AT 10000000
 
 // hang's media track info: a microsecond timescale and a 30-second max age, at the kind's priority.
-#define MEDIA_INFO(prio) {prio, 30000000, false, 1000000, true, 0, false, 0, false, MOQ_COMPRESSION_NONE}
+#define MEDIA_INFO(prio) {prio, 30000000, false, 1000000, 0, false, 0, false, MOQ_COMPRESSION_NONE}
 static const moq_track_info AUDIO_INFO = MEDIA_INFO(80);
+
+// A raw track timed in microseconds, as every write here is.
+static const moq_track_info RAW_INFO = {.timescale = 1000000};
 
 // Accept `request` as a raw track with `info`, and write one frame to it.
 static int32_t serve_raw(uint32_t request, const moq_track_info *info) {
@@ -168,7 +171,7 @@ static int32_t track_demand(uint32_t track, moq_status_callback on_demand, void 
 }
 
 static int32_t serve_track(uint32_t request) {
-    return serve_raw(request, NULL);
+    return serve_raw(request, &RAW_INFO);
 }
 
 static const Handle TRACK = {moq_publish_track_free, track_demand, serve_track, moq_publish_track_finish};
@@ -195,17 +198,17 @@ static int32_t audio_demand(uint32_t producer, moq_status_callback on_demand, vo
 }
 
 static const moq_audio_encoder_input AUDIO_INPUT = {MOQ_AUDIO_SAMPLE_FORMAT_F32, 48000, 2};
-static const moq_audio_encoder_output AUDIO_OUTPUT = {"pcm", 3, 0, 0, 0, 0};
+static const moq_audio_encoder_output AUDIO_OUTPUT = {MOQ_AUDIO_CODEC_PCM, 0, 0, 0, 0};
 
 static int32_t encode_audio(uint32_t broadcast, const char *name) {
-    return moq_encode_audio(broadcast, name, strlen(name), &AUDIO_INPUT, &AUDIO_OUTPUT, 0);
+    return moq_encode_audio(broadcast, name, strlen(name), &AUDIO_INPUT, &AUDIO_OUTPUT, NULL);
 }
 
 // 20 ms of stereo silence.
 static float silence[960 * 2];
 
 static int32_t serve_audio(uint32_t request) {
-    int32_t producer = moq_track_request_encode_audio(request, &AUDIO_INPUT, &AUDIO_OUTPUT, 0);
+    int32_t producer = moq_track_request_encode_audio(request, &AUDIO_INPUT, &AUDIO_OUTPUT, NULL);
     CHECK(producer > 0);
     for (uint64_t i = 0; i < 3; i++) {
         moq_audio_frame frame = {{SERVED_AT + i * 20000, 1000000, true}, (const uint8_t *)silence, sizeof(silence)};
@@ -240,7 +243,7 @@ static const moq_video_encoder_output VIDEO_OUTPUT = {
 };
 
 static int32_t encode_video(uint32_t broadcast) {
-    return moq_encode_video(broadcast, &VIDEO_INPUT, &VIDEO_OUTPUT, NULL);
+    return moq_encode_video(broadcast, NULL, 0, &VIDEO_INPUT, &VIDEO_OUTPUT, NULL);
 }
 
 static int32_t serve_video(uint32_t request) {
@@ -295,14 +298,14 @@ int main(void) {
     uint32_t consume = (uint32_t)joined;
 
     // Raw tracks.
-    int32_t track = moq_publish_track(broadcast, "idle", 4, NULL);
+    int32_t track = moq_publish_track(broadcast, "idle", 4, &RAW_INFO);
     CHECK(track > 0);
     check_idle(&TRACK, (uint32_t)track);
 
     // Only a track served from a request is asked for again, so each wanted one is served from one.
     Queue *track_frames = queue_new();
     int32_t reader;
-    track = moq_track_request_accept(ask(consume, "wanted", track_frames, &reader), NULL);
+    track = moq_track_request_accept(ask(consume, "wanted", track_frames, &reader), &RAW_INFO);
     CHECK(track > 0);
     check_wanted(&TRACK, (uint32_t)track, "wanted", reader, track_frames);
 
