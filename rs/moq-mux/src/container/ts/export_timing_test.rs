@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use crate::container::test_util::Lazy;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use hang::catalog::{AAC, AudioConfig, Container, H264, VideoConfig};
 use kio::clock::Instant;
 use moq_net::Timestamp;
@@ -27,6 +27,8 @@ use crate::container::ts::Export;
 use crate::container::ts::export::PCR_INTERVAL;
 use crate::container::ts::stats::Export as Stats;
 use crate::container::{Container as _, Frame, Producer};
+
+use super::fixture::length_prefixed;
 
 const SPS: &[u8] = &[0x67, 0x42, 0xc0, 0x1f, 0xde];
 const PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
@@ -58,15 +60,6 @@ const JOIN: u64 = 3 * GOP + 8;
 
 const VIDEO_PID: u16 = 0x1001;
 const AUDIO_PID: u16 = 0x1002;
-
-fn length_prefixed(nals: &[&[u8]]) -> Bytes {
-	let mut out = BytesMut::new();
-	for nal in nals {
-		out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-		out.extend_from_slice(nal);
-	}
-	out.freeze()
-}
 
 /// A live H.264 + AAC broadcast whose frames are written on the source's clock.
 struct Live {
@@ -1220,25 +1213,19 @@ async fn on_a_scaled_clock(scale: f64, ticks: u64) -> (Duration, u64, Stats) {
 	(spread, leg.export.dropped(), leg.export.stats())
 }
 
+/// A source 30 ppm slow or fast keeps the delay, and is measured as such.
 #[tokio::test(start_paused = true)]
-async fn a_slow_source_clock_keeps_the_delay() {
-	let (spread, dropped, stats) = on_a_scaled_clock(1.0 - 30e-6, DRIFT_TICKS).await;
-	assert_eq!(dropped, 0, "frames went late as the source fell behind the anchor");
-	assert!(spread <= DRIFT_SLACK, "the delay walked by {spread:?}");
-	let drift = stats.release.drift.expect("a measurement");
-	assert!((drift + 30.0).abs() < 0.5, "measured {drift} ppm");
-	let margin = stats.release.margin.expect("a margin");
-	assert!(margin > 0, "a clean path keeps time to spare: {margin} ms");
-	assert!(stats.release.offset.is_some(), "the offset is measured with the rate");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_fast_source_clock_keeps_the_delay() {
-	let (spread, dropped, stats) = on_a_scaled_clock(1.0 + 30e-6, DRIFT_TICKS).await;
-	assert_eq!(dropped, 0);
-	assert!(spread <= DRIFT_SLACK, "the delay walked by {spread:?}");
-	let drift = stats.release.drift.expect("a measurement");
-	assert!((drift - 30.0).abs() < 0.5, "measured {drift} ppm");
+async fn a_drifting_source_clock_keeps_the_delay() {
+	for ppm in [-30.0, 30.0] {
+		let (spread, dropped, stats) = on_a_scaled_clock(1.0 + ppm * 1e-6, DRIFT_TICKS).await;
+		assert_eq!(dropped, 0, "{ppm} ppm: frames went late as the source drifted from the anchor");
+		assert!(spread <= DRIFT_SLACK, "{ppm} ppm: the delay walked by {spread:?}");
+		let drift = stats.release.drift.expect("a measurement");
+		assert!((drift - ppm).abs() < 0.5, "{ppm} ppm: measured {drift} ppm");
+		let margin = stats.release.margin.expect("a margin");
+		assert!(margin > 0, "{ppm} ppm: a clean path keeps time to spare: {margin} ms");
+		assert!(stats.release.offset.is_some(), "the offset is measured with the rate");
+	}
 }
 
 /// A source 400 ppm off, past what the output's clock may follow, is measured and counted.

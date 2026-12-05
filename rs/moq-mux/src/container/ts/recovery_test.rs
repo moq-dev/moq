@@ -1729,40 +1729,24 @@ fn leading_out(video: &Ledger, group: usize) -> usize {
 	units.iter().filter(|unit| unit.output).count()
 }
 
-/// Open GOP: a skipped group and a cut one each orphan the next group's leading pictures, which
-/// are trimmed, while every group after a whole one keeps its own.
+/// Open GOP, H.264 or HEVC RASL: a skipped group and a cut one each orphan the next group's
+/// leading pictures, which are trimmed, while every group after a whole one keeps its own.
 #[tokio::test(start_paused = true)]
 async fn open_gop_trims_only_the_orphans() {
-	let run = recover(arm(Profile::Open, skip_and_cut).breaks(0)).await;
-	let video = run.ledger(true);
-	assert_eq!(
-		(leading_out(video, 6), leading_out(video, 9)),
-		(0, 0),
-		"the orphans are trimmed"
-	);
-	assert!(
-		leading_out(video, 7) > 0 && leading_out(video, 10) > 0,
-		"a continuous group keeps them"
-	);
-	assert_eq!(run.stats.release.gaps, 2);
-}
-
-/// HEVC open GOP: the RASL pictures a skip or a cut orphans are trimmed, a continuous CRA keeps
-/// its own, and the output decodes straight through the CRA it resumes at.
-#[tokio::test(start_paused = true)]
-async fn hevc_trims_only_orphaned_rasl() {
-	let run = recover(arm(Profile::Rasl, skip_and_cut).breaks(0)).await;
-	let video = run.ledger(true);
-	assert_eq!(
-		(leading_out(video, 6), leading_out(video, 9)),
-		(0, 0),
-		"the orphans are trimmed"
-	);
-	assert!(
-		leading_out(video, 7) > 0 && leading_out(video, 10) > 0,
-		"a continuous group keeps them"
-	);
-	assert_eq!(run.stats.release.gaps, 2);
+	for profile in [Profile::Open, Profile::Rasl] {
+		let run = recover(arm(profile, skip_and_cut).breaks(0)).await;
+		let video = run.ledger(true);
+		assert_eq!(
+			(leading_out(video, 6), leading_out(video, 9)),
+			(0, 0),
+			"the orphans are trimmed"
+		);
+		assert!(
+			leading_out(video, 7) > 0 && leading_out(video, 10) > 0,
+			"a continuous group keeps them"
+		);
+		assert_eq!(run.stats.release.gaps, 2);
+	}
 }
 
 /// HEVC RADL pictures reference only their own IDR, so after a skip or a cut they go out with it.

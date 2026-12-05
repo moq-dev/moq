@@ -392,3 +392,47 @@ pub(super) fn assert_same_packets(a: &[Frame], b: &[Frame], from: Timestamp) {
 		}
 	}
 }
+
+/// Concatenate NALs into a length-prefixed (avc1/hvc1) buffer (4-byte big-endian
+/// length before each), the wire shape of an out-of-band source.
+pub(super) fn length_prefixed(nals: &[&[u8]]) -> bytes::Bytes {
+	let mut buf = bytes::BytesMut::new();
+	for nal in nals {
+		buf.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+		buf.extend_from_slice(nal);
+	}
+	buf.freeze()
+}
+
+/// A 33-bit PTS or DTS field behind its 4-bit `prefix`.
+pub(super) fn clock_field(prefix: u8, ticks: u64) -> [u8; 5] {
+	[
+		prefix << 4 | ((ticks >> 29) & 0x0e) as u8 | 1,
+		(ticks >> 22) as u8,
+		((ticks >> 14) & 0xfe) as u8 | 1,
+		(ticks >> 7) as u8,
+		((ticks << 1) & 0xfe) as u8 | 1,
+	]
+}
+
+/// A PES with an optional header: `marker` is its first flags byte ('10' then scrambling,
+/// priority, alignment, copyright, original), `flags` its second, `fields` the optional
+/// fields those flags name, then `stuffing` bytes of 0xFF.
+pub(super) fn pes_with(stream_id: u8, marker: u8, flags: u8, fields: &[u8], stuffing: usize, payload: &[u8]) -> Vec<u8> {
+	let header = fields.len() + stuffing;
+	let mut pes = vec![0, 0, 1, stream_id];
+	pes.extend_from_slice(&((3 + header + payload.len()) as u16).to_be_bytes());
+	pes.extend_from_slice(&[marker, flags, header as u8]);
+	pes.extend_from_slice(fields);
+	pes.resize(pes.len() + stuffing, 0xff);
+	pes.extend_from_slice(payload);
+	pes
+}
+
+/// A PES of a `stream_id` with no optional header (private_stream_2, padding, ...).
+pub(super) fn pes_bare(stream_id: u8, payload: &[u8]) -> Vec<u8> {
+	let mut pes = vec![0, 0, 1, stream_id];
+	pes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+	pes.extend_from_slice(payload);
+	pes
+}
