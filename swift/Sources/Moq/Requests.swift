@@ -63,9 +63,10 @@ public final class Fill: Sendable {
         ffi.end()
     }
 
-    /// The most urgent delivery priority among the readers waiting on it.
+    /// The most urgent delivery priority among the readers waiting on it. Throws
+    /// `MoqError.Cancelled` after `cancel()`.
     public var priority: Int8 {
-        ffi.priority()
+        get throws { try ffi.priority() }
     }
 
     /// Which end to fill first.
@@ -107,6 +108,13 @@ public final class Fill: Sendable {
     /// Suspend until no reader waits for group `start` from this fill, so stop serving it.
     public func unwanted(start: UInt64) async throws {
         try await ffi.unwanted(start: start)
+    }
+
+    /// Release the fill here, not when the handle is, naming whatever is left as dropped while
+    /// a reader still wants it. Current and future waits throw `MoqError.Cancelled`; groups
+    /// already accepted keep filling. Terminal.
+    public func cancel() {
+        ffi.cancel()
     }
 }
 
