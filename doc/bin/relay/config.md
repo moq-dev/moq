@@ -183,11 +183,11 @@ certificate, route hop, or cluster-looking URL alone does not select peer limits
 ```toml
 [limits.client]
 announces = 1000                     # Simultaneous broadcasts or namespaces.
-live_edges = 268435456               # Bytes of live edges its tracks hold (256 MiB).
+live_edges = "256MiB"                # Bytes of live edges its tracks hold; "none" for no bound.
 
 [limits.peer]
 announces = 100000
-live_edges = 0                       # No bound.
+live_edges = "none"                  # No bound (the default).
 
 [limits.peer.quic]
 max_streams = 100000                 # Concurrent QUIC streams per direction.
@@ -239,7 +239,7 @@ fetches share the group's content: those go with their whole edge. A viewer
 reaching a shed frame
 meets it as it would any frame the cache dropped; the group's place on the
 timeline stays, so live joins land where they did. Another session's edges
-are never touched. Here zero means no bound.
+are never touched. `"none"` means no bound, and a zero is refused.
 Peers default to none: a peer link carries every publisher behind it, and each
 is bounded where it connects.
 
@@ -340,9 +340,9 @@ See [Clustering](/bin/relay/cluster).
 ## \[connect]
 
 Settings for outbound dials (cluster peers, auth API). Where and with what
-credential to dial come from `[cluster]`, so the relay refuses to start with
-`connect.url` (`--connect`): use `cluster.connect`; or `connect.tokens`
-(`--connect-token`): use `cluster.token` or a peer's `token`.
+credential to dial come from `[cluster]`: `cluster.connect` names the peers, and
+`cluster.token` or a peer's `token` its credential. `[connect]` has no `url` or
+`tokens` key.
 
 ```toml
 [connect]
@@ -375,9 +375,15 @@ when set), checked every five seconds, and shrinks the cache toward it as
 publishers write. It is a target, not a hard bound: a burst of writes between
 checks can overshoot it, and the newest group of every live track is kept
 whatever the target, which each session's `live_edges` limit bounds instead. `headroom` takes bytes or a percentage, and `capacity` also caps
-the cache at an absolute size. `headroom = "0"` removes the governor, so the
+the cache at an absolute size. `headroom = "none"` removes the governor, so the
 cache grows without bound unless `capacity` is set: only run that where every
 publisher is trusted.
+
+`cache.capacity`, `cache.headroom`, and `limits.{client,peer}.live_edges` take
+bytes (`"8GiB"`, `"512MB"`, or a plain number), a percentage of memory (`"10%"`),
+or `"none"` for no bound. Zero means zero bytes: `capacity = "0"` targets nothing
+past each track's newest group, and a `headroom` or `live_edges` that comes to
+zero bytes is refused at startup, so write `"none"` to turn either off.
 
 `capacity` is a byte target, repaid as active publishers write. `duration`
 (30s by default) sets the cache idle window. The cache rounds whole milliseconds

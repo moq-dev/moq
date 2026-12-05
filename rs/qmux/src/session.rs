@@ -268,10 +268,6 @@ impl Session {
 	/// A window only grows at once: credit already granted cannot be taken back.
 	pub fn set_limits(&self, limits: kuic::Limits) -> Result<(), Error> {
 		crate::config::check_limits(&limits)?;
-		let capped = |rate: Option<kuic::Rate>| matches!(rate, Some(kuic::Rate::BytesPerSecond(_)));
-		if capped(limits.receive_rate) || capped(limits.send_rate) {
-			return Err(Error::InvalidConfig("qmux does not pace, so it takes no rate cap"));
-		}
 		// kuic wakes the driver for any MAX_DATA or MAX_STREAMS this owes the peer.
 		let mut state = self.inner.lock();
 		state.conn.set_limits(limits)?;

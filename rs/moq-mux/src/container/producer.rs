@@ -62,6 +62,24 @@ struct Closing {
 	end: moq_net::Timestamp,
 }
 
+/// Finish at the known content end or the successor's start, whichever is earlier.
+/// A bound below a published frame cannot describe this group.
+pub(super) fn finish_group(
+	group: moq_net::group::Producer,
+	end: Option<moq_net::Timestamp>,
+	next: Option<u64>,
+) -> crate::Result<Option<moq_net::Timestamp>> {
+	let end = end
+		.map(|end| (end, next.map_or(end.value(), |next| next.min(end.value()))))
+		.filter(|(_, bound)| *bound >= group.start && group.latest().is_none_or(|latest| latest.value() <= *bound))
+		.and_then(|(end, bound)| moq_net::Timestamp::new(bound, end.scale()?).ok());
+	match end {
+		Some(end) => drop(group.finish_at(end.value())?),
+		None => drop(group.finish()?),
+	}
+	Ok(end)
+}
+
 /// A group a keyframe opened, which the track creates with the container's first frame.
 struct Open {
 	/// The group on the track, `None` until its first frame is written.
@@ -1240,15 +1258,11 @@ where
 		}
 	}
 
-	/// Finish `closing` at `start`, where the group after it starts, when that is below its End and
-	/// not below its frames, else at its End, and record where it ended.
+	/// Settle a buffered group's end and record it once the group's successor is known.
 	fn finish_closing(&mut self, Closing { group, end }: Closing, start: Option<u64>) -> crate::Result<()> {
-		let lowered = start
-			.filter(|&start| start < end.value() && group.latest().is_none_or(|latest| latest.value() <= start))
-			.and_then(|start| moq_net::Timestamp::new(start, end.scale()?).ok());
-		let end = lowered.unwrap_or(end);
-		group.finish_at(end.value())?;
-		self.ended = Some(end);
+		if let Some(end) = finish_group(group, Some(end), start)? {
+			self.ended = Some(end);
+		}
 		Ok(())
 	}
 

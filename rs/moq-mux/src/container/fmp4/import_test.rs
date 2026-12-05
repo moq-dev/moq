@@ -1449,6 +1449,51 @@ async fn video_drops_the_samples_before_its_edit() {
 	}
 }
 
+/// The first kept picture spans the decode-time gap left by the discarded leading picture.
+#[kio::test]
+async fn a_passthrough_group_ends_at_the_rewritten_fragment_reach() {
+	let (_, (id, timescale), _) = bbb_init();
+	let tick = timescale.as_u64() / 24;
+	let init = bbb_init_with_edits(id, vec![media_edit(10 * tick)]);
+	let fragment = video_fragment(
+		id,
+		0,
+		tick,
+		&[
+			(10 * tick, 0, 0xA),
+			(0, 0x10000, 0xB),
+			(8 * tick + tick / 2, 0x10000, 0xC),
+		],
+	);
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve()).with_cmaf(true);
+	import.decode(&init).unwrap();
+	import.decode(&fragment).unwrap();
+	let _finished = import.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.video.renditions.keys().next().unwrap();
+	let mut track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut group = track.recv_group().await.unwrap().unwrap();
+	let frame = group.read_frame().await.unwrap().unwrap();
+	let kept = super::decode(
+		frame.payload,
+		Some(frame.timestamp),
+		super::Track::new(timescale, super::Kind::Video),
+	)
+	.unwrap();
+	assert_eq!(kept.len(), 2);
+	assert_eq!(kept[0].duration.unwrap().value(), 2 * tick);
+	let reach = kept
+		.iter()
+		.map(|sample| sample.timestamp.checked_add(sample.duration.unwrap()).unwrap().value())
+		.max()
+		.unwrap();
+	assert_eq!(group.end(), Some(reach));
+}
+
 /// A video track joined mid-GOP, at the start or after a `rejoin`, publishes nothing before its next
 /// sync sample, passthrough or unwrapped, even when that sample sits inside a fragment, so no group
 /// opens on a frame its decoder cannot use.
