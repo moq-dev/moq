@@ -28,7 +28,7 @@ struct Config {
 
 	/// The MoQ client configuration.
 	#[usage(flatten)]
-	client: moq_tokio::connect::Dial,
+	client: moq_tokio::connect::Peer,
 
 	/// The name of the clock track.
 	#[usage(long, default = "seconds")]

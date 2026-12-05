@@ -20,7 +20,7 @@ use url::Url;
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Config {
-	/// The dial side of the endpoint: where to connect and how to be trusted.
+	/// The dial template: how to reach a peer and be trusted, whichever peer it is.
 	pub connect: crate::connect::Config,
 
 	/// QUIC socket and transport settings, shared with [`crate::Server`].
@@ -108,8 +108,6 @@ pub struct Client {
 	/// raw TCP/UDS qmux and WebSocket). Resolved once in [`Client::new`] so the ALPN list
 	/// can't diverge between transports.
 	pub(crate) versions: moq_net::Versions,
-	/// The URL from [`Target::url`](crate::connect::Target::url), dialed by [`Client::publish`] / [`Client::consume`].
-	connect: Option<Url>,
 	/// What each new connection presents, from [`Client::with_credentials`].
 	pub(crate) credentials: Credentials,
 	/// The connect deadline, backoff, and GOAWAY handling each [`Connection`](crate::Connection) runs under.
@@ -233,7 +231,6 @@ impl Client {
 			moq,
 			peer_node: None,
 			versions,
-			connect: None,
 			credentials: Credentials::default(),
 			policy,
 			client_cert,
@@ -312,14 +309,6 @@ impl Client {
 	/// whatever was chosen before; see [`Credentials`]. Defaults to no tokens.
 	pub fn with_credentials(mut self, credentials: impl Into<Credentials>) -> Self {
 		self.credentials = credentials.into();
-		self
-	}
-
-	/// Aim this client at a [`Target`](crate::connect::Target): its URL for [`Self::publish`] and
-	/// [`Self::consume`], and its tokens for every connection.
-	pub(crate) fn with_target(mut self, url: Option<Url>, tokens: Vec<moq_net::auth::Token>) -> Self {
-		self.connect = url;
-		self.credentials = Credentials::Tokens(tokens);
 		self
 	}
 
@@ -420,29 +409,6 @@ impl Client {
 		if let Some(quic) = self.quic {
 			quic.close().await;
 		}
-	}
-
-	/// Connect to the [`Target::url`](crate::connect::Target::url) this client was built for, publishing
-	/// `origin` to it.
-	///
-	/// Returns `None` when no `--connect` URL was configured, so a caller
-	/// that may run server-only doesn't have to branch on the URL itself.
-	pub fn publish(self, origin: moq_net::origin::Consumer) -> Option<Connecting> {
-		let url = self.connect.clone()?;
-		Some(self.with_publisher(origin).connect(url))
-	}
-
-	/// Connect to the [`Target::url`](crate::connect::Target::url) this client was built for, consuming its
-	/// broadcasts into `origin`.
-	///
-	/// A session drop closes and unannounces the broadcasts it fed; the reconnect
-	/// loop re-announces them once a replacement session attaches. Applications
-	/// observe the outage rather than reading from a stale route.
-	///
-	/// Returns `None` when no `--connect` URL was configured.
-	pub fn consume(self, origin: moq_net::origin::Producer) -> Option<Connecting> {
-		let url = self.connect.clone()?;
-		Some(self.with_subscriber(origin).connect(url))
 	}
 
 	/// Dial one attempt of a [`Connection`](crate::Connection)'s policy and complete the MoQ handshake,
@@ -963,11 +929,11 @@ mod tests {
 	#[usage(settings)]
 	struct Cli {
 		#[usage(flatten)]
-		dial: crate::connect::Dial,
+		dial: crate::connect::Peer,
 	}
 
 	impl Cli {
-		fn dial_from<I, T>(args: I) -> crate::connect::Dial
+		fn dial_from<I, T>(args: I) -> crate::connect::Peer
 		where
 			I: IntoIterator<Item = T>,
 			T: Into<std::ffi::OsString> + Clone,
@@ -990,7 +956,7 @@ mod tests {
 	/// one row per value shape.
 	#[test]
 	fn test_toml_survives_update_from() {
-		let default = format!("{:?}", crate::connect::Dial::default());
+		let default = format!("{:?}", crate::connect::Peer::default());
 		for toml in [
 			"tls.insecure = true",
 			r#"resolution_delay = "10ms""#,
@@ -1000,7 +966,7 @@ mod tests {
 			r#"bind = "127.0.0.1:1234""#,
 			r#"tls.host_name = "example.host""#,
 		] {
-			let dial: crate::connect::Dial = toml::from_str(toml).unwrap();
+			let dial: crate::connect::Peer = toml::from_str(toml).unwrap();
 			let loaded = format!("{dial:?}");
 			assert_ne!(loaded, default, "{toml} must set a value");
 
@@ -1088,9 +1054,9 @@ mod tests {
 		let tokens: Vec<&str> = dial.target.tokens.iter().map(moq_net::auth::Token::as_str).collect();
 		assert_eq!(tokens, ["first", "second"]);
 
-		let dial: crate::connect::Dial = toml::from_str(r#"tokens = ["first"]"#).unwrap();
+		let dial: crate::connect::Peer = toml::from_str(r#"tokens = ["first"]"#).unwrap();
 		assert_eq!(dial.target.tokens.len(), 1);
-		assert!(toml::from_str::<crate::connect::Dial>(r#"tokens = [""]"#).is_err());
+		assert!(toml::from_str::<crate::connect::Peer>(r#"tokens = [""]"#).is_err());
 	}
 
 	/// A `[connect]` section holds the target and the template side by side, round-trips,
@@ -1103,7 +1069,7 @@ tokens = ["first"]
 race = "1s"
 tls.insecure = true
 "#;
-		let dial: crate::connect::Dial = toml::from_str(text).expect("parse");
+		let dial: crate::connect::Peer = toml::from_str(text).expect("parse");
 		assert_eq!(
 			dial.target.url.as_ref().map(Url::as_str),
 			Some("https://relay.example/anon")
@@ -1112,12 +1078,12 @@ tls.insecure = true
 		assert_eq!(dial.config.resolve().race, std::time::Duration::from_secs(1));
 		assert_eq!(dial.config.tls.insecure, Some(true));
 
-		let round: crate::connect::Dial = toml::from_str(&toml::to_string(&dial).unwrap()).expect("round trip");
+		let round: crate::connect::Peer = toml::from_str(&toml::to_string(&dial).unwrap()).expect("round trip");
 		assert_eq!(format!("{round:?}"), format!("{dial:?}"));
 
 		for unknown in ["typo = 1", "tls.typo = true"] {
 			assert!(
-				toml::from_str::<crate::connect::Dial>(unknown).is_err(),
+				toml::from_str::<crate::connect::Peer>(unknown).is_err(),
 				"{unknown} should be refused"
 			);
 		}

@@ -386,7 +386,7 @@ mod tests {
 	/// they configure nothing.
 	#[test]
 	fn released_toml_keys_are_reported_not_applied() {
-		let dial: Dial = toml::from_str(
+		let dial: Peer = toml::from_str(
 			r#"
 connect = "https://relay.example/anon"
 failover_delay = "1s"
@@ -483,7 +483,7 @@ failover_delay = "1s"
 ///
 /// Derives [`usage_rs::Args`], so flatten it into a binary's own parser with
 /// `#[usage(flatten)]`. Which peer to dial is a [`Target`]; a binary that dials one
-/// peer flattens both as a [`Dial`]. The accept side is [`crate::listen::Config`].
+/// peer flattens both as a [`Peer`]. The accept side is [`crate::listen::Config`].
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
@@ -745,7 +745,7 @@ pub struct Resolved {
 /// Which peer to dial: its URL and the credentials to present to it.
 ///
 /// Derives [`usage_rs::Args`] for `--connect` and `--connect-token`; the dial
-/// template those flags combine with is [`Config`], and [`Dial`] holds both.
+/// template those flags combine with is [`Config`], and [`Peer`] holds both.
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[serde(deny_unknown_fields, default)]
@@ -803,9 +803,9 @@ impl Target {
 /// is refused, as each refuses on its own.
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
-#[serde(try_from = "DialFile")]
+#[serde(try_from = "PeerFile")]
 #[non_exhaustive]
-pub struct Dial {
+pub struct Peer {
 	/// Which peer to dial (`--connect`, `--connect-token`).
 	#[usage(flatten)]
 	#[serde(flatten)]
@@ -817,10 +817,10 @@ pub struct Dial {
 	pub config: Config,
 }
 
-/// What a [`Dial`] section deserializes through: `deny_unknown_fields` cannot see past
+/// What a [`Peer`] section deserializes through: `deny_unknown_fields` cannot see past
 /// `flatten`, so the keys neither half took land in `unknown` and are refused here.
 #[derive(serde::Deserialize)]
-struct DialFile {
+struct PeerFile {
 	#[serde(flatten)]
 	target: Target,
 	#[serde(flatten)]
@@ -829,10 +829,10 @@ struct DialFile {
 	unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
 }
 
-impl TryFrom<DialFile> for Dial {
+impl TryFrom<PeerFile> for Peer {
 	type Error = String;
 
-	fn try_from(file: DialFile) -> Result<Self, Self::Error> {
+	fn try_from(file: PeerFile) -> Result<Self, Self::Error> {
 		if let Some(key) = file.unknown.keys().next() {
 			return Err(format!("unknown field `{key}`"));
 		}
@@ -843,7 +843,7 @@ impl TryFrom<DialFile> for Dial {
 	}
 }
 
-impl Dial {
+impl Peer {
 	/// Every released spelling this section was parsed from, each paired with what replaced it.
 	pub fn deprecated(&self) -> crate::cli::Deprecated {
 		let mut found = self.target.deprecated();
@@ -851,16 +851,15 @@ impl Dial {
 		found
 	}
 
-	/// Build the [`crate::Client`] that dials this target: [`Client::publish`](crate::Client::publish)
-	/// and [`Client::consume`](crate::Client::consume) reach its URL, and every connection
-	/// starts presenting its tokens.
+	/// Build a [`crate::Client`] from the template whose connections start presenting the
+	/// target's tokens. Pass [`Target::url`] to [`Client::connect`](crate::Client::connect).
 	pub fn init(self, quic: crate::quic::Config) -> crate::Result<crate::Client> {
 		let deprecated = self.target.deprecated();
 		if !deprecated.is_empty() {
 			return Err(crate::Error::Deprecated(deprecated));
 		}
 		let client = self.config.init(quic)?;
-		Ok(client.with_target(self.target.url, self.target.tokens))
+		Ok(client.with_credentials(self.target.tokens))
 	}
 }
 

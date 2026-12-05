@@ -204,10 +204,9 @@ impl Quic {
 
 fn resolve(announces: usize, live_edges: Size, key: &str) -> anyhow::Result<moq_net::session::Limits> {
 	// Zero live edges would shed every track's newest group, never what a relay wants.
-	live_edges.nonzero(key)?;
 	let mut limits = moq_net::session::Limits::default();
 	limits.announces = announces;
-	limits.live_edges = live_edges.resolve()?;
+	limits.live_edges = live_edges.resolve_nonzero(key)?;
 	Ok(limits)
 }
 

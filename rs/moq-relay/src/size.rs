@@ -31,22 +31,15 @@ impl Size {
 		})
 	}
 
-	/// Whether this is an explicit zero.
-	pub(crate) fn is_zero(&self) -> bool {
-		match self.0 {
-			None => false,
-			Some(Amount::Bytes(bytes)) => bytes == 0,
-			Some(Amount::Percent(percent)) => percent == 0.0,
-		}
-	}
-
-	/// Refuse a zero for `key`, a bound where zero bytes is never useful: write `none` instead.
-	pub(crate) fn nonzero(&self, key: &str) -> anyhow::Result<()> {
+	/// [`Self::resolve`], refusing a limit that comes to zero bytes for `key`, a bound where
+	/// zero is never useful: write `none` instead.
+	pub(crate) fn resolve_nonzero(&self, key: &str) -> anyhow::Result<Option<u64>> {
+		let bytes = self.resolve()?;
 		anyhow::ensure!(
-			!self.is_zero(),
-			"{key} = 0 is refused: write \"none\" for no bound, or a size above zero"
+			bytes != Some(0),
+			"{key} = {self} is refused: write \"none\" for no bound, or a size above zero"
 		);
-		Ok(())
+		Ok(bytes)
 	}
 }
 
@@ -135,10 +128,6 @@ mod tests {
 	fn parses_none_zero_bytes_and_percent() {
 		assert_eq!("none".parse::<Size>().unwrap(), Size::NONE);
 		assert_eq!("0".parse::<Size>().unwrap(), Size::from(0));
-		assert!("0".parse::<Size>().unwrap().is_zero());
-		assert!("0%".parse::<Size>().unwrap().is_zero());
-		assert!("0GiB".parse::<Size>().unwrap().is_zero());
-		assert!(!Size::NONE.is_zero());
 		assert_eq!("8GiB".parse::<Size>().unwrap(), Size::from(8 << 30));
 		assert_eq!("512MB".parse::<Size>().unwrap(), Size::from(512_000_000));
 		assert_eq!("1073741824".parse::<Size>().unwrap(), Size::from(1 << 30));
@@ -165,10 +154,14 @@ mod tests {
 
 	#[test]
 	fn zero_is_refused_where_it_meant_none() {
-		let err = Size::from(0).nonzero("cache.headroom").unwrap_err().to_string();
+		let err = Size::from(0).resolve_nonzero("cache.headroom").unwrap_err().to_string();
 		assert!(err.contains("cache.headroom") && err.contains("\"none\""), "{err}");
-		assert!(Size::NONE.nonzero("cache.headroom").is_ok());
-		assert!(Size::from(1).nonzero("cache.headroom").is_ok());
+		for zero in ["0", "0%", "0GiB", "0.0000000000001%"] {
+			let size: Size = zero.parse().unwrap();
+			assert!(size.resolve_nonzero("cache.headroom").is_err(), "{zero}");
+		}
+		assert_eq!(Size::NONE.resolve_nonzero("cache.headroom").unwrap(), None);
+		assert_eq!(Size::from(1).resolve_nonzero("cache.headroom").unwrap(), Some(1));
 	}
 
 	/// What a config file holds reads back as the same size, and an integer reads as bytes.

@@ -379,11 +379,11 @@ the cache at an absolute size. `headroom = "none"` removes the governor, so the
 cache grows without bound unless `capacity` is set: only run that where every
 publisher is trusted.
 
-Every size here and in `[limits]` takes bytes (`"8GiB"`, `"512MB"`, or a plain
-number), a percentage of memory (`"10%"`), or `"none"` for no bound. Zero means
-zero bytes: `capacity = "0"` caches nothing past each track's newest group, and a
-zero `headroom` or `live_edges` is refused at startup, so write `"none"` to turn
-either off.
+`cache.capacity`, `cache.headroom`, and `limits.{client,peer}.live_edges` take
+bytes (`"8GiB"`, `"512MB"`, or a plain number), a percentage of memory (`"10%"`),
+or `"none"` for no bound. Zero means zero bytes: `capacity = "0"` targets nothing
+past each track's newest group, and a `headroom` or `live_edges` that comes to
+zero bytes is refused at startup, so write `"none"` to turn either off.
 
 `capacity` is a byte target, repaid as active publishers write. `duration`
 (30s by default) sets the cache idle window. The cache rounds whole milliseconds

@@ -34,7 +34,7 @@ const GOVERNOR_INTERVAL: Duration = Duration::from_secs(5);
 pub struct Config {
 	/// Target bytes of cached group payload, e.g. "8GiB", "512MB", or a
 	/// percentage of memory like "75%" (respecting the cgroup limit when set).
-	/// Unbounded when unset or "none", apart from what `headroom` frees; "0" caches
+	/// Unbounded when unset or "none", apart from what `headroom` frees; "0" targets
 	/// nothing past each track's newest group.
 	///
 	/// A target that usage converges toward as tracks write, not a hard limit, and it
@@ -118,8 +118,7 @@ impl Config {
 			Some(headroom) => headroom,
 			None => DEFAULT_HEADROOM.parse().expect("the default headroom parses"),
 		};
-		headroom.nonzero("cache.headroom")?;
-		let headroom = headroom.resolve()?;
+		let headroom = headroom.resolve_nonzero("cache.headroom")?;
 		let capacity = self.capacity.map(|capacity| capacity.resolve()).transpose()?.flatten();
 		let duration = self.duration.map(Into::into);
 		let config = cache::Config::default()

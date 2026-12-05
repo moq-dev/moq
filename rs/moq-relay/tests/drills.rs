@@ -305,8 +305,8 @@ impl Drop for RelayHost {
 /// The WebSocket fallback is off on purpose: these drills are about the QUIC
 /// path, and a silent fallback would grade a different transport than the one
 /// under test.
-fn client(url: &url::Url) -> moq_tokio::Client {
-	client_over(url, quic())
+fn client() -> moq_tokio::Client {
+	client_over(quic())
 }
 
 /// The drills' QUIC tuning for a client.
@@ -323,20 +323,15 @@ fn quic() -> moq_tokio::quic::Config {
 }
 
 /// [`client`], with `quic` as its transport tuning.
-fn client_over(url: &url::Url, quic: moq_tokio::quic::Config) -> moq_tokio::Client {
-	let mut target = moq_tokio::connect::Dial::default();
-	target.config = dial();
-	target.target.url = Some(url.clone());
-	target.init(quic).expect("client init")
+fn client_over(quic: moq_tokio::quic::Config) -> moq_tokio::Client {
+	dial().init(quic).expect("client init")
 }
 
 /// [`client_over`], speaking only `version`.
-fn client_on(url: &url::Url, quic: moq_tokio::quic::Config, version: moq_net::Version) -> moq_tokio::Client {
-	let mut target = moq_tokio::connect::Dial::default();
-	target.config = dial();
-	target.config.version = vec![version];
-	target.target.url = Some(url.clone());
-	target.init(quic).expect("client init")
+fn client_on(quic: moq_tokio::quic::Config, version: moq_net::Version) -> moq_tokio::Client {
+	let mut config = dial();
+	config.version = vec![version];
+	config.init(quic).expect("client init")
 }
 
 /// How a drill's clients, and a relay dialing a peer, connect: trusting the
@@ -473,7 +468,7 @@ async fn cancel_under_backpressure_releases_the_reader(lane: Lane) {
 		.expect("create track");
 	let publish_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_publisher(&publisher)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -486,7 +481,7 @@ async fn cancel_under_backpressure_releases_the_reader(lane: Lane) {
 	let subscribed = subscriber.consume();
 	let subscribe_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -555,7 +550,7 @@ async fn cancel_under_backpressure_releases_the_reader(lane: Lane) {
 	let rejoined = rejoin.consume();
 	let rejoin_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_subscriber(rejoin)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -606,7 +601,7 @@ async fn relay_killed_mid_group_aborts_then_resumes(lane: Lane) {
 		.expect("create track");
 	let publish_loop = kio::clock::timeout(
 		TIMEOUT,
-		client(&url).publish(publisher.consume()).expect("no connect url"),
+		client().with_publisher(publisher.consume()).connect(url.clone()),
 	)
 	.await
 	.expect("publisher connect timed out")
@@ -614,7 +609,7 @@ async fn relay_killed_mid_group_aborts_then_resumes(lane: Lane) {
 
 	let subscriber = moq_tokio::origin::spawn();
 	let subscribed = subscriber.consume();
-	let subscribe_loop = kio::clock::timeout(TIMEOUT, client(&url).consume(subscriber).expect("no connect url"))
+	let subscribe_loop = kio::clock::timeout(TIMEOUT, client().with_subscriber(subscriber).connect(url.clone()))
 		.await
 		.expect("subscriber connect timed out")
 		.expect("subscriber connect failed");
@@ -731,7 +726,7 @@ async fn interrupted_publisher_republishes_new_content(lane: Lane) {
 	let subscribed = subscriber.consume();
 	let subscribe_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -751,7 +746,7 @@ async fn interrupted_publisher_republishes_new_content(lane: Lane) {
 		.expect("create track");
 	let first_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_publisher(&first)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -792,7 +787,7 @@ async fn interrupted_publisher_republishes_new_content(lane: Lane) {
 		.expect("re-create track");
 	let second_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_publisher(&second)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -1098,7 +1093,7 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 	let url = publish_path.url.clone();
 	let publish_session = kio::clock::timeout(
 		TIMEOUT,
-		client_on(&url, credit(lane, quic()), lite07)
+		client_on(credit(lane, quic()), lite07)
 			.with_publisher(&publisher)
 			.with_reconnect(false)
 			.connect(url),
@@ -1113,7 +1108,7 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 	let url = subscribe_path.url.clone();
 	let subscribe_session = kio::clock::timeout(
 		TIMEOUT,
-		client_on(&url, credit(lane, quic()), downstream)
+		client_on(credit(lane, quic()), downstream)
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
 			.connect(url),
@@ -1404,7 +1399,7 @@ async fn no_publisher_never_delivers(lane: Lane) {
 	let subscribed = subscriber.consume();
 	let session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -1654,7 +1649,7 @@ async fn a_stale_peer_link_drains_its_routes_until_heard() {
 	broadcast.announce().expect("announce");
 	let _publish = kio::clock::timeout(
 		TIMEOUT,
-		client(&origin.url())
+		client()
 			.with_publisher(&publisher)
 			.with_reconnect(false)
 			.connect(origin.url()),

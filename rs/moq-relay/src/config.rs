@@ -44,7 +44,13 @@ pub struct Config {
 	/// The released `[client]` table, kept so [`Config::resolve`] can name `[connect]`.
 	#[serde(default, skip_serializing)]
 	#[usage(skip)]
-	pub(crate) client: Option<moq_tokio::connect::Config>,
+	pub(crate) client: Option<moq_tokio::connect::Peer>,
+
+	/// The released `--connect` and `--connect-token`, which the relay never dialed:
+	/// parsed only so [`Config::resolve`] can name `[cluster]` instead.
+	#[usage(flatten)]
+	#[serde(skip)]
+	pub(crate) target: Target,
 
 	/// QUIC transport tuning (`--quic-*`), shared by the dial and accept sides:
 	/// these knobs mean the same thing whichever way the connection was opened.
@@ -147,6 +153,21 @@ pub struct Config {
 struct Cli {
 	#[usage(flatten)]
 	config: Config,
+}
+
+/// The released dial-target flags a relay never read, kept hidden to name their replacement.
+#[derive(usage_rs::Args, Clone, Debug, Default)]
+#[usage(unknown_flags = "error", args_override_self = false)]
+pub(crate) struct Target {
+	#[usage(name = "connect", long = "connect", env = "MOQ_CONNECT", hide = true)]
+	url: Option<String>,
+	#[usage(
+		name = "connect-token",
+		long = "connect-token",
+		env = "MOQ_CONNECT_TOKEN",
+		hide = true
+	)]
+	tokens: Option<String>,
 }
 
 /// The `moq-relay` binary's own command-line spec: every flag and environment
@@ -336,6 +357,22 @@ impl Config {
 		if let Some(client) = &self.client {
 			deprecated.toml("[client]", "[connect]", None);
 			deprecated.extend(client.deprecated());
+		}
+		if self.target.url.is_some() {
+			deprecated.changed(
+				"--connect",
+				Some("MOQ_CONNECT"),
+				"--cluster-connect / MOQ_CLUSTER_CONNECT",
+				"the relay dials only its cluster peers",
+			);
+		}
+		if self.target.tokens.is_some() {
+			deprecated.changed(
+				"--connect-token",
+				Some("MOQ_CONNECT_TOKEN"),
+				"--cluster-token / MOQ_CLUSTER_TOKEN",
+				"or a `token` on a cluster.connect peer",
+			);
 		}
 		deprecated
 	}
@@ -767,16 +804,24 @@ mod tests {
 		}
 	}
 
-	/// The relay's `[connect]` is only the dial template: a URL or tokens there, from a
-	/// flag or the file, fail to parse, since cluster peers and their credentials come
-	/// from `[cluster]`. The rest of `[connect]` still resolves.
+	/// The relay's `[connect]` is only the dial template: a URL or tokens there are
+	/// refused, a flag naming the `[cluster]` setting that replaces it and a file key as
+	/// unknown. The rest of `[connect]` still resolves.
 	#[test]
 	fn connect_url_and_tokens_are_unknown() {
 		if !test_env::Env::without(&["MOQ_CONNECT", "MOQ_CONNECT_TOKEN"]).isolate() {
 			return;
 		}
-		assert!(Config::parse(["moq-relay", "--connect", "https://peer.example/"]).is_err());
-		assert!(Config::parse(["moq-relay", "--connect-token", "secret"]).is_err());
+		let refusal = |argv: &[&str]| {
+			Config::parse(argv.iter().copied())
+				.and_then(Config::resolve)
+				.expect_err("must refuse")
+				.to_string()
+		};
+		let err = refusal(&["moq-relay", "--connect", "https://peer.example/"]);
+		assert!(err.contains("--cluster-connect"), "{err}");
+		let err = refusal(&["moq-relay", "--connect-token", "secret"]);
+		assert!(err.contains("--cluster-token"), "{err}");
 
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("relay.toml");

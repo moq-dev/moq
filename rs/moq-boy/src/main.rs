@@ -72,7 +72,7 @@ pub struct Config {
 
 	/// The MoQ client configuration.
 	#[usage(flatten)]
-	pub client: moq_tokio::connect::Dial,
+	pub client: moq_tokio::connect::Peer,
 
 	/// QUIC transport tuning (`--quic-*`).
 	#[usage(flatten)]

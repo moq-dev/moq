@@ -61,7 +61,7 @@ pub struct Args {
 
 	/// The relay to dial and how.
 	#[usage(flatten)]
-	client: moq_tokio::connect::Dial,
+	client: moq_tokio::connect::Peer,
 
 	/// QUIC transport tuning (`--quic-*`).
 	#[usage(flatten)]

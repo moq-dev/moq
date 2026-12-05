@@ -88,7 +88,7 @@ pub struct Config {
 	/// The MoQ client (QUIC/TLS) configuration.
 	#[usage(flatten)]
 	#[serde(default)]
-	pub client: moq_tokio::connect::Dial,
+	pub client: moq_tokio::connect::Peer,
 
 	/// QUIC transport tuning (`--quic-*`).
 	#[usage(flatten)]

@@ -524,9 +524,7 @@ async fn spawn_moq(
 			dialer = dialer.with_subscriber(origin.clone());
 		}
 
-		// Both directions ride one connection, so this dials directly rather than
-		// through `Client::publish` / `Client::consume`, which each attach a single
-		// direction and dial the same URL.
+		// Both directions ride one connection.
 		let reconnect = dialer.connect(url);
 		// Read before the handle moves into the task. This allocator is persistent: it
 		// survives reconnects, granting `None` while down, so it can be wired up before
