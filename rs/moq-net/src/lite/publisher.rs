@@ -3217,8 +3217,8 @@ fn track_producer(name: impl Into<Arc<str>>) -> track::Producer {
 #[cfg(test)]
 mod test {
 	use super::*;
-	use crate::frame::Frame;
 	use crate::Timestamp;
+	use crate::frame::Frame;
 
 	/// A pre-06 wire is served from the live edge when it names no start: those drafts
 	/// define an absent `Group Start` as the latest group, and Lite01/02 additionally get
