@@ -335,7 +335,10 @@ impl Refresh {
 		// The dialed query stays as dialed: the attached credential rides `token`,
 		// whatever bytes it holds.
 		let mut facts = source.request.clone();
-		facts.token = Some(moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, request.token().to_vec()));
+		facts.token = Some(moq_auth::Token::new(
+			moq_auth::Token::OUT_OF_BAND,
+			request.token().to_vec(),
+		));
 		if self.waiting.len() >= 2 * self.survivors.max(1) {
 			self.waiting.retain(|waiting| !waiting.withdrawn());
 			self.survivors = self.waiting.len();

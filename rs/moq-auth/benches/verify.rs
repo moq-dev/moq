@@ -148,10 +148,7 @@ fn generate(root: &Path) {
 		std::fs::create_dir_all(dir.join("dir")).unwrap();
 		public.to_file(dir.join("key.jwk")).unwrap();
 		public.to_file(dir.join("dir").join(format!("{id}.jwk"))).unwrap();
-		KeySet::new([public])
-			.unwrap()
-			.to_file(dir.join("set.jwks"))
-		.unwrap();
+		KeySet::new([public]).unwrap().to_file(dir.join("set.jwks")).unwrap();
 		write(&dir.join("token"), &key.sign(&valid()).unwrap());
 		if algorithm == Algorithm::ES256 {
 			let expired = claims(kio::clock::Manual::WALL_START - Duration::from_secs(1));

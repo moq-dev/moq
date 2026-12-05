@@ -286,7 +286,11 @@ pub struct Lost {
 impl Lost {
     /// A packet of `bytes` sent at `sent` carrying `packet`.
     pub fn new(sent: Instant, bytes: u16, packet: Packet) -> Self {
-        Self { sent, bytes, packet }
+        Self {
+            sent,
+            bytes,
+            packet,
+        }
     }
 }
 

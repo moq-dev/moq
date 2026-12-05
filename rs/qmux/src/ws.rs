@@ -520,7 +520,9 @@ impl Server {
 			.clone()
 			.with_negotiated(version, protocol)
 			.until(deadline)?;
-		WsTransport::new(ws, Address::Uri).start(Side::Server, config, Transport).await
+		WsTransport::new(ws, Address::Uri)
+			.start(Side::Server, config, Transport)
+			.await
 	}
 }
 

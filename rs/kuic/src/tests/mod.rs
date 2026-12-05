@@ -8887,7 +8887,11 @@ fn upload(
 #[test]
 fn default_controller_supports_bandwidth_probing() {
 	let factory = transport::Config::default().congestion;
-	let controller = factory.build(congestion::Init::new(Instant::now(), INITIAL_MTU, Duration::from_millis(333)));
+	let controller = factory.build(congestion::Init::new(
+		Instant::now(),
+		INITIAL_MTU,
+		Duration::from_millis(333),
+	));
 	assert!(controller.probes());
 	assert!(controller.metrics().pacing_rate.is_some());
 }

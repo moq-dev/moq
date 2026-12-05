@@ -224,7 +224,9 @@ pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 	limits.validate()?;
 	let capped = |rate: Option<kuic::Rate>| matches!(rate, Some(kuic::Rate::BytesPerSecond(_)));
 	if capped(limits.receive_rate) || capped(limits.send_rate) {
-		return Err(crate::Error::InvalidConfig("qmux does not pace, so it takes no rate cap"));
+		return Err(crate::Error::InvalidConfig(
+			"qmux does not pace, so it takes no rate cap",
+		));
 	}
 	if let Some(window) = limits.receive_window
 		&& window.get() < moq_net::transport::MIN_RECEIVE_WINDOW

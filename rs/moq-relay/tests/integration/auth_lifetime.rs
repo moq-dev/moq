@@ -2119,7 +2119,10 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 		assert_eq!(attach.query.as_deref(), Some("jwt=token"), "{scheme}");
 		assert_eq!(
 			attach.token,
-			Some(moq_auth::Token::new(moq_auth::Token::OUT_OF_BAND, b"replacement".to_vec())),
+			Some(moq_auth::Token::new(
+				moq_auth::Token::OUT_OF_BAND,
+				b"replacement".to_vec()
+			)),
 			"{scheme}"
 		);
 		let b_read = kio::clock::timeout(TIMEOUT, read.follow("b/cam", None).unwrap().available())

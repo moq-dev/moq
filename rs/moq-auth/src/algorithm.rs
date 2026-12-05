@@ -132,54 +132,18 @@ mod tests {
 
 	#[test]
 	fn test_algorithm_to_jsonwebtoken_algorithm() {
-		assert_eq!(
-			Algorithm::HS256.jwt(),
-			jsonwebtoken::Algorithm::HS256
-		);
-		assert_eq!(
-			Algorithm::HS384.jwt(),
-			jsonwebtoken::Algorithm::HS384
-		);
-		assert_eq!(
-			Algorithm::HS512.jwt(),
-			jsonwebtoken::Algorithm::HS512
-		);
-		assert_eq!(
-			Algorithm::ES256.jwt(),
-			jsonwebtoken::Algorithm::ES256
-		);
-		assert_eq!(
-			Algorithm::ES384.jwt(),
-			jsonwebtoken::Algorithm::ES384
-		);
-		assert_eq!(
-			Algorithm::RS256.jwt(),
-			jsonwebtoken::Algorithm::RS256
-		);
-		assert_eq!(
-			Algorithm::RS384.jwt(),
-			jsonwebtoken::Algorithm::RS384
-		);
-		assert_eq!(
-			Algorithm::RS512.jwt(),
-			jsonwebtoken::Algorithm::RS512
-		);
-		assert_eq!(
-			Algorithm::PS256.jwt(),
-			jsonwebtoken::Algorithm::PS256
-		);
-		assert_eq!(
-			Algorithm::PS384.jwt(),
-			jsonwebtoken::Algorithm::PS384
-		);
-		assert_eq!(
-			Algorithm::PS512.jwt(),
-			jsonwebtoken::Algorithm::PS512
-		);
-		assert_eq!(
-			Algorithm::EdDSA.jwt(),
-			jsonwebtoken::Algorithm::EdDSA
-		);
+		assert_eq!(Algorithm::HS256.jwt(), jsonwebtoken::Algorithm::HS256);
+		assert_eq!(Algorithm::HS384.jwt(), jsonwebtoken::Algorithm::HS384);
+		assert_eq!(Algorithm::HS512.jwt(), jsonwebtoken::Algorithm::HS512);
+		assert_eq!(Algorithm::ES256.jwt(), jsonwebtoken::Algorithm::ES256);
+		assert_eq!(Algorithm::ES384.jwt(), jsonwebtoken::Algorithm::ES384);
+		assert_eq!(Algorithm::RS256.jwt(), jsonwebtoken::Algorithm::RS256);
+		assert_eq!(Algorithm::RS384.jwt(), jsonwebtoken::Algorithm::RS384);
+		assert_eq!(Algorithm::RS512.jwt(), jsonwebtoken::Algorithm::RS512);
+		assert_eq!(Algorithm::PS256.jwt(), jsonwebtoken::Algorithm::PS256);
+		assert_eq!(Algorithm::PS384.jwt(), jsonwebtoken::Algorithm::PS384);
+		assert_eq!(Algorithm::PS512.jwt(), jsonwebtoken::Algorithm::PS512);
+		assert_eq!(Algorithm::EdDSA.jwt(), jsonwebtoken::Algorithm::EdDSA);
 	}
 
 	#[test]

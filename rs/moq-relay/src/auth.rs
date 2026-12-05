@@ -1095,7 +1095,9 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 	};
 	let mut out = auth.request(transport, path);
 	out.query = request.query().map(str::to_owned);
-	out.token = request.token().map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
+	out.token = request
+		.token()
+		.map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
 	out.remote = request.remote_addr();
 	out.local = request.local_addr();
 	// Only the SNI: a WebTransport CONNECT authority or WebSocket `Host` is client-chosen
@@ -1122,7 +1124,9 @@ pub(crate) fn request_for_setup(
 	};
 	let mut request = auth.request(transport, if path.is_empty() { "/" } else { path });
 	request.query = query;
-	request.token = setup.token().map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
+	request.token = setup
+		.token()
+		.map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
 	request.role = setup.role().and_then(role);
 	request.implementation = setup.peer_implementation().map(str::to_owned);
 	request

@@ -207,10 +207,7 @@ impl Server {
 	/// The returned session reports the client's certificate chain, when the
 	/// `rustls::ServerConfig` asked for one and the client presented it, and the
 	/// SNI it sent (see [`Session::peer_certificates`] and [`Session::server_name`]).
-	pub async fn accept(
-		&self,
-		stream: TcpStream,
-	) -> Result<(Session, Driver<Transport>), Error> {
+	pub async fn accept(&self, stream: TcpStream) -> Result<(Session, Driver<Transport>), Error> {
 		let deadline = self.session.handshake_deadline()?;
 		let alpns = self.alpns();
 		// Refuse a config any accepted version would refuse before the handshake.
