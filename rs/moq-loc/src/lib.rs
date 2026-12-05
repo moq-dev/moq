@@ -30,6 +30,10 @@
 use bytes::{Buf, Bytes, BytesMut};
 use moq_net::{BoundsExceeded, DecodeError, EncodeError, Timescale, varint};
 
+/// Test support for the `fuzz/` harness: the target body and its seeds.
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz;
+
 /// Property IDs recognized by this implementation.
 const PROP_TIMESCALE: u64 = 0x08;
 const PROP_TIMESTAMP: u64 = 0x10;

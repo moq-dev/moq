@@ -13,7 +13,7 @@ set working-directory := '..'
 # needs a nightly toolchain and sanitizer flags, so `just rs fuzz` is the one recipe
 # that may compile it. Every `--workspace` below therefore carries this, as does
 # sh/rs/select.sh, since it cannot read this.
-no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz"
+no_fuzz := "--exclude moq-net-fuzz --exclude kuic-fuzz --exclude moq-mux-fuzz --exclude kuic-sock-fuzz --exclude moq-uring-fuzz --exclude qmux-fuzz --exclude moq-auth-fuzz --exclude moq-archive-fuzz --exclude moq-loc-fuzz"
 
 default:
     just check
@@ -453,11 +453,12 @@ doctest *args:
 miri *args:
     bash sh/rs/miri.sh "$@"
 
-# Run kio's thread-spawning unit tests under Miri across many scheduler seeds (nightly with miri). Random schedules, not exhaustive: a pass is evidence, not proof.
+# Run thread-spawning unit tests in kio and moq-net across Miri scheduler seeds (nightly with miri). A pass covers only the sampled schedules.
+[positional-arguments]
 miri-seeds seeds="8":
-    bash sh/rs/miri-seeds.sh {{ seeds }}
+    bash sh/rs/miri-seeds.sh "$1"
 
-# Run kio's library tests under ThreadSanitizer (nightly with rust-src, Linux). Observes the schedules that happen to run: a pass is evidence, not proof.
+# Run kio's and moq-net's library tests under ThreadSanitizer (nightly with rust-src, Linux). A pass covers only the schedules exercised.
 tsan:
     bash sh/rs/tsan.sh
 
