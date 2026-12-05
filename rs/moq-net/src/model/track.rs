@@ -17213,9 +17213,8 @@ impl Request {
 	}
 
 	/// Ask for a track again on the state its last producer left, so the readers still
-	/// waiting on it are served by the producer accepting this.
-	/// Ask for a dropped track again, its handle of `generation` already counted in by
-	/// [`FillState::retire`](fill::FillState::retire).
+	/// waiting on it are served by the producer accepting this. Its handle of `generation` was
+	/// already counted in by [`FillState::retire`](fill::FillState::retire).
 	fn renew(name: Arc<str>, state: kio::Producer<TrackState>, home: broadcast::Home, generation: u64) -> Self {
 		let fills = state.read().fills.clone();
 		let dynamic = Requests {
