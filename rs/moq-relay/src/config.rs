@@ -356,7 +356,18 @@ impl Config {
 		}
 		if let Some(client) = &self.client {
 			deprecated.toml("[client]", "[connect]", None);
-			deprecated.extend(client.deprecated());
+			deprecated.extend(client.config.deprecated());
+			// `[connect]` has no target: a released peer URL or token belongs in `[cluster]`.
+			if client.target.url.is_some() || !client.target.deprecated().is_empty() {
+				deprecated.toml(
+					"[client] url",
+					"cluster.connect",
+					Some("the relay dials only its cluster peers"),
+				);
+			}
+			if !client.target.tokens.is_empty() {
+				deprecated.toml("[client] tokens", "cluster.token", None);
+			}
 		}
 		if self.target.url.is_some() {
 			deprecated.changed(
@@ -834,6 +845,22 @@ mod tests {
 				.expect_err("must refuse")
 				.to_string();
 			assert!(err.contains("unknown field"), "{section}: {err}");
+		}
+
+		// A released `[client]` peer URL points at `[cluster]`, not at a `[connect]` key that is refused.
+		for section in [
+			"[client]\nconnect = 'https://peer.example/'\n",
+			"[client]\nurl = 'https://peer.example/'\n",
+		] {
+			std::fs::write(&path, section).unwrap();
+			let err = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()])
+				.and_then(Config::resolve)
+				.expect_err("must refuse")
+				.to_string();
+			assert!(
+				err.contains("cluster.connect") && !err.contains("-> url"),
+				"{section}: {err}"
+			);
 		}
 
 		let rest = Config::parse([
