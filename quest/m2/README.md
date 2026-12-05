@@ -119,8 +119,8 @@ native crates, and public APIs, and all of them have landed.
 
 Non-breaking findings from the same audit live in
 [m0](/quest/m0/README.md) (release-cut pipeline and packaging blockers),
-[m3](/quest/m3/README.md) (softer edge cases and low-severity cleanups), and
-[m3/fuzz-binary-parsers](/quest/m3/fuzz-binary-parsers.md) (binary-parser fuzz targets).
+[m3](/quest/m3/README.md) (softer edge cases and low-severity cleanups); its
+binary-parser fuzz targets have since landed.
 
 Decided 2026-11-23 (maintainer): ✅ the cut waits for a
 safe on-demand drop and deleting `abort_unwanted`, so 0.22 never
