@@ -252,6 +252,7 @@ pub(crate) fn redact(url: &url::Url) -> url::Url {
 
 impl Error {
 	/// An HTTP failure, kept opaque so the HTTP client stays out of this crate's API.
+	#[cfg(feature = "async")]
 	pub(crate) fn http(err: reqwest::Error) -> Self {
 		// reqwest prints the full URL in its error, and a playlist or segment URL
 		// routinely carries a signed token in its query.
@@ -288,6 +289,7 @@ mod tests {
 		assert!(!Error::Moq(moq_net::Error::Stream(moq_net::StreamError::NotFound)).is_denied());
 	}
 
+	#[cfg(feature = "async")]
 	#[tokio::test]
 	async fn http_error_redacts_url() {
 		// A freed port refuses the connection, so reqwest fails with the dialed URL attached.
