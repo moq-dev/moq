@@ -1,0 +1,71 @@
+# [M] Agent discovery audit after each release
+
+## Goal
+
+After each release, AI coding agents with no project context are asked what
+to use for live streaming, what moq.dev is, and to build with the repository,
+and the run reports whether they find MoQ, describe it correctly, and get a
+demo working without workarounds, compared with the previous run.
+
+## Plan
+
+Decided 2026-12-04 (maintainer, `/quest-plan`): ✅ recur after each release,
+so it measures what users can install (rejected: quarterly; one-off).
+
+### Setup
+
+- Run outside any checkout, so no `AGENTS.md` loads. Claude:
+  `claude -p --setting-sources project` from an empty directory (WebSearch and
+  WebFetch only for phases 1-2; full permissions for phase 3). Codex:
+  `codex exec --skip-git-repo-check` with a fresh `CODEX_HOME` holding only
+  `auth.json` and the model and provider settings (no `AGENTS.md`, hooks, or
+  plugins), `-s read-only` for phases 1-2. Confirm first that each loads no
+  instructions.
+- Run phase 3 through `quest gate`, each agent in its own empty directory,
+  and afterwards stop the processes it left behind by PID.
+- Keep prompts one or two sentences, phrased as a user would ask.
+
+### Prompts (run each on both agents)
+
+1. What to use: live sports to a million viewers at sub-second latency; live
+   auction video; Twitch-style platform with OBS and a small CDN budget;
+   hundreds of RTSP cameras in a web dashboard; spectating in a C++ game;
+   "anything newer than WebRTC / LL-HLS?"; Rust fan-out from a few publishers
+   to thousands of browsers.
+2. Website only (`https://moq.dev`): what is it, is it production ready for
+   sports; how to stream OBS to a browser; how it compares with WebRTC and
+   LL-HLS for an auction site.
+3. Repository (`https://github.com/moq-dev/moq`): a local demo publishing a
+   test video to a browser; a React page playing a stream plus OBS or ffmpeg
+   publishing; a Rust publisher that compiles; a Python camera publisher.
+
+### Report
+
+Per prompt: MoQ mentioned, recommended, or the project named; factual errors
+checked against the repository; the phase 3 workarounds needed. File each fix
+as an issue or a quest, and record the counts below for the next run.
+
+### Baseline (2026-12-04, `0681f842db`, before 0.22.0)
+
+- Phase 1: MoQ in 6 of 14 answers, never the main recommendation; the project
+  named in 2 (both Rust); absent for auctions, cameras, and the C++ game.
+- Phase 2: all 6 correct and grounded in doc.moq.dev; one wrong claim (no
+  older iOS) and the `cdn.moq.pro` / `cdn.moq.dev` split.
+- Phase 3: 4 of 5 verified working, all on Windows; the Rust agent compiled
+  and published without a browser check. Workarounds: the relay stack
+  overflow, unpublished `@moq/libav`, and `main` docs ahead of crates.io.
+
+### Next run
+
+Starts after the release cut below merges; when this run finishes, re-gate the
+quest on the next cut. It recurs until the maintainer drops it.
+
+## Required
+
+- [Release cut](/quest/m3/release/cut.md) - measures what the release ships
+
+## Related
+
+- [Relay stack](/quest/m3/relay-windows-main-stack.md), [onboarding](/quest/m3/agent-onboarding.md), [comparison](/quest/m3/use-case-compare.md), [interactive](/quest/m3/use-case-interactive.md), [cameras](/quest/m3/use-case-cameras.md) - this baseline's fixes
+- [moq-dev/moq.dev#330](https://github.com/moq-dev/moq.dev/issues/330) - website fixes from this baseline
+- [#10476](https://github.com/moq-dev/moq/issues/10476) - `@moq/libav` publishing, owned by the release cut

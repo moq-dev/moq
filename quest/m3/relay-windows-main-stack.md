@@ -1,0 +1,39 @@
+# [S] Debug moq-relay fits Windows's 1 MiB main stack
+
+## Goal
+
+A debug `moq-relay` on native Windows accepts a publisher and a browser viewer
+without overflowing the main thread's 1 MiB stack, by shrinking or boxing the
+oversized futures rather than raising the stack size.
+
+Non-goals: raising the Windows linker stack size, release-build tuning, or
+changing relay behavior.
+
+## Plan
+
+- Found by the 2026-12-04 agent discovery audit: two agents following
+  `doc/setup/dev.md` on Windows independently hit `thread 'main' has overflowed
+  its stack` in debug `moq-relay.exe` as soon as a publisher connected (3 of 3
+  runs at `0681f842db`), and both worked around it with
+  `-C link-arg=/STACK:8388608`.
+- Same class as `moq` itself, fixed by
+  [moq-dev/moq#10563](https://github.com/moq-dev/moq/pull/10563): follow its
+  approach (decided there: box, don't raise the stack) and its regression test,
+  `rs/moq-cli/tests/integration/stack.rs`.
+- `#[tokio::main]` polls `Relay::load(config).await?.run()` on the main thread
+  (`rs/moq-relay/src/main.rs`), so find which per-session future runs inline on
+  it rather than on a worker. Measure with `size_of_val` / `clippy::large_futures`
+  and box at the oversized boundaries.
+- Verify on Windows with the `just dev` demo path: relay, `just pub bbb`, and a
+  browser watch page, on a debug build.
+
+Public API: none. Wire: none.
+
+## Hosts
+
+- windows - only Windows's 1 MiB main stack overflows
+
+## Related
+
+- [Windows test fixes](/quest/m3/windows-test-fixes.md) - other native Windows failures
+- [Agent discovery audit](/quest/m3/agent-discovery-audit.md) - found this
