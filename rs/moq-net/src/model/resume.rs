@@ -17133,8 +17133,8 @@ mod test {
 			Some(Err(Error::Unsupported))
 		));
 
-		// A half-read dense Draft-22 frame 1 (timestamp = group start, dense ID 1) resumes
-		// onto a healthy whole Draft-23 copy whose frame 1 carries sparse moq-timestamp ID 33.
+		// A half-read frame 1 of a local copy (timestamp = group start) resumes onto a healthy
+		// whole relayed copy whose frame 1 carries sparse moq-timestamp ID 33.
 		let routes = Producer::new();
 		let front = logical(&routes);
 		let dense = copy();
@@ -17159,7 +17159,7 @@ mod test {
 		drop(frame);
 		dense.clone().abort(Error::Dropped).unwrap();
 
-		// Relayed from a draft-23 publisher, whose Object IDs are timestamps.
+		// Relayed from a moq-transport publisher, whose Object IDs are timestamps.
 		let mut info = crate::track::Info::timed();
 		info.properties = Some(Arc::new(crate::model::object::TrackProperties {
 			version: crate::ietf::Version::Draft23,
