@@ -646,13 +646,14 @@ four crates; Drop).
   `rind::low::generic`. The faster crypto is intended. The next run compares against this point. The 30-day
   comparison, which starts once 11-18's point is the anchor, belongs to [the cost audit](/quest/m3/audit-cost.md).
 
-Triaged 2026-12-05 (agent, scheduled /quest-plan run unattended; recommendations for review), from Nightly
+Triaged 2026-12-05 (agent, scheduled /quest-plan run), from Nightly
 [47539293240](https://github.com/moq-dev/moq/actions/runs/47539293240) (`8cdf41b658`), Instructions
 [47539295349](https://github.com/moq-dev/moq/actions/runs/47539295349) (`8cdf41b658`), and scheduled Interop
 [47378674576](https://github.com/moq-dev/moq/actions/runs/47378674576) (`80db6dacda`, 12-04) and
 [47544385080](https://github.com/moq-dev/moq/actions/runs/47544385080) (`4225487400`, 12-05). TS, Smoke, and Video
 passed on 12-05. This builds on the 12-04 triage in [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626),
-still open.
+still open. Decided 2026-12-05 (maintainer, [moq-dev/moq#10741](https://github.com/moq-dev/moq/pull/10741)):
+✅ land the children below as written in m3 (rejected: fuzz-fill-history to m0; dropping the bench children).
 
 Owned by open PRs:
 - Instructions and `Nightly (Rust supplemental benchmarks)`'s `extra` group: the `parameter_sets` PPS panic, and
