@@ -405,8 +405,16 @@ function fillRun(range: WireRange): Run | undefined {
 	return start === undefined || end === undefined ? undefined : { start, end };
 }
 
-function sameRuns(a: readonly Run[], b: readonly Run[]): boolean {
-	return a.length === b.length && a.every((run, i) => run.start === b[i].start && run.end === b[i].end);
+// Whether two lists hold the same items in order: values by identity, flat records field by field.
+function sameList<T>(a: readonly T[], b: readonly T[]): boolean {
+	return (
+		a.length === b.length &&
+		a.every((x, i) =>
+			typeof x === "object" && x !== null
+				? Object.entries(x).every(([key, value]) => (b[i] as Record<string, unknown>)[key] === value)
+				: x === b[i],
+		)
+	);
 }
 
 /** Subscribe to the peer and own its receive-side protocol tasks.
@@ -3222,10 +3230,10 @@ export class Subscriber {
 				current === undefined ||
 				(refresh === undefined &&
 					priority === sentPriority &&
-					sameRuns(fillGroups, sentFills) &&
+					sameList(fillGroups, sentFills) &&
 					(fillGroups.length === 0 || fills?.order === sentFillOrder) &&
-					sameAsks(asks, sentAsks) &&
-					sameJoins(joins, sentJoins) &&
+					sameList(asks, sentAsks) &&
+					sameList(joins, sentJoins) &&
 					this.#sameSubscription(current, lastSent))
 			) {
 				// Each wake releases the quiet signals too, including when termination wins.
@@ -3478,7 +3486,7 @@ export class Subscriber {
 		for (const run of runs) insertRun(feed, run.start, run.end);
 		const next = { start: pending ? undefined : start, requested: entry.floor, feed };
 		const last = entry.declared;
-		if (last && last.start === next.start && last.requested === next.requested && sameRuns(last.feed, feed)) return;
+		if (last && last.start === next.start && last.requested === next.requested && sameList(last.feed, feed)) return;
 		entry.declared = next;
 		hooks.startTrack(entry.track, next);
 	}
@@ -4267,30 +4275,11 @@ function restates(version: Version, update: SubscribeUpdate, live: SubscribeUpda
 	);
 }
 
-// Whether two lists of live joins asked are the same.
-function sameJoins(a: readonly JoinAsk[], b: readonly JoinAsk[]): boolean {
-	return (
-		a.length === b.length &&
-		a.every(
-			(join, i) =>
-				join.min === b[i].min &&
-				join.end === b[i].end &&
-				join.budget === b[i].budget &&
-				join.since === b[i].since,
-		)
-	);
-}
-
 // The range a copy asks its upstream to place time start `time` with: the group containing it
 // alone, so it delivers nothing another range does not, and readers starting there share it.
 // Mirrors the Rust `probe`.
 function probe(time: bigint): WireRange {
 	return { start: { time }, end: { time } };
-}
-
-// Whether two lists of asks, each a time, are the same.
-function sameAsks(a: readonly bigint[], b: readonly bigint[]): boolean {
-	return a.length === b.length && a.every((time, i) => time === b[i]);
 }
 
 // Whether the live range `range`, once answered, starts at or past group `start`, which the live feed

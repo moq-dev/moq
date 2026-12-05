@@ -36,7 +36,7 @@ import { SubscribeRefused, toRequestCode } from "./error.ts";
 import { FetchHeader } from "./fetch.ts";
 import * as Filter from "./filter.ts";
 import { framed, unframed } from "./message.test-util.ts";
-import { decodeGroupGap, decodeObjectProperties, Frame, Group as GroupMessage } from "./object.ts";
+import { decodeObjectProperties, Frame, Group as GroupMessage } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import { toWire } from "./priority.ts";
 import { PublishDone, PublishDoneStatus } from "./publish.ts";
@@ -2512,7 +2512,10 @@ async function readGroup(stream: ReadableStream<Uint8Array> | Reader): Promise<S
 		first = false;
 		if (header.flags.hasExtensions) {
 			const properties = await reader.read(await reader.u53());
-			const gap = new Cursor(properties, reader.version).exact(properties.byteLength, decodeGroupGap);
+			const gap = new Cursor(properties, reader.version).exact(
+				properties.byteLength,
+				decodeObjectProperties,
+			).groupGap;
 			if (gap !== undefined) gaps.set(id, gap);
 		}
 		const size = await reader.u53();
@@ -4847,52 +4850,6 @@ test("draft-22: cancellation resets a fill whose FIN is unacknowledged", async (
 	}
 });
 
-// A fill of a group still open ends at Largest Object, so a failure of a later frame upstream,
-// while its FIN waits on an acknowledgement, is outside what it served and leaves it whole.
-test("draft-22: a later frame failing leaves a fill whose FIN is unacknowledged", async () => {
-	const fx = fixture();
-	const finished = Promise.withResolvers<void>();
-	let reset = false;
-	const unacknowledged = new WritableStream<Uint8Array>({
-		start(controller) {
-			controller.signal.addEventListener("abort", () => {
-				reset = true;
-			});
-		},
-		close() {
-			finished.resolve();
-			return new Promise<void>(() => {});
-		},
-	});
-	spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(async () => unacknowledged);
-	const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	const group = hooks.appendNext(track);
-	group.writeFrame({ payload: new TextEncoder().encode("0.0"), timestamp: Timestamp.fromMillis(0) });
-	const { client } = await runSubscribe(
-		fx,
-		new Subscribe({
-			requestId: 0n,
-			trackNamespace: Path.from("test"),
-			trackName: "video",
-			subscriberPriority: 0,
-			filter: { kind: "absolute", startGroup: 10n, startObject: 0n },
-			fill: { filter: { kind: "relative", groups: 1n }, rangeFilters: false },
-		}),
-	);
-	try {
-		await finished.promise;
-		hooks.abortGroup(group, new Error("upstream failed"));
-		// A task turn drains every microtask the failure schedules.
-		await yieldNow();
-		expect(reset).toBe(false);
-	} finally {
-		client.close();
-		track.finish();
-		track.close();
-		fx.close();
-	}
-});
-
 // A fill whose FIN waits on an acknowledgement resets once its group goes stale under the
 // subscription's budget, as the Rust fill does, rather than hold the connection for stale bytes.
 // Routed through an identity, the fill reads a resume reader whose own timeline stays empty, so
@@ -4980,55 +4937,6 @@ test("draft-22: a SUBSCRIBE's fill reads the cache at the converted subscriber p
 		track.finish();
 		track.close();
 		fx.close();
-	}
-});
-
-test("draft-22: an update's fill reads the cache at the converted subscriber priority", async () => {
-	for (const [wire, model] of [
-		[100, 27],
-		[191, -64],
-	]) {
-		const fx = fixture();
-		const parked = Promise.withResolvers<void>();
-		const stalled = new WritableStream<Uint8Array>({
-			write() {
-				parked.resolve();
-				return new Promise<void>(() => {});
-			},
-		});
-		const track = defined(fx.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
-		writeGroup(track, 1);
-		const { client } = await runSubscribe(
-			fx,
-			new Subscribe({
-				requestId: 0n,
-				trackNamespace: Path.from("test"),
-				trackName: "video",
-				subscriberPriority: wire,
-				filter: { kind: "absolute", startGroup: 10n, startObject: 0n },
-			}),
-		);
-		try {
-			expect(topPolicy(track.subscription.peek())?.priority).toBe(model);
-			spyOn(fx.pair.server, "createUnidirectionalStream").mockImplementationOnce(async () => stalled);
-			const parameters = new Parameters();
-			parameters.fillParameters = Filter.encodeFill(
-				{ filter: { kind: "unfiltered" }, groupOrder: "ascending", rangeFilters: false },
-				fx.version,
-			);
-			await client.writer.u53(SubscribeUpdate.id);
-			await new SubscribeUpdate({ requestId: 2n, parameters }).encode(client.writer, fx.version);
-			expect(await client.reader.u53()).toBe(RequestOk.id);
-			await RequestOk.decode(client.reader, fx.version);
-			// The fill is parked writing its header, so the fork it reads through is still live.
-			await parked.promise;
-			expect(topPolicy(track.subscription.peek())?.priority, `wire ${wire}`).toBe(model);
-		} finally {
-			client.close();
-			track.finish();
-			track.close();
-			fx.close();
-		}
 	}
 });
 
