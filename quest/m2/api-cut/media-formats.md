@@ -26,7 +26,7 @@ Scope:
    - Hide internal `catalog::hang::Consumer` and internal `codec::*` splitters/importers, merge `json::Options` into `json::Config`, and clean up format-specific variants on root `moq_mux::Error`.
 3. **`moq-json` and `moq-stats` (`rs/moq-json`, `rs/moq-stats`):**
    - Delete no-op `moq_json::stream::Pending` (matching `@moq/json`'s `Finished` removal) and align `window::Producer::push` oversized-header error (`FrameTooLarge`).
-   - In `moq_stats::produce::Config`, change `prefix` from `Prefix` to `Path` (eliminating `Error::InvalidPrefix`), make `origin` required instead of `Option` (so omitting it cannot silently disable stats), and replace `const fn totals_track()` with `const TOTALS_TRACK: &str`.
+   - In `moq_stats::produce::Config`, keep `prefix` as a validated `moq_net::Prefix` (never raw `Path`, which permits `*` that `Prefix` and origin publishing reject) and enforce non-empty/valid prefix validation at construction, make `origin` required instead of `Option` (so omitting it cannot silently disable stats), and replace `const fn totals_track()` with `const TOTALS_TRACK: &str`.
 
 Public API: breaking in `hang` (and `js/hang` where catalog JSON/TS fields mirror Rust), `moq-msf`, `moq-mux`, `moq-json`, and `moq-stats` (list every migration in `## Impact`). Wire: none (verify catalog wire/JSON compatibility and update `doc/` + draft if any JSON key name changes).
 

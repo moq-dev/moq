@@ -11,12 +11,13 @@ Decided 2026-12-04 (maintainer, `/quest-plan` of the pre-`0.22.0` API cut): ✅ 
 Scope:
 
 1. **Cut `@moq/hang/util` (`js/hang`):**
-   - Move `js/hang/src/util/` (including `hacks.ts`, which reads `navigator.userAgent` at import time and violates `"sideEffects": false`, and the `@moq/libav` helper glue) into a private workspace package bundled by `@moq/watch` and `@moq/publish` (following `@moq/ui`).
+   - Move only the browser/LGPL helper modules (`hacks.ts`, which reads `navigator.userAgent` at import time and violates `"sideEffects": false`, plus `libav.ts`, `assets.ts`, and `gesture.ts`) into a private workspace package bundled by `@moq/watch` and `@moq/publish` (following `@moq/ui`).
+   - Keep `aac.ts`, `hex.ts`, and `opus.ts` (imported by `js/hang/src/container/legacy.ts:8-10`) as internal, non-exported modules inside `@moq/hang` so published `@moq/hang` has zero dependency on any private package.
    - Remove the `./util` export from `js/hang/package.json` and remove the `@moq/libav` dependency from `@moq/hang` so catalog/container-only consumers stay SSR/Node-safe and LGPL-free.
 2. **Privatize `@moq/video` and `@moq/stats`:**
    - Mark `js/video/package.json` `"private": true` and bundle its 2 exports (`Renderer`, `rotateDimensions`) into `@moq/watch` and `@moq/publish` (like `@moq/ui`), updating `js/watch/api/index.api.md` and `js/publish/api/index.api.md` if re-exported symbols move.
    - Mark `js/stats/package.json` `"private": true` (avoids publishing `0.22.0` with raw `snake_case` wire fields, `NodeEvent.active: boolean`, missing `Consumer.close()`, and collision with `Hang.Stats`).
-   - Remove `@moq/video` and `@moq/stats` from VitePress API doc generation and npm release scripts/checklists.
+   - Remove `@moq/video` and `@moq/stats` from VitePress API doc generation, npm release scripts/checklists, `BREAKING.md` (lines 133 and 222), and `doc/setup/upgrade.md` so `0.22.0` notes never advertise unpublished packages.
 3. **Fold `@moq/loc` and `rs/moq-loc`:**
    - Fold `js/loc` (113 LOC) into `@moq/hang/container` (`js/hang/src/container/loc.ts` or submodule) and delete `js/loc`.
    - Fold `rs/moq-loc` (180 LOC) into `rs/moq-mux` (its sole workspace library consumer alongside `libmoq` and fuzz targets; mark `Frame` `#[non_exhaustive]` while moving it), update `rs/libmoq`, `rs/moq-mux`, fuzz targets, root `Cargo.toml`, `nix/Cargo.nix`, and delete `rs/moq-loc`.

@@ -13,7 +13,7 @@ Scope:
 1. **`qmux` (`rs/qmux`):**
    - Hide `tokio_tungstenite::WebSocketStream`, `MaybeTlsStream`, `tokio_rustls::TlsStream`, and `WsTransport` behind owned `qmux` wrapper types in constructors (`rs/qmux/src/ws.rs`, `rs/qmux/src/tls.rs`) so bumping `tokio-tungstenite` or `tokio-rustls` is never a semver break.
    - Resolve the three-way contradiction on `kuic::Limits::{send_rate, receive_rate}` handling across `qmux`.
-   - Move `TcpStats` to `kuic-sock` (where socket-level stats belong).
+   - Keep `TcpStats` in `qmux` (behind `SocketStats` if hidden from public API; do not move it into `kuic-sock`, which is QUIC-only and would add a `kuic-sock` dependency to `qmux`).
 2. **`kuic-sock` (`rs/kuic-sock`):**
    - Replace `kuic_sock::demux::Discard::ALL: [Self; 4]` (`rs/kuic-sock/src/demux.rs:118`) with `&'static [Self]` so adding a discard reason is non-breaking.
    - Change `kuic_sock::shard::Config.count` from `u16` (which silently coerces `0 -> 1`) to `NonZeroU16`.
