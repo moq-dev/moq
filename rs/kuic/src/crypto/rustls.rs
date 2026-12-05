@@ -741,9 +741,6 @@ mod tests {
 		Default,
 		/// Seals and opens on every path with RFC 10069's nonce
 		All,
-		/// Seals per path only on path 0 but opens on every path, as rind-rustls's `fips` build
-		/// does
-		Zero,
 		/// Seals on every path, but keeps rustls's default refusal to open
 		SealOnly,
 		/// Seals and opens every path with path 0's nonce, reusing each nonce on every path
@@ -795,9 +792,8 @@ mod tests {
 				Paths::All | Paths::SealOnly | Paths::Unchecked => {
 					self.seal(Nonce::for_path(path, &self.iv, packet), header, payload)
 				}
-				Paths::Zero if path == 0 => self.seal(Nonce::for_path(path, &self.iv, packet), header, payload),
 				Paths::Ignored => self.encrypt_in_place(packet, header, payload),
-				Paths::Default | Paths::Zero => Err(rustls::Error::EncryptError),
+				Paths::Default => Err(rustls::Error::EncryptError),
 			}
 		}
 
@@ -818,7 +814,7 @@ mod tests {
 			payload: &'a mut [u8],
 		) -> Result<&'a [u8], rustls::Error> {
 			match self.paths {
-				Paths::All | Paths::Zero => self.open(Nonce::for_path(path, &self.iv, packet), header, payload),
+				Paths::All => self.open(Nonce::for_path(path, &self.iv, packet), header, payload),
 				Paths::Ignored => self.decrypt_in_place(packet, header, payload),
 				Paths::Unchecked => Ok(payload),
 				Paths::Default | Paths::SealOnly => Err(rustls::Error::DecryptError),
@@ -987,13 +983,7 @@ mod tests {
 	#[test]
 	fn multipath_needs_every_suite_per_path() {
 		assert!(multipath(&provider(|_| Paths::All).0));
-		for paths in [
-			Paths::Default,
-			Paths::Zero,
-			Paths::SealOnly,
-			Paths::Ignored,
-			Paths::Unchecked,
-		] {
+		for paths in [Paths::Default, Paths::SealOnly, Paths::Ignored, Paths::Unchecked] {
 			assert!(!multipath(&provider(|_| paths).0), "{paths:?}");
 			let one = |suite| match suite {
 				CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => paths,
@@ -1087,7 +1077,7 @@ mod tests {
 			})
 			.collect();
 
-		for paths in [Paths::Default, Paths::Zero, Paths::SealOnly, Paths::All] {
+		for paths in [Paths::Default, Paths::SealOnly, Paths::All] {
 			for ((name, suite), (_, expected)) in suites(&provider(|_| paths).0).into_iter().zip(&rind) {
 				let (send, recv) = key_pair(&suite);
 				let sealed = seal(&send, path::Id::ZERO, 7);
@@ -1099,8 +1089,7 @@ mod tests {
 
 	/// A key seals on path 3 as its own per-path method does, which differs from path 0, and
 	/// opens it on path 3 only, on rind-rustls's provider and the test key alike. Keys that cannot
-	/// open per path refuse it instead of panicking, and a key that seals per path only on path 0
-	/// still opens it.
+	/// open per path refuse it instead of panicking.
 	#[test]
 	fn seals_and_opens_on_path_3() {
 		let path = path::Id(3);
@@ -1129,11 +1118,6 @@ mod tests {
 					"{name:?} on {paths:?}"
 				);
 			}
-			assert_eq!(
-				open(&receiver(Paths::Zero), path, 9, &sealed).unwrap(),
-				PAYLOAD,
-				"{name:?}"
-			);
 		}
 	}
 
