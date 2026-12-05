@@ -35,6 +35,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Tenant leak checks](/quest/m3/tenant-leak-checks.md) - integration checks complementing formal isolation proofs
 - [Relay handoff routes](/quest/m4/relay-handoff-routes.md) - cluster handoff routing behavior
 - [A route's forwarding and advertising decide reachability in one place](/quest/m4/route-forward-states.md) - relay reachability and waiting invariants
