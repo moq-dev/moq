@@ -42,7 +42,7 @@ typedef Catalog = MoqCatalog;
 /// A media frame whose keyframe flag marks group starts or video keyframes; audio flags only group starts.
 typedef MediaFrame = MoqMediaFrame;
 
-/// One encoded frame, a gap, or an encoder end.
+/// One encoded frame, a gap, an encoder end, or an unknown read.
 typedef Read = MoqMediaRead;
 
 /// An encoded frame and its container metadata.
@@ -53,6 +53,9 @@ typedef ReadGap = GapMoqMediaRead;
 
 /// Where a stopped encoder's media stops.
 typedef ReadEnd = EndMoqMediaRead;
+
+/// A read kind this version cannot name yet, carrying no media: read past it.
+typedef ReadUnknown = UnknownMoqMediaRead;
 
 /// The catalog description of a video track, including whether it is enabled (a disabled one has no frames coming).
 typedef Video = MoqVideo;

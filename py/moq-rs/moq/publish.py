@@ -144,6 +144,10 @@ class TrackDemand:
         """
         await self._inner.refresh()
 
+    def cancel(self) -> None:
+        """Cancel all current and future :meth:`wanted_changed` and :meth:`refresh` calls. Terminal."""
+        self._inner.cancel()
+
 
 class TrackProducer:
     """Track producer: write arbitrary byte payloads with no codec required.
@@ -255,7 +259,7 @@ class Fill:
 
     Call :meth:`accept` for each group you have and :meth:`drop_groups` for the rest, one
     group at a time as :meth:`wanted_changed` yields them; :meth:`wanted` names what is still
-    owed, in the fill's order. Dropping the fill names
+    owed, in the fill's order. Dropping or cancelling the fill names
     whatever is left as dropped while a reader still wants it; once nobody does, it is
     withdrawn, so stop serving it once :meth:`wanted` is ``None``. Stop serving a single group
     when :meth:`unwanted` returns for it, and move on to :meth:`wanted`. Serve the fills you
@@ -277,7 +281,10 @@ class Fill:
 
     @property
     def priority(self) -> int:
-        """The most urgent delivery priority among the readers waiting on it."""
+        """The most urgent delivery priority among the readers waiting on it.
+
+        Raises ``moq.Error.Cancelled`` after :meth:`cancel`.
+        """
         return self._inner.priority()
 
     @property
@@ -288,8 +295,8 @@ class Fill:
     def wanted(self) -> int | None:
         """The next group still owed in the fill's order.
 
-        ``None`` once every group is answered or no reader waits on the fill. It does not wait
-        for the readers; :meth:`wanted_changed` does.
+        ``None`` once every group is answered, no reader waits on the fill, or it was cancelled.
+        It does not wait for the readers; :meth:`wanted_changed` does.
         """
         return self._inner.wanted()
 
@@ -318,13 +325,22 @@ class Fill:
     def is_wanted(self, start: int) -> bool:
         """Whether a reader still waits for group ``start`` from this fill.
 
-        False once every reader took it or narrowed past it, or nobody waits on the fill.
+        False once every reader took it or narrowed past it, nobody waits on the fill, or it
+        was cancelled.
         """
         return self._inner.is_wanted(start)
 
     async def unwanted(self, start: int) -> None:
         """Wait until no reader waits for group ``start`` from this fill, so stop serving it."""
         await self._inner.unwanted(start)
+
+    def cancel(self) -> None:
+        """Release the fill now rather than when this handle is collected. Terminal.
+
+        Whatever is left is named dropped while a reader still wants it. Current and future
+        waits raise ``moq.Error.Cancelled``; groups already accepted keep filling.
+        """
+        self._inner.cancel()
 
 
 class TrackRequests(_Stream[Fill]):
