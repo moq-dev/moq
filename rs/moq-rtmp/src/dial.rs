@@ -402,6 +402,37 @@ impl<S: Stream> Client<S> {
 		Ok(())
 	}
 
+	/// Publish on `stream_key` at the remote for a [`Publish`](crate::Publish) to relay its
+	/// messages to, returning once the remote accepts.
+	///
+	/// Pass the call, still pending, to [`Publish::forward`](crate::Publish::forward). An error is the
+	/// remote refusing the publish, closing, or not answering within the request budget.
+	pub async fn forward(mut self, stream_key: &str) -> Result<Forward<S>> {
+		let request = self
+			.session
+			.request_publishing(stream_key.to_string(), PublishRequestType::Live)
+			.map_err(|e| anyhow::anyhow!("rtmp request publish: {e:?}"))?;
+		self.work.push_back(request);
+		let deadline = kio::clock::Instant::now().saturating_add(crate::server::REQUEST_TIMEOUT);
+		self.await_event(Direction::Publish).await?;
+		// The stream key is the remote's ingest credential, so only the app is logged.
+		tracing::debug!(app = %self.app, "rtmp forward accepted by remote");
+
+		let mut forward = Forward {
+			stream: self.stream,
+			session: self.session,
+			work: self.work,
+			buffer: vec![0; READ_BUFFER].into_boxed_slice(),
+			failed: false,
+		};
+		// Answer what arrived alongside the acceptance, such as a ping, and fail on a
+		// status that already ended the publish, within the same request budget.
+		kio::clock::timeout_at(deadline, forward.flush())
+			.await
+			.map_err(|_| anyhow::anyhow!("RTMP forward request timed out"))??;
+		Ok(forward)
+	}
+
 	/// Pull a remote stream into an origin: request `play` on the [`Pull`]'s stream key,
 	/// receive its FLV tags, demux them, and publish the result as its broadcast, as its
 	/// ingest says, until the remote stops or the connection drops.
@@ -526,8 +557,13 @@ impl<S: Stream> Client<S> {
 					// data isn't forwarded.
 					ClientSessionEvent::StreamMetadataReceived { .. }
 					| ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
+					ClientSessionEvent::UnhandleableOnStatusCode { code, error }
+						if error || is_status_failure(&code) =>
+					{
+						return Err(anyhow::anyhow!("rtmp play ended by remote: {code}").into());
+					}
 					// The remote's clean end of the stream it plays out, after its final media.
-					ClientSessionEvent::UnhandleableOnStatusCode { code }
+					ClientSessionEvent::UnhandleableOnStatusCode { code, .. }
 						if code == "NetStream.Play.Complete" || code == "NetStream.Play.Stop" =>
 					{
 						tracing::debug!(%code, "rtmp play completed by remote");
@@ -570,7 +606,9 @@ impl<S: Stream> Client<S> {
 							}
 							// Benign progress codes (e.g. NetStream.Play.Reset, which precedes
 							// .Start) come through here too, so only fail on error codes.
-							(_, ClientSessionEvent::UnhandleableOnStatusCode { code }) if is_status_failure(&code) => {
+							(_, ClientSessionEvent::UnhandleableOnStatusCode { code, error })
+								if error || is_status_failure(&code) =>
+							{
 								return Err(anyhow::anyhow!("rtmp {direction} rejected by remote: {code}").into());
 							}
 							_ => {}
@@ -600,6 +638,118 @@ impl<S: Stream> Client<S> {
 				self.stream.write_all(&packet.bytes).await?;
 			}
 		}
+		Ok(())
+	}
+}
+
+/// A publish the remote accepted, waiting for [`Publish::forward`](crate::Publish::forward)
+/// to relay a client's messages to it. Dropping it closes the connection.
+///
+/// Build it with [`Client::forward`].
+pub struct Forward<S = Conn> {
+	stream: S,
+	session: ClientSession,
+	/// Remote input processed but not yet acted on: replies to write, statuses to check.
+	work: VecDeque<ClientSessionResult>,
+	buffer: Box<[u8]>,
+	/// The remote failed, or a write to it was cut short: set before each write and cleared
+	/// once it completes, so a write a timeout dropped midway reads as failed.
+	failed: bool,
+}
+
+/// The kind of message a [`Forward`] relays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Message {
+	Audio,
+	Video,
+	Data,
+}
+
+impl<S: Stream> Forward<S> {
+	/// Relay one message, its payload and timestamp as the client sent them.
+	pub(crate) async fn send(&mut self, kind: Message, data: Bytes, timestamp: RtmpTimestamp) -> anyhow::Result<()> {
+		let result = match kind {
+			Message::Audio => self.session.publish_audio_data(data, timestamp, false),
+			Message::Video => self.session.publish_video_data(data, timestamp, false),
+			Message::Data => self.session.publish_data(data, timestamp),
+		}
+		.map_err(|e| anyhow::anyhow!("rtmp forward {kind:?}: {e:?}"))?;
+		if let ClientSessionResult::OutboundResponse(packet) = result {
+			self.failed = true;
+			self.stream.write_all(&packet.bytes).await?;
+			self.failed = false;
+		}
+		Ok(())
+	}
+
+	/// Read the remote's next input into the session, queueing what it produces for
+	/// [`Self::flush`]. Cancel-safe, so it can race the client's input. A closed remote
+	/// is an error.
+	pub(crate) async fn read(&mut self) -> anyhow::Result<()> {
+		let result = self.input().await;
+		self.failed |= result.is_err();
+		result
+	}
+
+	async fn input(&mut self) -> anyhow::Result<()> {
+		let n = self.stream.read(&mut self.buffer).await?;
+		anyhow::ensure!(n != 0, "remote closed the forwarded publish");
+		let results = self
+			.session
+			.handle_input(&self.buffer[..n])
+			.map_err(|e| anyhow::anyhow!("rtmp forward handle_input: {e:?}"))?;
+		self.work.extend(results);
+		Ok(())
+	}
+
+	/// Write the replies [`Self::read`] queued (acknowledgements, pings), failing on a
+	/// status that ends the publish, then flush everything written so far, since a TLS
+	/// stream can hold the tail of a record until flushed.
+	pub(crate) async fn flush(&mut self) -> anyhow::Result<()> {
+		self.failed = true;
+		while let Some(result) = self.work.pop_front() {
+			match result {
+				ClientSessionResult::OutboundResponse(packet) => self.stream.write_all(&packet.bytes).await?,
+				ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code, error })
+					if error || is_status_failure(&code) =>
+				{
+					anyhow::bail!("remote ended the forwarded publish: {code}");
+				}
+				ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestRejected { code, description }) => {
+					anyhow::bail!("remote ended the forwarded publish: {code}: {description}");
+				}
+				ClientSessionResult::RaisedEvent(event) => {
+					tracing::trace!(?event, "ignoring RTMP event during forward")
+				}
+				ClientSessionResult::UnhandleableMessageReceived(_) => {}
+			}
+		}
+		self.stream.flush().await?;
+		self.failed = false;
+		Ok(())
+	}
+
+	/// Hand the remote what the transport already holds, such as a TLS record's tail, before
+	/// the client's leg failed. Nothing more is written: a remote that failed is closed at
+	/// once, and a queued reply could follow one cut short.
+	pub(crate) async fn close(mut self) {
+		if !self.failed {
+			let _ = kio::clock::timeout(crate::server::HANDSHAKE_TIMEOUT, self.stream.flush()).await;
+		}
+	}
+
+	/// Unpublish at the remote after the client did, so its ingest ends cleanly too.
+	pub(crate) async fn finish(mut self) -> anyhow::Result<()> {
+		let results = self
+			.session
+			.stop_publishing()
+			.map_err(|e| anyhow::anyhow!("rtmp forward stop publish: {e:?}"))?;
+		for result in results {
+			if let ClientSessionResult::OutboundResponse(packet) = result {
+				self.stream.write_all(&packet.bytes).await?;
+			}
+		}
+		self.stream.shutdown().await?;
 		Ok(())
 	}
 }

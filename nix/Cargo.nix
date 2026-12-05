@@ -16236,7 +16236,12 @@ rec {
         crateName = "kodecs-rtmp";
         version = "0.1.0";
         edition = "2024";
-        sha256 = "1gfzgv5r5lgzgkhnxh0yv0pk79v7w4ss6g208x186amx88pdpi60";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/moq-dev/kodecs";
+          rev = "2b0bf5700dcfb737560289b79fbbdf62b149d8ef";
+          sha256 = "053qc8fh0d8zrywb7p6vbq40af09gjfxifaidyrr0fy9vgpv670z";
+        };
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"

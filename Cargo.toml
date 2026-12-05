@@ -260,6 +260,9 @@ zeroize = { version = "1", features = ["derive"] }
 # the gateway and its simulated tests drive.
 [patch.crates-io]
 kio = { path = "rs/kio" }
+# TEMPORARY, never lands: moq-dev/kodecs#37's unreleased kodecs-rtmp, which Publish::forward
+# needs. Delete once kodecs-rtmp ships it, and bump the version above instead.
+kodecs-rtmp = { git = "https://github.com/moq-dev/kodecs", rev = "2b0bf5700dcfb737560289b79fbbdf62b149d8ef" }
 
 [profile.dev]
 # Full DWARF is what makes a debug build enormous: the debug `libmoq_ffi.a`

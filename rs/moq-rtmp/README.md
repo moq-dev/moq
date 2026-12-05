@@ -93,6 +93,36 @@ Two ways to serve `rtmps://`:
   a publisher that sends no media for 30 seconds is dropped, but a play session sitting on
   a quiet broadcast neither reads nor writes, so nothing else would notice.
 
+### Forwarding a publish
+
+`Publish::forward` tees an accepted publish: it publishes into the origin like
+`accept` and relays the client's audio, video, and script data messages (captions
+and enhanced-RTMP multitrack included) to a remote server unchanged, with their
+timestamps. It takes the remote publish still being opened and starts it once
+the broadcast path is reserved: the client hears it succeeded only once the
+remote agreed, is rejected when the remote refuses, and a client that leaves
+first drops the dial unfinished:
+
+```rust
+let dial = async {
+    let remote = moq_rtmp::Client::connect(moq_rtmp::Connect::new(url).with_tls(tls)).await?;
+    remote.forward(remote_stream_key).await
+};
+// One deadline over the whole dial. The refusal sent to the client when it fails
+// runs after it, under its own 5 second budget.
+let dial = async {
+    kio::clock::timeout(Duration::from_secs(5), dial)
+        .await
+        .map_err(|_| anyhow::anyhow!("the remote did not accept in time"))?
+};
+publish.forward(moq_rtmp::Import::new(&origin, path), dial).await?;
+```
+
+Either side ending ends both: the remote failing or closing drops the client,
+and the client unpublishing or disconnecting does the same at the remote. The
+client runs at the remote's pace, as it would dialing the remote directly, and
+nothing is transcoded, so the remote must take the client's codecs and framing.
+
 ## CLI
 
 A command-line interface is provided by the [`moq-cli`](../moq-cli) binary, on
