@@ -139,25 +139,19 @@ impl Workers {
 	) -> anyhow::Result<Self> {
 		// Before any TLS loads or socket binds, so a bad `[quic]` has no side effects.
 		server.quic.validate()?;
-		// Every setting by name, so one added to `listen` fails to compile here until
-		// these workers honor or refuse it.
+		// A setting added to `listen` must be honored or refused here too. The
+		// implementation is mapped onto the moq handshake by `listen.server()`, and the
+		// load balancer's nonce and forwarding need an id, refused below.
 		let moq_tokio::listen::Resolved {
 			bind,
 			versions,
-			// With the versions and timeout, mapped onto the moq handshake by `listen.server()`.
-			implementation: _,
 			timeout,
 			tls: listen_tls,
 			preferred_v4,
 			preferred_v6,
-			lb:
-				moq_tokio::listen::LoadBalancer {
-					id: lb_id,
-					nonce: _,
-					// Needs an id, refused below.
-					forward: _,
-				},
+			lb: moq_tokio::listen::LoadBalancer { id: lb_id, .. },
 			reset_secret,
+			..
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
 		let moq = server.listen.server()?;

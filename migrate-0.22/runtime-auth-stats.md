@@ -197,7 +197,8 @@ available. The default features are now `env-filter`, `toml`, and `watch`.
 #### `Client::connect` returns `Connecting`, and `Status` is gone ([#9979](https://github.com/moq-dev/moq/pull/9979), [#9150](https://github.com/moq-dev/moq/pull/9150), [#8370](https://github.com/moq-dev/moq/pull/8370), [#8954](https://github.com/moq-dev/moq/pull/8954))
 
 `Client::connect` returns a `Connecting` that resolves to the `Connection` once the first
-session is established, and `Client::publish` and `consume` return `Option<Connecting>`.
+session is established. `Client::publish` and `consume` are removed: call
+`client.with_publisher(origin).connect(url)` or `client.with_subscriber(origin).connect(url)`.
 `Connection::established()` and `poll_established()` are removed. Take a monitor or a
 persistent handle (`allocator()`, `tokens()`, ...) from the `Connecting` before awaiting it,
 and call `Connecting::abort` to stop the dial.
@@ -211,7 +212,8 @@ let connection = client.connect(url).await?;
 
 `Status`, `Connection::status()`, and `poll_status()` are removed. Watch
 `connection.monitor().state_changed(revision)` and match `connection::Phase`, whose variants
-carry their data (`Phase::Connected { transport, version }`, `Phase::Disconnected { failure }`).
+carry their data (`Phase::Connected { transport, version, .. }`, `Phase::Disconnected { failure, .. }`).
+`Phase` and its variants are `#[non_exhaustive]`, so a match also needs a `_` arm.
 
 `Restart` is `moq_net::reconnect::Restart`, re-exported: `Restart::Wait` is removed, so use
 `Restart::Handoff` or `Redial`. `connection::Goaway` is `connection::Handover`, the type of

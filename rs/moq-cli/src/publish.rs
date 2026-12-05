@@ -2008,7 +2008,7 @@ pub(crate) mod tests {
 					"x",
 				])
 				.unwrap();
-				net.client(cli.moq.client.clone()).unwrap().with_reconnect(false)
+				net.client(&cli.moq).unwrap().with_reconnect(false)
 			};
 
 			let origin = moq_tokio::origin::spawn();

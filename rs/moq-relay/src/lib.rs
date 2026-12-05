@@ -34,6 +34,7 @@ pub mod session;
 pub mod shutdown;
 #[cfg(feature = "test-support")]
 pub mod sim;
+mod size;
 pub mod stats;
 #[cfg(feature = "test-support")]
 mod test_support;
@@ -65,6 +66,7 @@ pub use connection::*;
 #[cfg(feature = "test-support")]
 pub use incoming::Accepted;
 pub use relay::*;
+pub use size::Size;
 #[cfg(feature = "test-support")]
 pub use test_support::*;
 
