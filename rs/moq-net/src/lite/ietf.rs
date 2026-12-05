@@ -81,7 +81,7 @@ pub(crate) fn encode_object(prior: Option<u64>, id: u64, end: bool) -> Result<u6
 		Some(prior) => id
 			.checked_sub(prior)
 			.and_then(|step| step.checked_sub(1))
-			.ok_or(Error::Stream(crate::StreamError::MalformedTrack))?,
+			.ok_or(Error::MalformedTrack)?,
 	};
 	if delta > u64::MAX >> 1 {
 		return Err(Error::BoundsExceeded(crate::coding::BoundsExceeded));
@@ -385,10 +385,7 @@ mod tests {
 		}
 		// A plain frame after its predecessor costs one byte.
 		assert_eq!(encode_object(Some(4), 5, false).unwrap(), 0);
-		assert!(matches!(
-			encode_object(Some(4), 4, false),
-			Err(Error::Stream(crate::StreamError::MalformedTrack))
-		));
+		assert!(matches!(encode_object(Some(4), 4, false), Err(Error::MalformedTrack)));
 		assert!(decode_object(Some(u64::MAX), 0).is_err());
 	}
 

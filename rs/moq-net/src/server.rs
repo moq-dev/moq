@@ -2013,7 +2013,7 @@ mod tests {
 	#[kio::test]
 	async fn a_rejection_counts_by_its_code() {
 		for (err, failed) in [
-			(Error::Stream(crate::StreamError::GoingAway), None),
+			(Error::GoingAway, None),
 			(Error::Session(SessionError::Cancel), None),
 			(
 				Error::Stream(crate::StreamError::Unauthorized),

@@ -82,10 +82,7 @@ async fn an_empty_answer_fails_the_lingering_copy(version: &str) {
 		Ok(mut subscriber) => next_group(&mut subscriber).await.map(|_| ()),
 		Err(err) => Err(err),
 	};
-	assert!(
-		matches!(failed, Err(Error::Stream(moq_net::StreamError::MalformedTrack))),
-		"{version}: {failed:?}"
-	);
+	assert!(matches!(failed, Err(Error::MalformedTrack)), "{version}: {failed:?}");
 	// The failed copy leaves once the relay drops its upstream subscription.
 	kio::clock::timeout(TIMEOUT, support::unwanted(new.demand()))
 		.await

@@ -150,7 +150,7 @@ pub(super) fn is_protocol_violation(err: &Error) -> bool {
 		err,
 		Error::Decode(_)
 			| Error::BoundsExceeded(_)
-			| Error::Stream(crate::StreamError::WrongSize)
+			| Error::WrongSize
 			| Error::ProtocolViolation
 			| Error::UnexpectedMessage
 			| Error::UnexpectedStream
@@ -701,8 +701,8 @@ impl RangeWriter {
 			}
 			Err(err) => {
 				// As for a subgroup object: the track is malformed, not just this fetch.
-				if matches!(err, Error::Stream(crate::StreamError::MalformedTrack)) {
-					let _ = track::TrackState::abort(&fill.track(), Error::Stream(crate::StreamError::MalformedTrack));
+				if matches!(err, Error::MalformedTrack) {
+					let _ = track::TrackState::abort(&fill.track(), Error::MalformedTrack);
 				}
 				fill.refuse_groups(self.next..end, err.clone());
 				Err(err)
@@ -1737,9 +1737,7 @@ impl Subscriber {
 					Some(Some(message)) => message,
 					None => return Poll::Ready(Ok(namespaces::Ended::Local)),
 					// A stream ending inside the counted set cut it short.
-					Some(None) if *initial > 0 => {
-						return Poll::Ready(Err(Error::ProtocolViolation));
-					}
+					Some(None) if *initial > 0 => return Poll::Ready(Err(Error::ProtocolViolation)),
 					Some(None) => return Poll::Ready(Ok(namespaces::Ended::Peer)),
 				};
 			let prefix = &request.prefix;
@@ -1753,7 +1751,7 @@ impl Subscriber {
 				ietf::Namespace::ID => {
 					let msg = ietf::Namespace::decode_body(&mut data, self.version, *negotiated)?;
 					if !data.is_empty() {
-						return Poll::Ready(Err(Error::Stream(crate::StreamError::WrongSize)));
+						return Poll::Ready(Err(Error::WrongSize));
 					}
 					*initial = initial.saturating_sub(1);
 					let path = prefix.join(&msg.suffix)?;
@@ -1803,9 +1801,7 @@ impl Subscriber {
 					}
 				}
 				// Only NAMESPACE may come before the counted set is in.
-				ietf::NamespaceDone::ID if *initial > 0 => {
-					return Poll::Ready(Err(Error::ProtocolViolation));
-				}
+				ietf::NamespaceDone::ID if *initial > 0 => return Poll::Ready(Err(Error::ProtocolViolation)),
 				ietf::NamespaceDone::ID => {
 					let msg = ietf::NamespaceDone::decode_msg(&mut data, self.version)?;
 					let path = prefix.join(&msg.suffix)?;
@@ -1995,14 +1991,14 @@ impl Subscriber {
 					Err(err) if super::token::refuses_request(&err) => {
 						// Junk after the fields is fatal, which a token refusal must not hide.
 						if !data.is_empty() {
-							return Err(Error::Stream(crate::StreamError::WrongSize));
+							return Err(Error::WrongSize);
 						}
 						return Ok(this.reject_token(stream, request::Kind::Publish, err));
 					}
 					msg => msg?,
 				};
 				if !data.is_empty() {
-					return Err(Error::Stream(crate::StreamError::WrongSize));
+					return Err(Error::WrongSize);
 				}
 				tracing::debug!(message = ?msg, "received publish");
 				// Owned, since the task outlives the body it was read from.
@@ -2025,14 +2021,14 @@ impl Subscriber {
 					Err(err) if super::token::refuses_request(&err) => {
 						// Junk after the fields is fatal, which a token refusal must not hide.
 						if !data.is_empty() {
-							return Err(Error::Stream(crate::StreamError::WrongSize));
+							return Err(Error::WrongSize);
 						}
 						return Ok(this.reject_token(stream, request::Kind::PublishNamespace, err));
 					}
 					msg => msg?,
 				};
 				if !data.is_empty() {
-					return Err(Error::Stream(crate::StreamError::WrongSize));
+					return Err(Error::WrongSize);
 				}
 				tracing::debug!(message = ?msg, "received publish_namespace");
 				let gate = crate::auth::Gate::new(
@@ -2176,7 +2172,7 @@ impl Subscriber {
 	/// Spend a peer's request ID, closing the session on one it already used.
 	fn spend(&self, id: RequestId) -> Result<(), Error> {
 		if let Err(err) = self.control.accept(id) {
-			if matches!(err, Error::Stream(crate::StreamError::GoingAway)) {
+			if matches!(err, Error::GoingAway) {
 				return Err(err);
 			}
 			self.session.clone().close(
@@ -2726,7 +2722,7 @@ impl PublishNamespaceUpdates {
 						// GOAWAY's cutoff past it.
 						let update_id = ietf::RequestId::decode(&mut body.decoder(this.version), this.version)?;
 						if let Err(err) = this.spend(update_id) {
-							if matches!(err, Error::Stream(crate::StreamError::GoingAway)) {
+							if matches!(err, Error::GoingAway) {
 								return Poll::Ready(Ok(Withdraw::Cancel(crate::auth::Refusal {
 									error: err,
 									reason: "going away".to_string(),
@@ -2746,7 +2742,7 @@ impl PublishNamespaceUpdates {
 							}
 						}
 						if !data.is_empty() {
-							return Poll::Ready(Err(Error::Stream(crate::StreamError::WrongSize)));
+							return Poll::Ready(Err(Error::WrongSize));
 						}
 					}
 					match renewal.queue((id, body), this.version) {
@@ -2813,7 +2809,7 @@ impl PublishNamespaceUpdates {
 			if !spent.remove(&update_id)
 				&& let Err(err) = this.spend(update_id)
 			{
-				if matches!(err, Error::Stream(crate::StreamError::GoingAway)) {
+				if matches!(err, Error::GoingAway) {
 					return Poll::Ready(Ok(Withdraw::Cancel(crate::auth::Refusal {
 						error: err,
 						reason: "going away".to_string(),
@@ -2827,7 +2823,7 @@ impl PublishNamespaceUpdates {
 				Err(err) if super::token::refuses_request(&err) => {
 					// Junk after the fields is fatal, which a token refusal must not hide.
 					if !data.is_empty() {
-						return Poll::Ready(Err(Error::Stream(crate::StreamError::WrongSize)));
+						return Poll::Ready(Err(Error::WrongSize));
 					}
 					let refusal = crate::auth::Refusal {
 						reason: super::token::reason(&err).to_string(),
@@ -2840,7 +2836,7 @@ impl PublishNamespaceUpdates {
 			// Junk inside the declared size would otherwise be applied silently, which
 			// is the one decode path that skipped the check the others make.
 			if !data.is_empty() {
-				return Poll::Ready(Err(Error::Stream(crate::StreamError::WrongSize)));
+				return Poll::Ready(Err(Error::WrongSize));
 			}
 
 			// Cluster parameters and a token renewal can ride the same update, so apply the
@@ -6427,10 +6423,10 @@ impl RecvGroup {
 				let _ = track.abort(Error::ProtocolViolation);
 				return Poll::Ready(Err(Error::ProtocolViolation));
 			}
-			Err(Error::Stream(crate::StreamError::MalformedTrack)) => {
+			Err(Error::MalformedTrack) => {
 				tracing::warn!(group = group.group_id, "malformed track");
-				let _ = track.abort(Error::Stream(crate::StreamError::MalformedTrack));
-				return Poll::Ready(Err(Error::Stream(crate::StreamError::MalformedTrack)));
+				let _ = track.abort(Error::MalformedTrack);
+				return Poll::Ready(Err(Error::MalformedTrack));
 			}
 			Err(err) => return Poll::Ready(Err(err)),
 			Ok(opened) => opened,
@@ -6501,7 +6497,7 @@ impl RecvGroup {
 				err @ (Error::Stream(crate::StreamError::NotSupported)
 				| Error::Session(SessionError::ProtocolViolation)
 				| Error::Decode(_)
-				| Error::Stream(crate::StreamError::WrongSize)
+				| Error::WrongSize
 				| Error::Stream(crate::StreamError::FrameTooLarge)
 				| Error::Stream(crate::StreamError::GroupTooLarge)),
 			) => {
@@ -6511,11 +6507,11 @@ impl RecvGroup {
 				Err(err)
 			}
 			// The track is malformed, not just this group, so no later group is trusted.
-			Err(Error::Stream(crate::StreamError::MalformedTrack)) => {
+			Err(Error::MalformedTrack) => {
 				tracing::warn!(group = %producer.key, "malformed track");
-				let _ = producer.abort(Error::Stream(crate::StreamError::MalformedTrack));
-				let _ = track.abort(Error::Stream(crate::StreamError::MalformedTrack));
-				Err(Error::Stream(crate::StreamError::MalformedTrack))
+				let _ = producer.abort(Error::MalformedTrack);
+				let _ = track.abort(Error::MalformedTrack);
+				Err(Error::MalformedTrack)
 			}
 			// The peer reset the stream, the transport failed, or the track went away.
 			Err(err) => {
@@ -6721,7 +6717,7 @@ impl OpenGroup {
 				}
 				OpenStep::EndOfTrack { object, properties } => {
 					if ready!(stream.poll_has_more(waiter))? {
-						return Poll::Ready(Err(Error::Stream(crate::StreamError::MalformedTrack)));
+						return Poll::Ready(Err(Error::MalformedTrack));
 					}
 					return Poll::Ready(Ok(Opened::EndOfTrack { object, properties }));
 				}
@@ -7017,8 +7013,8 @@ impl RecvFill {
 					*state = Fill::failed(largest);
 				}
 				// As for a subgroup object: the track is malformed, not just this fill.
-				if matches!(err, Error::Stream(crate::StreamError::MalformedTrack)) {
-					let _ = track.abort(Error::Stream(crate::StreamError::MalformedTrack));
+				if matches!(err, Error::MalformedTrack) {
+					let _ = track.abort(Error::MalformedTrack);
 				}
 				drop(filling);
 				drop(counted);
@@ -8653,7 +8649,7 @@ fn object_time(timing: Option<Timescale>, key: u64, object_id: u64, tie: u64) ->
 			let dts = key
 				.checked_add(object_id)
 				.and_then(|sum| sum.checked_sub(tie))
-				.ok_or(Error::Stream(crate::StreamError::MalformedTrack))?;
+				.ok_or(Error::MalformedTrack)?;
 			crate::Timestamp::new(dts, timescale).map_err(|_| Error::Stream(crate::StreamError::NotSupported))
 		}
 		None => Ok(crate::Timestamp::unscaled(key)),
@@ -8679,9 +8675,7 @@ impl GroupIngest {
 		let Some(gap) = gap.filter(|gap| *gap > 0) else {
 			return Ok(());
 		};
-		let start = key
-			.checked_sub(gap)
-			.ok_or(Error::Stream(crate::StreamError::MalformedTrack))?;
+		let start = key.checked_sub(gap).ok_or(Error::MalformedTrack)?;
 		let Some(track) = self.track.take() else {
 			return Ok(());
 		};
@@ -8857,7 +8851,7 @@ impl GroupIngest {
 				IngestPhase::Finished(ended) => {
 					// An object past the group's final one makes the track malformed.
 					if ready!(reader.poll_has_more(waiter))? {
-						return Poll::Ready(Err(Error::Stream(crate::StreamError::MalformedTrack)));
+						return Poll::Ready(Err(Error::MalformedTrack));
 					}
 					let ended = std::mem::replace(ended, Ended::Group);
 					return Poll::Ready(Ok(ended));
@@ -15801,15 +15795,9 @@ mod stitch_tests {
 			let h = Harness::new(Fill::Done, vec![bytes]);
 			let mut stream = h.stream().await;
 			let res = h.subscriber.clone().recv_group(&mut stream).await;
+			assert!(matches!(res, Err(Error::MalformedTrack)), "{status}: {res:?}");
 			assert!(
-				matches!(res, Err(Error::Stream(crate::StreamError::MalformedTrack))),
-				"{status}: {res:?}"
-			);
-			assert!(
-				matches!(
-					h.track.closed().now_or_never(),
-					Some(Err(Error::Stream(crate::StreamError::MalformedTrack)))
-				),
+				matches!(h.track.closed().now_or_never(), Some(Err(Error::MalformedTrack))),
 				"{status}"
 			);
 		}
@@ -16285,10 +16273,7 @@ mod stitch_tests {
 		let h = Harness::new(Fill::Done, vec![object_stream(VERSION, true, &[(0, &past, None)])]);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_group(&mut stream).await;
-		assert!(
-			matches!(res, Err(Error::Stream(crate::StreamError::MalformedTrack))),
-			"{res:?}"
-		);
+		assert!(matches!(res, Err(Error::MalformedTrack)), "{res:?}");
 
 		// A status object may not carry properties, so one refused for them skips nothing.
 		let h = Harness::new(
@@ -16475,7 +16460,7 @@ mod stitch_tests {
 			let mut stream = h.stream().await;
 			assert!(matches!(
 				h.subscriber.clone().recv_group(&mut stream).await,
-				Err(Error::Stream(crate::StreamError::MalformedTrack))
+				Err(Error::MalformedTrack)
 			));
 		}
 	}

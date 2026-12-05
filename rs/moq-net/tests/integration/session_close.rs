@@ -602,10 +602,7 @@ async fn a_session_records_how_it_ended() {
 		assert_eq!(failed, Failures::default(), "{version}");
 
 		// A drain that gave up is still this side ending the session on purpose.
-		let (err, failed) = ended(version, |pair| {
-			pair.server.abort(Error::Stream(moq_net::StreamError::GoingAway))
-		})
-		.await;
+		let (err, failed) = ended(version, |pair| pair.server.abort(Error::GoingAway)).await;
 		assert!(
 			matches!(err, Error::Session(moq_net::SessionError::Cancel)),
 			"{version}: {err:?}"

@@ -2096,7 +2096,7 @@ impl FrameIngest {
 				IngestPhase::GroupEnd => {
 					// A group starts at its first frame, so a stream from frame 0 carries one.
 					if self.empty && self.frame_start == 0 {
-						return Poll::Ready(Err(Error::Stream(crate::StreamError::MalformedTrack)));
+						return Poll::Ready(Err(Error::MalformedTrack));
 					}
 					let delta = ready!(reader.poll_varint(waiter))?;
 					let end = self
@@ -2108,7 +2108,7 @@ impl FrameIngest {
 				IngestPhase::Finished { end } => {
 					let end = *end;
 					if ready!(reader.poll_has_more(waiter))? {
-						return Poll::Ready(Err(Error::Stream(crate::StreamError::MalformedTrack)));
+						return Poll::Ready(Err(Error::MalformedTrack));
 					}
 					return Poll::Ready(Ok(Some(end)));
 				}
@@ -3415,9 +3415,7 @@ impl DatagramServe {
 					// Nothing follows DATAGRAMS_INFO but the publisher's end.
 					let ended = match ready_or(stream.reader.poll_decode_maybe::<lite::DatagramsInfo>(waiter)) {
 						Some(Ok(None)) => Some(Ok(())),
-						Some(Ok(Some(_))) => {
-							return Poll::Ready(Err(Error::ProtocolViolation));
-						}
+						Some(Ok(Some(_))) => return Poll::Ready(Err(Error::ProtocolViolation)),
 						Some(Err(err)) => Some(Err(err)),
 						None => None,
 					};

@@ -984,9 +984,7 @@ impl SubscribeTracks {
 						let Framed(id, body) = match ready!(messages.poll_next(&mut stream.reader, waiter))? {
 							// The peer ended the listing, which only a cancel of ours should do.
 							None if *established => return Poll::Ready(Err(Error::Closed)),
-							None => {
-								return Poll::Ready(Err(messages.failed(Error::ProtocolViolation)));
-							}
+							None => return Poll::Ready(Err(messages.failed(Error::ProtocolViolation))),
 							Some(framed) => framed,
 						};
 						match id {

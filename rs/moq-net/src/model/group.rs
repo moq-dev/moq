@@ -3043,7 +3043,7 @@ impl Handle {
 	#[cfg(feature = "async")]
 	pub(crate) fn mark_gap(&self, id: u64, gap: Option<u64>) -> Result<()> {
 		if gap.is_some_and(|gap| gap > id) {
-			return Err(Error::Stream(StreamError::MalformedTrack));
+			return Err(Error::MalformedTrack);
 		}
 		let mut state = modify(&self.state)?;
 		let offset = state.offset as u64;
@@ -3051,16 +3051,14 @@ impl Handle {
 		let next = state.next_index as u64;
 		if let Some(wire) = state.wire_mut() {
 			let missing = match wire.last {
-				None => id
-					.checked_sub(offset)
-					.ok_or(Error::Stream(StreamError::MalformedTrack))?,
+				None => id.checked_sub(offset).ok_or(Error::MalformedTrack)?,
 				Some(prior) => id
 					.checked_sub(prior)
 					.and_then(|step| step.checked_sub(1))
-					.ok_or(Error::Stream(StreamError::MalformedTrack))?,
+					.ok_or(Error::MalformedTrack)?,
 			};
 			if wire.last.is_some() && gap.is_some_and(|gap| gap > missing) {
-				return Err(Error::Stream(StreamError::MalformedTrack));
+				return Err(Error::MalformedTrack);
 			}
 			// A first object's gap may also cover IDs below where this copy starts. Timestamp
 			// Object IDs skip the ticks between frames with no Prior Object ID Gap, so a FETCH
@@ -3076,7 +3074,7 @@ impl Handle {
 	pub(crate) fn set_end_object(&self, fields: super::object::Fields) -> Result<()> {
 		let mut state = modify(&self.state)?;
 		if state.outcome.frames().is_some() || state.relay.as_ref().is_some_and(|relay| relay.end_object.is_some()) {
-			return Err(Error::Stream(StreamError::MalformedTrack));
+			return Err(Error::MalformedTrack);
 		}
 		let bytes = fields.heap();
 		if !state.trim(bytes) {
@@ -6267,10 +6265,7 @@ mod test {
 		};
 		let charged = size_of::<Relay>() as u64 + fields.heap();
 		group.set_end_object(fields.clone()).unwrap();
-		assert!(matches!(
-			group.set_end_object(fields),
-			Err(Error::Stream(StreamError::MalformedTrack))
-		));
+		assert!(matches!(group.set_end_object(fields), Err(Error::MalformedTrack)));
 		let group = group.finish().unwrap();
 		let consumer = group.consume();
 		group.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
@@ -9180,10 +9175,7 @@ mod test {
 		let group = frame.finish().unwrap();
 		let group = group.finish().unwrap();
 
-		assert!(matches!(
-			read_plain(&mut group.consume()),
-			Err(Error::Stream(StreamError::WrongSize))
-		));
+		assert!(matches!(read_plain(&mut group.consume()), Err(Error::WrongSize)));
 	}
 
 	/// A declared inflated size past the cache budget is refused before anything inflates,

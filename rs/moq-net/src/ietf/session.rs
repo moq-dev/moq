@@ -1578,9 +1578,7 @@ impl BidiServe {
 		) {
 			let request_id = RequestId::decode(&mut data.decoder(version), version)?;
 			match publisher.control.accept(request_id) {
-				Err(Error::Stream(StreamError::GoingAway)) => {
-					return Ok(BidiStep::Refuse(refuse_going_away(stream, version)));
-				}
+				Err(Error::GoingAway) => return Ok(BidiStep::Refuse(refuse_going_away(stream, version))),
 				result => {
 					result?;
 				}
@@ -1626,12 +1624,9 @@ fn poll_header(
 		Some(id) => id,
 		None => *id.insert(ready!(stream.reader.poll_varint(waiter))?),
 	};
-	// The type arrived, so a body cut short by FIN is malformed, not the stream dying: a
-	// session-scoped violation, which [`died_before_header`] does not take for a reset.
+	// The type arrived, so a body cut short by FIN is malformed, not the stream dying.
 	let body = match ready!(stream.reader.poll_decode::<ietf::Body>(waiter)) {
-		Err(Error::Decode(DecodeError::Short)) => {
-			return Poll::Ready(Err(Error::ProtocolViolation));
-		}
+		Err(Error::Decode(DecodeError::Short)) => return Poll::Ready(Err(Error::WrongSize)),
 		body => body?,
 	};
 	Poll::Ready(Ok((id, body)))
@@ -1642,7 +1637,7 @@ fn refuse_going_away(stream: Stream<Transport, Version>, version: Version) -> Re
 	let kind = super::error::request::Kind::Subscribe;
 	Reject::new(
 		stream,
-		ietf::RequestError::refuse(&Error::Stream(StreamError::GoingAway), kind, "going away", version),
+		ietf::RequestError::refuse(&Error::GoingAway, kind, "going away", version),
 	)
 }
 
@@ -1701,9 +1696,7 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			};
 			// The type arrived, so a body cut short by FIN is malformed, not the stream dying.
 			let body = match ready!(self.reader.poll_decode::<ietf::Body>(waiter)) {
-				Err(Error::Decode(DecodeError::Short)) => {
-					return Poll::Ready(Err(Error::Stream(StreamError::WrongSize)));
-				}
+				Err(Error::Decode(DecodeError::Short)) => return Poll::Ready(Err(Error::WrongSize)),
 				body => body?,
 			};
 			self.id = None;
@@ -1720,9 +1713,7 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			// Draft-18 names the first of our own Request IDs it did not process: even for a
 			// client, odd for a server. The field is required here, on the control stream.
 			match msg.request_id {
-				None if version == Version::Draft18 => {
-					return Poll::Ready(Err(Error::ProtocolViolation));
-				}
+				None if version == Version::Draft18 => return Poll::Ready(Err(Error::ProtocolViolation)),
 				Some(request_id) if request_id.0 % 2 != u64::from(!self.client) => {
 					return Poll::Ready(Err(DecodeError::Session(
 						crate::ietf::error::session::INVALID_REQUEST_ID,
@@ -3579,10 +3570,7 @@ mod tests {
 			let sent = goaway(VERSION, Some(first + 6));
 			assert_eq!(occurrences(&log, &sent), 1, "client={client}");
 			control.accept(RequestId(first + 2)).unwrap();
-			assert!(matches!(
-				control.accept(RequestId(first + 6)),
-				Err(Error::Stream(StreamError::GoingAway))
-			));
+			assert!(matches!(control.accept(RequestId(first + 6)), Err(Error::GoingAway)));
 		}
 	}
 

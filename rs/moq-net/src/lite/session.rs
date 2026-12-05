@@ -658,12 +658,8 @@ impl kio::Task for PresentToken {
 				stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 			}
 			let err = match err {
-				// Our own drain: the successor presents the token instead.
-				Error::Stream(crate::StreamError::GoingAway) => err,
-				// A reply that does not parse is the peer breaking the session protocol.
-				Error::Stream(crate::StreamError::WrongSize | crate::StreamError::FrameTooLarge) => {
-					crate::auth::protocol_error(err)
-				}
+				// An oversized reply this side refused to read is the peer's fault, not a refusal.
+				Error::Stream(crate::StreamError::FrameTooLarge) => err,
 				// A peer that predates AUTH resets a stream type it does not know, and one
 				// that takes no tokens in band refuses the same way: either way, before any
 				// reply, this token earns nothing here.
@@ -708,7 +704,7 @@ impl PresentToken {
 				PresentState::Open { token, answered } => {
 					// After a GOAWAY, sent or received, the peer must not see new streams.
 					if !self.handle.active() {
-						return Poll::Ready(Error::Stream(crate::StreamError::GoingAway));
+						return Poll::Ready(Error::GoingAway);
 					}
 					let token = token.clone();
 					let answered = *answered;

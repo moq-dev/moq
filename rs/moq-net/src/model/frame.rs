@@ -1134,7 +1134,7 @@ impl FrameBuf {
 		let end = start
 			.checked_add(chunk.as_ref().len())
 			.filter(|end| *end <= self.size())
-			.ok_or(Error::Stream(crate::StreamError::WrongSize))?;
+			.ok_or(Error::WrongSize)?;
 		let published = self.shared_written(Ordering::Acquire);
 		if start > published {
 			return Err(Error::ProtocolViolation);
@@ -1173,7 +1173,7 @@ impl FrameBuf {
 		let end = start
 			.checked_add(chunk.as_ref().len())
 			.filter(|end| *end <= self.size())
-			.ok_or(Error::Stream(crate::StreamError::WrongSize))?;
+			.ok_or(Error::WrongSize)?;
 		if end == start {
 			return Ok(());
 		}
@@ -1343,7 +1343,7 @@ impl Producer {
 
 	/// Write a chunk of data to the frame, waking its readers.
 	///
-	/// Returns [`StreamError::WrongSize`](crate::StreamError::WrongSize) if the chunk would exceed the remaining bytes.
+	/// Returns [`Error::WrongSize`] if the chunk would exceed the remaining bytes.
 	pub fn write<B: IntoBytes>(&mut self, chunk: B) -> Result<()> {
 		self.write_deferred(chunk)?;
 		self.notify();
@@ -1362,7 +1362,7 @@ impl Producer {
 	pub(crate) fn write_deferred<B: IntoBytes>(&mut self, chunk: B) -> Result<()> {
 		let len = chunk.as_ref().len();
 		if len > self.remaining() {
-			return Err(Error::Stream(crate::StreamError::WrongSize));
+			return Err(Error::WrongSize);
 		}
 		// Ingress payload: count the chunk's bytes as they're written.
 		self.stats.bytes(len as u64);
@@ -1395,10 +1395,10 @@ impl Producer {
 	/// Commit the frame, verifying that all bytes were written, and return the group's
 	/// writer for its next frame or its finish.
 	///
-	/// Returns [`StreamError::WrongSize`](crate::StreamError::WrongSize) if the bytes written don't match [`Info::size`].
+	/// Returns [`Error::WrongSize`] if the bytes written don't match [`Info::size`].
 	pub fn finish(mut self) -> Result<group::Producer> {
 		if self.buf.written(Ordering::Acquire) != self.buf.size() {
-			return Err(Error::Stream(crate::StreamError::WrongSize));
+			return Err(Error::WrongSize);
 		}
 		let payload = self.buf.freeze();
 		let mut group = self.group.take().expect("frame owns its group");
@@ -1705,7 +1705,7 @@ impl Consumer {
 					}
 					match replacement.group.poll_next_frame(waiter) {
 						Poll::Ready(Ok(Some(frame))) => (Some(replacement), frame, index),
-						Poll::Ready(Ok(None)) => return Poll::Ready(Err(Error::Stream(crate::StreamError::WrongSize))),
+						Poll::Ready(Ok(None)) => return Poll::Ready(Err(Error::WrongSize)),
 						Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
 						Poll::Pending => return self.poll_expired_or(waiter, Poll::Pending),
 					}
@@ -2036,10 +2036,7 @@ mod tests {
 		assert_eq!(a.allocated(), allocated);
 		a.append(&payload[SEGMENT + 4..]).unwrap();
 		assert_eq!(a.freeze().contiguous(0), payload, "the valid delivery remains usable");
-		assert!(matches!(
-			b.append(&vec![0; size]),
-			Err(Error::Stream(crate::StreamError::WrongSize))
-		));
+		assert!(matches!(b.append(&vec![0; size]), Err(Error::WrongSize)));
 		assert_eq!(b.written(Ordering::Acquire), SEGMENT - 2);
 	}
 

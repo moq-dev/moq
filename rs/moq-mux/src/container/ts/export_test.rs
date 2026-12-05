@@ -10132,7 +10132,7 @@ fn finish((broadcast, mut catalog): (moq_net::origin::Route, crate::catalog::Pro
 #[tokio::test(start_paused = true)]
 async fn a_follower_fails_at_once_on_its_own_failure() {
 	let causes = [
-		moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
+		moq_net::Error::MalformedTrack,
 		moq_net::Error::Stream(moq_net::StreamError::NotFound),
 		moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
 	];
@@ -10166,7 +10166,7 @@ async fn a_follower_waits_out_the_follow_on_a_lost_route() {
 		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Session(moq_net::SessionError::Cancel),
 		moq_net::Error::Stream(moq_net::StreamError::Cancel),
-		moq_net::Error::Stream(moq_net::StreamError::GoingAway),
+		moq_net::Error::GoingAway,
 		moq_net::Error::Stream(moq_net::StreamError::Internal),
 		moq_net::Error::Stream(moq_net::StreamError::GoingAway),
 		moq_net::Error::Remote(0),

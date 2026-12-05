@@ -98,14 +98,14 @@ impl Decoder {
 	/// Inflate the next frame's `slice`, which must produce exactly `size` bytes.
 	///
 	/// Output grows as it is produced and stops at `size`, so a slice that inflates past
-	/// its declaration costs no more than the declaration. [`StreamError::WrongSize`] if the
-	/// output differs from `size`, [`StreamError::MalformedTrack`] if the slice is not DEFLATE or
+	/// its declaration costs no more than the declaration. [`Error::WrongSize`] if the
+	/// output differs from `size`, [`Error::MalformedTrack`] if the slice is not DEFLATE or
 	/// ends the stream, which a group never does.
 	pub(super) fn frame(&mut self, slice: &[u8], size: usize) -> Result<Bytes> {
 		if slice.is_empty() {
 			return match size {
 				0 => Ok(Bytes::new()),
-				_ => Err(Error::Stream(crate::StreamError::WrongSize)),
+				_ => Err(Error::WrongSize),
 			};
 		}
 
@@ -122,15 +122,15 @@ impl Decoder {
 				let status = self
 					.0
 					.decompress(input, &mut tmp, FlushDecompress::Sync)
-					.map_err(|_| Error::Stream(crate::StreamError::MalformedTrack))?;
+					.map_err(|_| Error::MalformedTrack)?;
 				// A final block would let trailing bytes and every later frame go unread.
 				if matches!(status, Status::StreamEnd) {
-					return Err(Error::Stream(crate::StreamError::MalformedTrack));
+					return Err(Error::MalformedTrack);
 				}
 				let consumed = (self.0.total_in() - before_in) as usize;
 				let produced = (self.0.total_out() - before_out) as usize;
 				if out.len() + produced > size {
-					return Err(Error::Stream(crate::StreamError::WrongSize));
+					return Err(Error::WrongSize);
 				}
 				out.extend_from_slice(&tmp[..produced]);
 				input = &input[consumed..];
@@ -146,7 +146,7 @@ impl Decoder {
 		}
 
 		if out.len() != size {
-			return Err(Error::Stream(crate::StreamError::WrongSize));
+			return Err(Error::WrongSize);
 		}
 		Ok(Bytes::from(out))
 	}
@@ -212,18 +212,9 @@ mod test {
 	fn the_declared_size_must_match() {
 		let payload = vec![0u8; 1024];
 		let slice = Encoder::new().frame(&payload);
-		assert!(matches!(
-			Decoder::new().frame(&slice, 512),
-			Err(Error::Stream(crate::StreamError::WrongSize))
-		));
-		assert!(matches!(
-			Decoder::new().frame(&slice, 2048),
-			Err(Error::Stream(crate::StreamError::WrongSize))
-		));
-		assert!(matches!(
-			Decoder::new().frame(b"", 1),
-			Err(Error::Stream(crate::StreamError::WrongSize))
-		));
+		assert!(matches!(Decoder::new().frame(&slice, 512), Err(Error::WrongSize)));
+		assert!(matches!(Decoder::new().frame(&slice, 2048), Err(Error::WrongSize)));
+		assert!(matches!(Decoder::new().frame(b"", 1), Err(Error::WrongSize)));
 	}
 
 	/// A final block is malformed even when it inflates to the declared size.
@@ -238,7 +229,7 @@ mod test {
 		assert!(matches!(status, Status::StreamEnd));
 		assert!(matches!(
 			Decoder::new().frame(&slice, payload.len()),
-			Err(Error::Stream(crate::StreamError::MalformedTrack))
+			Err(Error::MalformedTrack)
 		));
 	}
 
@@ -246,7 +237,7 @@ mod test {
 	fn garbage_is_malformed() {
 		assert!(matches!(
 			Decoder::new().frame(b"not a deflate stream at all", 64),
-			Err(Error::Stream(crate::StreamError::MalformedTrack))
+			Err(Error::MalformedTrack)
 		));
 	}
 }

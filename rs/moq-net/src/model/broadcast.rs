@@ -356,7 +356,7 @@ impl Producer {
 	/// A track whose last producer dropped while read keeps holding its name until the
 	/// broadcast's [`Requests`] handler answers the renewal. While the renewal is still queued,
 	/// this fulfils it when `info` is the one the track was first accepted with, and otherwise
-	/// replaces it, ending its readers with [`StreamError::MalformedTrack`](crate::StreamError::MalformedTrack)
+	/// replaces it, ending its readers with [`Error::MalformedTrack`](crate::Error::MalformedTrack)
 	/// as an accept with another info would. Once the handler took it, this returns `None`.
 	///
 	/// Pass a name and an optional [`track::Info`], so a bare name works:
@@ -2820,14 +2820,8 @@ mod test {
 
 		let compressed = crate::track::Info::timed().with_compression(crate::track::Compression::Deflate);
 		let next = dynamic.assert_request().accept(compressed.clone());
-		assert!(matches!(
-			next.append_next(),
-			Err(Error::Stream(crate::StreamError::MalformedTrack))
-		));
-		assert!(matches!(
-			joined.recv_group().await,
-			Err(Error::Stream(crate::StreamError::MalformedTrack))
-		));
+		assert!(matches!(next.append_next(), Err(Error::MalformedTrack)));
+		assert!(matches!(joined.recv_group().await, Err(Error::MalformedTrack)));
 
 		let later = consumer.track("video").unwrap().subscribe(None);
 		let _fresh = dynamic.assert_request().accept(compressed.clone());
@@ -2852,10 +2846,7 @@ mod test {
 		let next = producer
 			.create_track("video", compressed.clone())
 			.expect("replaces the renewal");
-		assert!(matches!(
-			joined.recv_group().await,
-			Err(Error::Stream(crate::StreamError::MalformedTrack))
-		));
+		assert!(matches!(joined.recv_group().await, Err(Error::MalformedTrack)));
 		dynamic.assert_no_request();
 
 		let mut later = consumer.track("video").unwrap().subscribe(None).await.unwrap();
@@ -2893,10 +2884,7 @@ mod test {
 
 		let compressed = crate::track::Info::timed().with_compression(crate::track::Compression::Deflate);
 		let _next = request.accept(compressed);
-		assert!(matches!(
-			held.read_frame().await,
-			Err(Error::Stream(crate::StreamError::MalformedTrack))
-		));
+		assert!(matches!(held.read_frame().await, Err(Error::MalformedTrack)));
 		drop(group);
 	}
 

@@ -373,6 +373,22 @@ pub enum Error {
 	#[error("unsupported versions")]
 	Version,
 
+	/// This side found a frame's payload length disagreeing with its declared size. Distinct
+	/// from a stream the peer reset with [`StreamError::WrongSize`].
+	#[error("wrong frame size")]
+	WrongSize,
+
+	/// This side could not parse the track's content. Distinct from a stream the peer reset
+	/// with [`StreamError::MalformedTrack`], which costs only that stream.
+	#[error("malformed track")]
+	MalformedTrack,
+
+	/// This session is going away (a GOAWAY was received or sent); new subscribe and
+	/// announce-interest requests are rejected while existing subscriptions keep flowing.
+	/// Distinct from a request the peer refused with [`StreamError::GoingAway`].
+	#[error("going away")]
+	GoingAway,
+
 	/// A valid message arrived in a state where it is not allowed.
 	#[error("unexpected message")]
 	UnexpectedMessage,
@@ -488,6 +504,7 @@ impl Error {
 			Self::Transport(_)
 			| Self::IdleTimeout
 			| Self::Session(_)
+			| Self::GoingAway
 			| Self::Dropped
 			| Self::Closed
 			| Self::Stream(
@@ -515,6 +532,7 @@ impl Error {
 			Self::Transport(_)
 				| Self::IdleTimeout
 				| Self::Session(_)
+				| Self::GoingAway
 				| Self::Stream(StreamError::Session(_) | StreamError::GoingAway)
 		)
 	}
@@ -581,11 +599,9 @@ impl From<&Error> for SessionError {
 			// App codes share the 64+ range in both registries.
 			Error::Stream(StreamError::App(app)) => Self::App(*app),
 			// Ending a request and losing its grant mean the same to a session.
-			Error::Stream(StreamError::Cancel | StreamError::GoingAway) | Error::Closed => Self::Cancel,
+			Error::Stream(StreamError::Cancel) | Error::Closed | Error::GoingAway => Self::Cancel,
 			Error::Stream(StreamError::Unauthorized) => Self::Unauthorized,
 			Error::Stream(StreamError::NotSupported) => Self::Unsupported,
-			// A frame that disagrees with its own framing is the peer breaking the protocol.
-			Error::Stream(StreamError::WrongSize) => Self::ProtocolViolation,
 			// Any other stream-scoped code has no meaning in this registry; don't forward the number.
 			Error::Stream(_) => Self::Internal,
 			Error::Expired => Self::Expired,
@@ -593,6 +609,7 @@ impl From<&Error> for SessionError {
 			Error::TooManyRequests => Self::TooManyRequests,
 			Error::Timeout => Self::Timeout,
 			Error::ProtocolViolation
+			| Error::WrongSize
 			| Error::UnexpectedMessage
 			| Error::UnexpectedStream
 			| Error::Duplicate
@@ -609,7 +626,7 @@ impl From<&Error> for SessionError {
 			// Our own transport failed: there is no code to say so.
 			Error::Transport(_) | Error::IdleTimeout => Self::Internal,
 			// Stream-scoped conditions have no session code.
-			Error::Lagged | Error::InvalidRange => Self::Internal,
+			Error::Lagged | Error::InvalidRange | Error::MalformedTrack => Self::Internal,
 			// A producer dropped without an end is a bug here, so it is never given a meaning.
 			Error::Dropped => Self::Internal,
 		}
@@ -637,8 +654,12 @@ impl From<&Error> for StreamError {
 			// own (REQUEST_ERROR 0x5), and the stream registry has no expiry code.
 			Error::Expired => Self::Unauthorized,
 			Error::Timeout => Self::DeliveryTimeout,
+			Error::WrongSize => Self::WrongSize,
+			Error::GoingAway => Self::GoingAway,
 			// Our own parse failure is, from the peer's side, a malformed track.
-			Error::Decode(_) | Error::BoundsExceeded(_) | Error::Path(_) => Self::MalformedTrack,
+			Error::Decode(_) | Error::BoundsExceeded(_) | Error::Path(_) | Error::MalformedTrack => {
+				Self::MalformedTrack
+			}
 			// See the SessionError impl: an unregistered code carries no registry, so
 			// re-sending the number could mistranslate it.
 			Error::Remote(_) => Self::Internal,
@@ -888,6 +909,7 @@ mod tests {
 			Error::IdleTimeout,
 			Error::Stream(StreamError::Cancel),
 			Error::Closed,
+			Error::GoingAway,
 			Error::Stream(StreamError::GoingAway),
 			Error::Session(SessionError::Unauthorized),
 			Error::Session(SessionError::Unknown(0x4)),
@@ -904,7 +926,9 @@ mod tests {
 			Error::Expired,
 			// A violation this side found is a verdict on the peer, not a closed session.
 			Error::ProtocolViolation,
+			Error::WrongSize,
 			Error::Stream(StreamError::WrongSize),
+			Error::MalformedTrack,
 			Error::Remote(0x7),
 			Error::Stream(StreamError::NotFound),
 			Error::Stream(StreamError::Unauthorized),

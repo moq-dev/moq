@@ -502,7 +502,7 @@ impl From<moq_net::Error> for MoqError {
 			// The session behind a track or group ended, here or at a peer: a clean session
 			// close, or a SESSION_CLOSED reset, which carries no reason to report.
 			moq_net::Error::Closed
-			| moq_net::Error::Stream(moq_net::StreamError::GoingAway)
+			| moq_net::Error::GoingAway
 			| moq_net::Error::Session(moq_net::SessionError::Cancel)
 			| moq_net::Error::Stream(moq_net::StreamError::Session(_)) => Self::Closed,
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized) => Self::Unauthorized,
@@ -753,8 +753,8 @@ mod tests {
 
 	#[test]
 	fn received_known_codes_keep_their_registry() {
-		// A clean session close, SESSION_CLOSED, and GOING_AWAY read as `Closed` instead, and
-		// the stream codes with a variant of their own (not found, unauthorized) as that.
+		// A clean session close and SESSION_CLOSED read as `Closed` instead, and the stream
+		// codes with a variant of their own (not found, unauthorized) as that.
 		for code in [1, 2, 3, 6, 0x10, 0x11, 0x15, 0x20, 468, u32::MAX] {
 			let MoqError::Protocol { details } =
 				MoqError::from(moq_net::Error::from(moq_net::SessionError::from_code(code)))
@@ -764,7 +764,7 @@ mod tests {
 			assert_eq!(details.scope, MoqErrorScope::Session);
 			assert_eq!(details.code, code);
 		}
-		for code in [0, 2, 5, 0x12, 0x20, 468, u32::MAX] {
+		for code in [0, 2, 4, 5, 0x12, 0x20, 468, u32::MAX] {
 			let MoqError::Protocol { details } =
 				MoqError::from(moq_net::Error::from(moq_net::StreamError::from_code(code)))
 			else {
@@ -946,10 +946,12 @@ mod tests {
 			Error::Skipped,
 			Error::Timeout,
 			Error::InvalidRange,
+			Error::WrongSize,
 			Error::Expired,
 			Error::UnexpectedMessage,
 			Error::UnknownAlpn("x".into()),
 			Error::Closed,
+			Error::GoingAway,
 			Error::Lagged,
 			Error::Remote(0x7),
 			Error::Dropped,
@@ -994,9 +996,7 @@ mod tests {
 	#[test]
 	fn shutdown_is_cancelled_or_closed() {
 		assert!(moq_error_is_shutdown(MoqError::Cancelled));
-		assert!(moq_error_is_shutdown(
-			moq_net::Error::Stream(moq_net::StreamError::GoingAway).into()
-		));
+		assert!(moq_error_is_shutdown(moq_net::Error::GoingAway.into()));
 		assert!(!moq_error_is_shutdown(MoqError::Busy));
 		assert!(!moq_error_is_shutdown(moq_net::Error::Transport("reset".into()).into()));
 	}

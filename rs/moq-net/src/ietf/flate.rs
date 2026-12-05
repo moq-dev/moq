@@ -45,11 +45,7 @@ pub(crate) fn egress_object(
 	let Some(block) = properties.block.as_ref().filter(|b| !compression && b.immutable) else {
 		return Ok(());
 	};
-	super::object::compression(
-		block.bytes.to_vec(),
-		source.ok_or(crate::StreamError::MalformedTrack)?,
-		None,
-	)?;
+	super::object::compression(block.bytes.to_vec(), source.ok_or(crate::Error::MalformedTrack)?, None)?;
 	Ok(())
 }
 

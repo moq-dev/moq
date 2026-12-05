@@ -272,10 +272,11 @@ pub(crate) mod request {
 			}
 			Error::Decode(DecodeError::MalformedAuthToken) => return MALFORMED_AUTH_TOKEN,
 			// Our own parse failure is, from the peer's side, a malformed track.
-			Error::Decode(_) | Error::BoundsExceeded(_) | Error::Stream(StreamError::MalformedTrack) => {
-				return MALFORMED_TRACK;
-			}
-			Error::Stream(StreamError::GoingAway) => return GOING_AWAY,
+			Error::Decode(_)
+			| Error::BoundsExceeded(_)
+			| Error::MalformedTrack
+			| Error::Stream(StreamError::MalformedTrack) => return MALFORMED_TRACK,
+			Error::GoingAway | Error::Stream(StreamError::GoingAway) => return GOING_AWAY,
 			// Everything else, a duplicate included: no draft assigns it a value, and
 			// INTERNAL_ERROR is how a peer reads an unregistered code anyway.
 			_ => return INTERNAL_ERROR,
@@ -324,8 +325,8 @@ pub(crate) mod request {
 			// Draft 18's name for what later drafts call DOES_NOT_EXIST on a joining FETCH.
 			code if Some(code) == invalid_joining_request_id(kind, version) => Error::Stream(StreamError::NotFound),
 			UNINTERESTED => Error::Stream(StreamError::Unroutable),
-			MALFORMED_TRACK => Error::Stream(StreamError::MalformedTrack),
-			GOING_AWAY => Error::Stream(StreamError::GoingAway),
+			MALFORMED_TRACK => Error::MalformedTrack,
+			GOING_AWAY => Error::GoingAway,
 			// The peer cannot take the track's properties: it does not support the track.
 			UNSUPPORTED_EXTENSION => Error::Stream(StreamError::NotSupported),
 			code => Error::Remote(u32::try_from(code).unwrap_or(u32::MAX)),
@@ -350,7 +351,7 @@ pub(crate) mod request {
 		/// Every error a rejection distinguishes, plus one it does not, so the checks below cover
 		/// the whole registry rather than the variants someone remembered. A new arm in
 		/// [`to_code`] belongs here.
-		const EVERY_ERROR: [Error; 12] = [
+		const EVERY_ERROR: [Error; 14] = [
 			Error::Duplicate,
 			Error::Stream(StreamError::Unauthorized),
 			Error::Expired,
@@ -360,7 +361,9 @@ pub(crate) mod request {
 			Error::Stream(StreamError::NotFound),
 			Error::InvalidRange,
 			Error::Stream(StreamError::Unroutable),
+			Error::MalformedTrack,
 			Error::Stream(StreamError::MalformedTrack),
+			Error::GoingAway,
 			Error::Stream(StreamError::GoingAway),
 			Error::Remote(0x30),
 		];
@@ -376,7 +379,7 @@ pub(crate) mod request {
 					for err in EVERY_ERROR {
 						let code = to_code(&err, kind, version);
 						let expected = match err {
-							Error::Stream(StreamError::GoingAway) => retry,
+							Error::GoingAway | Error::Stream(StreamError::GoingAway) => retry,
 							Error::Stream(StreamError::Unroutable)
 								if matches!(kind, Kind::Subscribe | Kind::Fetch | Kind::TrackStatus) =>
 							{
@@ -463,14 +466,8 @@ pub(crate) mod request {
 			use crate::ietf::properties::Refused;
 			for version in ALL {
 				for kind in KINDS {
-					assert_eq!(
-						to_code(&Error::Stream(StreamError::GoingAway), kind, version),
-						GOING_AWAY
-					);
-					assert!(matches!(
-						from_code(GOING_AWAY, kind, version),
-						Error::Stream(StreamError::GoingAway)
-					));
+					assert_eq!(to_code(&Error::GoingAway, kind, version), GOING_AWAY);
+					assert!(matches!(from_code(GOING_AWAY, kind, version), Error::GoingAway));
 					// UNSUPPORTED_EXTENSION has no public error: it is sent only for a refused
 					// Mandatory Track Property, and reads back as the track being unsupported.
 					assert_eq!(to_refused_code(Refused::Extension, kind, version), 0x33);

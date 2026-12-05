@@ -6919,12 +6919,9 @@ mod test {
 			open.write_frame(Frame::new(ts(ms), frame.as_ref())).unwrap();
 		}
 		open.finish().unwrap();
-		repeat.handle().abort(Error::Stream(StreamError::WrongSize)).unwrap();
+		repeat.handle().abort(Error::WrongSize).unwrap();
 		let res = reading.read_frame().now_or_never();
-		assert!(
-			matches!(res, Some(Err(Error::Stream(StreamError::WrongSize)))),
-			"{res:?}"
-		);
+		assert!(matches!(res, Some(Err(Error::WrongSize))), "{res:?}");
 	}
 
 	/// A group the replaced copy closed short (a FIN without GROUP_END) continues from the
@@ -7738,7 +7735,7 @@ mod test {
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(frame().to_vec()));
 		let res = reading.read_frame().now_or_never().expect("a result");
-		assert!(matches!(res, Err(Error::Stream(StreamError::WrongSize))), "{res:?}");
+		assert!(matches!(res, Err(Error::WrongSize)), "{res:?}");
 	}
 
 	/// Once the failed route's compressed head is reclaimed, a replacement holding only the
@@ -17379,7 +17376,7 @@ mod test {
 	#[cfg(feature = "async")]
 	fn a_verdict_is_never_asked_of_its_own_route() {
 		let verdicts = [
-			Error::Stream(StreamError::WrongSize),
+			Error::WrongSize,
 			Error::Stream(StreamError::GroupTooLarge),
 			Error::Stream(StreamError::MalformedTrack),
 			Error::Stream(StreamError::TooFarBehind),
@@ -17445,16 +17442,13 @@ mod test {
 			routes.serve(b.consume());
 			let mut repeat = b.create_empty(group::Info { start: 0 }).unwrap();
 			repeat.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
-			open.handle().abort(Error::Stream(StreamError::WrongSize)).unwrap();
+			open.handle().abort(Error::WrongSize).unwrap();
 			assert!(reading.read_frame().now_or_never().is_none(), "fetched={fetched}");
-			repeat.handle().abort(Error::Stream(StreamError::WrongSize)).unwrap();
+			repeat.handle().abort(Error::WrongSize).unwrap();
 
 			for _ in 0..2 {
 				let res = reading.read_frame().now_or_never();
-				assert!(
-					matches!(res, Some(Err(Error::Stream(StreamError::WrongSize)))),
-					"fetched={fetched}: {res:?}"
-				);
+				assert!(matches!(res, Some(Err(Error::WrongSize))), "fetched={fetched}: {res:?}");
 			}
 			assert!(
 				a_requests.requested_fill_group().now_or_never().is_none(),

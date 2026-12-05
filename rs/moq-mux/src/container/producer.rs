@@ -250,9 +250,7 @@ impl Streamed {
 		match &mut self.payload {
 			Payload::Written(writer) => writer.write(chunk)?,
 			Payload::Dropped(remaining) => {
-				*remaining = remaining
-					.checked_sub(chunk.len())
-					.ok_or(moq_net::Error::Stream(moq_net::StreamError::WrongSize))?;
+				*remaining = remaining.checked_sub(chunk.len()).ok_or(moq_net::Error::WrongSize)?;
 			}
 		}
 		Ok(())
@@ -363,7 +361,7 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 		let writer = match frame.payload {
 			Payload::Written(writer) => writer,
 			Payload::Dropped(0) => return Ok(()),
-			Payload::Dropped(_) => return Err(moq_net::Error::Stream(moq_net::StreamError::WrongSize).into()),
+			Payload::Dropped(_) => return Err(moq_net::Error::WrongSize.into()),
 		};
 		let group = writer.finish()?;
 		self.group = Some(Open {

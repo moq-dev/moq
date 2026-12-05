@@ -335,7 +335,7 @@ pub(crate) struct Update {
 	/// The update's own Request ID.
 	pub(super) request_id: super::RequestId,
 	pub(super) priority: Option<u8>,
-	/// Why the update is refused, which fails the subscription: [`StreamError::GoingAway`],
+	/// Why the update is refused, which fails the subscription: [`Error::GoingAway`],
 	/// [`StreamError::NotSupported`], a
 	/// [`DecodeError::MalformedAuthToken`] for tokens that repeat, or a
 	/// [`DecodeError::MultipleAuthTokens`] for more than one token.

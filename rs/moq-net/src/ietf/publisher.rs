@@ -440,7 +440,7 @@ fn fetch_prior(prior: Option<u64>, object: u64) -> Result<FetchPrior, Error> {
 	let step = object
 		.checked_sub(prior)
 		.filter(|step| *step > 0)
-		.ok_or(Error::Stream(StreamError::MalformedTrack))?;
+		.ok_or(Error::MalformedTrack)?;
 	Ok(FetchPrior::Same((step != 1).then_some(step)))
 }
 
@@ -3020,14 +3020,14 @@ impl Publisher {
 					Err(err) if super::token::refuses_request(&err) => {
 						// Junk after the fields is fatal, which a token refusal must not hide.
 						if !data.is_empty() {
-							return Err(Error::Stream(StreamError::WrongSize));
+							return Err(Error::WrongSize);
 						}
 						return Ok(this.reject_token(stream, request::Kind::Subscribe, err, serve));
 					}
 					msg => msg?,
 				};
 				if !data.is_empty() {
-					return Err(Error::Stream(StreamError::WrongSize));
+					return Err(Error::WrongSize);
 				}
 				tracing::debug!(message = ?msg, "received subscribe");
 				let gate = crate::auth::Gate::new(
@@ -3050,14 +3050,14 @@ impl Publisher {
 					Err(err) if super::token::refuses_request(&err) => {
 						// Junk after the fields is fatal, which a token refusal must not hide.
 						if !data.is_empty() {
-							return Err(Error::Stream(StreamError::WrongSize));
+							return Err(Error::WrongSize);
 						}
 						return Ok(this.reject_token(stream, request::Kind::Fetch, err, serve));
 					}
 					msg => msg?,
 				};
 				if !data.is_empty() {
-					return Err(Error::Stream(StreamError::WrongSize));
+					return Err(Error::WrongSize);
 				}
 				tracing::debug!(message = ?msg, "received fetch");
 				let gate = this.fetch_gate(&msg);
@@ -3078,7 +3078,7 @@ impl Publisher {
 					Err(err) if super::token::refuses_request(&err) => {
 						// Junk after the fields is fatal, which a token refusal must not hide.
 						if !data.is_empty() {
-							return Err(Error::Stream(StreamError::WrongSize));
+							return Err(Error::WrongSize);
 						}
 						let kind = request::Kind::SubscribeNamespace;
 						return Ok(this.reject_token(stream, kind, err, serve));
@@ -3086,7 +3086,7 @@ impl Publisher {
 					decoded => decoded?,
 				};
 				if !data.is_empty() {
-					return Err(Error::Stream(StreamError::WrongSize));
+					return Err(Error::WrongSize);
 				}
 				tracing::debug!(message = ?msg, "received subscribe_namespace");
 				let gate = crate::auth::Gate::new(
@@ -3114,7 +3114,7 @@ impl Publisher {
 					Err(err) if super::token::refuses_request(&err) => {
 						// Junk after the fields is fatal, which a token refusal must not hide.
 						if !data.is_empty() {
-							return Err(Error::Stream(StreamError::WrongSize));
+							return Err(Error::WrongSize);
 						}
 						let kind = request::Kind::SubscribeNamespace;
 						return Ok(this.reject_token(stream, kind, err, serve));
@@ -3122,7 +3122,7 @@ impl Publisher {
 					msg => msg?,
 				};
 				if !data.is_empty() {
-					return Err(Error::Stream(StreamError::WrongSize));
+					return Err(Error::WrongSize);
 				}
 				tracing::debug!(message = ?msg, "received subscribe_tracks");
 				// We list no tracks by PUBLISH, so each listing is refused on its own and the
@@ -3142,14 +3142,14 @@ impl Publisher {
 					Err(err) if super::token::refuses_request(&err) => {
 						// Junk after the fields is fatal, which a token refusal must not hide.
 						if !data.is_empty() {
-							return Err(Error::Stream(StreamError::WrongSize));
+							return Err(Error::WrongSize);
 						}
 						return Ok(this.reject_token(stream, request::Kind::TrackStatus, err, serve));
 					}
 					msg => msg?,
 				};
 				if !data.is_empty() {
-					return Err(Error::Stream(StreamError::WrongSize));
+					return Err(Error::WrongSize);
 				}
 				tracing::debug!(message = ?msg, "received track_status");
 				let gate = crate::auth::Gate::new(
@@ -3356,7 +3356,7 @@ impl Publisher {
 			match ready!(stream.reader.poll_decode_maybe::<Next<Update>>(waiter)) {
 				Ok(Some(Next::Message(mut update))) => {
 					if let Err(err) = self.control.accept(update.request_id) {
-						if matches!(err, Error::Stream(StreamError::GoingAway)) {
+						if matches!(err, Error::GoingAway) {
 							update.refused = Some(err);
 							return Poll::Ready(UpdateRead::Update(update));
 						}
@@ -3400,7 +3400,7 @@ impl Publisher {
 		// never changes.
 		let refused = match update.refused.clone() {
 			Some(Error::Decode(err)) => Some((super::token::reason(&err), Error::Decode(err))),
-			Some(Error::Stream(StreamError::GoingAway)) => Some(("going away", Error::Stream(StreamError::GoingAway))),
+			Some(Error::GoingAway) => Some(("going away", Error::GoingAway)),
 			Some(err) => Some(("REQUEST_UPDATE parameters not supported", err)),
 			// A SUBSCRIBE serves the range it asked for. A subscription we initiated with
 			// PUBLISH decodes those parameters itself.
@@ -6271,7 +6271,7 @@ impl ForwardNamespaces {
 			NamespaceEvent::Closed(res) => return Ok(Some(res)),
 			NamespaceEvent::Request(mut update) => {
 				if let Err(err) = publisher.control.accept(update.request_id) {
-					if matches!(err, Error::Stream(StreamError::GoingAway)) {
+					if matches!(err, Error::GoingAway) {
 						update.refused = Some(err);
 					} else {
 						publisher.session.clone().close(
@@ -8743,7 +8743,7 @@ fn object_delta(prior: Option<u64>, id: u64) -> Result<u64, Error> {
 		Some(prior) => id
 			.checked_sub(prior)
 			.and_then(|step| step.checked_sub(1))
-			.ok_or(Error::Stream(StreamError::MalformedTrack)),
+			.ok_or(Error::MalformedTrack),
 	}
 }
 
@@ -10614,10 +10614,7 @@ mod serve_tests {
 	#[kio::test]
 	async fn publish_done_after_a_malformed_track_says_so() {
 		for version in [Version::Draft18, Version::Draft22, Version::Draft23] {
-			for err in [
-				Error::Stream(StreamError::MalformedTrack),
-				Error::Stream(crate::StreamError::MalformedTrack),
-			] {
+			for err in [Error::MalformedTrack, Error::Stream(crate::StreamError::MalformedTrack)] {
 				let h = serve(version);
 				let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
 					.await
@@ -11483,10 +11480,7 @@ mod serve_tests {
 					.clone()
 					.handle_stream(ietf::TrackStatus::ID, ietf::Body(bytes::Bytes::from(body)), stream)
 					.err();
-				assert!(
-					matches!(closed, Some(Error::Stream(StreamError::WrongSize))),
-					"{version}: {closed:?}"
-				);
+				assert!(matches!(closed, Some(Error::WrongSize)), "{version}: {closed:?}");
 			}
 
 			let h = serve(version);
@@ -17829,7 +17823,7 @@ mod serve_tests {
 				request::Kind::TrackStatus,
 			] {
 				for (err, expected) in [
-					(Error::Stream(StreamError::GoingAway), (0x6, retry)),
+					(Error::GoingAway, (0x6, retry)),
 					(Error::Stream(StreamError::NotFound), (0x10, 0)),
 					(Error::Stream(StreamError::Unauthorized), (0x1, 0)),
 				] {

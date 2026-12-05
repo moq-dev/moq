@@ -5435,7 +5435,7 @@ impl TrackState {
 	/// Readers wait until the cache shows that position: before then its newest group would
 	/// read as the live edge, though the route already holds a newer one.
 	///
-	/// [`StreamError::MalformedTrack`] when the answer is behind the cache; see [`Self::judge`].
+	/// [`Error::MalformedTrack`] when the answer is behind the cache; see [`Self::judge`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn set_live(&mut self, largest: Option<Position>, finished: Option<bool>, start: Option<u64>) -> Result<()> {
 		self.judge(largest)?;
@@ -5491,7 +5491,7 @@ impl TrackState {
 		if largest.is_some_and(|largest| largest >= held) {
 			return Ok(());
 		}
-		let err = Error::Stream(StreamError::MalformedTrack);
+		let err = Error::MalformedTrack;
 		let keys: Vec<u64> = self.lookup.keys().copied().collect();
 		for key in keys {
 			self.evict_group(key, err.clone());
@@ -6029,7 +6029,7 @@ impl Refly {
 				ReflyState::Aboard(group) => {
 					let res = ready!(group.poll_next_frame(waiter));
 					self.state = ReflyState::Idle;
-					return Poll::Ready(res?.ok_or(Error::Stream(StreamError::WrongSize)));
+					return Poll::Ready(res?.ok_or(Error::WrongSize));
 				}
 			}
 		}
@@ -7295,7 +7295,7 @@ impl Producer {
 	/// track's largest from then on; `None` for a largest in IETF Object IDs, which do not
 	/// count frames.
 	///
-	/// [`StreamError::MalformedTrack`] when the answer is behind the cache (no Largest while the
+	/// [`Error::MalformedTrack`] when the answer is behind the cache (no Largest while the
 	/// copy shows groups, or a Largest before its newest position): the cache is likely
 	/// another track, so the caller fails the copy and the next request builds a fresh one.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -17647,7 +17647,7 @@ impl Request {
 	/// The name is taken from [`Self::name`]; `info` supplies the remaining knobs
 	/// (`None` for the defaults). A track asked for again because its last producer dropped
 	/// while read must be accepted with the info it was first accepted with, which its
-	/// readers already hold: a different `info` aborts the track with [`StreamError::MalformedTrack`],
+	/// readers already hold: a different `info` aborts the track with [`Error::MalformedTrack`],
 	/// so those readers end and a later lookup asks for the track afresh. Such a track also
 	/// keeps the groups its last producer finished, so continue past them, as
 	/// [`Producer::append_group`] does, rather than numbering from zero again. If the track was
@@ -17674,7 +17674,7 @@ impl Request {
 			// would abort it: a fill answered before this accept may have opened groups. A cause
 			// every version carries as terminal, so a relay stops rather than asks again.
 			Ok(state) if conflicts => {
-				commit_abort(state, Error::Stream(StreamError::MalformedTrack), None).abort();
+				commit_abort(state, Error::MalformedTrack, None).abort();
 				false
 			}
 			Ok(mut state) => {
@@ -19543,15 +19543,12 @@ mod test {
 			let answered = producer.set_live(largest, Some(false), None);
 			assert_eq!(answered.is_ok(), ok, "{largest:?}");
 			if let Err(err) = answered {
-				assert!(matches!(err, Error::Stream(StreamError::MalformedTrack)), "{largest:?}");
+				assert!(matches!(err, Error::MalformedTrack), "{largest:?}");
 				// The session fails the copy, and its readers get the error, not the cache.
 				producer.abort(err).unwrap();
 				let noop = kio::Waiter::noop();
 				assert!(
-					matches!(
-						reader.poll_recv_group(&noop),
-						Poll::Ready(Err(Error::Stream(StreamError::MalformedTrack)))
-					),
+					matches!(reader.poll_recv_group(&noop), Poll::Ready(Err(Error::MalformedTrack))),
 					"{largest:?}"
 				);
 			}
@@ -19560,7 +19557,7 @@ mod test {
 		let mut producer = idle_copy();
 		assert!(matches!(
 			producer.set_live_ahead(Some(Position::group(2)), Some(false), None),
-			Err(Error::Stream(StreamError::MalformedTrack))
+			Err(Error::MalformedTrack)
 		));
 
 		// Largest names the newest object, which an empty newest group does not hold.

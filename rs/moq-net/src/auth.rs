@@ -54,7 +54,7 @@ pub(crate) fn protocol_error(err: Error) -> Error {
 	match err {
 		Error::Decode(_)
 		| Error::BoundsExceeded(_)
-		| Error::Stream(crate::StreamError::WrongSize)
+		| Error::WrongSize
 		| Error::UnexpectedMessage
 		| Error::UnexpectedStream => Error::ProtocolViolation,
 		err => err,
@@ -754,7 +754,7 @@ impl Handle {
 	///
 	/// # Errors
 	///
-	/// The handle's end, or [`StreamError::GoingAway`](crate::StreamError::GoingAway) when its one session is draining.
+	/// The handle's end, or [`Error::GoingAway`] when its one session is draining.
 	pub fn add(&self, token: impl Into<Bytes>) -> Result<Credential> {
 		let token = token.into();
 		let mut guard = self.state.lock();
@@ -764,7 +764,7 @@ impl Handle {
 		}
 		// A draining session takes no new tokens, and a handle of its own has no successor.
 		if state.bound && !state.links.values().any(|link| link.active()) {
-			return Err(Error::Stream(crate::StreamError::GoingAway));
+			return Err(Error::GoingAway);
 		}
 		let id = state.present(token);
 		Ok(Credential {
@@ -1292,13 +1292,13 @@ impl Link {
 	///
 	/// # Errors
 	///
-	/// [`StreamError::GoingAway`] once the session is draining, so a successor presents it instead
+	/// [`Error::GoingAway`] once the session is draining, so a successor presents it instead
 	/// and a handle of the session's own never reads it as the peer's clean close, or
 	/// `Error::Stream(StreamError::Cancel)` when it is no longer wanted here.
 	pub(crate) fn reopen(&self, id: u64) -> Result<Bytes> {
 		self.with(|link| {
 			if !link.active() {
-				return Err(Error::Stream(crate::StreamError::GoingAway));
+				return Err(Error::GoingAway);
 			}
 			match link.slots.get_mut(&id) {
 				Some(slot) if let Phase::Queued { backoff } = slot.phase => {
@@ -3523,7 +3523,7 @@ mod tests {
 		link.drain_with(std::sync::Arc::new(goaway));
 		assert!(matches!(
 			link.present(Bytes::from_static(b"late"), false),
-			Err(Error::Stream(crate::StreamError::GoingAway))
+			Err(Error::GoingAway)
 		));
 	}
 
@@ -3614,11 +3614,11 @@ mod tests {
 		goaway.send(crate::goaway::Goaway::new()).unwrap();
 		assert!(!link.active());
 		let err = link.reopen(id).unwrap_err();
-		assert!(matches!(err, Error::Stream(crate::StreamError::GoingAway)), "{err:?}");
+		assert!(matches!(err, Error::GoingAway), "{err:?}");
 		link.ended(id, err);
 		assert!(matches!(
 			Selector::Token(auth.id()).ended(&link.state().read()),
-			Some(Error::Stream(crate::StreamError::GoingAway))
+			Some(Error::GoingAway)
 		));
 	}
 

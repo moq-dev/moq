@@ -1262,7 +1262,7 @@ mod tests {
 		assert_eq!(failed.count(Failure::Expired), 1);
 
 		// Anything the peer is told is "no error" is a clean close.
-		let (err, failed) = ended(Error::Stream(crate::StreamError::GoingAway));
+		let (err, failed) = ended(Error::GoingAway);
 		assert!(matches!(err, Error::Session(SessionError::Cancel)), "{err:?}");
 		assert_eq!(failed, Failures::default());
 	}

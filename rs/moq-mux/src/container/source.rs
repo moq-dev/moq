@@ -801,7 +801,7 @@ impl ExportSource {
 					Poll::Ready(Err(crate::Error::Moq(
 						moq_net::Error::Stream(moq_net::StreamError::Cancel)
 						| moq_net::Error::Closed
-						| moq_net::Error::Stream(moq_net::StreamError::GoingAway)
+						| moq_net::Error::GoingAway
 						| moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel))
 						| moq_net::Error::Session(moq_net::SessionError::Cancel),
 					)))
