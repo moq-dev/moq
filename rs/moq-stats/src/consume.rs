@@ -5,7 +5,7 @@ use std::task::{Poll, ready};
 use moq_net::{Path, broadcast};
 use serde::de::DeserializeOwned;
 
-use crate::{PrefixFrame, PresenceFrame, Result, TotalsFrame, prefix_track, presence_track, totals_track};
+use crate::{PrefixFrame, PresenceFrame, Result, TotalsFrame, prefix_track, presence_track, TOTALS_TRACK};
 
 /// Reads one published stats broadcast (a `<prefix>/node/<node>` announce),
 /// yielding typed frames per track.
@@ -28,7 +28,7 @@ impl Consumer {
 	/// handshake, failing with its error.
 	pub fn totals(&self) -> Result<TotalsConsumer> {
 		Ok(TotalsConsumer {
-			inner: self.subscribe(totals_track())?,
+			inner: self.subscribe(TOTALS_TRACK)?,
 		})
 	}
 
@@ -192,8 +192,7 @@ mod tests {
 	fn test_producer() -> (Producer, origin::Producer) {
 		let origin = produce_origin();
 		let producer = crate::produce::spawned(Producer::new(
-			produce::Config::new()
-				.with_origin(origin.clone())
+			produce::Config::new(origin.clone())
 				.with_node(Path::from_static("sjc")),
 		));
 		(producer, origin)
