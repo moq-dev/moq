@@ -310,6 +310,13 @@ pub(super) struct GroupState {
 	// the group is owed to the cursors that admit it (see [`Handle::poll_unowed`]). Atomic only
 	// so a read guard sets it without waking every consumer.
 	held: AtomicBool,
+
+	// The last frame index whose moq-timestamp Object ID was derived from frame 0, and that ID,
+	// so each join's Largest Object resumes the derivation instead of redoing it (see
+	// [`Consumer::last_timed_id`]). A frame's ID never changes once derived: frames are
+	// immutable and each ID depends only on those before it. A mutex so a read guard fills it.
+	#[cfg(feature = "async")]
+	timed_last: Mutex<Option<(usize, u64)>>,
 }
 
 /// How far a group got toward its end; each step replaces the last.
@@ -956,8 +963,10 @@ pub(crate) struct Wire {
 	pub first_id: u64,
 	pub extensions: bool,
 	pub has_end: bool,
-	/// The first frame of an ordinal copy that follows an Object ID it lacks with no gap mark.
+	/// The first frame of an untimed copy that follows an Object ID it lacks with no gap mark.
 	/// The frames before it keep their place in the group; it and every frame after don't.
+	/// A FETCH copy whose head is not yet known, timed or not, holds `Some(0)` until its
+	/// first kept object names where it starts.
 	pub hole: Option<u64>,
 	pub last: Option<u64>,
 }
@@ -1067,44 +1076,56 @@ impl GroupState {
 	}
 
 	/// Each frame's moq-timestamp Object ID in order, from frame 0 through any in flight, for
-	/// the group starting at `start`; `None` once this copy no longer holds frame 0. Stops
-	/// before [`Self::unproven`].
+	/// the group starting at `start`; `None` once this copy no longer holds frame 0.
 	///
 	/// Derived from timestamps alone, so every copy holding frame 0 agrees on them, while a
 	/// copy without it cannot know where a run of tied timestamps pushed the IDs.
-	/// `timestamp_ids` says whether a relayed copy's wire Object IDs are timestamp IDs.
 	#[cfg(feature = "async")]
-	fn timed_ids(&self, start: u64, timestamp_ids: bool) -> Option<impl Iterator<Item = u64> + '_> {
-		let whole = match self.wire() {
-			None => true,
-			// Timestamp IDs skip ticks with no gap mark, so only a copy from the group's first
-			// object whose IDs match the derived ones vouches for holding every frame.
-			Some(wire) if timestamp_ids => wire.first_object && !wire.sparse,
-			// Ordinal IDs declare each skipped ID with a gap, so the frames before the first ID
-			// a copy lacks unaccounted, its head's included, are every frame up to there.
-			Some(_) => true,
-		};
+	fn timed_ids(&self, start: u64) -> Option<impl Iterator<Item = u64> + '_> {
+		// Timestamp IDs skip ticks with no gap mark, so only a relayed copy from the group's
+		// first object whose IDs match the derived ones vouches for holding every frame.
+		let whole = self.wire().is_none_or(|wire| wire.first_object && !wire.sparse);
 		if self.held() != 0 || !whole {
 			return None;
 		}
-		let proven = self.unproven(timestamp_ids).map_or(usize::MAX, |hole| hole as usize);
 		let partial = self.partial.as_ref().map(|partial| partial.timestamp);
 		let stamps = self.entries(0, self.committed()).map(|entry| entry.frame.timestamp);
 		let mut prior = None;
-		Some(stamps.chain(partial).take(proven).map(move |timestamp| {
+		Some(stamps.chain(partial).map(move |timestamp| {
 			let (id, _) = crate::ietf::object::timestamp_object_id(start, prior, timestamp.value());
 			prior = Some(id);
 			id
 		}))
 	}
 
-	/// The first frame whose moq-timestamp Object ID this ordinal copy can't derive: the
-	/// [hole](Wire::hole) after an Object ID it lacks unaccounted, which may have pushed the
-	/// IDs after it higher. `None` for a copy missing nothing, or one whose wire IDs are
-	/// timestamp IDs, which judges its head by its first ID instead.
+	/// The moq-timestamp Object ID of frame `last`, as [`Self::timed_ids`] derives it, resumed
+	/// from the last one derived.
 	#[cfg(feature = "async")]
-	fn unproven(&self, timestamp_ids: bool) -> Option<u64> {
-		self.wire().filter(|_| !timestamp_ids)?.hole
+	fn timed_id(&self, start: u64, last: usize) -> Option<u64> {
+		// The same proof `timed_ids` asks for.
+		let whole = self.wire().is_none_or(|wire| wire.first_object && !wire.sparse);
+		if self.held() != 0 || !whole {
+			return None;
+		}
+		let mut memo = self.timed_last.lock().unwrap_or_else(PoisonError::into_inner);
+		let (from, mut prior) = match *memo {
+			Some((index, id)) if index <= last => (index + 1, Some(id)),
+			_ => (0, None),
+		};
+		for index in from..=last {
+			let timestamp = match self.entry(index) {
+				Some(entry) if index < self.committed() => entry.frame.timestamp,
+				_ if index == self.committed() => self.partial.as_ref()?.timestamp,
+				_ => return None,
+			};
+			let (id, _) = crate::ietf::object::timestamp_object_id(start, prior, timestamp.value());
+			prior = Some(id);
+			*memo = Some((index, id));
+		}
+		match *memo {
+			Some((index, id)) if index == last => Some(id),
+			_ => None,
+		}
 	}
 
 	/// The committed frames held in `start..end`, in order.
@@ -1702,21 +1723,21 @@ impl GroupState {
 
 	/// Record a relayed object's wire `id` at frame `index` of the group starting at `start`.
 	///
-	/// A copy stays ordinal-aligned while each ID is its ordinal, or, on a track whose Object
-	/// IDs are timestamps (`timestamp_ids`), the moq-timestamp ID its timestamp takes after the
-	/// previous object's (see [`crate::ietf::object::timestamp_object_id`]): either way the
-	/// same frame has the same ID on every copy from frame 0. Anything else, or a copy whose
-	/// first object is not the group's, is sparse.
-	fn relayed(&mut self, id: u64, index: u64, start: u64, timestamp: Timestamp, timestamp_ids: bool) {
+	/// A copy stays aligned while each ID is its ordinal, or, on a `timed` track, the
+	/// moq-timestamp ID its timestamp takes after the previous object's (see
+	/// [`crate::ietf::object::timestamp_object_id`]): either way the same frame has the same ID
+	/// on every copy from frame 0. Anything else, or a copy whose first object is not the
+	/// group's, is sparse.
+	fn relayed(&mut self, id: u64, index: u64, start: u64, timestamp: Timestamp, timed: bool) {
 		let offset = self.offset;
 		let Some(wire) = self.wire_mut() else {
 			return;
 		};
 		let prior = wire.last.replace(id);
-		let timed = timestamp_ids && id == crate::ietf::object::timestamp_object_id(start, prior, timestamp.value()).0;
+		let derived = timed && id == crate::ietf::object::timestamp_object_id(start, prior, timestamp.value()).0;
 		if offset == 0 {
-			wire.sparse |= (id != index && !timed) || (!wire.first_object && wire.first_id > 0);
-		} else if !timestamp_ids {
+			wire.sparse |= (id != index && !derived) || (!wire.first_object && wire.first_id > 0);
+		} else if !timed {
 			wire.sparse |= id != index;
 		}
 	}
@@ -2292,8 +2313,8 @@ impl Producer {
 			state.charge.add(metadata_bytes);
 		}
 		let index = state.next_index as u64;
-		let timestamp_ids = self.handle.track.timestamp_ids() == Some(true);
-		state.relayed(object_id, index, self.handle.info.start, timestamp, timestamp_ids);
+		let timed = self.handle.track.timescale.is_some();
+		state.relayed(object_id, index, self.handle.info.start, timestamp, timed);
 		let now = state.commit(entry);
 		state.next_index = next_index;
 		state.wrote = true;
@@ -2598,13 +2619,13 @@ impl Producer {
 			.as_ref()
 			.and_then(|partial| partial.fields.as_ref())
 			.map_or(state.next_index as u64, |fields| fields.id);
-		let timestamp_ids = self.handle.track.timestamp_ids() == Some(true);
+		let timed = self.handle.track.timescale.is_some();
 		state.relayed(
 			object_id,
 			(next_index - 1) as u64,
 			self.handle.info.start,
 			timestamp,
-			timestamp_ids,
+			timed,
 		);
 		state.next_index = next_index;
 		state.wrote = true;
@@ -3039,7 +3060,7 @@ impl Handle {
 			// A first object's gap may also cover IDs below where this copy starts. Timestamp
 			// Object IDs skip the ticks between frames with no Prior Object ID Gap, so a FETCH
 			// judges such a copy's missing head by its first ID instead (`ietf::publisher`).
-			if self.track.timestamp_ids() != Some(true) && missing > 0 && gap.is_none_or(|gap| gap < missing) {
+			if self.track.timescale.is_none() && missing > 0 && gap.is_none_or(|gap| gap < missing) {
 				wire.hole.get_or_insert(next);
 			}
 		}
@@ -3866,8 +3887,6 @@ impl Handle {
 				timescale: self.track.timescale,
 				#[cfg(feature = "async")]
 				ietf: self.track.ietf(),
-				#[cfg(feature = "async")]
-				timestamp_ids: self.track.timestamp_ids(),
 				created: self.alive.created,
 				stale_counted: AtomicBool::new(false),
 				stale_under: std::sync::OnceLock::new(),
@@ -4230,8 +4249,6 @@ pub(super) struct Delivery {
 	timescale: Option<Timescale>,
 	#[cfg(feature = "async")]
 	ietf: Option<crate::ietf::Version>,
-	#[cfg(feature = "async")]
-	timestamp_ids: Option<bool>,
 	created: crate::clock::Instant,
 	// Whichever reader observes expiry first records its unread tail only once.
 	pub(super) stale_counted: AtomicBool,
@@ -4408,11 +4425,7 @@ impl Consumer {
 	#[cfg(feature = "async")]
 	pub(crate) fn timed_id(&self, index: u64) -> Option<u64> {
 		let index = usize::try_from(index).ok()?;
-		self.cursor
-			.state
-			.read()
-			.timed_ids(self.start, self.timestamp_ids() == Some(true))?
-			.nth(index)
+		self.cursor.state.read().timed_ids(self.start)?.nth(index)
 	}
 
 	/// The moq-timestamp Object ID of the last frame written. A copy that no longer holds
@@ -4421,10 +4434,7 @@ impl Consumer {
 	pub(crate) fn last_timed_id(&self) -> Option<u64> {
 		let state = self.cursor.state.read();
 		let last = state.next_index.checked_sub(1)?;
-		if let Some(id) = state
-			.timed_ids(self.start, self.timestamp_ids() == Some(true))
-			.and_then(|mut ids| ids.nth(last))
-		{
+		if let Some(id) = state.timed_id(self.start, last) {
 			return Some(id);
 		}
 		match state.timeline {
@@ -4434,26 +4444,15 @@ impl Consumer {
 	}
 
 	/// The first frame whose moq-timestamp Object ID is at least `id`, or the next frame to be
-	/// written when none is yet; `None` when this copy no longer holds frame 0, or can't derive
-	/// the IDs that far ([`Self::unproven`]).
+	/// written when none is yet; `None` when this copy no longer holds frame 0.
 	#[cfg(feature = "async")]
 	pub(crate) fn timed_frame(&self, id: u64) -> Option<u64> {
 		let state = self.cursor.state.read();
-		let timestamp_ids = self.timestamp_ids() == Some(true);
-		let mut ids = state.timed_ids(self.start, timestamp_ids)?;
-		match ids.position(|timed| timed >= id) {
-			Some(index) => Some(index as u64),
-			None if state.unproven(timestamp_ids).is_some() => None,
-			None => Some(state.next_index as u64),
-		}
-	}
-
-	/// The first frame whose moq-timestamp Object ID this copy can't derive, though it holds
-	/// frame 0: an ordinal copy's frame after an Object ID it lacks with no gap mark, or the
-	/// frame count when that ID comes last. The frames before it keep their IDs.
-	#[cfg(feature = "async")]
-	pub(crate) fn unproven(&self) -> Option<u64> {
-		self.cursor.state.read().unproven(self.timestamp_ids() == Some(true))
+		let mut ids = state.timed_ids(self.start)?;
+		Some(match ids.position(|timed| timed >= id) {
+			Some(index) => index as u64,
+			None => state.next_index as u64,
+		})
 	}
 
 	/// Whether the group finished with every frame written, not cut short by its transport.
@@ -4909,13 +4908,6 @@ impl Consumer {
 	#[cfg(feature = "async")]
 	pub(crate) fn ietf(&self) -> Option<crate::ietf::Version> {
 		self.delivery.ietf
-	}
-
-	/// Whether the parent track's moq-transport publisher declared `ID_TIMESCALE`, so its
-	/// Object IDs are moq-timestamp IDs, or `None` for a moq-lite one.
-	#[cfg(feature = "async")]
-	pub(crate) fn timestamp_ids(&self) -> Option<bool> {
-		self.delivery.timestamp_ids
 	}
 
 	/// The index of the next frame this consumer will return.
@@ -6278,7 +6270,7 @@ mod test {
 	#[cfg(feature = "async")]
 	fn a_leading_gap_may_reach_below_where_the_copy_starts() {
 		for (gap, fetchable) in [(Some(6), true), (Some(4), true), (Some(3), false), (None, false)] {
-			let mut group = Info { start: 0 }.produce();
+			let mut group = Info { start: 0 }.produce_untimed();
 			group.start_at(2).unwrap();
 			group
 				.set_wire(Wire {
@@ -6294,6 +6286,71 @@ mod test {
 			group.mark_gap(6, gap).unwrap();
 			assert_eq!(group.wire().unwrap().fetchable(), fetchable, "{gap:?}");
 		}
+	}
+
+	/// Timestamp Object IDs skip the ticks between frames with no gap mark, so a timed copy
+	/// never holds a hole: a FETCH judges its missing head by its first ID instead.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_timed_copy_skips_ids_without_a_hole() {
+		let group = Info { start: 0 }.produce();
+		group
+			.set_wire(Wire {
+				sparse: false,
+				first_object: true,
+				first_id: 0,
+				extensions: true,
+				has_end: true,
+				hole: None,
+				last: Some(0),
+			})
+			.unwrap();
+		group.mark_gap(33, None).unwrap();
+		assert!(group.wire().unwrap().fetchable());
+	}
+
+	/// A join's Largest Object resumes the moq-timestamp derivation from the last frame it
+	/// reached, and always agrees with deriving every frame's ID from frame 0: across ties,
+	/// skipped ticks, a frame still streaming in, and queries that skip several writes.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_last_timed_id_matches_a_fresh_derivation() {
+		const START: u64 = 1_000;
+		let mut group = Info { start: START }.produce();
+		let consumer = group.consume();
+		let (mut written, mut prior, mut time) = (Vec::new(), None, START);
+		let mut fresh = |written: &[u64]| {
+			let mut id = None;
+			for &dts in written {
+				id = Some(crate::ietf::object::timestamp_object_id(START, id, dts).0);
+			}
+			prior = id;
+			id
+		};
+		// A cheap deterministic mix of ties, single ticks, and gaps.
+		let mut seed = 0x9e37_79b9_u64;
+		for step in 0..200u64 {
+			seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+			if step > 0 {
+				time += [0, 0, 1, 33][(seed >> 33) as usize % 4];
+			}
+			let at = Timestamp::from_millis(time).unwrap();
+			written.push(time);
+			if step % 7 == 3 {
+				// Streamed: its ID counts from the moment its header opens it.
+				let mut frame = group.create_frame(frame::Info { size: 1, timestamp: at }).unwrap();
+				assert_eq!(consumer.last_timed_id(), fresh(&written), "step {step}: open frame");
+				frame.write(Bytes::from_static(b"x")).unwrap();
+				group = frame.finish().unwrap();
+			} else {
+				group.write_frame(Frame::new(at, Bytes::from_static(b"x"))).unwrap();
+			}
+			if !seed.is_multiple_of(3) {
+				assert_eq!(consumer.last_timed_id(), fresh(&written), "step {step}");
+			}
+		}
+		assert_eq!(consumer.last_timed_id(), fresh(&written));
+		assert!(prior.unwrap() > written.len() as u64, "the sequence skipped ticks");
 	}
 
 	#[test]
