@@ -2882,13 +2882,13 @@ class Reader implements ResumeSource {
 		return serving ? hooks.freshStart(serving.sub, placed, budget, cap) : placed;
 	}
 
-	// Where a live join placed at `placed` may start below `cap` under `budget` milliseconds, on
-	// the serving copy. Mirrors the Rust `Subscriber::own_join_start` on a reader following route
-	// copies.
-	ownJoinStart(placed: bigint, budget: number, cap: bigint): bigint {
+	// One past the newest group the serving copy holds in `[placed, cap)` that `budget`
+	// milliseconds leave stale. Mirrors the Rust `Subscriber::stale_end` on a reader following
+	// route copies.
+	staleEnd(placed: bigint, budget: number, cap: bigint): bigint {
 		this.sync();
 		const serving = this.#serving();
-		return serving ? hooks.ownJoinStart(serving.sub, placed, budget, cap) : placed;
+		return serving ? hooks.staleEnd(serving.sub, placed, budget, cap) : placed;
 	}
 
 	// The reader's ranges as its window resolved them, whichever copy serves.

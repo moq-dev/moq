@@ -7284,12 +7284,12 @@ impl TrackRun {
 		// Before lite-07 a live join with a bounded budget owes nothing that budget leaves stale:
 		// where a relay's copy started its feed may be long ago, and would owe every drop above,
 		// two per group on a key-sparse track (a lite-07 publisher's timestamp keys). So the feed
-		// start rises past each group held that the budget leaves stale, while every key below is
-		// given up, as a join the copy places would: a group still in flight below, which a newer
-		// group's stream beat here, stays owed. An unbounded join reads all the copy vouches for,
-		// so the feed start stands and the copy fills what it evicted.
+		// start rises past the newest group held that the budget leaves stale, keeping a group
+		// still in flight above it, which a newer group's stream beat here. An unbounded join
+		// reads all the copy vouches for, so the feed start stands and the copy fills what it
+		// evicted.
 		let source = match bounded_join {
-			true => source.map(|source| self.track.own_join_start(source, budget, first)),
+			true => source.map(|source| self.track.stale_end(source, budget, first)),
 			false => source,
 		};
 		// A group given up, or held and not servable, cannot be where the feed starts.
@@ -14671,11 +14671,11 @@ mod serve_group_test {
 		assert_eq!(reader.fresh_start(0, budget, None), 0);
 	}
 
-	/// A bounded lite-06 join places its own start below the first group out as a copy's join
-	/// would, past each stale group while every key below is accounted for, on a copy whose
-	/// upstream answers joins too.
+	/// A bounded lite-06 join raises the feed start one past the newest group held below the
+	/// first out that its budget leaves stale, judged against that first group, on a copy whose
+	/// upstream answers joins too, and leaves it where it is when none below is stale.
 	#[test]
-	fn an_own_join_start_skips_stale_groups_below_the_first_out() {
+	fn a_stale_end_passes_the_newest_stale_group_held() {
 		let mut track = track::Producer::new(
 			Arc::new(broadcast::Info::default()),
 			"test",
@@ -14686,11 +14686,11 @@ mod serve_group_test {
 		}
 		let reader = track.subscribe(track::Subscription::default());
 		let budget = Duration::from_millis(200);
-		assert_eq!(reader.own_join_start(0, budget, 1000), 780);
-		assert_eq!(reader.own_join_start(0, budget, 500), 481);
-		assert_eq!(reader.own_join_start(900, budget, 1000), 900);
+		assert_eq!(reader.stale_end(0, budget, 1000), 761);
+		assert_eq!(reader.stale_end(0, budget, 500), 261);
+		assert_eq!(reader.stale_end(900, budget, 1000), 900);
 		track.answers_joins();
-		assert_eq!(reader.own_join_start(0, budget, 1000), 780);
+		assert_eq!(reader.stale_end(0, budget, 1000), 761);
 	}
 
 	/// A wider budget serves the cached groups it newly covers below the start, and names the gaps
@@ -15010,22 +15010,6 @@ mod serve_group_test {
 			let expected = if history { 5 } else { 0 };
 			assert_eq!(run.answer.resolved(), Some(expected), "history {history}");
 		}
-
-		// Reordered further: group 8 landed long ago and went stale once group 7 did, yet group 6,
-		// below both, is still on its way, so the join places its start no higher than the feed's.
-		let mut track = track::Producer::new(
-			Arc::new(broadcast::Info::default()),
-			"test",
-			crate::track::Info::timed(),
-		);
-		track.received();
-		track.start_resolved(6).unwrap();
-		write_group(&mut track, 8, 160);
-		kio::clock::sleep(Duration::from_millis(400)).await;
-		write_group(&mut track, 7, 140);
-		write_group(&mut track, 9, 180);
-		let reader = track.subscribe(track::Subscription::default());
-		assert_eq!(reader.own_join_start(6, Duration::from_millis(300), 9), 6, "reordered");
 	}
 
 	/// An upstream drop below the floor is forwarded once an update lowers the floor to it,

@@ -6584,19 +6584,20 @@ test("track: a fresh start judges within the cap and defers to an answering upst
 	}
 });
 
-// A bounded lite-06 join places its own start below the first group out as a copy's join would,
-// past each stale group while every key below is accounted for, on a copy whose upstream answers
-// joins too. Mirrors the Rust `an_own_join_start_skips_stale_groups_below_the_first_out`.
-test("track: an own join start skips stale groups below the first out", () => {
+// A bounded lite-06 join raises the feed start one past the newest group held below the first out
+// that its budget leaves stale, judged against that first group, on a copy whose upstream answers
+// joins too, and leaves it where it is when none below is stale. Mirrors the Rust
+// `a_stale_end_passes_the_newest_stale_group_held`.
+test("track: a stale end passes the newest stale group held", () => {
 	const producer = new TrackProducer("test").accept({ maxAge: null, timescale: Timescale.MILLI });
 	try {
 		for (let key = 0n; key < 1000n; key += 20n) putGroup(producer, key, Number(key));
 		const reader = producer.subscribe();
-		expect(hooks.ownJoinStart(reader, 0n, 200, 1000n)).toBe(780n);
-		expect(hooks.ownJoinStart(reader, 0n, 200, 500n)).toBe(481n);
-		expect(hooks.ownJoinStart(reader, 900n, 200, 1000n)).toBe(900n);
+		expect(hooks.staleEnd(reader, 0n, 200, 1000n)).toBe(761n);
+		expect(hooks.staleEnd(reader, 0n, 200, 500n)).toBe(261n);
+		expect(hooks.staleEnd(reader, 900n, 200, 1000n)).toBe(900n);
 		hooks.answersJoins(producer);
-		expect(hooks.ownJoinStart(reader, 0n, 200, 1000n)).toBe(780n);
+		expect(hooks.staleEnd(reader, 0n, 200, 1000n)).toBe(761n);
 	} finally {
 		producer.close();
 	}
