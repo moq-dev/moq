@@ -20,6 +20,13 @@
 //! `VariableBitRate` with `VBVMaxBitRate` let a second run 15% over, and the
 //! low-latency rate control ignores `DataRateLimits`.
 //!
+//! VideoToolbox holds the limit by dropping frames, a frame that would break it
+//! coming back with no sample. [`Config::frame_drops`] set to
+//! [`FrameDrops::Never`] leaves the limit off and keeps the average alone, which
+//! VideoToolbox aims at without dropping but overshoots under a scene that needs
+//! more (noise under 250 kbit/s ran to 720). It leaves the QP ceiling off too,
+//! since Apple documents that the encoder may drop frames to keep under it.
+//!
 //! Hand-written on the raw `objc2-video-toolbox` bindings; there's no
 //! higher-level crate we trust. The backend is `!Send` and a direct `Encoder` is
 //! thread-bound with it; only the Apple `Sink::Inner` keeps the serialized
@@ -59,7 +66,7 @@ use objc2_video_toolbox::{
 	kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_High_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
 };
 
-use super::super::encoder::{Applied, Codec, Config, Preset, Qp};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
 use super::{Backend, Encoded, keyframe_nal};
 use crate::color::{Matrix, Primaries, Transfer};
 use crate::frame::Surface;
@@ -175,6 +182,8 @@ pub(crate) struct VideoToolbox {
 	framerate_denominator: i64,
 	/// The limit's short window, [`BURST_FRAMES`] at the frame rate.
 	burst: Duration,
+	/// Whether the limit is set, which is what lets VideoToolbox drop a frame.
+	frame_drops: FrameDrops,
 	frame_index: i64,
 	/// A cut whose frame VideoToolbox dropped, carried to the next frame so the
 	/// group it asked for still opens.
@@ -229,12 +238,17 @@ impl VideoToolbox {
 			f64::from(BURST_FRAMES) * f64::from(config.framerate.denominator())
 				/ f64::from(config.framerate.numerator()),
 		);
-		set_rate(&session, config.resolved_bitrate().as_bps(), burst)?;
+		let frame_drops = config.frame_drops;
+		set_rate(&session, config.resolved_bitrate().as_bps(), burst, frame_drops)?;
+		let limit = match frame_drops {
+			FrameDrops::Allowed => format!("a {BURST_FRAMES}-frame and 1 s limit at the bitrate"),
+			FrameDrops::Never => "an average at the bitrate, no frame dropping".to_string(),
+		};
 		// The floor is the quality; without one (before macOS 13 and iOS 16) the
 		// limit alone holds the rate, still never past the bitrate.
 		let rate = match set_qp(&session, config)? {
-			Some(qp) => format!("{qp} under a {BURST_FRAMES}-frame and 1 s limit at the bitrate"),
-			None => format!("{BURST_FRAMES}-frame and 1 s limit at the bitrate"),
+			Some(qp) => format!("{qp} under {limit}"),
+			None => limit,
 		};
 		set_number(
 			&session,
@@ -300,9 +314,10 @@ impl VideoToolbox {
 			framerate_numerator,
 			framerate_denominator: i64::from(config.framerate.denominator()),
 			burst,
+			frame_drops,
 			frame_index: 0,
 			keyframe_pending: false,
-			applied: Applied::new(preset, format!("{controls}, {rate}")),
+			applied: Applied::new(preset, format!("{controls}, {rate}")).with_frame_drops(frame_drops),
 		})
 	}
 }
@@ -382,7 +397,7 @@ impl Backend for VideoToolbox {
 	fn set_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		// Both rate keys are settable on a live session and take effect without
 		// an IDR, which is exactly what the rate control loop wants.
-		set_rate(&self.session, bitrate, self.burst)
+		set_rate(&self.session, bitrate, self.burst, self.frame_drops)
 	}
 
 	fn can_cut(&self) -> bool {
@@ -400,13 +415,22 @@ impl Backend for VideoToolbox {
 
 /// Hold every second of output, and every `burst`, to `bitrate`, the average
 /// aimed at too, as Apple asks alongside a limit (VideoToolbox still aims about
-/// 30% below the limit).
-fn set_rate(session: &VTCompressionSession, bitrate: u64, burst: Duration) -> Result<(), Error> {
+/// 30% below the limit). With `frame_drops` ruled out, only the average is set,
+/// since the limit is what VideoToolbox drops frames to hold.
+fn set_rate(
+	session: &VTCompressionSession,
+	bitrate: u64,
+	burst: Duration,
+	frame_drops: FrameDrops,
+) -> Result<(), Error> {
 	set_number(
 		session,
 		unsafe { kVTCompressionPropertyKey_AverageBitRate },
 		clamp_i32(bitrate),
 	)?;
+	if frame_drops == FrameDrops::Never {
+		return Ok(());
+	}
 	let bytes = |window: Duration| CFNumber::new_f64(bitrate as f64 / 8.0 * window.as_secs_f64());
 	let limits = [burst, Duration::from_secs(1)].map(|window| [bytes(window), CFNumber::new_f64(window.as_secs_f64())]);
 	let limits: Vec<&CFNumber> = limits.iter().flatten().map(|number| &**number).collect();
@@ -418,13 +442,23 @@ fn set_rate(session: &VTCompressionSession, bitrate: u64, burst: Duration) -> Re
 }
 
 /// Set the quantizer floor, and the ceiling [`Config::qp`] asks for, where the
-/// session offers them, returning what took effect for [`Applied`].
+/// session offers them, returning what took effect for [`Applied`]. The
+/// ceiling stays unset under [`FrameDrops::Never`], since Apple lets the
+/// encoder drop frames to keep under it.
 fn set_qp(session: &VTCompressionSession, config: &Config) -> Result<Option<String>, Error> {
 	let default = default_min_qp(config.codec);
 	let ceiling_key = CFString::from_static_str(MAX_QP);
+	// VideoToolbox may drop a frame to keep under a ceiling, so ruling drops out
+	// leaves it unset, like a session that cannot hold one.
+	let never = config.frame_drops == FrameDrops::Never;
 	let ceiling = match config.qp.max {
+		Some(_) if never => Some(false),
 		Some(_) => Some(supports(session, &ceiling_key)?),
 		None => None,
+	};
+	let unheld = match never {
+		true => "no QP ceiling, which drops frames",
+		false => "no QP ceiling",
 	};
 	// A ceiling the session cannot hold does not pull the floor down either: a
 	// lower floor alone spends more on calm scenes without sharpening anything.
@@ -442,9 +476,12 @@ fn set_qp(session: &VTCompressionSession, config: &Config) -> Result<Option<Stri
 	}
 	Ok(match (floor, ceiling) {
 		(true, None | Some(true)) => Some(format!("QP {min}-{max}")),
-		(true, Some(false)) => Some(format!("QP {min}-51, no QP ceiling")),
+		(true, Some(false)) => Some(format!("QP {min}-51, {unheld}")),
 		(false, Some(true)) => Some(format!("no QP floor, QP ceiling {max}")),
-		(false, Some(false)) => Some("no QP floor or ceiling".into()),
+		(false, Some(false)) => Some(match never {
+			true => format!("no QP floor, {unheld}"),
+			false => "no QP floor or ceiling".into(),
+		}),
 		(false, None) => None,
 	})
 }
@@ -891,6 +928,57 @@ mod tests {
 				moved.peak <= 250_000,
 				"{codec:?}: the limit did not follow set_bitrate: {moved:?}"
 			);
+		}
+	}
+
+	/// With frame drops ruled out, every frame comes out under a cap far below
+	/// what fresh noise costs.
+	#[test]
+	fn with_frame_drops_ruled_out_every_frame_comes_out() {
+		use super::super::test_util::noise_units;
+
+		for codec in [Codec::H264, Codec::H265] {
+			let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+			config.backend = crate::encode::Backend::Named(NAME.into());
+			config.codec = codec;
+			config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(50_000));
+			config.frame_drops = FrameDrops::Never;
+			assert_eq!(
+				VideoToolbox::new(&config).unwrap().applied().frame_drops,
+				FrameDrops::Never,
+				"{codec:?}"
+			);
+			let (fed, units) = noise_units(&config, 30).unwrap();
+			assert_eq!(units, fed, "{codec:?} dropped a frame");
+		}
+	}
+
+	/// With frame drops ruled out, a requested QP ceiling stays unset, since
+	/// VideoToolbox may drop frames to keep under it, and the floor stays put.
+	#[test]
+	fn with_frame_drops_ruled_out_the_qp_ceiling_stays_unset() {
+		for codec in [Codec::H264, Codec::H265] {
+			let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+			config.codec = codec;
+			config.frame_drops = FrameDrops::Never;
+			config.qp = Qp::default().with_max(20);
+			let encoder = VideoToolbox::new(&config).unwrap();
+			let applied = encoder.applied();
+			assert_eq!(applied.frame_drops, FrameDrops::Never, "{codec:?}");
+			assert!(
+				applied.controls.contains("no QP ceiling, which drops frames"),
+				"{codec:?}: {}",
+				applied.controls
+			);
+			let floor_key = CFString::from_static_str(MIN_QP);
+			if supports(&encoder.session, &floor_key).unwrap() {
+				// A held ceiling of 20 would pull the floor down to 20.
+				assert_eq!(
+					read_number(&encoder.session, &floor_key),
+					i32::from(default_min_qp(codec)),
+					"{codec:?}"
+				);
+			}
 		}
 	}
 

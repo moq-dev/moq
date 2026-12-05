@@ -93,6 +93,37 @@ pub enum Preset {
 	Quality,
 }
 
+/// Whether rate control may drop a frame to hold [`Config::bitrate`].
+///
+/// Some backends hold the cap by coding a frame that does not fit under it to
+/// nothing (openh264, VideoToolbox, and some V4L2 and MediaCodec drivers), so the
+/// frame produces no access unit; others raise the quantizer instead. Each
+/// backend maps this onto its own control, and [`Applied::frame_drops`] reports
+/// what it could rule out.
+///
+/// Covers rate control only. A caller that hands frames in faster than the
+/// encoder takes them still decides which ones to skip.
+///
+/// `#[non_exhaustive]` so a later policy can be added without breaking a
+/// `match`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FrameDrops {
+	/// Rate control may drop a frame to hold the cap, as each backend does by
+	/// default.
+	#[default]
+	Allowed,
+	/// Rate control codes every frame: each one passed to
+	/// [`Encoder::encode`] yields an access unit. The cap becomes the target the
+	/// quantizer aims at, and the stream runs over it while a scene needs more
+	/// than the cap at the coarsest quantizer [`Config::qp`] allows.
+	///
+	/// Takes precedence over [`Qp::max`]: VideoToolbox may drop frames to keep
+	/// under a quantizer ceiling, so it leaves the ceiling unset and says so in
+	/// [`Applied::controls`].
+	Never,
+}
+
 /// The latency and compression controls a backend actually applied at open.
 ///
 /// A report, not a request: a backend that has no distinct mapping for the
@@ -110,6 +141,12 @@ pub struct Applied {
 	/// Whether [`Encoder::cut`] can force a group boundary; one that cannot (a V4L2
 	/// driver without the force-keyframe control) refuses every cut.
 	pub cut: bool,
+	/// Whether rate control may drop a frame: [`FrameDrops::Never`] when the
+	/// backend rules drops out, whether asked to or by design (VA-API and NVENC
+	/// never drop), and [`FrameDrops::Allowed`] when it may drop or cannot
+	/// confirm that it won't (Media Foundation, MediaCodec, and a V4L2 driver
+	/// without a frame-skip control).
+	pub frame_drops: FrameDrops,
 }
 
 impl Applied {
@@ -140,6 +177,7 @@ impl Applied {
 			controls: controls.into(),
 			// The encoder reports `cut` from the backend's `can_cut`.
 			cut: false,
+			frame_drops: FrameDrops::Allowed,
 		}
 	}
 
@@ -155,7 +193,21 @@ impl Applied {
 			preset: None,
 			controls: controls.into(),
 			cut: false,
+			frame_drops: FrameDrops::Allowed,
 		}
+	}
+
+	/// The same report, stating whether rate control may drop a frame.
+	#[cfg_attr(
+		not(any(
+			feature = "openh264",
+			apple,
+			all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2"))
+		)),
+		allow(dead_code, reason = "only these backends rule frame drops out")
+	)]
+	pub(crate) fn with_frame_drops(self, frame_drops: FrameDrops) -> Self {
+		Self { frame_drops, ..self }
 	}
 }
 
@@ -314,6 +366,17 @@ pub struct Config {
 	/// How the encoder trades latency for compression. Defaults to
 	/// [`Preset::LowLatency`].
 	pub preset: Preset,
+	/// Whether rate control may drop a frame to hold the cap. Defaults to
+	/// [`FrameDrops::Allowed`], each backend's own behavior.
+	///
+	/// With [`FrameDrops::Never`] the catalog still advertises the cap as the
+	/// rendition's bitrate, as the target the stream runs over only while a
+	/// scene needs more than the cap at the coarsest quantizer [`Config::qp`]
+	/// allows. A backend that cannot rule drops out opens anyway, reports
+	/// [`FrameDrops::Allowed`] in [`Applied::frame_drops`], and logs a warning.
+	/// VideoToolbox rules drops out by leaving any [`Qp::max`] unset, since it
+	/// may drop frames to keep under one.
+	pub frame_drops: FrameDrops,
 	/// The quantizers the rate control may pick between. The default keeps each
 	/// backend's own floor and no ceiling; see [`Qp`].
 	pub qp: Qp,
@@ -375,6 +438,7 @@ impl Config {
 			codec: Codec::default(),
 			backend: Backend::Auto,
 			preset: Preset::default(),
+			frame_drops: FrameDrops::default(),
 			qp: Qp::default(),
 			color: None,
 			resize: None,
@@ -567,7 +631,14 @@ impl Encoder {
 
 		let backend = backend::open(config)?;
 		let applied = backend.applied();
-		tracing::debug!(encoder = backend.name(), requested = ?config.preset, applied = ?applied.preset, controls = %applied.controls, "encoder preset");
+		tracing::debug!(encoder = backend.name(), requested = ?config.preset, applied = ?applied.preset, frame_drops = ?applied.frame_drops, controls = %applied.controls, "encoder preset");
+		if config.frame_drops == FrameDrops::Never && applied.frame_drops != FrameDrops::Never {
+			tracing::warn!(
+				encoder = backend.name(),
+				controls = %applied.controls,
+				"encoder cannot rule out dropping frames to hold the bitrate"
+			);
+		}
 		Ok(Self {
 			backend,
 			codec: config.codec,
