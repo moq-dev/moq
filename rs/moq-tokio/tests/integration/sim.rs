@@ -149,7 +149,7 @@ fn run(version: &str, seed: u64, up: Path, down: Path) -> (Arrivals, Network) {
 }
 
 async fn serve(network: &Network, version: Version, seed: u64) -> Arrivals {
-	let (server_config, client_config) = tls(version);
+	let (server_config, client_config) = tls(version.alpn());
 	let server =
 		driver::endpoint::Endpoint::new(endpoint(seed, 1).with_server(server_config), network.bind(SERVER)).unwrap();
 	let client = driver::endpoint::Endpoint::new(endpoint(seed, 2), network.bind(CLIENT)).unwrap();
@@ -258,9 +258,8 @@ fn endpoint(seed: u64, host: u8) -> driver::endpoint::Config {
 	config
 }
 
-/// A self-signed certificate for `localhost`, and the configs that serve and trust it with
-/// `version`'s ALPN
-fn tls(version: Version) -> (driver::server::Config, driver::client::Config) {
+/// A self-signed certificate for `localhost`, and the configs that serve and trust it with `alpn`
+fn tls(alpn: &str) -> (driver::server::Config, driver::client::Config) {
 	let _ = rind_rustls::default_provider().install_default();
 	let rcgen::CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
 		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
@@ -271,7 +270,7 @@ fn tls(version: Version) -> (driver::server::Config, driver::client::Config) {
 	})()
 	.unwrap();
 	let key = rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
-	let alpn = vec![version.alpn().as_bytes().to_vec()];
+	let alpn = vec![alpn.as_bytes().to_vec()];
 
 	let mut server = rustls::ServerConfig::builder()
 		.with_no_client_auth()
@@ -338,7 +337,7 @@ async fn probing_pair(
 	for (from, to) in [(CLIENT, SERVER), (SERVER, CLIENT)] {
 		network.path(from, to, |path| path.latency = Duration::from_millis(20));
 	}
-	let (mut server_config, mut client_config) = tls(version);
+	let (mut server_config, mut client_config) = tls(version.alpn());
 	for transport in [&mut server_config.transport, &mut client_config.transport] {
 		transport.idle_timeout = Some(IDLE);
 		transport.limits.ping_interval = Some(PROBE);
@@ -428,6 +427,45 @@ fn liveness() {
 			assert_eq!(ended, Ok(None), "{version}");
 		});
 	}
+}
+
+#[test]
+fn webtransport_idle_timeout() {
+	use moq_net::transport::{CloseKind, Error as _};
+
+	kio::clock::sim::run(async {
+		let network = Network::new(1);
+		let (mut server_config, mut client_config) = tls(web::ALPN);
+		server_config.transport.idle_timeout = Some(IDLE);
+		client_config.transport.idle_timeout = Some(IDLE);
+		let server =
+			driver::endpoint::Endpoint::new(endpoint(1, 1).with_server(server_config), network.bind(SERVER)).unwrap();
+		let client = driver::endpoint::Endpoint::new(endpoint(1, 2), network.bind(CLIENT)).unwrap();
+		let accept = async {
+			let conn = server.accept().await.unwrap().accept().unwrap().await.unwrap();
+			web::Request::accept(conn).await.unwrap().ok().await.unwrap()
+		};
+		let connect = async {
+			let conn = client
+				.connect(&client_config, SERVER, "localhost")
+				.unwrap()
+				.await
+				.unwrap();
+			web::Session::connect(conn, url::Url::parse("https://localhost/").unwrap())
+				.await
+				.unwrap()
+		};
+		let (server, client) = futures::join!(accept, connect);
+
+		collapse(&network);
+		for session in [client, server] {
+			let cause = session.connection().closed().await;
+			assert!(matches!(cause, driver::connection::Error::TimedOut), "{cause:?}");
+			// Let the CONNECT capsule reader handle the lost stream before observing the close.
+			kio::clock::sim::yield_now().await;
+			assert_eq!(session.closed().await.close_kind(), CloseKind::IdleTimeout);
+		}
+	});
 }
 
 /// A stale session's routes drain, and only while it is stale: a reader of the subscriber's

@@ -34,8 +34,7 @@ pub struct Session {
 	conn: crate::quic::driver::connection::Connection,
 	mode: Mode,
 
-	// Why the session closed: set once by a local close() or the background task
-	// when a remote CloseWebTransportSession capsule is received.
+	// Why the session closed: set once by a local close() or the CONNECT reader.
 	close: Arc<CloseReason>,
 }
 
@@ -147,61 +146,56 @@ impl Session {
 		recv: crate::quic::driver::recv::Stream,
 		close: Arc<CloseReason>,
 	) {
-		let close_info = Self::read_capsules(&conn, recv).await;
-		let code = close_info.as_ref().map_or(0, |(c, _)| *c);
-
-		let http3_code: crate::quic::driver::VarInt = web_transport_proto::error_to_http3(code).try_into().unwrap();
-
-		// Try to record the remote close error. If close() already set
-		// the error, it owns the connection teardown, so we bail out.
-		match close_info {
-			Some((code, reason)) => {
-				let err = Error::Closed(code, reason.clone());
-				if !close.set(err) {
+		let (code, reason, err) = match Self::read_capsules(recv).await {
+			Ok(Some((code, reason))) => (code, reason.clone(), Some(Error::Closed(code, reason))),
+			end => {
+				let connection_error = conn.close_reason();
+				if let Err(err) = end {
+					match &connection_error {
+						Some(reason) => tracing::debug!(?err, %reason, "CONNECT stream ended with the connection"),
+						None => tracing::warn!(?err, "failed to read capsule"),
+					}
+				}
+				// The capsule reader can lose the QUIC error when it reports a failed read.
+				// Record the connection's reason to wake streams waiting after WT_SESSION_GONE.
+				if let Some(err) = connection_error {
+					close.set(close.map(err.into()));
 					return;
 				}
-				conn.close(http3_code, &reason);
-			}
-			None => {
-				let err = crate::quic::driver::connection::Error::LocallyClosed {
-					code: http3_code,
-					reason: String::new(),
-				};
-				if !close.set(err.into()) {
-					return;
-				}
-				conn.close(http3_code, "");
+				(0, String::new(), None)
 			}
 		};
+		let http3_code: crate::quic::driver::VarInt = web_transport_proto::error_to_http3(code).try_into().unwrap();
+		let err = err.unwrap_or_else(|| {
+			crate::quic::driver::connection::Error::LocallyClosed {
+				code: http3_code,
+				reason: String::new(),
+			}
+			.into()
+		});
+		// A local session close that already recorded its reason owns the teardown.
+		if close.set(err) {
+			conn.close(http3_code, &reason);
+		}
 	}
 
 	// Keep reading capsules from the CONNECT recv stream until it's closed.
 	// Returns Some((code, reason)) if a CloseWebTransportSession capsule was received,
 	// or None if the stream closed without a capsule.
 	async fn read_capsules(
-		conn: &crate::quic::driver::connection::Connection,
 		recv: crate::quic::driver::recv::Stream,
-	) -> Option<(u32, String)> {
+	) -> Result<Option<(u32, String)>, web_transport_proto::CapsuleError> {
 		let mut reader = web_transport_proto::Http3CapsuleReader::new(recv);
 		loop {
-			match reader.read().await {
-				Ok(Some(web_transport_proto::Capsule::CloseWebTransportSession { code, reason })) => {
-					return Some((code, reason));
+			match reader.read().await? {
+				Some(web_transport_proto::Capsule::CloseWebTransportSession { code, reason }) => {
+					return Ok(Some((code, reason)));
 				}
-				Ok(Some(web_transport_proto::Capsule::Grease { .. })) => {}
-				Ok(Some(web_transport_proto::Capsule::Unknown { typ, payload })) => {
+				Some(web_transport_proto::Capsule::Grease { .. }) => {}
+				Some(web_transport_proto::Capsule::Unknown { typ, payload }) => {
 					tracing::debug!(%typ, size = payload.len(), "unknown capsule");
 				}
-				Ok(None) => return None,
-				// The capsule reader reports a lost stream as `UnexpectedEnd`, so ask the
-				// connection: a read cut short by its close is the ordinary teardown.
-				Err(e) => {
-					match conn.close_reason() {
-						Some(reason) => tracing::debug!(?e, %reason, "CONNECT stream ended with the connection"),
-						None => tracing::warn!(?e, "failed to read capsule"),
-					}
-					return None;
-				}
+				None => return Ok(None),
 			}
 		}
 	}
@@ -1833,6 +1827,8 @@ mod tests {
 	#[tokio::test]
 	#[tracing_test::traced_test]
 	async fn capsule_read_ends_quietly_with_connection() {
+		use moq_net::transport::Error as _;
+
 		let (client, server, _endpoints) = pair().await;
 
 		// A zero-length reserved frame, so the server sees the stream without a capsule.
@@ -1840,8 +1836,11 @@ mod tests {
 		send.write_all(&[0x21, 0x00][..]).await.unwrap();
 		let (_send, recv) = server.accept_bi().await.unwrap();
 
-		client.close(0u32.into(), "done");
-		assert!(Session::read_capsules(&server, recv).await.is_none());
+		let code = web_transport_proto::error_to_http3(42).try_into().unwrap();
+		client.close(code, "done");
+		let close = Arc::new(CloseReason::new(false));
+		Session::run_recv(server, recv, close.clone()).await;
+		assert_eq!(close.get().unwrap().session_error(), Some((42, "done".into())));
 		assert!(!logs_contain("failed to read capsule"), "an ordinary close warned");
 	}
 
@@ -1857,7 +1856,7 @@ mod tests {
 		send.finish();
 		let (_send, recv) = server.accept_bi().await.unwrap();
 
-		assert!(Session::read_capsules(&server, recv).await.is_none());
+		Session::run_recv(server, recv, Arc::new(CloseReason::new(false))).await;
 		assert!(
 			logs_contain("failed to read capsule"),
 			"a truncated capsule stream was not reported"
