@@ -23,9 +23,11 @@ use kio::clock::Instant;
 
 use crate::{Access, Event, Grant, Key, KeyId, KeySet, Link, Permissions, Request, Token};
 
-/// Where the signing keys a `jwt` is verified against come from. Each file is parsed
-/// once and re-read when its modification time or size changes, so a rotated file
-/// takes effect without a restart.
+/// Where the signing keys a `jwt` is verified against come from.
+///
+/// A file-backed source is parsed once and re-read when its modification time or
+/// size changes, so a rotated file takes effect without a restart. [`Keys::Loaded`]
+/// never touches the disk.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Keys {
@@ -35,6 +37,11 @@ pub enum Keys {
 	Dir(PathBuf),
 	/// A JWK Set file, selected by the token's `kid`.
 	Set(PathBuf),
+	/// Keys the embedding process parsed itself, selected by the token's `kid` as a
+	/// set's are. A process that also verifies tokens elsewhere checks them all against
+	/// the same keys. Nothing is read from disk: to rotate them, pass a policy holding
+	/// the new set to [`Server::update`].
+	Loaded(Arc<KeySet>),
 }
 
 /// Caps on live sessions, counted from `connect` and `end` events.
@@ -457,6 +464,7 @@ impl Policy {
 				self.cache.load(&dir.join(format!("{kid}.jwk")), Format::Key).await?
 			}
 			Keys::Set(path) => self.cache.load(path, Format::Set).await?,
+			Keys::Loaded(set) => set.clone(),
 		};
 		let claims = set.key(jwt).and_then(|key| key.verify_claims(jwt));
 		let claims = claims.map_err(|err| match err {
@@ -1236,6 +1244,30 @@ mod tests {
 				.decide(&with_token(request("/demo"), &mismatched))
 				.await
 				.unwrap_err(),
+			Denial::UnknownKey
+		);
+	}
+
+	#[tokio::test]
+	async fn loaded_keys_verify_without_a_file() {
+		let key = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid1").unwrap())).unwrap();
+		let other = Key::generate(Algorithm::HS256, Some(KeyId::decode("kid2").unwrap())).unwrap();
+		let loaded = |keys: &[&Key]| {
+			Some(Keys::Loaded(Arc::new(KeySet {
+				keys: keys.iter().map(|key| Arc::new((*key).clone())).collect(),
+			})))
+		};
+		let mut policy = Policy {
+			keys: loaded(&[&key, &other]),
+			..Default::default()
+		};
+		let jwt = sign(&key, "demo", &[""], &[], None);
+		assert!(policy.decide(&with_token(request("/demo"), &jwt)).await.is_ok());
+
+		// Rotated out: the same token names a key the policy no longer holds.
+		policy.keys = loaded(&[&other]);
+		assert_eq!(
+			policy.decide(&with_token(request("/demo"), &jwt)).await.unwrap_err(),
 			Denial::UnknownKey
 		);
 	}
