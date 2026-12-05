@@ -23452,7 +23452,9 @@ mod range_tests {
 	/// names the replayed group (#5862). Raced on real threads, many times.
 	#[test]
 	fn subscribe_ok_reports_a_staged_replay() {
-		for _ in 0..500 {
+		// Miri repeats this race across scheduler seeds within the Nightly budget.
+		let attempts = if cfg!(miri) { 32 } else { 500 };
+		for _ in 0..attempts {
 			let broadcast = crate::broadcast::Info::new().produce();
 			let request = broadcast.reserve_track("video").unwrap();
 			let cache = broadcast.consume().track("video").unwrap();
