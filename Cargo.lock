@@ -3745,12 +3745,12 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.1.0"
-source = "git+https://github.com/moq-dev/kodecs?rev=2b0bf5700dcfb737560289b79fbbdf62b149d8ef#2b0bf5700dcfb737560289b79fbbdf62b149d8ef"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aeb4077ea8a616b76183666cd75c3b66c57f70ac84316805e39e279141dfc3a3"
 dependencies = [
  "byteorder",
  "bytes",
- "kio",
  "rand 0.10.4",
  "rind",
  "thiserror 2.0.21",

@@ -16234,14 +16234,9 @@ rec {
       };
       "kodecs-rtmp" = rec {
         crateName = "kodecs-rtmp";
-        version = "0.1.0";
+        version = "0.2.0";
         edition = "2024";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/moq-dev/kodecs";
-          rev = "2b0bf5700dcfb737560289b79fbbdf62b149d8ef";
-          sha256 = "053qc8fh0d8zrywb7p6vbq40af09gjfxifaidyrr0fy9vgpv670z";
-        };
+        sha256 = "18y3vx0r29wywc2nhcc4miq7zib67dfdfv36hdhvf5m6m1z0gd5f";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -16256,10 +16251,6 @@ rec {
             packageId = "bytes";
           }
           {
-            name = "kio";
-            packageId = "kio";
-          }
-          {
             name = "rand";
             packageId = "rand 0.10.4";
           }
@@ -16271,13 +16262,6 @@ rec {
           {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "kio";
-            packageId = "kio";
-            features = [ "sim" ];
           }
         ];
         features = {

@@ -123,6 +123,11 @@ and the client unpublishing or disconnecting does the same at the remote. The
 client runs at the remote's pace, as it would dialing the remote directly, and
 nothing is transcoded, so the remote must take the client's codecs and framing.
 
+For custom fanout, independent failure isolation, or mid-stream target switching,
+call `Publish::open` to read raw `Message`s (`Audio`, `Video`, `Data`) directly
+and feed them into any number of `Import::open` (`Importer`) and `Client::forward`
+(`Forward`) sinks under your own scheduling and failover policy.
+
 ## CLI
 
 A command-line interface is provided by the [`moq-cli`](../moq-cli) binary, on
