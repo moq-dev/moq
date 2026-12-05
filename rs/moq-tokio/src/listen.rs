@@ -20,7 +20,8 @@ impl Bind {
 		use std::net::ToSocketAddrs;
 		match self {
 			Self::Addr(addr) => Ok(*addr),
-			Self::Host(host, port) => (host.as_str(), *port)
+			// The formatted form, so a bracketed IPv6 host (`[::1]`) parses as an address.
+			Self::Host(host, port) => format!("{host}:{port}")
 				.to_socket_addrs()?
 				.next()
 				.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses resolved")),
