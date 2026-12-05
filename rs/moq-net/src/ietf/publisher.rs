@@ -781,10 +781,12 @@ impl Target {
 		let Some(stream) = self.stream() else {
 			return Poll::Pending;
 		};
+		// A peer may send any number of GOAWAYs, so skipping them must not hold the task.
+		let mut budget = kio::coop::Budget::new(32);
 		while !*finished {
 			match stream.reader.poll_decode_maybe::<Next<NamespaceUpdate>>(waiter) {
 				Poll::Ready(Ok(Some(Next::Message(update)))) => return Poll::Ready(NamespaceEvent::Request(update)),
-				Poll::Ready(Ok(Some(Next::GoAway))) => {}
+				Poll::Ready(Ok(Some(Next::GoAway))) => ready!(budget.poll_yield(waiter)),
 				Poll::Ready(Ok(None)) if !super::request_stream::fin_cancels(version) => *finished = true,
 				Poll::Ready(Ok(None)) => return Poll::Ready(NamespaceEvent::Closed(Ok(()))),
 				Poll::Ready(Err(err)) => return Poll::Ready(NamespaceEvent::Closed(Err(err))),
@@ -3380,6 +3382,8 @@ impl Publisher {
 		waiter: &kio::Waiter,
 	) -> Poll<UpdateRead> {
 		use super::request_stream::{Next, Update};
+		// A peer may send any number of GOAWAYs, so skipping them must not hold the task.
+		let mut budget = kio::coop::Budget::new(32);
 		while !*finished {
 			match ready!(stream.reader.poll_decode_maybe::<Next<Update>>(waiter)) {
 				Ok(Some(Next::Message(mut update))) => {
@@ -3396,7 +3400,7 @@ impl Publisher {
 					}
 					return Poll::Ready(UpdateRead::Update(update));
 				}
-				Ok(Some(Next::GoAway)) => {}
+				Ok(Some(Next::GoAway)) => ready!(budget.poll_yield(waiter)),
 				Ok(None) if !super::request_stream::fin_cancels(self.version) => *finished = true,
 				Ok(None) => return Poll::Ready(UpdateRead::Cancelled),
 				Err(err) => return Poll::Ready(UpdateRead::Failed(goaways.failed(err))),

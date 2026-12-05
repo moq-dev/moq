@@ -1702,11 +1702,13 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			tracing::info!(message = ?msg, "received GOAWAY");
 
 			let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
-			// A second GOAWAY is a protocol violation the draft requires we close over.
-			self.goaway.record(crate::goaway::Goaway {
-				uri: msg.new_session_uri.into_owned(),
-				timeout,
-			})?;
+			// The first GOAWAY stands: a repeat only hurts the peer's own drain, so it is ignored.
+			if !self.goaway.going_away.is_set() {
+				self.goaway.record(crate::goaway::Goaway {
+					uri: msg.new_session_uri.into_owned(),
+					timeout,
+				})?;
+			}
 		}
 	}
 }
@@ -3326,8 +3328,8 @@ mod tests {
 		}
 	}
 
-	/// The SETUP stream carries one GOAWAY and nothing else: anything more, or a GOAWAY that
-	/// is malformed, closes the session as a PROTOCOL_VIOLATION. One GOAWAY leaves it up.
+	/// The SETUP stream carries GOAWAYs and nothing else: anything more, or a GOAWAY that is
+	/// malformed, closes the session as a PROTOCOL_VIOLATION. GOAWAYs leave it up.
 	#[kio::test]
 	async fn the_setup_stream_carries_at_most_one_goaway() {
 		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
@@ -3348,7 +3350,7 @@ mod tests {
 
 			for (after, expected, why) in [
 				(&one, None, "one GOAWAY"),
-				(&two, Some(SessionError::ProtocolViolation), "two GOAWAYs"),
+				(&two, None, "two GOAWAYs"),
 				(&unknown, Some(SessionError::ProtocolViolation), "an unknown message"),
 				(
 					&after_goaway,

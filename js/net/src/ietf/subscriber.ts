@@ -631,7 +631,11 @@ export class Subscriber {
 						const framed = await request.next();
 						// Ending: `end` drains the rest.
 						if (released) break;
-						if (framed === undefined) break;
+						// The peer ended it, so what arrived is all it will report.
+						if (framed === undefined) {
+							announced.synced();
+							break;
+						}
 						const msgType = framed.type;
 
 						if (msgType === SubscribeNamespaceEntry.id) {

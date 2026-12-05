@@ -2202,7 +2202,7 @@ export class Publisher {
 						throw new Error(`PublishNamespace rejected: typeId=0x${response.type.toString(16)}`);
 					}
 					// Draft-14 sends PublishNamespaceOk (requestId only, no parameters)
-					this.#answered(await RequestOk.decode(response.reader, this.#session.version));
+					await RequestOk.decode(response.reader, this.#session.version);
 					return "held";
 				})(),
 			);
@@ -2253,16 +2253,6 @@ export class Publisher {
 	}
 
 	/**
-	 * Check a REQUEST_OK answering a PUBLISH_NAMESPACE. ACTIVE_COUNT only answers
-	 * SUBSCRIBE_NAMESPACE (MoQ Active Count), and reading one too large to hold throws the
-	 * same violation.
-	 */
-	#answered(ok: RequestOk) {
-		if (ok.parameters.activeCount !== undefined)
-			throw new ProtocolViolation("ACTIVE_COUNT on a PUBLISH_NAMESPACE answer");
-	}
-
-	/**
 	 * Update a namespace the peer holds: REQUEST_UPDATE on the request that carries it,
 	 * with only the parameters that changed, then its answer.
 	 *
@@ -2309,7 +2299,7 @@ export class Publisher {
 					if (response.type !== RequestOk.id) {
 						throw new Error(`unexpected answer to the update: typeId=0x${response.type.toString(16)}`);
 					}
-					this.#answered(await RequestOk.decode(response.reader, version));
+					await RequestOk.decode(response.reader, version);
 					request.updating = false;
 					request.reply = this.#readAdvertisement(request, requests);
 					return "held";

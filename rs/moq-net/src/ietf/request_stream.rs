@@ -125,9 +125,11 @@ impl Messages {
 		reader: &mut crate::coding::Reader<R, Version>,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<Framed>, Error>> {
+		// A peer may send any number of GOAWAYs, so skipping them must not hold the task.
+		let mut budget = kio::coop::Budget::new(32);
 		loop {
 			match ready!(reader.poll_decode_maybe::<Next<Framed>>(waiter)).map_err(|err| self.failed(err))? {
-				Some(Next::GoAway) => {}
+				Some(Next::GoAway) => ready!(budget.poll_yield(waiter)),
 				Some(Next::Message(message)) => return Poll::Ready(Ok(Some(message))),
 				None => return Poll::Ready(Ok(None)),
 			}

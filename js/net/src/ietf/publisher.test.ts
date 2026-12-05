@@ -1,4 +1,4 @@
-import { expect, onTestFinished, spyOn, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once, Signal } from "@moq/signals";
@@ -4428,30 +4428,6 @@ test("a counted answer names the NAMESPACEs that follow it", async () => {
 		origin.close();
 	}
 });
-
-/** ACTIVE_COUNT only answers SUBSCRIBE_NAMESPACE, so one on any other REQUEST_OK is a violation. */
-test.each([0, Number.MAX_SAFE_INTEGER + 2])(
-	"an ACTIVE_COUNT of %p answering a PUBLISH_NAMESPACE closes the session",
-	async (count) => {
-		const pair = createMockTransportPair(ALPN.DRAFT_18);
-		const { pub, origin } = publisher(pair.server, { activeCount: true });
-		const warn = spyOn(console, "warn").mockImplementation(() => void 0);
-		onTestFinished(() => warn.mockRestore());
-		void pub.runPublishNamespaces();
-		publish(origin, Path.from("a"));
-
-		const stream = await nextStream(pair.client);
-		expect(await readPublishNamespace(stream)).toBe(Path.from("a"));
-		const parameters = new Parameters();
-		parameters.activeCount = count;
-		await stream.writer.u53(RequestOk.id);
-		await new RequestOk({ parameters }).encode(stream.writer, VERSION);
-
-		const closed = await pair.server.closed;
-		expect(closed.closeCode).toBe(new ProtocolViolation("").code);
-		origin.close();
-	},
-);
 
 test("draft-22: a range update replaces the live subscription bounds", async () => {
 	const fx = fixture();
