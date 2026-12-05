@@ -42,6 +42,10 @@ impl<T> Slots<T> {
 		self.slots.is_empty()
 	}
 
+	pub fn clear(&mut self) {
+		self.slots.clear();
+	}
+
 	pub fn values(&self) -> btree_map::Values<'_, u64, T> {
 		self.slots.values()
 	}
