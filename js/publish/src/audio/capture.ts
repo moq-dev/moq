@@ -1,6 +1,6 @@
-import * as Catalog from "@moq/hang/catalog";
-import { Duration, now, wall } from "@moq/clock";
 import * as Browser from "@moq/browser";
+import { Duration, now, wall } from "@moq/clock";
+import * as Catalog from "@moq/hang/catalog";
 import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
 import { Fanout } from "../fanout.ts";

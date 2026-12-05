@@ -54,7 +54,8 @@ async function load(base: URL | undefined, native: typeof AudioDecoder | undefin
 	type Config = Parameters<InstanceType<typeof libav.AudioDecoder>["configure"]>[0];
 	// The polyfill refuses every "mp4a" string, so the WebCodecs registry's AAC strings reach
 	// libav's own AAC decoder through the polyfill's libav.js codec escape hatch instead.
-	const aac = (config: Config) => typeof config.codec === "string" && Catalog.Aac.objectType(config.codec) !== undefined;
+	const aac = (config: Config) =>
+		typeof config.codec === "string" && Catalog.Aac.objectType(config.codec) !== undefined;
 	const route = (config: Config): Config =>
 		aac(config) ? { ...config, codec: { libavjs: { codec: "aac" } } } : config;
 

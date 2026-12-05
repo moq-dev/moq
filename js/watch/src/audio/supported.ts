@@ -1,5 +1,5 @@
-import * as Catalog from "@moq/hang/catalog";
 import * as Browser from "@moq/browser";
+import * as Catalog from "@moq/hang/catalog";
 import { hosted } from "../assets.ts";
 import { base64ToBytes } from "../base64.ts";
 import { decoderDescription } from "./config.ts";

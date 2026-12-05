@@ -4,9 +4,9 @@ import { Time } from "@moq/net";
 export type { BufferedRange, BufferedRanges, Frame } from "./types.ts";
 
 import { Duration } from "@moq/clock";
-import type { AudioConfig, VideoConfig } from "../catalog/index.ts";
 import * as Aac from "../catalog/aac.ts";
 import { Hex } from "../catalog/hex.ts";
+import type { AudioConfig, VideoConfig } from "../catalog/index.ts";
 import * as Opus from "../catalog/opus.ts";
 import type { Format as ContainerFormat } from "./format.ts";
 import type { Frame } from "./types.ts";

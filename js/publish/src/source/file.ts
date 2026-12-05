@@ -1,5 +1,5 @@
-import { now } from "@moq/clock";
 import * as Browser from "@moq/browser";
+import { now } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { InputAudioTrack, InputVideoTrack, VideoSample } from "mediabunny";
 import { hosted } from "../assets.ts";

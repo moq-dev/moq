@@ -24,11 +24,11 @@
 import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
+import { Libav } from "@moq/browser";
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Cmaf from "@moq/hang/cmaf";
 import * as Container from "@moq/hang/container";
-import { Libav } from "@moq/browser";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { install } from "@moq/web-transport";
@@ -187,7 +187,8 @@ async function audio(bc: Moq.Broadcast.Consumer, name: string, config: Catalog.A
 		codec: config.codec,
 		sampleRate: config.sampleRate,
 		numberOfChannels: channels,
-		description: config.codec === "opus" || !config.description ? undefined : Catalog.Hex.toBytes(config.description),
+		description:
+			config.codec === "opus" || !config.description ? undefined : Catalog.Hex.toBytes(config.description),
 	});
 
 	const sub = bc

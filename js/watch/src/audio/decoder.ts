@@ -1,7 +1,7 @@
+import * as Browser from "@moq/browser";
 import { Duration, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
-import * as Browser from "@moq/browser";
 import type * as Moq from "@moq/net";
 import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
@@ -693,7 +693,9 @@ export class Decoder {
 		{ config, failure, path, key, ordered }: Attempt,
 	): void {
 		const preSkip =
-			config.codec === "opus" && config.description ? Catalog.Opus.preSkip(Catalog.Hex.toBytes(config.description)) : 0;
+			config.codec === "opus" && config.description
+				? Catalog.Opus.preSkip(Catalog.Hex.toBytes(config.description))
+				: 0;
 		this.#terminal.clear(
 			preSkip,
 			Duration.millis(config.warmup ?? 0)
