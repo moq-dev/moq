@@ -308,16 +308,33 @@ impl MoqBroadcastConsumer {
 	/// off to, once a read followed it there), then hold that broadcast for good once the lookup
 	/// succeeds, so the broadcast's end no longer follows another identity. A failed lookup
 	/// leaves the pin as it was, for a later read to follow the claim.
+	///
+	/// A concurrent read may move the pin while the lookup runs: the lookup then runs once more on
+	/// the broadcast the pin moved onto, which is already held for good, so it never answers from
+	/// a broadcast the reads left.
 	pub(crate) fn with_current<T>(
 		&self,
-		lookup: impl FnOnce(&moq_net::broadcast::Consumer) -> Result<T, MoqError>,
+		mut lookup: impl FnMut(&moq_net::broadcast::Consumer) -> Result<T, MoqError>,
 	) -> Result<T, MoqError> {
 		let Some(source) = &self.source else {
 			return lookup(&self.inner);
 		};
-		let value = lookup(&source.broadcast())?;
-		source.settle();
-		Ok(value)
+		let current = source.broadcast();
+		let value = lookup(&current)?;
+		let settled = source.settle();
+		if settled.is_clone(&current) {
+			return Ok(value);
+		}
+		lookup(&settled)
+	}
+
+	/// Hold the broadcast its reads use now for good and return it, for an answer that commits to
+	/// it before any track is read.
+	pub(crate) fn settle(&self) -> moq_net::broadcast::Consumer {
+		match &self.source {
+			Some(source) => source.settle(),
+			None => self.inner.clone(),
+		}
 	}
 
 	/// Resolve a catalog rendition's `broadcast` reference to the broadcast it names, without

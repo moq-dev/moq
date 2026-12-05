@@ -658,11 +658,11 @@ impl MoqBroadcastRequest {
 		let _guard = crate::ffi::enter();
 		self.driver.check()?;
 		broadcast.driver.check()?;
-		broadcast.with_current(|current| {
-			self.inner.answer(|request| {
-				request.serve(current);
-				self.driver.check()
-			})
+		self.inner.answer(|request| {
+			// Settled as it is answered, so a concurrent read moving the pin can't leave the
+			// answer on a broadcast the handle's reads left.
+			request.serve(&broadcast.settle());
+			self.driver.check()
 		})
 	}
 

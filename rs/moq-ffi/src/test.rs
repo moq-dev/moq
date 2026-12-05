@@ -11671,6 +11671,66 @@ async fn raw_reads_follow_a_cold_claim_onto_its_job_and_stay() {
 	claim.cancel();
 }
 
+/// A synchronous lookup, as `datagrams()` makes, that a concurrent read races by moving the pin
+/// onto the identity that took the path over answers from the broadcast the reads moved onto,
+/// not the one they left, and settles that one.
+#[tokio::test(start_paused = true)]
+async fn a_lookup_a_read_races_answers_from_where_the_read_moved() {
+	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+	// Driven by hand, so the read below lands inside the lookup with no other task running.
+	let mut driver = std::pin::pin!(moq_net::clock::run(driver));
+	let _old = origin.route("live", Default::default()).unwrap();
+	let consumer = origin.consume();
+	let first = tokio::select! {
+		biased;
+		first = consumer.request("live", None) => first.unwrap(),
+		_ = driver.as_mut() => unreachable!("the origin outlives the test"),
+	};
+	let new = origin.route("live", Default::default()).unwrap();
+	let _late = new.broadcast().create_track("late", None).unwrap();
+	let broadcast = MoqBroadcastConsumer::routed(first.clone(), consumer, crate::ffi::Background::default());
+
+	// A read of a track only the replacement carries.
+	let binding = broadcast
+		.routed_binding()
+		.unwrap()
+		.expect("a routed broadcast binds its path");
+	let mut read = std::pin::pin!(binding.track("late"));
+	let moved = || match binding.poll_broadcast(&kio::Waiter::noop()) {
+		std::task::Poll::Ready(Ok(pin)) => !pin.is_clone(&first),
+		_ => false,
+	};
+
+	let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+	let mut looked = Vec::new();
+	let answered = broadcast
+		.with_current(|current| {
+			if looked.is_empty() {
+				// The read follows the replacement mid-lookup, moving the pin.
+				for _ in 0..100 {
+					if moved() {
+						break;
+					}
+					let _ = driver.as_mut().poll(&mut cx);
+					let _ = read.as_mut().poll(&mut cx);
+				}
+				assert!(moved(), "the read moves the pin");
+			}
+			looked.push(current.clone());
+			Ok(current.clone())
+		})
+		.unwrap();
+	assert!(
+		!answered.is_clone(&first),
+		"the lookup answered from the broadcast reads left"
+	);
+	assert!(
+		answered.is_clone(&broadcast.settle()),
+		"the lookup answers from the pin"
+	);
+	assert_eq!(looked.len(), 2, "the lookup ran once more");
+}
+
 /// A broadcast requested without an identity ends only once nothing serves its path: when the
 /// identity it resolved closes, as a cold claim's does once its job announces through a relay, it
 /// follows the identity that took the path over. One requested by identity ends with it.
