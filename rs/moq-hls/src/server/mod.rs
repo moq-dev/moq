@@ -926,6 +926,65 @@ mod tests {
 		);
 	}
 
+	/// The first request for a cold on-demand path, resolved through a peer's claim across a
+	/// lite-07 session, serves the job the claim starts, not the claim's broadcast the job's own
+	/// route supersedes.
+	#[tokio::test(start_paused = true)]
+	async fn a_cold_claims_first_request_serves_its_job() {
+		use moq_net::transport::memory;
+
+		let worker = produce_origin();
+		let claim = worker.claim("live", Default::default()).unwrap();
+		let jobs = Arc::new(Mutex::new(Vec::new()));
+		let served = jobs.clone();
+		tokio::spawn(async move {
+			while let Some(request) = claim.requested().await {
+				let route = request.route(moq_net::origin::RouteOptions::hidden()).unwrap();
+				let catalog =
+					moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default()).unwrap();
+				route.announce().unwrap();
+				served.lock().unwrap().push((route, catalog));
+			}
+		});
+		let mut config = moq_net::origin::Config::default();
+		config.proxy = true;
+		let (viewer, driver) = moq_net::origin::Producer::new(config);
+		tokio::spawn(moq_net::clock::run(driver));
+
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
+		let mut config = memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		let (client, server) = memory::pair(config);
+		let publisher = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(worker.consume());
+		let subscriber = moq_net::Server::new()
+			.with_versions(version.into())
+			.with_subscriber(viewer.clone());
+		// Each driver runs as soon as its handshake resolves: the accept waits on the client's SETUP.
+		let _sessions = tokio::join!(
+			async {
+				let (session, driver) = publisher.connect(moq_net::clock::Instant::now(), client).await.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			},
+			async {
+				let (session, driver) = subscriber.accept(moq_net::clock::Instant::now(), server).await.unwrap();
+				tokio::spawn(moq_net::clock::run(driver));
+				session
+			}
+		);
+
+		let server = Server::new(viewer.consume(), Default::default());
+		let broadcaster = kio::clock::timeout(Duration::from_secs(5), server.broadcaster("live"))
+			.await
+			.expect("the path resolves")
+			.expect("the job serves");
+		let job = jobs.lock().unwrap()[0].0.identity();
+		assert_eq!(broadcaster.token(), &crate::export::token(&job), "the job is served");
+		assert_eq!(jobs.lock().unwrap().len(), 1, "one job serves the path");
+	}
+
 	/// How long a path stays followed without a request, and a little more.
 	fn linger() -> Duration {
 		crate::export::Config::default().window + IDLE_GRACE + Duration::from_secs(1)
