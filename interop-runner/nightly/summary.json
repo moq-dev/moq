@@ -364,8 +364,8 @@
       "classification": "ahead",
       "mode": "docker-quic",
       "target": "ghcr.io/endel/quic-zig-moq-relay:latest",
-      "status": "fail",
-      "exit_code": 2,
+      "status": "pass",
+      "exit_code": 0,
       "negotiated_versions": []
     },
     {
@@ -469,5 +469,5 @@
     }
   ],
   "target_version": "draft-18",
-  "timestamp": "2026-12-05T11:15:03Z"
+  "timestamp": "2026-12-05T17:09:24Z"
 }

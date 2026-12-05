@@ -4,23 +4,23 @@ Running interop tests...
   Relay:  ghcr.io/englishm/moq-interop-runner-imquic-moq-relay:latest
   Client: ghcr.io/englishm/moq-interop-runner-moq-dev-rs-client:latest
   URL:    https://relay:4443
-time="2026-12-05T11:23:24Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
-time="2026-12-05T11:23:24Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
-time="2026-12-05T11:23:24Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
-time="2026-12-05T11:23:24Z" level=warning msg="The \"HEX\" variable is not set. Defaulting to a blank string."
-time="2026-12-05T11:23:24Z" level=warning msg="The \"HEX\" variable is not set. Defaulting to a blank string."
+time="2026-12-05T17:17:22Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
+time="2026-12-05T17:17:22Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
+time="2026-12-05T17:17:22Z" level=warning msg="The \"PORT\" variable is not set. Defaulting to a blank string."
+time="2026-12-05T17:17:22Z" level=warning msg="The \"HEX\" variable is not set. Defaulting to a blank string."
+time="2026-12-05T17:17:22Z" level=warning msg="The \"HEX\" variable is not set. Defaulting to a blank string."
  Container runner-upstream-relay-1 Recreate 
  Container runner-upstream-relay-1 Recreated 
  Container runner-upstream-test-client-1 Recreate 
  Container runner-upstream-test-client-1 Recreated 
 Attaching to relay-1, test-client-1
  Container runner-upstream-relay-1 Starting 
- Container runner-upstream-relay-1 Started 
- Container runner-upstream-relay-1 Waiting 
 relay-1  | Starting imquic-moq-relay on port 4443
 relay-1  |   Cert: /certs/cert.pem
 relay-1  |   Key:  /certs/priv.key
+ Container runner-upstream-relay-1 Started 
 relay-1  |   Mlog: /mlog
+ Container runner-upstream-relay-1 Waiting 
 relay-1  | imquic version 0.0.3/alpha
 relay-1  |   -- 5b66c3b4b0e8dba1f634bb9a805e81ac9174d17b (commit hash)
 relay-1  |   -- Fri Dec  4 22:16:57 UTC 2026 (build time)
@@ -54,14 +54,14 @@ test-client-1  | TAP version 14
 test-client-1  | # moq-dev-rs-client v0.1.0 (moq-tokio 0.19.28)
 test-client-1  | # Relay: https://relay:4443
 test-client-1  | 1..8
-relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/1] Error opening QLOG file '/mlog/613a1c4f4a482266f69fea072aca27a5bfac61c0.server.imquic.sqlog' for writing: 13 (Permission denied)
+relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/1] Error opening QLOG file '/mlog/ccb206c0839dd86656ba240b2f9039caadaaa199.server.imquic.sqlog' for writing: 13 (Permission denied)
 relay-1        | [moq-relay/1] Connection established (ALPN=h3)
 relay-1        | [moq-relay/1] New MoQ connection (configuring parameters)
 relay-1        | [moq-relay/1]   -- WebTransport (moqt-22)
 relay-1        | [moq-relay/1] Waiting for MoQ connection to be ready (SETUP)...
 test-client-1  | ok 1 - setup-only
 test-client-1  |   ---
-test-client-1  |   duration_ms: 43
+test-client-1  |   duration_ms: 35
 test-client-1  |   negotiated: moq-transport-22
 test-client-1  |   ...
 relay-1        | [33m[WARN][0m [moq-relay/1][MoQ] Unsupported parameter '265044'
@@ -72,7 +72,7 @@ relay-1        | [moq-relay/1]   -- draft-ietf-moq-transport-22
 relay-1        | [moq-relay/1]   -- moq-lite-rs
 relay-1        | [moq-relay/1] Stream 6 has been reset by the peer
 relay-1        | [33m[WARN][0m [moq-relay/1][MoQ] Got RESET_STREAM for unknown STREAM 6: 91141958510812 ((null))
-relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/2] Error opening QLOG file '/mlog/97a4330b5efed2bb02f1f07a96a5e80ff02195f3.server.imquic.sqlog' for writing: 13 (Permission denied)
+relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/2] Error opening QLOG file '/mlog/26cdc009fb298b4bd6d03ef80d7e01cbf4b3f0fd.server.imquic.sqlog' for writing: 13 (Permission denied)
 relay-1        | [moq-relay/2] Connection established (ALPN=h3)
 relay-1        | [moq-relay/2] New MoQ connection (configuring parameters)
 relay-1        | [moq-relay/2]   -- WebTransport (moqt-22)
@@ -88,7 +88,7 @@ relay-1        | [moq-relay/1] Connection closed by peer: 91141958510811 (no rea
 relay-1        | [moq-relay/1] MoQ connection gone
 test-client-1  | ok 2 - announce-only
 test-client-1  |   ---
-test-client-1  |   duration_ms: 503
+test-client-1  |   duration_ms: 504
 test-client-1  |   negotiated: moq-transport-22
 test-client-1  |   outcome: "namespace remained accepted"
 test-client-1  |   ...
@@ -99,7 +99,7 @@ relay-1        | [moq-relay/2] Stream 6 has been reset by the peer
 relay-1        | [33m[WARN][0m [moq-relay/2][MoQ] Got RESET_STREAM for unknown STREAM 6: 91141958510812 ((null))
 relay-1        | [moq-relay/2] We've been asked to stop sending on stream 4
 relay-1        | [33m[WARN][0m [moq-relay/2][MoQ] Got STOP_SENDING for unknown STREAM 4: 0 (Internal Error)
-relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/3] Error opening QLOG file '/mlog/c8d73e315850046bf5cdf5c6bf1b89449022de50.server.imquic.sqlog' for writing: 13 (Permission denied)
+relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/3] Error opening QLOG file '/mlog/698dc1bf5778753f3e36ba999888b611a9d03212.server.imquic.sqlog' for writing: 13 (Permission denied)
 relay-1        | [moq-relay/3] Connection established (ALPN=h3)
 relay-1        | [moq-relay/3] New MoQ connection (configuring parameters)
 relay-1        | [moq-relay/3]   -- WebTransport (moqt-22)
@@ -121,13 +121,13 @@ relay-1        | [moq-relay/3] We've been asked to stop sending on stream 4
 relay-1        | [33m[WARN][0m [moq-relay/3][MoQ] Got STOP_SENDING for unknown STREAM 4: 0 (Internal Error)
 test-client-1  | ok 3 - publish-namespace-done
 test-client-1  |   ---
-test-client-1  |   duration_ms: 705
+test-client-1  |   duration_ms: 704
 test-client-1  |   negotiated: moq-transport-22
 test-client-1  |   outcome: "namespace withdrawn cleanly"
 test-client-1  |   ...
 relay-1        | [moq-relay/3] Stream 6 has been reset by the peer
 relay-1        | [33m[WARN][0m [moq-relay/3][MoQ] Got RESET_STREAM for unknown STREAM 6: 91141958510812 ((null))
-relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/4] Error opening QLOG file '/mlog/e385e5b1dfad89fa3dab100f2fd36186185a8f69.server.imquic.sqlog' for writing: 13 (Permission denied)
+relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/4] Error opening QLOG file '/mlog/07ca035a86c542607df8aa96538874568a594b8e.server.imquic.sqlog' for writing: 13 (Permission denied)
 relay-1        | [moq-relay/4] Connection established (ALPN=h3)
 relay-1        | [moq-relay/4] New MoQ connection (configuring parameters)
 relay-1        | [moq-relay/4]   -- WebTransport (moqt-22)
@@ -138,8 +138,8 @@ relay-1        | [33m[WARN][0m [moq-relay/4][MoQ] Unsupported parameter '26505
 relay-1        | [moq-relay/4] MoQ connection ready
 relay-1        | [moq-relay/4]   -- draft-ietf-moq-transport-22
 relay-1        | [moq-relay/4]   -- moq-lite-rs
-relay-1        | [moq-relay/4] Incoming subscribe for namespace prefix 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-7.2d1796469811626078321'
-relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/5] Error opening QLOG file '/mlog/942da9eae85a36c253580fbd43fe3fee976c625d.server.imquic.sqlog' for writing: 13 (Permission denied)
+relay-1        | [moq-relay/4] Incoming subscribe for namespace prefix 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-8.2d1796491050169872727'
+relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/5] Error opening QLOG file '/mlog/88042c44c9bffa0c5421dfebf0736d1e5a9226c9.server.imquic.sqlog' for writing: 13 (Permission denied)
 relay-1        | [moq-relay/5] Connection established (ALPN=h3)
 relay-1        | [moq-relay/5] New MoQ connection (configuring parameters)
 relay-1        | [moq-relay/5]   -- WebTransport (moqt-22)
@@ -150,28 +150,28 @@ relay-1        | [33m[WARN][0m [moq-relay/5][MoQ] Unsupported parameter '26505
 relay-1        | [moq-relay/5] MoQ connection ready
 relay-1        | [moq-relay/5]   -- draft-ietf-moq-transport-22
 relay-1        | [moq-relay/5]   -- moq-lite-rs
-relay-1        | [moq-relay/5] Incoming published namespace: 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-7.2d1796469811626078321'
-relay-1        | [moq-relay/5] New namespace 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-7.2d1796469811626078321' matches 1 monitors
+relay-1        | [moq-relay/5] Incoming published namespace: 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-8.2d1796491050169872727'
+relay-1        | [moq-relay/5] New namespace 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-8.2d1796491050169872727' matches 1 monitors
 relay-1        | [moq-relay/5][MoQ]   -- Getting rid of PUBLISH_NAMESPACE '0'
 relay-1        | [moq-relay/5] Publish Namespace done: 0
-relay-1        | [moq-relay/5] Done namespace 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-7.2d1796469811626078321' matches 1 monitors
-relay-1        | Removing namespace 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-7.2d1796469811626078321'
-relay-1        | [moq-relay/5] Done namespace 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-7.2d1796469811626078321' matches 1 monitors
+relay-1        | [moq-relay/5] Done namespace 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-8.2d1796491050169872727' matches 1 monitors
+relay-1        | Removing namespace 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-8.2d1796491050169872727'
+relay-1        | [moq-relay/5] Done namespace 'moq.2dtest-interop-subscribe.2dnamespace.2dlifecycle-8.2d1796491050169872727' matches 1 monitors
 relay-1        | [33m[WARN][0m [moq-relay/4][MoQ] Namespace '' not known, or notified already
-relay-1        | [moq-relay/5] We've been asked to stop sending on stream 4
-relay-1        | [33m[WARN][0m [moq-relay/5][MoQ] Got STOP_SENDING for unknown STREAM 4: 0 (Internal Error)
 test-client-1  | ok 4 - subscribe-namespace-lifecycle
 test-client-1  |   ---
-test-client-1  |   duration_ms: 6
+test-client-1  |   duration_ms: 5
 test-client-1  |   negotiated: moq-transport-22
 test-client-1  |   outcome: "observed NAMESPACE followed by NAMESPACE_DONE"
 test-client-1  |   ...
 test-client-1  | ok 5 - subscribe-error # SKIP moq-net API requires namespace discovery before SUBSCRIBE
+relay-1        | [moq-relay/5] We've been asked to stop sending on stream 4
+relay-1        | [33m[WARN][0m [moq-relay/5][MoQ] Got STOP_SENDING for unknown STREAM 4: 0 (Internal Error)
 relay-1        | [moq-relay/5] Stream 6 has been reset by the peer
 relay-1        | [33m[WARN][0m [moq-relay/5][MoQ] Got RESET_STREAM for unknown STREAM 6: 91141958510812 ((null))
 relay-1        | [moq-relay/4] Stream 6 has been reset by the peer
 relay-1        | [33m[WARN][0m [moq-relay/4][MoQ] Got RESET_STREAM for unknown STREAM 6: 91141958510812 ((null))
-relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/6] Error opening QLOG file '/mlog/7d2209b3fc8a8e94605013a763e55bb70a89705f.server.imquic.sqlog' for writing: 13 (Permission denied)
+relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/6] Error opening QLOG file '/mlog/006ece0f364458606746df67794e3ccd2d7f7258.server.imquic.sqlog' for writing: 13 (Permission denied)
 relay-1        | [moq-relay/6] Connection established (ALPN=h3)
 relay-1        | [moq-relay/6] New MoQ connection (configuring parameters)
 relay-1        | [moq-relay/6]   -- WebTransport (moqt-22)
@@ -186,12 +186,12 @@ relay-1        | [moq-relay/6] Incoming published namespace: 'moq.2dtest-interop
 relay-1        | [moq-relay/3] Connection closed by peer: 91141958510811 (no reason)
 relay-1        | [moq-relay/3] MoQ connection gone
 relay-1        | Removing publisher 'moq-relay/3'
-relay-1        | [moq-relay/4] Connection closed by peer: 91141958510811 (no reason)
-relay-1        | [moq-relay/4] MoQ connection gone
 relay-1        | [moq-relay/5] Connection closed by peer: 91141958510811 (no reason)
 relay-1        | [moq-relay/5] MoQ connection gone
 relay-1        | Removing publisher 'moq-relay/5'
-relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/7] Error opening QLOG file '/mlog/fb9fe44531f888d8dd798bbf81d9e921d22bfad4.server.imquic.sqlog' for writing: 13 (Permission denied)
+relay-1        | [moq-relay/4] Connection closed by peer: 91141958510811 (no reason)
+relay-1        | [moq-relay/4] MoQ connection gone
+relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/7] Error opening QLOG file '/mlog/0e549ed27805438111272b41e445a289b4233bac.server.imquic.sqlog' for writing: 13 (Permission denied)
 relay-1        | [moq-relay/7] Connection established (ALPN=h3)
 relay-1        | [moq-relay/7] New MoQ connection (configuring parameters)
 relay-1        | [moq-relay/7]   -- WebTransport (moqt-22)
@@ -213,13 +213,11 @@ relay-1        | [moq-relay/6] Subscription 1 accepted (expires=0; Ascending ord
 relay-1        | [moq-relay/6] New track 'moq.2dtest-interop--test.2dtrack' matches 1 monitors
 test-client-1  | ok 6 - announce-subscribe
 test-client-1  |   ---
-test-client-1  |   duration_ms: 306
+test-client-1  |   duration_ms: 307
 test-client-1  |   negotiated: moq-transport-22
 test-client-1  |   outcome: "SUBSCRIBE_OK for moq-test/interop/test-track"
 test-client-1  |   ...
 test-client-1  | ok 7 - subscribe-before-announce # SKIP moq-net API requires namespace discovery before SUBSCRIBE
-relay-1        | [moq-relay/6] Stream 6 has been reset by the peer
-relay-1        | [33m[WARN][0m [moq-relay/6][MoQ] Got RESET_STREAM for unknown STREAM 6: 91141958510812 ((null))
 relay-1        | [moq-relay/6] Incoming object: reqid=0, alias=1, group=0, subgroup=0 (first=1, end=1), id=0, priority=128 (set), payload=0 bytes, properties=0, delivery=STREAM_HEADER_SUBGROUP, status=END_OF_TRACK, eos=1
 relay-1        | [moq-relay/6]   -- Object received on stream 10
 relay-1        | [moq-relay/6] Relaying to 1 subscribers
@@ -230,6 +228,8 @@ relay-1        | Removing namespace 'moq.2dtest-interop'
 relay-1        | [moq-relay/6] Done namespace 'moq.2dtest-interop' matches 1 monitors
 relay-1        | [33m[WARN][0m [moq-relay/7][MoQ] Namespace '' not known, or notified already
 relay-1        | Removing track 'test.2dtrack'
+relay-1        | [moq-relay/6] Stream 6 has been reset by the peer
+relay-1        | [33m[WARN][0m [moq-relay/6][MoQ] Got RESET_STREAM for unknown STREAM 6: 91141958510812 ((null))
 relay-1        | [moq-relay/7] Stream 6 has been reset by the peer
 relay-1        | [33m[WARN][0m [moq-relay/7][MoQ] Got RESET_STREAM for unknown STREAM 6: 91141958510812 ((null))
 relay-1        | [moq-relay/6] We've been asked to stop sending on stream 4
@@ -237,10 +237,10 @@ relay-1        | [33m[WARN][0m [moq-relay/6][MoQ] Got STOP_SENDING for unknown
 relay-1        | [moq-relay/6] Subscription via ID 1 is done, using 1 streams: status 2 (track ended)
 relay-1        | [33m[WARN][0m [moq-relay/6] No track found for that subscription
 relay-1        | [moq-relay/6][MoQ]   -- Getting rid of SUBSCRIBE '1'
-relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/8] Error opening QLOG file '/mlog/e4d5ad4f6135982be759b49e25e8a7e632152894.server.imquic.sqlog' for writing: 13 (Permission denied)
-relay-1        | [moq-relay/8] Connection established (ALPN=h3)
 relay-1        | [moq-relay/6] We've been asked to stop sending on stream 1
 relay-1        | [33m[WARN][0m [moq-relay/6][MoQ] Got STOP_SENDING for unknown STREAM 1: 0 (Internal Error)
+relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/8] Error opening QLOG file '/mlog/01dd0a42ade2ad5884073695f04a5b11397fb3c1.server.imquic.sqlog' for writing: 13 (Permission denied)
+relay-1        | [moq-relay/8] Connection established (ALPN=h3)
 relay-1        | [moq-relay/8] New MoQ connection (configuring parameters)
 relay-1        | [moq-relay/8]   -- WebTransport (moqt-22)
 relay-1        | [moq-relay/8] Waiting for MoQ connection to be ready (SETUP)...
@@ -250,8 +250,8 @@ relay-1        | [33m[WARN][0m [moq-relay/8][MoQ] Unsupported parameter '26505
 relay-1        | [moq-relay/8] MoQ connection ready
 relay-1        | [moq-relay/8]   -- draft-ietf-moq-transport-22
 relay-1        | [moq-relay/8]   -- moq-lite-rs
-relay-1        | [moq-relay/8] Incoming published namespace: 'moq.2dtest-data.2dsubgroup.2dbasic-2fad10dd52c7a7454cfabec49a511b47'
-relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/9] Error opening QLOG file '/mlog/0fd8099a61260dc10c395c54bfc2676c3360a31f.server.imquic.sqlog' for writing: 13 (Permission denied)
+relay-1        | [moq-relay/8] Incoming published namespace: 'moq.2dtest-data.2dsubgroup.2dbasic-6cd2666df92d998e789dac765f4a9d36'
+relay-1        | [31m[ERR][0m [qlog.c:imquic_qlog_create:55] [moq-relay/9] Error opening QLOG file '/mlog/4269f78a76439ea5a1eb8e0b7cd7772c6de5b603.server.imquic.sqlog' for writing: 13 (Permission denied)
 relay-1        | [moq-relay/9] Connection established (ALPN=h3)
 relay-1        | [moq-relay/9] New MoQ connection (configuring parameters)
 relay-1        | [moq-relay/9]   -- WebTransport (moqt-22)
@@ -262,16 +262,16 @@ relay-1        | [33m[WARN][0m [moq-relay/9][MoQ] Unsupported parameter '26505
 relay-1        | [moq-relay/9] MoQ connection ready
 relay-1        | [moq-relay/9]   -- draft-ietf-moq-transport-22
 relay-1        | [moq-relay/9]   -- moq-lite-rs
-relay-1        | [moq-relay/9] Incoming subscribe for namespace prefix 'moq.2dtest-data.2dsubgroup.2dbasic-2fad10dd52c7a7454cfabec49a511b47'
-relay-1        | [moq-relay/8] New namespace 'moq.2dtest-data.2dsubgroup.2dbasic-2fad10dd52c7a7454cfabec49a511b47' matches 1 monitors
-relay-1        | [moq-relay/8] New namespace 'moq.2dtest-data.2dsubgroup.2dbasic-2fad10dd52c7a7454cfabec49a511b47' matches 1 monitors
-relay-1        | [moq-relay/8] New namespace 'moq.2dtest-data.2dsubgroup.2dbasic-2fad10dd52c7a7454cfabec49a511b47' matches 1 monitors
-relay-1        | [moq-relay/9] Incoming subscribe for 'moq.2dtest-data.2dsubgroup.2dbasic-2fad10dd52c7a7454cfabec49a511b47-moq.2dtest.2d00-0-0-0-2-4-5-64-32-2-1-1-0-.2d1-.2d1-0--track' (ID 2)
+relay-1        | [moq-relay/9] Incoming subscribe for namespace prefix 'moq.2dtest-data.2dsubgroup.2dbasic-6cd2666df92d998e789dac765f4a9d36'
+relay-1        | [moq-relay/8] New namespace 'moq.2dtest-data.2dsubgroup.2dbasic-6cd2666df92d998e789dac765f4a9d36' matches 1 monitors
+relay-1        | [moq-relay/8] New namespace 'moq.2dtest-data.2dsubgroup.2dbasic-6cd2666df92d998e789dac765f4a9d36' matches 1 monitors
+relay-1        | [moq-relay/8] New namespace 'moq.2dtest-data.2dsubgroup.2dbasic-6cd2666df92d998e789dac765f4a9d36' matches 1 monitors
+relay-1        | [moq-relay/9] Incoming subscribe for 'moq.2dtest-data.2dsubgroup.2dbasic-6cd2666df92d998e789dac765f4a9d36-moq.2dtest.2d00-0-0-0-2-4-5-64-32-2-1-1-0-.2d1-.2d1-0--track' (ID 2)
 relay-1        | [moq-relay/9]  -- Object forwarding enabled
 relay-1        | [moq-relay/9]  -- Requested filter type 'Next Object'
 relay-1        | [moq-relay/9]  -- -- Start location: [0/0] --> [4611686018427387903/4611686018427387903]
 relay-1        | [moq-relay/8] Subscription 1 accepted (expires=0; Ascending order; 3 properties)
-relay-1        | [moq-relay/8] New track 'moq.2dtest-data.2dsubgroup.2dbasic-2fad10dd52c7a7454cfabec49a511b47--track' matches 1 monitors
+relay-1        | [moq-relay/8] New track 'moq.2dtest-data.2dsubgroup.2dbasic-6cd2666df92d998e789dac765f4a9d36--track' matches 1 monitors
 relay-1        | [moq-relay/8] Incoming object: reqid=0, alias=1, group=0, subgroup=0 (first=1, end=1), id=0, priority=128 (set), payload=64 bytes, properties=1, delivery=STREAM_HEADER_SUBGROUP, status=NORMAL_OBJECT, eos=0
 relay-1        | [moq-relay/8]   -- Object received on stream 10
 relay-1        | [moq-relay/8] Relaying to 1 subscribers
@@ -329,9 +329,9 @@ test-client-1  |   outcome: "received all 15 objects, then the track ended"
 test-client-1  |   ...
 relay-1        | [moq-relay/8][MoQ]   -- Getting rid of PUBLISH_NAMESPACE '0'
 relay-1        | [moq-relay/8] Publish Namespace done: 0
-relay-1        | [moq-relay/8] Done namespace 'moq.2dtest-data.2dsubgroup.2dbasic-2fad10dd52c7a7454cfabec49a511b47' matches 1 monitors
-relay-1        | Removing namespace 'moq.2dtest-data.2dsubgroup.2dbasic-2fad10dd52c7a7454cfabec49a511b47'
-relay-1        | [moq-relay/8] Done namespace 'moq.2dtest-data.2dsubgroup.2dbasic-2fad10dd52c7a7454cfabec49a511b47' matches 1 monitors
+relay-1        | [moq-relay/8] Done namespace 'moq.2dtest-data.2dsubgroup.2dbasic-6cd2666df92d998e789dac765f4a9d36' matches 1 monitors
+relay-1        | Removing namespace 'moq.2dtest-data.2dsubgroup.2dbasic-6cd2666df92d998e789dac765f4a9d36'
+relay-1        | [moq-relay/8] Done namespace 'moq.2dtest-data.2dsubgroup.2dbasic-6cd2666df92d998e789dac765f4a9d36' matches 1 monitors
 relay-1        | [33m[WARN][0m [moq-relay/9][MoQ] Namespace '' not known, or notified already
 relay-1        | Removing track 'track'
 relay-1        | [moq-relay/8] Stream 6 has been reset by the peer
@@ -345,6 +345,9 @@ relay-1        | [33m[WARN][0m [moq-relay/9][MoQ] Got RESET_STREAM for unknown
  Container runner-upstream-relay-1 Stopping 
 relay-1        | Stopping relay, please wait...
 relay-1        | [moq-relay] Shutting down server
+relay-1        | [moq-relay/8] Connection closed: 0 (no reason)
+relay-1        | [moq-relay/8] MoQ connection gone
+relay-1        | Removing publisher 'moq-relay/8'
 relay-1        | [moq-relay/6] Connection closed: 0 (no reason)
 relay-1        | [moq-relay/6] MoQ connection gone
 relay-1        | Removing publisher 'moq-relay/6'
@@ -352,9 +355,6 @@ relay-1        | [moq-relay/7] Connection closed: 0 (no reason)
 relay-1        | [moq-relay/7] MoQ connection gone
 relay-1        | Removing subscriber 'moq-relay/7'
 relay-1        |   -- Removing subscription '2/0'
-relay-1        | [moq-relay/8] Connection closed: 0 (no reason)
-relay-1        | [moq-relay/8] MoQ connection gone
-relay-1        | Removing publisher 'moq-relay/8'
 relay-1        | [moq-relay/9] Connection closed: 0 (no reason)
 relay-1        | [moq-relay/9] MoQ connection gone
 relay-1        | Removing subscriber 'moq-relay/9'
