@@ -83,6 +83,9 @@ lint *args:
     done
     run python3 sh/rs/hakari.py & pids+=($!)
     run python3 sh/rs/crypto.py & pids+=($!)
+    # deny.toml's bans, such as one rind per binary, which only a fat-LTO release link
+    # would otherwise catch. Advisories change without a diff, so they stay nightly (`audit`).
+    run cargo deny --locked --log-level error check bans & pids+=($!)
     fail=0
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"
