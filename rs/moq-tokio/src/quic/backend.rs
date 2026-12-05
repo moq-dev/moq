@@ -1390,20 +1390,42 @@ mod tests {
 		}
 	}
 
-	/// Loopback test: an application's own factory builds both ends' live controllers. It counts
-	/// its builds and hands out CUBIC, which can't probe where the default BBRv3 can, so each end
-	/// is seen running it.
+	/// Loopback test: an application's own controller, written against kongest's public API
+	/// alone, runs both ends' live connections. Its factory counts its builds, and its fixed
+	/// window, which no built-in controller starts at, shows up in each end's stats.
 	#[tokio::test]
 	async fn custom_reaches_the_live_connection() {
 		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		const WINDOW: u64 = 123_457;
+
+		#[derive(Clone)]
+		struct Fixed;
+
+		impl kongest::Controller for Fixed {
+			fn on_sent(&mut self, _: kongest::Sent, _: &mut kongest::Packet) {}
+			fn on_ack(&mut self, _: kongest::Ack<'_>, _: &mut kongest::Delivery) {}
+			fn on_loss(&mut self, _: kongest::Loss<'_>, _: &kongest::Delivery) {}
+			fn on_ce(&mut self, _: kongest::Ce) {}
+			fn on_mtu_update(&mut self, _: u16) {}
+			fn window(&self) -> u64 {
+				WINDOW
+			}
+			fn pace(&mut self, _: kongest::Instant, _: u64) -> Option<kongest::Instant> {
+				None
+			}
+			fn clone_box(&self) -> Box<dyn kongest::Controller> {
+				Box::new(self.clone())
+			}
+		}
 
 		#[derive(Default)]
 		struct Counting(AtomicUsize);
 
 		impl kongest::Factory for Counting {
-			fn build(self: Arc<Self>, init: kongest::Init) -> Box<dyn kongest::Controller> {
+			fn build(self: Arc<Self>, _: kongest::Init) -> Box<dyn kongest::Controller> {
 				self.0.fetch_add(1, Ordering::Relaxed);
-				Arc::new(kongest::cubic::Config::default()).build(init)
+				Box::new(Fixed)
 			}
 		}
 
@@ -1414,8 +1436,8 @@ mod tests {
 		};
 		let live = live(quic).await;
 		for (end, controller) in [("client", live.client), ("server", live.server)] {
+			assert_eq!(controller.cwnd, WINDOW, "{end} is not running the custom controller");
 			assert!(!controller.probe, "{end} is not running the custom controller");
-			assert!(controller.cwnd < u64::MAX, "{end} is not running the custom controller");
 		}
 		let builds = factory.0.load(Ordering::Relaxed);
 		assert!(builds >= 2, "one build per end, got {builds}");
