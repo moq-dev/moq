@@ -1519,7 +1519,7 @@ mod tests {
 
 	/// `Internal` reports its own listener beside the ones handed to it, and an
 	/// exhaustion stall reads as a growing count and a non-zero gauge.
-	/// `metrics_series_are_pinned` pins every listener's zero rows.
+	/// `metrics_series_are_pinned` pins the zero rows for one representative listener.
 	#[cfg(unix)]
 	#[test]
 	fn accept_metrics_report_the_internal_listener_and_a_stall() {
