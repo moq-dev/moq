@@ -93,9 +93,6 @@ impl<O: Output> Media<O> {
 		// for it to close and reopen. Each sink adapts its own rate and layout.
 		let device = tokio::sync::OnceCell::new();
 		let mut playing = None;
-		// The source playing, which may have followed a cold claim onto the job the follower
-		// hands out next.
-		let mut source: Option<moq_mux::Source> = None;
 
 		loop {
 			tokio::select! {
@@ -109,13 +106,6 @@ impl<O: Output> Media<O> {
 						Err(moq_net::Error::Closed) => return Ok(()),
 						Err(err) => return Err(err).context("failed to follow the broadcast"),
 					};
-					// The job a cold claim's source already followed onto, still live.
-					if playing.is_some()
-						&& source.as_ref().map(moq_mux::Source::broadcast).is_some_and(|held| {
-							held.info().identity == broadcast.info().identity && !held.is_closed()
-						}) {
-						continue;
-					}
 					tracing::info!(
 						broadcast = %self.broadcast,
 						identity = ?broadcast.info().identity,
@@ -131,9 +121,7 @@ impl<O: Output> Media<O> {
 					self.output.send(Event::Wake);
 					let media = self.clone();
 					let device = &device;
-					let playing_source = moq_mux::Source::new(self.origin.clone(), broadcast);
-					source = Some(playing_source.clone());
-					playing = Some(Box::pin(async move { media.play_broadcast(playing_source, device).await }));
+					playing = Some(Box::pin(async move { media.play_broadcast(broadcast, device).await }));
 				}
 				result = async { playing.as_mut().expect("guarded").await }, if playing.is_some() => {
 					playing = None;
@@ -150,18 +138,19 @@ impl<O: Output> Media<O> {
 	/// Play the identity handed out by the follower until its catalog and tracks end.
 	async fn play_broadcast(
 		&self,
-		source: moq_mux::Source,
+		broadcast: moq_net::broadcast::Consumer,
 		device: &tokio::sync::OnceCell<O::Speaker>,
 	) -> anyhow::Result<()> {
+		// The follower hands out each identity, so the source never moves off this one. The
+		// siblings its catalog names follow a cold claim onto its job.
+		let source = moq_mux::Source::pinned(self.origin.clone(), broadcast.clone());
 		let format = self.args.catalog_format(&self.broadcast);
 		let mut echo = self
 			.echo
 			.clone()
 			.map(|target| crate::report::Echo::new(target, source.clone(), format));
 		let mut interval = self.echo.as_ref().map(|_| kio::clock::interval(Duration::from_secs(1)));
-		// The catalog answers through the source, which follows a cold claim onto its job.
-		let mut catalogs = source
-			.catalog::<()>(format)
+		let mut catalogs = catalog::Consumer::<()>::new(&broadcast, self.args.catalog_format(&self.broadcast))
 			.await
 			.context("failed to subscribe to the catalog")?;
 		// Applied by hand rather than with `select`, which drops disabled renditions: a disabled
@@ -752,19 +741,18 @@ impl<O: Output> Media<O> {
 					max: Some(self.args.video_delay()),
 				};
 				let playout = moq_mux::container::Playout::new(delay, Duration::ZERO);
-				// The track answers through the binding, which follows a cold claim onto its job.
-				let (_, track) = binding.track(hang::catalog::Reference::track(&config, &name)).await?;
 				// The whole delay from the first request, so a cold join never states a
 				// zero minimum before the container's update. A live join: the default
 				// range has no start, so the stated minimum places it behind each hop's
 				// live edge, never at a warm copy's backlog, so it names no cached group
-				// for the shared publisher subscription to rewind to.
-				let subscriber = track
+				// for the shared publisher subscription to rewind to. Through the binding,
+				// which follows a cold claim onto its job.
+				let (_, subscriber) = binding
 					.subscribe(
-						playout
-							.subscription(moq_net::track::Subscription::default().with_ranges([
-								moq_net::track::Range::ALL.with_priority(hang::catalog::PRIORITY.video),
-							])),
+						hang::catalog::Reference::track(&config, &name),
+						playout.subscription(moq_net::track::Subscription::default().with_ranges([
+							moq_net::track::Range::ALL.with_priority(hang::catalog::PRIORITY.video),
+						])),
 					)
 					.await?;
 				let format = catalog::hang::Wire::try_from(&config)?;
@@ -804,8 +792,6 @@ impl<O: Output> Media<O> {
 			"audio",
 			candidates,
 			|binding, name, config, reference| async move {
-				// The track answers through the binding, which follows a cold claim onto its job.
-				let (rendition, _) = binding.track(hang::catalog::Reference::track(&config, &name)).await?;
 				let mut decode = moq_audio::decode::Options::new();
 				decode.start = moq_audio::decode::Start::Latest;
 				// Floored: the speaker holds at least AUDIO_BUFFER_MIN whatever was
@@ -820,7 +806,8 @@ impl<O: Output> Media<O> {
 				// The sink and the frame-duration math below both assume f32,
 				// so ask for it rather than inheriting the decoder default.
 				decode.output.format = moq_audio::Format::F32;
-				let consumer = moq_audio::decode::Consumer::new(&rendition, &config, &name, decode).await?;
+				// Through the binding, which follows a cold claim onto its job.
+				let consumer = moq_audio::decode::Consumer::from_binding(&binding, &config, &name, decode).await?;
 				Ok(AudioReady {
 					name,
 					reference,
@@ -847,7 +834,7 @@ async fn open_first<C, T, F>(
 	source: &moq_mux::Source,
 	kind: &str,
 	candidates: Vec<(String, C, Track)>,
-	mut open: impl FnMut(Arc<moq_mux::Binding>, String, C, Track) -> F,
+	mut open: impl FnMut(moq_mux::Binding, String, C, Track) -> F,
 ) -> Opened<T>
 where
 	C: hang::catalog::Reference + Clone,
@@ -871,12 +858,12 @@ where
 	let mut bound = Vec::new();
 	for (name, config, reference) in candidates {
 		match source.bind(config.broadcast()) {
-			Ok(binding) => bound.push((name, config, reference, Arc::new(binding), Attempt::Waiting)),
+			Ok(binding) => bound.push((name, config, reference, binding, Attempt::Waiting)),
 			Err(err) => reject(&name, &err),
 		}
 	}
 	// The rank of the best attempt opening: only a candidate ranked above it is worth starting.
-	let best = |bound: &[(String, C, Track, Arc<moq_mux::Binding>, Attempt)]| {
+	let best = |bound: &[(String, C, Track, moq_mux::Binding, Attempt)]| {
 		bound
 			.iter()
 			.position(|(.., attempt)| *attempt == Attempt::Opening)
@@ -921,7 +908,7 @@ where
 				bound[..above]
 					.iter()
 					.filter(|(.., attempt)| *attempt == Attempt::Waiting)
-					.map(|(.., binding, _)| &**binding),
+					.map(|(.., binding, _)| binding),
 				waiter,
 			)), if watching => None,
 		};
@@ -963,12 +950,12 @@ fn poll_any<'a>(bindings: impl IntoIterator<Item = &'a moq_mux::Binding>, waiter
 /// The broadcast requests of renditions ranked above the one a half plays, still pending when
 /// it was picked. Held so the requests stay open, and so the half picks again once one lands.
 #[derive(Clone)]
-struct Outranked(Arc<Vec<Arc<moq_mux::Binding>>>);
+struct Outranked(Arc<Vec<moq_mux::Binding>>);
 
 impl Outranked {
 	/// Resolves once a better-ranked rendition's broadcast lands.
 	async fn landed(self) {
-		kio::wait(|waiter| poll_any(self.0.iter().map(|binding| &**binding), waiter)).await
+		kio::wait(|waiter| poll_any(self.0.iter(), waiter)).await
 	}
 }
 

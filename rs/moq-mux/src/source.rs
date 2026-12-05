@@ -17,19 +17,25 @@ use std::task::{Poll, ready};
 type Pins = Arc<Mutex<HashMap<moq_net::Path, Pin>>>;
 
 /// The broadcast held for a path.
-struct Pin {
-	broadcast: moq_net::broadcast::Consumer,
-	/// A track answered on it through a [`Binding`], so it is held for good. Until then, a track
-	/// failing on it may move it onto another identity serving the path (see
-	/// [`Binding::poll_track`]).
-	settled: bool,
+enum Pin {
+	/// Nothing has read from it yet, so a track failing on it, or it closing, may move it onto
+	/// another identity serving the path (see [`Binding::open`]).
+	Provisional(moq_net::broadcast::Consumer),
+	/// Held for good: a track answered on it, or its holder follows the path's identities itself.
+	Settled(moq_net::broadcast::Consumer),
 }
 
 impl Pin {
-	fn new(broadcast: moq_net::broadcast::Consumer) -> Self {
-		Self {
-			broadcast,
-			settled: false,
+	fn broadcast(&self) -> &moq_net::broadcast::Consumer {
+		match self {
+			Self::Provisional(broadcast) | Self::Settled(broadcast) => broadcast,
+		}
+	}
+
+	/// Hold the broadcast for good.
+	fn settle(&mut self) {
+		if let Self::Provisional(broadcast) = self {
+			*self = Self::Settled(broadcast.clone());
 		}
 	}
 }
@@ -71,10 +77,13 @@ impl Drop for Priority {
 /// never splice into one export; a request on a held broadcast that has ended fails instead of
 /// waiting for the next one. Clones share the held broadcasts.
 ///
-/// One exception: until a track answers on a held broadcast, a track failing on it asks the
-/// origin for its path again and moves onto another identity that took the path over, as an
-/// on-demand job does from the claim a reader first resolved through a session (see
-/// [`Binding::poll_track`]). Nothing was read from the broadcast it leaves, so nothing splices.
+/// One exception: a broadcast resolved by request, rather than handed out by a follower, is held
+/// provisionally until a track answers on it. Until then, a track failing on it, or it closing,
+/// asks the origin for its path again and moves onto another identity that took the path over, as
+/// an on-demand job does from the claim a reader first resolved through a session (see
+/// [`Binding::open`]). Nothing was read from the broadcast it leaves, so nothing splices. A
+/// holder that follows its own path's identities builds its source with [`pinned`](Self::pinned),
+/// which never moves that path.
 ///
 /// A reader that follows a sibling's announcements instead, restarting on each new identity,
 /// uses [`follow`](Self::follow), which holds nothing.
@@ -101,9 +110,24 @@ impl Source {
 	/// [`origin.request`](moq_net::origin::Consumer::request), so it must be
 	/// reachable through `origin` (by exact path, or served by a dynamic handler). A standalone
 	/// broadcast has an empty path, so it is its own root and any `..` reference escapes.
+	///
+	/// `broadcast` is held provisionally: until a track answers on it, the source may move onto
+	/// another identity that took its path over, as a cold on-demand claim's job does. A holder
+	/// already following the path's identities uses [`pinned`](Self::pinned) instead.
 	pub fn new(origin: moq_net::origin::Consumer, broadcast: moq_net::broadcast::Consumer) -> Self {
-		let path = broadcast.info().path.clone();
-		let pins = HashMap::from([(path.clone(), Pin::new(broadcast))]);
+		Self::with_pin(origin, Pin::Provisional(broadcast))
+	}
+
+	/// [`new`](Self::new), but holding `broadcast` at its own path for good, for a holder that
+	/// follows the path's identities itself and starts a new source on each. Siblings its catalog
+	/// names are still held provisionally.
+	pub fn pinned(origin: moq_net::origin::Consumer, broadcast: moq_net::broadcast::Consumer) -> Self {
+		Self::with_pin(origin, Pin::Settled(broadcast))
+	}
+
+	fn with_pin(origin: moq_net::origin::Consumer, pin: Pin) -> Self {
+		let path = pin.broadcast().info().path.clone();
+		let pins = HashMap::from([(path.clone(), pin)]);
 		Self {
 			origin,
 			path,
@@ -117,7 +141,7 @@ impl Source {
 	/// This source holding nothing but `broadcast` at its own path: an export switching to
 	/// another identity starts over from the broadcast it switched to. Its counters carry on.
 	pub(crate) fn switched(&self, broadcast: &moq_net::broadcast::Consumer) -> Self {
-		let pins = HashMap::from([(self.path.clone(), Pin::new(broadcast.clone()))]);
+		let pins = HashMap::from([(self.path.clone(), Pin::Settled(broadcast.clone()))]);
 		Self {
 			origin: self.origin.clone(),
 			path: self.path.clone(),
@@ -201,8 +225,7 @@ impl Source {
 	/// returns on a new route and the old broadcast's routes are gone.
 	pub(crate) fn pin(&self, broadcast: &moq_net::broadcast::Consumer) {
 		let mut pins = self.pins.lock().expect("pins poisoned");
-		let pin = pins.get_mut(&self.path).expect("the own path is always held");
-		pin.broadcast = broadcast.clone();
+		pins.insert(self.path.clone(), Pin::Settled(broadcast.clone()));
 	}
 
 	pub(crate) fn origin(&self) -> &moq_net::origin::Consumer {
@@ -214,12 +237,32 @@ impl Source {
 	}
 
 	/// The catalog broadcast, the one at this source's path.
+	///
+	/// Until a track answers on it, a later read may answer another identity that took the path
+	/// over; [`settle`](Self::settle) holds the current one for good.
 	pub fn broadcast(&self) -> moq_net::broadcast::Consumer {
 		let pins = self.pins.lock().expect("pins poisoned");
 		pins.get(&self.path)
 			.expect("the own path is always held")
-			.broadcast
+			.broadcast()
 			.clone()
+	}
+
+	/// Hold the catalog broadcast for good and return it, for a reader that names its identity
+	/// before reading from it, such as in a URL.
+	pub fn settle(&self) -> moq_net::broadcast::Consumer {
+		let mut pins = self.pins.lock().expect("pins poisoned");
+		let pin = pins.get_mut(&self.path).expect("the own path is always held");
+		pin.settle();
+		pin.broadcast().clone()
+	}
+
+	/// Resolves once the catalog broadcast closes for good, following it onto another identity
+	/// first while it is held provisionally (see [`Binding::poll_closed`]).
+	#[cfg(feature = "async")]
+	pub async fn closed(&self) {
+		let binding = self.request_catalog();
+		kio::wait(|waiter| binding.poll_closed(waiter)).await
 	}
 
 	/// Subscribe to this broadcast's catalog.
@@ -233,18 +276,16 @@ impl Source {
 		format: crate::catalog::CatalogFormat,
 	) -> crate::Result<crate::catalog::Consumer<E>> {
 		// The catalog track answers through the binding, which settles the broadcast it reads.
-		let binding = self.request_catalog();
-		let mut lookup = None;
-		let (_, catalog) = kio::wait(|waiter| {
-			binding.poll_open(
+		let (_, catalog) = self
+			.request_catalog()
+			.open(
 				format.track(),
-				&mut lookup,
-				waiter,
-				|_, track| crate::catalog::Subscribing::track(track, format),
-				|subscribing, waiter| subscribing.poll_ok(waiter),
+				(
+					move |_: &moq_net::broadcast::Consumer, track| crate::catalog::Subscribing::<E>::track(track, format),
+					|subscribing: &mut crate::catalog::Subscribing<E>, waiter: &kio::Waiter| subscribing.poll_ok(waiter),
+				),
 			)
-		})
-		.await?;
+			.await?;
 		Ok(catalog)
 	}
 
@@ -266,7 +307,7 @@ impl Source {
 					// The follower hands an identity out once, so an answer on hand is pinned now.
 					Poll::Ready(Ok(broadcast)) => {
 						let mut pins = self.pins.lock().expect("pins poisoned");
-						pins.entry(path.clone()).or_insert_with(|| Pin::new(broadcast));
+						pins.entry(path.clone()).or_insert(Pin::Provisional(broadcast));
 						None
 					}
 					_ => Some(following),
@@ -274,13 +315,13 @@ impl Source {
 			}
 		};
 		Binding {
-			bound: Bound::Path(Box::new(Pinned {
+			bound: Bound::Path(Arc::new(Pinned {
 				origin: self.origin.clone(),
 				pins: self.pins.clone(),
 				path: path.clone(),
 				following: Mutex::new(following),
+				closing: Mutex::default(),
 			})),
-			tracks: Mutex::default(),
 			sibling: *path != self.path,
 		}
 	}
@@ -354,8 +395,8 @@ impl Source {
 	/// resolves the catalog broadcast itself; anything else fetches the referenced
 	/// broadcast from the origin, waiting for its first announcement if nothing serves it yet.
 	/// Use it when you need the broadcast handle itself (e.g. to FETCH individual groups) rather
-	/// than a subscription; a reader opening a track on it uses [`Binding::poll_track`] instead,
-	/// which follows a cold claim onto its job.
+	/// than a subscription; a reader opening a track on it uses [`Binding::subscribe`],
+	/// [`Binding::track`], or [`Binding::open`] instead, which follow a cold claim onto its job.
 	///
 	/// A reference that escapes above the origin root is
 	/// [`Error::EscapingBroadcast`](crate::Error::EscapingBroadcast): the rendition names
@@ -401,18 +442,8 @@ impl Source {
 		rel: Option<&moq_net::path::Relative>,
 		name: &str,
 	) -> crate::Result<moq_net::track::Subscriber> {
-		let mut subscribe = self.subscribe(rel, name)?;
-		kio::wait(|waiter| subscribe.poll(waiter)).await
-	}
-
-	/// Start [`subscribe_track`](Self::subscribe_track) for a caller that polls.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn subscribe(&self, rel: Option<&moq_net::path::Relative>, name: &str) -> crate::Result<Subscribe> {
-		Ok(Subscribe {
-			binding: self.bind(rel)?,
-			name: name.to_string(),
-			lookup: None,
-		})
+		let (_, subscriber) = self.bind(rel)?.subscribe(name, None).await?;
+		Ok(subscriber)
 	}
 
 	/// Follow the broadcast a rendition's reference names across its announcements.
@@ -438,24 +469,27 @@ impl Source {
 /// A pending request waits for a path nothing announces yet and rides out route churn until it
 /// resolves (see [`follow`](moq_net::origin::Consumer::follow)). Once the
 /// path is pinned, reading the binding answers that pin and never looks the path up again, even
-/// after its publisher is replaced or goes, except to follow a cold claim onto its job before any
-/// track answered (see [`poll_track`](Self::poll_track)). Issuing a request does not establish an
+/// after its publisher is replaced or goes, except to follow a cold claim onto its job while the
+/// pin is provisional (see [`open`](Self::open)). Issuing a request does not establish an
 /// identity relationship with a separate catalog broadcast.
 ///
+/// A binding holds no state of its own beyond the request: clones share it, and each opener it
+/// hands out owns its own lookup, so dropping one releases what it asked for.
+///
 /// Build one with [`Source::bind`], or with [`Binding::new`] for a broadcast already in hand.
+#[derive(Clone)]
 pub struct Binding {
 	bound: Bound,
-	/// The track lookups waiting to answer, by name, kept across cancelled and concurrent reads.
-	tracks: Mutex<HashMap<String, Lookup<Answering>>>,
 	/// The reference names another broadcast than the catalog's.
 	sibling: bool,
 }
 
+#[derive(Clone)]
 enum Bound {
 	/// A broadcast the caller already holds.
 	Ready(moq_net::broadcast::Consumer),
 	/// A path of a source, resolved through its origin and pinned there.
-	Path(Box<Pinned>),
+	Path(Arc<Pinned>),
 }
 
 /// A source's path, as a binding reads it.
@@ -467,25 +501,19 @@ struct Pinned {
 	/// The request issued when the binding was made, while nothing pinned the path, or the
 	/// failure it ended with.
 	following: Mutex<Option<Following>>,
+	/// The provisional broadcast that closed, while [`Binding::poll_closed`] asks its path again.
+	closing: Mutex<Option<(moq_net::broadcast::Consumer, Box<moq_net::origin::Requesting>)>>,
 }
 
-/// A [`Binding::poll_track`] lookup: the broadcast asked, the track handle made before the query,
-/// and the query.
-type Answering = (
-	moq_net::broadcast::Consumer,
-	moq_net::track::Consumer,
-	moq_net::track::Resolving,
-);
-
-/// Something a binding opens on one of its broadcast's tracks, `P` until it answers.
-pub(crate) enum Lookup<P> {
+/// What an [`Open`] does next, `P` until its track answers.
+enum Lookup<P> {
 	/// Waiting for the track to answer on the broadcast it was opened on.
 	Opening {
 		broadcast: moq_net::broadcast::Consumer,
 		pending: P,
 	},
-	/// The track failed before any track answered on its broadcast: asking the path again, in
-	/// case another identity took it over, as a job does its claim.
+	/// The track failed on a provisional pin: asking the path again, in case another identity
+	/// took it over, as a job does its claim.
 	Asking {
 		from: moq_net::broadcast::Consumer,
 		error: crate::Error,
@@ -493,12 +521,21 @@ pub(crate) enum Lookup<P> {
 	},
 }
 
+/// What a closed broadcast means for its binding.
+enum Closing {
+	/// The pin moved off it while it closed.
+	Moved,
+	/// It is held for good, so its close is final.
+	Ended,
+	/// It was held provisionally: asking the path again.
+	Asking(Box<moq_net::origin::Requesting>),
+}
+
 impl Binding {
 	/// Bind to a broadcast already in hand, for a reference that named it.
 	pub fn new(broadcast: moq_net::broadcast::Consumer) -> Self {
 		Self {
 			bound: Bound::Ready(broadcast),
-			tracks: Mutex::default(),
 			sibling: false,
 		}
 	}
@@ -510,9 +547,9 @@ impl Binding {
 
 	/// The bound broadcast, once the origin answers.
 	///
-	/// Concurrent reads and cancelled waits retain the same request and result. Until a track
-	/// answers through [`poll_track`](Self::poll_track), a later read may answer another identity
-	/// that took the path over, so a reader opening tracks uses that instead.
+	/// Concurrent reads and cancelled waits retain the same request and result. Reading it holds
+	/// nothing: while the pin is provisional, a later read may answer another identity that took
+	/// the path over, so a reader opening tracks uses [`open`](Self::open) and its kin instead.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_broadcast(&self, waiter: &kio::Waiter) -> Poll<crate::Result<moq_net::broadcast::Consumer>> {
 		match &self.bound {
@@ -521,7 +558,8 @@ impl Binding {
 		}
 	}
 
-	/// The bound broadcast and its track `name`, once the track's info answers.
+	/// Open track `name` of the bound broadcast with `opener`, answered with the broadcast it
+	/// opened on once the opener's request answers.
 	///
 	/// The first track to answer settles the broadcast: every later read of the binding, and of
 	/// its source, answers that broadcast. Until then, a track failing on a broadcast resolved
@@ -529,110 +567,69 @@ impl Binding {
 	/// when another identity serves it. A reader resolving a cold on-demand path through a
 	/// session gets the claim's broadcast, whose tracks fail once the job the claim started
 	/// announces its own route; this follows it onto the job. When the same identity answers
-	/// again, which settles it, or nothing does, the track's own failure is reported. A broadcast
+	/// again or nothing does, which settles it, the track's own failure is reported. A broadcast
 	/// already settled, or bound with [`Binding::new`], reports its failure at once.
 	///
-	/// Concurrent reads and cancelled waits of one track retain the same lookup.
-	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub fn poll_track(
-		&self,
-		name: &str,
-		waiter: &kio::Waiter,
-	) -> Poll<crate::Result<(moq_net::broadcast::Consumer, moq_net::track::Consumer)>> {
-		let mut tracks = self.tracks.lock().expect("tracks poisoned");
-		let mut lookup = tracks.remove(name);
-		let answer = self.poll_open(
-			name,
-			&mut lookup,
-			waiter,
-			|broadcast, track| {
-				let resolving = track.info().into_inner();
-				(broadcast.clone(), track, resolving)
-			},
-			// A lookup made while the query still holds the instance that answered falls back to
-			// it once the broadcast ends, which the one made before the query cannot when the
-			// track did not exist yet. A broadcast already ended refuses it, and the handle made
-			// before the query keeps reading what it reached.
-			|(broadcast, track, resolving), waiter| {
-				let info = ready!(resolving.poll_ok(waiter));
-				Poll::Ready(
-					info.map(|_| broadcast.track(name).unwrap_or_else(|_| track.clone()))
-						.map_err(Into::into),
-				)
-			},
-		);
-		if let Some(lookup) = lookup {
-			tracks.insert(name.to_string(), lookup);
-		}
-		answer
+	/// The opener starts its request on the track at once, so it is pipelined with the
+	/// broadcast's answer rather than waiting for the track's info. Dropping the returned handle
+	/// drops whatever it has in flight.
+	pub fn open<O: Opener>(&self, name: &str, opener: O) -> kio::Pending<Open<O>> {
+		kio::Pending::new(Open {
+			binding: self.clone(),
+			name: name.to_string(),
+			lookup: None,
+			opener,
+		})
 	}
 
-	/// Open track `name` of the bound broadcast with `open`, answered once `poll` is, following
-	/// the path onto another identity as [`poll_track`](Self::poll_track) does. `lookup` carries
-	/// the attempt across polls.
-	pub(crate) fn poll_open<P, T>(
+	/// Subscribe to track `name` of the bound broadcast, answered with the broadcast and the
+	/// subscriber once SUBSCRIBE_OK arrives, as [`open`](Self::open) does.
+	pub fn subscribe(
 		&self,
 		name: &str,
-		lookup: &mut Option<Lookup<P>>,
-		waiter: &kio::Waiter,
-		mut open: impl FnMut(&moq_net::broadcast::Consumer, moq_net::track::Consumer) -> P,
-		mut poll: impl FnMut(&mut P, &kio::Waiter) -> Poll<crate::Result<T>>,
-	) -> Poll<crate::Result<(moq_net::broadcast::Consumer, T)>> {
+		subscription: impl Into<Option<moq_net::track::Subscription>>,
+	) -> kio::Pending<Open<Subscribe>> {
+		self.open(name, Subscribe(subscription.into()))
+	}
+
+	/// The bound broadcast and its track `name`, once the track's info answers, as
+	/// [`open`](Self::open) does.
+	///
+	/// The track is the instance that answered, whatever its broadcast serves later.
+	pub fn track(&self, name: &str) -> kio::Pending<Open<Track>> {
+		self.open(name, Track)
+	}
+
+	/// Ready once the bound broadcast closes for good, or never resolved.
+	///
+	/// A provisional pin closing asks the origin for its path again, as a cold claim's broadcast
+	/// does when its job announces: another identity serving it is followed, and the same one or
+	/// none settles the closed broadcast. Clones share that request, and cancelled waits keep it.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<()> {
+		let pinned = match &self.bound {
+			Bound::Ready(broadcast) => return broadcast.poll_closed(waiter),
+			Bound::Path(pinned) => pinned,
+		};
+		let mut closing = pinned.closing.lock().expect("closing poisoned");
 		loop {
-			let current = match lookup.take() {
-				Some(current) => current,
-				None => {
-					let broadcast = ready!(self.poll_broadcast(waiter))?;
-					match broadcast.track(name) {
-						Ok(track) => Lookup::Opening {
-							pending: open(&broadcast, track),
-							broadcast,
-						},
-						Err(error) => match self.failed(broadcast, error.into())? {
-							Some(asking) => asking,
-							None => continue,
-						},
-					}
+			if let Some((from, requesting)) = closing.as_mut() {
+				let next = ready!(requesting.poll_ok(waiter));
+				let from = from.clone();
+				*closing = None;
+				if let Reasked::Settled = self.reasked(&from, next) {
+					return Poll::Ready(());
 				}
+				continue;
+			}
+			let Ok(broadcast) = ready!(self.poll_broadcast(waiter)) else {
+				return Poll::Ready(());
 			};
-			match current {
-				Lookup::Opening { broadcast, mut pending } => match poll(&mut pending, waiter) {
-					Poll::Pending => {
-						*lookup = Some(Lookup::Opening { broadcast, pending });
-						return Poll::Pending;
-					}
-					Poll::Ready(Ok(value)) => {
-						if self.settle(&broadcast) {
-							return Poll::Ready(Ok((broadcast, value)));
-						}
-						// The pin moved while this answered: open on the identity it moved to.
-					}
-					// Poll what follows now, so it registers its wake-up.
-					Poll::Ready(Err(error)) => *lookup = self.failed(broadcast, error)?,
-				},
-				Lookup::Asking {
-					from,
-					error,
-					mut requesting,
-				} => match requesting.poll_ok(waiter) {
-					Poll::Pending => {
-						*lookup = Some(Lookup::Asking {
-							from,
-							error,
-							requesting,
-						});
-						return Poll::Pending;
-					}
-					Poll::Ready(Ok(next)) if next.info().identity != from.info().identity => {
-						self.supersede(&from, next)
-					}
-					// The path's own identity answered again: hold it, so a failure reads as final.
-					Poll::Ready(Ok(_)) => {
-						self.settle(&from);
-						return Poll::Ready(Err(error));
-					}
-					Poll::Ready(Err(_)) => return Poll::Ready(Err(error)),
-				},
+			ready!(broadcast.poll_closed(waiter));
+			match self.closing(&broadcast) {
+				Closing::Moved => {}
+				Closing::Ended => return Poll::Ready(()),
+				Closing::Asking(requesting) => *closing = Some((broadcast, requesting)),
 			}
 		}
 	}
@@ -645,54 +642,255 @@ impl Binding {
 		};
 		let mut pins = pinned.pins.lock().expect("pins poisoned");
 		let pin = pins.get_mut(&pinned.path).expect("a resolved path is pinned");
-		if !pin.broadcast.is_clone(broadcast) {
+		if !pin.broadcast().is_clone(broadcast) {
 			return false;
 		}
-		pin.settled = true;
+		pin.settle();
 		true
 	}
 
-	/// What follows a track on `broadcast` failing with `error`: asking the path again while no
-	/// track answered on the pin, opening on the pin (`None`) once it moved, or the failure.
+	/// Ask the path again on behalf of `broadcast`, unless it is settled, has no path another
+	/// identity could take, or the pin moved off it (`Ok(None)`).
+	fn reask(
+		&self,
+		broadcast: &moq_net::broadcast::Consumer,
+	) -> Result<Option<Box<moq_net::origin::Requesting>>, Settled> {
+		let Bound::Path(pinned) = &self.bound else {
+			return Err(Settled);
+		};
+		let mut pins = pinned.pins.lock().expect("pins poisoned");
+		let pin = pins.get_mut(&pinned.path).expect("a resolved path is pinned");
+		if !pin.broadcast().is_clone(broadcast) {
+			return Ok(None);
+		}
+		match pin {
+			Pin::Settled(_) => Err(Settled),
+			// A broadcast not resolved through an origin has no path for another identity to take.
+			Pin::Provisional(_) if broadcast.info().identity.is_none() => {
+				pin.settle();
+				Err(Settled)
+			}
+			Pin::Provisional(_) => {
+				drop(pins);
+				Ok(Some(Box::new(
+					pinned.origin.request(pinned.path.clone(), None).into_inner(),
+				)))
+			}
+		}
+	}
+
+	/// What follows a track on `broadcast` failing with `error`: asking the path again while the
+	/// pin is provisional, opening on the pin (`None`) once it moved, or the failure.
 	fn failed<P>(
 		&self,
 		broadcast: moq_net::broadcast::Consumer,
 		error: crate::Error,
 	) -> crate::Result<Option<Lookup<P>>> {
-		let Bound::Path(pinned) = &self.bound else {
-			return Err(error);
-		};
-		// A broadcast not resolved through an origin has no path for another identity to take.
-		if broadcast.info().identity.is_none() {
-			return Err(error);
+		match self.reask(&broadcast) {
+			Ok(None) => Ok(None),
+			Ok(Some(requesting)) => Ok(Some(Lookup::Asking {
+				from: broadcast,
+				error,
+				requesting,
+			})),
+			Err(Settled) => Err(error),
 		}
-		let pins = pinned.pins.lock().expect("pins poisoned");
-		let pin = pins.get(&pinned.path).expect("a resolved path is pinned");
-		if !pin.broadcast.is_clone(&broadcast) {
-			return Ok(None);
-		}
-		if pin.settled {
-			return Err(error);
-		}
-		drop(pins);
-		Ok(Some(Lookup::Asking {
-			from: broadcast,
-			error,
-			requesting: Box::new(pinned.origin.request(pinned.path.clone(), None).into_inner()),
-		}))
 	}
 
-	/// Move the pin from `from` onto `next`, unless a track answered on it or it already moved.
-	fn supersede(&self, from: &moq_net::broadcast::Consumer, next: moq_net::broadcast::Consumer) {
+	/// What `broadcast` closing means for this binding.
+	fn closing(&self, broadcast: &moq_net::broadcast::Consumer) -> Closing {
+		match self.reask(broadcast) {
+			Ok(None) => Closing::Moved,
+			Ok(Some(requesting)) => Closing::Asking(requesting),
+			Err(Settled) => Closing::Ended,
+		}
+	}
+
+	/// Settle on the answer to asking the path again for `from`: move the pin onto `next` when
+	/// another identity serves the path, or hold `from` for good. False when the pin moved off
+	/// `from` meanwhile, so the caller reads the pin again.
+	fn reasked(
+		&self,
+		from: &moq_net::broadcast::Consumer,
+		next: Result<moq_net::broadcast::Consumer, moq_net::Error>,
+	) -> Reasked {
 		let Bound::Path(pinned) = &self.bound else {
 			unreachable!("only a path is asked again");
 		};
 		let mut pins = pinned.pins.lock().expect("pins poisoned");
 		let pin = pins.get_mut(&pinned.path).expect("a resolved path is pinned");
-		if pin.broadcast.is_clone(from) && !pin.settled {
-			tracing::debug!(path = %pinned.path, "following a superseded broadcast onto the identity serving its path");
-			pin.broadcast = next;
+		if !pin.broadcast().is_clone(from) || matches!(pin, Pin::Settled(_)) {
+			return Reasked::Moved;
 		}
+		match next {
+			Ok(next) if next.info().identity != from.info().identity => {
+				tracing::debug!(path = %pinned.path, "following a superseded broadcast onto the identity serving its path");
+				*pin = Pin::Provisional(next);
+				Reasked::Moved
+			}
+			// The path's own identity answered again, or nothing did: hold it, so a failure reads
+			// as final.
+			_ => {
+				pin.settle();
+				Reasked::Settled
+			}
+		}
+	}
+}
+
+/// The pin is held for good, so nothing asks its path again.
+struct Settled;
+
+/// What asking a provisional pin's path again settled.
+enum Reasked {
+	/// The pin moved, onto the answer or by another reader: read it again.
+	Moved,
+	/// The pin is held for good on the broadcast that was asked about.
+	Settled,
+}
+
+/// What [`Binding::open`] does with a track: start a request on it, then poll it to an answer.
+///
+/// A pair of closures is one: `(open, poll)`.
+pub trait Opener {
+	/// The request in flight.
+	type Pending;
+	/// What the request answers with.
+	type Output;
+
+	/// Start the request on `track` of `broadcast`.
+	fn open(&mut self, broadcast: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> Self::Pending;
+
+	/// Poll the request until it answers or fails.
+	fn poll(&mut self, pending: &mut Self::Pending, waiter: &kio::Waiter) -> Poll<crate::Result<Self::Output>>;
+}
+
+impl<P, T, F, G> Opener for (F, G)
+where
+	F: FnMut(&moq_net::broadcast::Consumer, moq_net::track::Consumer) -> P,
+	G: FnMut(&mut P, &kio::Waiter) -> Poll<crate::Result<T>>,
+{
+	type Pending = P;
+	type Output = T;
+
+	fn open(&mut self, broadcast: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> P {
+		(self.0)(broadcast, track)
+	}
+
+	fn poll(&mut self, pending: &mut P, waiter: &kio::Waiter) -> Poll<crate::Result<T>> {
+		(self.1)(pending, waiter)
+	}
+}
+
+/// [`Binding::subscribe`]'s opener: a subscription, answered by SUBSCRIBE_OK.
+pub struct Subscribe(Option<moq_net::track::Subscription>);
+
+impl Opener for Subscribe {
+	type Pending = moq_net::track::Subscribing;
+	type Output = moq_net::track::Subscriber;
+
+	fn open(&mut self, _: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> Self::Pending {
+		track.subscribe(self.0.clone()).into_inner()
+	}
+
+	fn poll(&mut self, pending: &mut Self::Pending, waiter: &kio::Waiter) -> Poll<crate::Result<Self::Output>> {
+		pending.poll_ok(waiter).map_err(Into::into)
+	}
+}
+
+/// [`Binding::track`]'s opener: an info query, answered with the track instance that answered.
+pub struct Track;
+
+impl Opener for Track {
+	type Pending = moq_net::track::Resolving;
+	type Output = moq_net::track::Consumer;
+
+	fn open(&mut self, _: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> Self::Pending {
+		track.info().into_inner()
+	}
+
+	fn poll(&mut self, pending: &mut Self::Pending, waiter: &kio::Waiter) -> Poll<crate::Result<Self::Output>> {
+		ready!(pending.poll_ok(waiter))?;
+		Poll::Ready(Ok(pending.track()))
+	}
+}
+
+/// Opens one track through a [`Binding`]: see [`Binding::open`]. Awaited through
+/// [`kio::Pending`]; dropping it drops the request it has in flight.
+pub struct Open<O: Opener> {
+	binding: Binding,
+	name: String,
+	lookup: Option<Lookup<O::Pending>>,
+	opener: O,
+}
+
+impl<O: Opener> Open<O> {
+	/// The opener, such as to read what it kept from a failed attempt.
+	pub fn opener_mut(&mut self) -> &mut O {
+		&mut self.opener
+	}
+
+	/// The broadcast and the opened value, once the track answers.
+	pub fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<(moq_net::broadcast::Consumer, O::Output)>> {
+		loop {
+			let current = match self.lookup.take() {
+				Some(current) => current,
+				None => {
+					let broadcast = ready!(self.binding.poll_broadcast(waiter))?;
+					match broadcast.track(&self.name) {
+						Ok(track) => Lookup::Opening {
+							pending: self.opener.open(&broadcast, track),
+							broadcast,
+						},
+						Err(error) => match self.binding.failed(broadcast, error.into())? {
+							Some(asking) => asking,
+							None => continue,
+						},
+					}
+				}
+			};
+			match current {
+				Lookup::Opening { broadcast, mut pending } => match self.opener.poll(&mut pending, waiter) {
+					Poll::Pending => {
+						self.lookup = Some(Lookup::Opening { broadcast, pending });
+						return Poll::Pending;
+					}
+					Poll::Ready(Ok(value)) => {
+						if self.binding.settle(&broadcast) {
+							return Poll::Ready(Ok((broadcast, value)));
+						}
+						// The pin moved while this answered: open on the identity it moved to.
+					}
+					// Poll what follows now, so it registers its wake-up.
+					Poll::Ready(Err(error)) => self.lookup = self.binding.failed(broadcast, error)?,
+				},
+				Lookup::Asking {
+					from,
+					error,
+					mut requesting,
+				} => {
+					let Poll::Ready(next) = requesting.poll_ok(waiter) else {
+						self.lookup = Some(Lookup::Asking {
+							from,
+							error,
+							requesting,
+						});
+						return Poll::Pending;
+					};
+					if let Reasked::Settled = self.binding.reasked(&from, next) {
+						return Poll::Ready(Err(error));
+					}
+				}
+			}
+		}
+	}
+}
+
+impl<O: Opener> kio::Task for Open<O> {
+	type Output = crate::Result<(moq_net::broadcast::Consumer, O::Output)>;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		self.poll_ok(waiter)
 	}
 }
 
@@ -705,41 +903,14 @@ impl Pinned {
 		// takes the one pinned first, and the follower is never polled again, since it would wait
 		// out the gap after the pinned identity goes.
 		if let Some(pin) = self.pins.lock().expect("pins poisoned").get(&self.path) {
-			return Poll::Ready(Ok(pin.broadcast.clone()));
+			return Poll::Ready(Ok(pin.broadcast().clone()));
 		}
 		let following = following.as_mut().expect("an unpinned path keeps its request");
 		let broadcast = ready!(poll_first(following, waiter))?;
 		// The path's first answer is pinned, so no later reference resolves the path independently.
 		let mut pins = self.pins.lock().expect("pins poisoned");
-		let pin = pins.entry(self.path.clone()).or_insert_with(|| Pin::new(broadcast));
-		Poll::Ready(Ok(pin.broadcast.clone()))
-	}
-}
-
-/// A track subscription waiting for its broadcast, then for SUBSCRIBE_OK.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-pub(crate) struct Subscribe {
-	binding: Binding,
-	name: String,
-	/// The track handle stays live until the subscription answers.
-	lookup: Option<Lookup<(moq_net::track::Consumer, moq_net::track::Subscribing)>>,
-}
-
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-impl Subscribe {
-	/// The track subscriber, once its broadcast resolves and the subscription is confirmed.
-	pub(crate) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<moq_net::track::Subscriber>> {
-		let (_, subscriber) = ready!(self.binding.poll_open(
-			&self.name,
-			&mut self.lookup,
-			waiter,
-			|_, track| {
-				let subscribing = track.subscribe(None).into_inner();
-				(track, subscribing)
-			},
-			|(_, subscribing), waiter| subscribing.poll_ok(waiter).map_err(Into::into),
-		))?;
-		Poll::Ready(Ok(subscriber))
+		let pin = pins.entry(self.path.clone()).or_insert(Pin::Provisional(broadcast));
+		Poll::Ready(Ok(pin.broadcast().clone()))
 	}
 }
 

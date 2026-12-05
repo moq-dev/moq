@@ -142,57 +142,84 @@ struct Media {
 
 struct Handle {
 	binding: Arc<moq_mux::Binding>,
-	/// The query pinning the track instance, on the broadcast it asked. Even an info query
-	/// creates publisher demand, so a lazy rendition holds it only while serving media.
-	track: Option<Query>,
+	/// The query pinning the track instance. Even an info query creates publisher demand, so a
+	/// lazy rendition holds it only while serving media.
+	capture: Capture,
 }
 
+/// A rendition's query on its track.
+#[allow(clippy::large_enum_variant, reason = "one per rendition, held in place")]
+enum Capture {
+	/// Nothing asked yet, a lazy rendition released it, or the lookup failed: the next read
+	/// looks the track up again.
+	Idle,
+	/// The query, through the binding, which follows a cold claim onto its job until it answers.
+	Capturing(moq_mux::binding::Open<Query>),
+	/// The query and the broadcast it answered on, pinning that track instance.
+	Ready {
+		broadcast: moq_net::broadcast::Consumer,
+		resolving: moq_net::track::Resolving,
+	},
+}
+
+/// Queries a track's info, answering with the query itself, which pins the instance.
+#[derive(Default)]
 struct Query {
-	broadcast: moq_net::broadcast::Consumer,
-	resolving: moq_net::track::Resolving,
-	/// The track answered through the binding on this broadcast: a cold claim it may have
-	/// followed onto its job before can no longer move it.
-	answered: bool,
+	/// The last query that failed, and the broadcast it asked, kept since End refuses any later
+	/// lookup: reads of the track go through it and see its failure.
+	failed: Option<(moq_net::broadcast::Consumer, moq_net::track::Resolving)>,
+}
+
+impl moq_mux::binding::Opener for Query {
+	type Pending = Option<(moq_net::broadcast::Consumer, moq_net::track::Resolving)>;
+	type Output = moq_net::track::Resolving;
+
+	fn open(&mut self, broadcast: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> Self::Pending {
+		Some((broadcast.clone(), track.info().into_inner()))
+	}
+
+	fn poll(&mut self, pending: &mut Self::Pending, waiter: &kio::Waiter) -> Poll<moq_mux::Result<Self::Output>> {
+		let (_, resolving) = pending.as_ref().expect("answers once");
+		let answer = ready!(resolving.poll_ok(waiter));
+		let (broadcast, resolving) = pending.take().expect("answers once");
+		Poll::Ready(match answer {
+			Ok(_) => Ok(resolving),
+			Err(err) => {
+				self.failed = Some((broadcast, resolving));
+				Err(err.into())
+			}
+		})
+	}
 }
 
 impl Handle {
-	/// Query track `name` on the bound broadcast, re-asking the broadcast the binding moves to if
-	/// the track answers there instead, as a cold claim's job does.
+	/// Query track `name` through the binding, until it answers or fails. The lookup is made on
+	/// the first poll: the query installs the identity, and reads pin to it through the query,
+	/// since End may refuse any lookup made after this one.
 	fn poll_capture(&mut self, name: &str, waiter: &kio::Waiter) -> Poll<()> {
-		if self.track.is_none() {
-			let Ok(broadcast) = ready!(self.binding.poll_broadcast(waiter)) else {
-				return Poll::Ready(());
-			};
-			// The lookup is lazy: the query installs the identity, and reads pin to it through
-			// the query, since End may refuse any lookup made after this one. One already refused
-			// is not followed: its broadcast ended before anything here asked, as a restart's does.
-			let Ok(track) = broadcast.track(name) else {
-				return Poll::Ready(());
-			};
-			self.track = Some(Query {
-				resolving: track.info().into_inner(),
-				broadcast,
-				answered: false,
-			});
+		loop {
+			match &mut self.capture {
+				Capture::Idle => {
+					self.capture = Capture::Capturing(self.binding.open(name, Query::default()).into_inner());
+				}
+				Capture::Capturing(opening) => {
+					self.capture = match ready!(opening.poll_ok(waiter)) {
+						Ok((broadcast, resolving)) => Capture::Ready { broadcast, resolving },
+						// The binding settled on the broadcast the query failed on, so reads go
+						// through that query and see its failure, as any read of the track does.
+						Err(_) => match opening.opener_mut().failed.take() {
+							Some((broadcast, resolving)) => Capture::Ready { broadcast, resolving },
+							// The lookup itself was refused: the next read tries again.
+							None => {
+								self.capture = Capture::Idle;
+								return Poll::Ready(());
+							}
+						},
+					};
+				}
+				Capture::Ready { .. } => return Poll::Ready(()),
+			}
 		}
-		let query = self.track.as_mut().expect("queried above");
-		if query.answered {
-			return Poll::Ready(());
-		}
-		// A failure reads through the query as before; only an answer on another broadcast moves it.
-		if let Ok((broadcast, track)) = ready!(self.binding.poll_track(name, waiter))
-			&& !broadcast.is_clone(&query.broadcast)
-		{
-			query.resolving = track.info().into_inner();
-			query.broadcast = broadcast;
-		}
-		query.answered = true;
-		Poll::Ready(())
-	}
-
-	/// A capture is waiting on the binding, which may still move off the pinned broadcast.
-	fn capturing(&self) -> bool {
-		self.track.as_ref().is_some_and(|query| !query.answered)
 	}
 }
 
@@ -206,7 +233,7 @@ impl Media {
 		let rel = reference.broadcast();
 		let mut handle = Handle {
 			binding: Arc::new(source.bind(rel)?),
-			track: None,
+			capture: Capture::Idle,
 		};
 		if !lazy {
 			// Ask for the track now: an eager rendition pins it as soon as it answers.
@@ -239,12 +266,8 @@ impl Media {
 		if !self.lazy && handle.binding.poll_broadcast(waiter).is_ready() {
 			let _ = handle.poll_capture(&self.track, waiter);
 		}
-		// Read after the capture, which may have moved the pin onto a cold claim's job.
-		if let Poll::Ready(Ok(broadcast)) = handle.binding.poll_broadcast(waiter)
-			&& self.sibling
-			&& !handle.capturing()
-			&& broadcast.poll_closed(waiter).is_ready()
-		{
+		// Closed for good: a cold claim's broadcast closing hands off to its job instead.
+		if self.sibling && handle.binding.poll_closed(waiter).is_ready() {
 			// End and Restart both drain only the pinned identity. Looking its path up again
 			// could serve a replacement under the old track's rows.
 			window.end();
@@ -298,12 +321,10 @@ impl Media {
 		}
 		let mut handle = self.handle.lock().expect("media lock poisoned");
 		ready!(handle.poll_capture(&self.track, waiter));
-		Poll::Ready(
-			handle
-				.track
-				.as_ref()
-				.map(|query| (query.broadcast.clone(), query.resolving.track())),
-		)
+		Poll::Ready(match &handle.capture {
+			Capture::Ready { broadcast, resolving } => Some((broadcast.clone(), resolving.track())),
+			_ => None,
+		})
 	}
 
 	/// Resolve the pinned track's addressing before constructing a media read.
@@ -642,7 +663,7 @@ impl kio::Task for Idle {
 		if watcher.requests != 0 || rendition.live.finished() {
 			return Poll::Ready(());
 		}
-		rendition.media.handle.lock().expect("media lock poisoned").track.take();
+		rendition.media.handle.lock().expect("media lock poisoned").capture = Capture::Idle;
 		watcher.media.take();
 		// A resumed watcher never rewrites already-addressed segments or lists a partial segment
 		// it had open when the last player left.
@@ -1335,7 +1356,10 @@ impl Rendition {
 	/// Whether a track query pins this rendition's media identity.
 	#[cfg(all(test, feature = "server"))]
 	pub(crate) fn pinned(&self) -> bool {
-		self.media.handle.lock().expect("media lock poisoned").track.is_some()
+		matches!(
+			self.media.handle.lock().expect("media lock poisoned").capture,
+			Capture::Capturing(_) | Capture::Ready { .. }
+		)
 	}
 
 	/// Poll until the broadcast serving this rendition's media settles: `true` once it resolved,
@@ -3580,13 +3604,15 @@ mod tests {
 		let consumer = serve.broadcast.consume();
 		let mut handle = Handle {
 			binding: Arc::new(moq_mux::Binding::new(consumer.clone())),
-			track: None,
+			capture: Capture::Idle,
 		};
 		assert!(handle.poll_capture("video", &kio::Waiter::noop()).is_ready());
 		assert!(serve.track.lock().unwrap().is_some(), "the query was served");
 		assert!(consumer.track("video").is_err(), "End refuses new lookups");
 
-		let query = &handle.track.as_ref().expect("the queried track is kept").resolving;
+		let Capture::Ready { resolving: query, .. } = &handle.capture else {
+			panic!("the queried track is kept");
+		};
 		let mut fetch = query.track().fetch_group(0, None).into_inner();
 		let Poll::Ready(group) = kio::Task::poll(&mut fetch, &kio::Waiter::noop()) else {
 			panic!("the retained group is cached");

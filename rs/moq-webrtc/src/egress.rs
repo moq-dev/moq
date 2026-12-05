@@ -346,15 +346,15 @@ async fn subscribe_live(
 	rel: Option<&moq_net::path::Relative>,
 	name: &str,
 ) -> Result<moq_net::track::Subscriber> {
-	// The track answers through the binding, which follows a cold claim onto its job.
-	let (_broadcast, track) = source.bind(rel)?.track(name).await?;
 	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 		moq_net::track::Start::Live {
 			min: Some(MAX_DELAY),
 			max: Some(MAX_DELAY),
 		},
 	)]);
-	Ok(track.subscribe(subscription).await?)
+	// Through the binding, which follows a cold claim onto its job.
+	let (_, subscriber) = source.bind(rel)?.subscribe(name, subscription).await?;
+	Ok(subscriber)
 }
 
 /// The best [enabled](hang::catalog::Audio::enabled) Opus rendition that `source` can reach.

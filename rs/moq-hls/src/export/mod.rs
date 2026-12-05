@@ -168,17 +168,15 @@ impl Drop for Guard {
 impl Broadcaster {
 	/// Start tracking the own renditions of `source`'s catalog broadcast, once the returned
 	/// [`Driver`] runs.
-	///
-	/// Its URLs name that broadcast's identity, so it ends rather than serve another identity
-	/// that took the path over before its catalog answered, as a cold on-demand claim's job
-	/// does: follow the path and start a broadcaster on the job.
 	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
 		Self::start(source, config, None)
 	}
 
 	/// [`new`](Self::new), reading includes from `origin` when given.
 	pub(crate) fn start(source: moq_mux::Source, config: Config, includes: Option<include::Sources>) -> (Self, Driver) {
-		let broadcast = source.broadcast();
+		// Its URLs name this broadcast's identity, so the source holds it for good: a cold claim
+		// it would otherwise follow onto its job is served by a broadcaster of the job's own.
+		let broadcast = source.settle();
 		// An identity names the stream on every edge, so each serves it under the same URLs.
 		let token = broadcast
 			.info()
@@ -192,6 +190,7 @@ impl Broadcaster {
 		// standing catalog subscription stops when nobody's serving from this broadcaster.
 		let watcher = driver.lead(WatchCatalog::new(
 			source,
+			broadcast.clone(),
 			renditions.clone(),
 			Role::Root(include.clone().map(Box::new)),
 		));
@@ -559,11 +558,9 @@ struct WatchCatalog {
 	source: moq_mux::Source,
 	renditions: renditions::Producer,
 	role: Role,
-	/// The source's catalog broadcast, taken on the first poll, so the catalog, the media
-	/// subscriptions, and the closed check all refer to the one broadcast it was built from.
-	broadcast: Option<moq_net::broadcast::Consumer>,
-	/// The identity the watcher's URLs name, taken as it is built, when its token is.
-	identity: Option<moq_net::Identity>,
+	/// The source's catalog broadcast, the one its token names and its source holds for good, so
+	/// the catalog, the media subscriptions, and the closed check all refer to it.
+	broadcast: moq_net::broadcast::Consumer,
 	/// The next retry's backoff, before jitter.
 	delay: Duration,
 	state: Watch,
@@ -574,10 +571,6 @@ struct WatchCatalog {
 	reason = "one per catalog watcher, and the reading variant is the working state"
 )]
 enum Watch {
-	Start,
-	/// Waiting for the catalog track to answer through the source, which settles the broadcast
-	/// every rendition reads, following a cold claim onto its job first.
-	Resolving(Box<moq_mux::Binding>),
 	/// Waiting for the catalog subscription, or the failure it started with.
 	Subscribing(catalog::Subscribing<()>),
 	/// Waiting out a failed subscription's backoff, unless the broadcast closes first.
@@ -590,40 +583,26 @@ enum Watch {
 }
 
 impl WatchCatalog {
-	fn new(source: moq_mux::Source, renditions: renditions::Producer, role: Role) -> Self {
+	fn new(
+		source: moq_mux::Source,
+		broadcast: moq_net::broadcast::Consumer,
+		renditions: renditions::Producer,
+		role: Role,
+	) -> Self {
+		let state = Self::subscribe(&broadcast);
 		Self {
-			identity: source.broadcast().info().identity.clone(),
 			source,
 			renditions,
 			role,
-			broadcast: None,
+			broadcast,
 			delay: CATALOG_RETRY_MIN,
-			state: Watch::Start,
+			state,
 		}
 	}
 
-	fn broadcast(&self) -> &moq_net::broadcast::Consumer {
-		self.broadcast.as_ref().expect("taken on the first poll")
-	}
-
-	/// Wait for the catalog track to answer on the broadcast the source holds.
-	fn resolve(&self) -> Watch {
-		Watch::Resolving(Box::new(self.source.bind(None).expect("a source binds its own path")))
-	}
-
-	/// Wait out a backoff before asking for the catalog again.
-	fn backoff(&mut self) -> Watch {
-		let wait = self.delay.mul_f64(0.5 + kio::clock::rng().random::<f64>() / 2.0);
-		self.delay = (self.delay * 2).min(CATALOG_RETRY_MAX);
-		Watch::Backoff(kio::clock::sleep(wait))
-	}
-
 	/// Subscribe to the broadcast's hang catalog track.
-	fn subscribe(&self) -> Watch {
-		Watch::Subscribing(catalog::Subscribing::new(
-			self.broadcast(),
-			catalog::CatalogFormat::Hang,
-		))
+	fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Watch {
+		Watch::Subscribing(catalog::Subscribing::new(broadcast, catalog::CatalogFormat::Hang))
 	}
 
 	/// The next catalog to sync, `Ok(None)` once the stream ends cleanly.
@@ -679,47 +658,24 @@ impl kio::Task for WatchCatalog {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
 			match &mut self.state {
-				Watch::Start => {
-					self.broadcast = Some(self.source.broadcast());
-					self.state = self.resolve();
-				}
-				Watch::Resolving(binding) => {
-					self.state = match ready!(binding.poll_track(hang::Catalog::DEFAULT_NAME, waiter)) {
-						// Every URL names the identity the watcher started on, so another identity
-						// that took the path over, as a cold claim's job does, is another stream:
-						// a follower serves it under its own token.
-						Ok((broadcast, _)) if broadcast.info().identity != self.identity => {
-							tracing::debug!("broadcast catalog answered by another identity, ending");
-							self.renditions.close();
-							return Poll::Ready(());
-						}
-						Ok((broadcast, _)) => {
-							self.broadcast = Some(broadcast);
-							self.subscribe()
-						}
-						Err(err) => {
-							tracing::warn!(%err, "broadcast catalog unavailable, retrying");
-							self.backoff()
-						}
-					};
-				}
 				Watch::Subscribing(subscribing) => {
 					self.state = match ready!(subscribing.poll_ok(waiter)) {
 						Ok(consumer) => Watch::Reading { consumer, latest: None },
 						Err(err) => {
 							tracing::warn!(%err, "failed to subscribe to broadcast catalog, retrying");
-							self.backoff()
+							let wait = self.delay.mul_f64(0.5 + kio::clock::rng().random::<f64>() / 2.0);
+							self.delay = (self.delay * 2).min(CATALOG_RETRY_MAX);
+							Watch::Backoff(kio::clock::sleep(wait))
 						}
 					};
 				}
 				Watch::Backoff(sleep) => {
-					let broadcast = self.broadcast.as_ref().expect("taken on the first poll");
-					if broadcast.poll_closed(waiter).is_ready() {
+					if self.broadcast.poll_closed(waiter).is_ready() {
 						self.renditions.close();
 						return Poll::Ready(());
 					}
 					ready!(waiter.poll_future(std::pin::Pin::new(sleep)));
-					self.state = self.resolve();
+					self.state = Self::subscribe(&self.broadcast);
 				}
 				Watch::Reading { .. } => match ready!(self.poll_catalog(waiter)) {
 					Ok(Some(catalog)) => self.sync(catalog),
@@ -3303,6 +3259,8 @@ mod tests {
 		let mut catalog = joined();
 		catalog.video.renditions.insert("video0".to_string(), config);
 		let renditions = renditions::Producer::spawned(Config::default().window);
+		// As a broadcaster does, which holds the broadcast whose catalog lists the renditions.
+		upstream.settle();
 		renditions.sync(upstream, &catalog);
 		let rendition = renditions.get(Kind::Video, "video0").expect("rendition synced");
 		(renditions, rendition)

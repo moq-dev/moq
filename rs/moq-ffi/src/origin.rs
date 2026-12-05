@@ -246,8 +246,6 @@ impl MoqAnnounceEvent {
 pub struct MoqFollowing {
 	reads: Polled<moq_net::origin::Following>,
 	origin: moq_net::origin::Consumer,
-	/// Followed for an explicit identity, so each broadcast handed out stays on it.
-	held: bool,
 	driver: Background,
 }
 
@@ -386,7 +384,6 @@ impl MoqOriginConsumer {
 		let _guard = crate::ffi::enter();
 		self.driver.check()?;
 		let identity = identity.map(|identity| identity.0.clone());
-		let held = identity.is_some();
 		// Following checks the permission eagerly, so an unreachable path fails here rather
 		// than surfacing later as a `Closed` the caller can't tell from the origin ending.
 		let inner = self.inner.follow(path.as_str(), identity)?;
@@ -394,7 +391,6 @@ impl MoqOriginConsumer {
 		Ok(Arc::new(MoqFollowing {
 			reads: Polled::new(inner).supervised(self.driver.clone()),
 			origin: self.inner.clone(),
-			held,
 			driver: self.driver.clone(),
 		}))
 	}
@@ -415,17 +411,17 @@ impl MoqOriginConsumer {
 		identity: Option<Arc<MoqIdentity>>,
 	) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let identity = identity.map(|identity| identity.0.clone());
-		let held = identity.is_some();
+		let pinned = identity.is_some();
 		let broadcast = self
 			.driver
 			.watch(async { Ok(self.inner.request(path.as_str(), identity).await?) })
 			.await?;
-		Ok(Arc::new(MoqBroadcastConsumer::routed(
-			broadcast,
-			self.inner.clone(),
-			self.driver.clone(),
-			held,
-		)))
+		// Only a stream asked for by identity holds that one; any other may be a cold on-demand
+		// claim's, which its reads follow onto the job it starts.
+		Ok(Arc::new(match pinned {
+			true => MoqBroadcastConsumer::pinned(broadcast, self.inner.clone(), self.driver.clone()),
+			false => MoqBroadcastConsumer::routed(broadcast, self.inner.clone(), self.driver.clone()),
+		}))
 	}
 }
 
@@ -719,11 +715,11 @@ impl MoqFollowing {
 			.wait(|following, waiter| Poll::Ready(Ok(ready!(following.poll_available(waiter))?)))
 			.await?;
 		Ok(broadcast.map(|broadcast| {
-			Arc::new(MoqBroadcastConsumer::routed(
+			// The follower hands out each identity, so reads never move off this one.
+			Arc::new(MoqBroadcastConsumer::pinned(
 				broadcast,
 				self.origin.clone(),
 				self.driver.clone(),
-				self.held,
 			))
 		}))
 	}

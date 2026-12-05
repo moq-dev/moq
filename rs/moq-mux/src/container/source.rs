@@ -61,7 +61,8 @@ impl VideoTransform {
 struct Requesting {
 	binding: crate::Binding,
 	start: Start,
-	subscribing: Option<crate::source::Lookup<Box<kio::Pending<moq_net::track::Subscribing>>>>,
+	/// Opened on the first poll, once the start is configured.
+	subscribing: Option<crate::binding::Open<crate::binding::Subscribe>>,
 }
 
 /// A subscription that resolves on first poll, then the live consumer.
@@ -713,31 +714,26 @@ impl ExportSource {
 			} = &mut **requesting;
 			// A reference that cannot resolve fails the export.
 			ready!(binding.poll_broadcast(waiter))?;
-			let subscription =
-				moq_net::track::Subscription::default().with_ranges([floor_range(start.floor, self.delay)]);
-			// A live start reads from the newest group, so it joins there: history behind the edge
-			// would only be skipped, after crowding out the newest group on a narrow path.
-			let delay = match start.live {
-				true => self.delay.with_min(Duration::ZERO),
-				false => self.delay,
+			let opening = match subscribing {
+				Some(opening) => opening,
+				None => {
+					let subscription =
+						moq_net::track::Subscription::default().with_ranges([floor_range(start.floor, self.delay)]);
+					// A live start reads from the newest group, so it joins there: history behind the
+					// edge would only be skipped, after crowding out the newest group on a narrow path.
+					let delay = match start.live {
+						true => self.delay.with_min(Duration::ZERO),
+						false => self.delay,
+					};
+					let subscription = self.source.subscription(delay.subscription(subscription));
+					subscribing.insert(binding.subscribe(&self.target.track, subscription).into_inner())
+				}
 			};
-			let subscription = self.source.subscription(delay.subscription(subscription));
-			let opened = binding.poll_open(
-				&self.target.track,
-				subscribing,
-				waiter,
-				|_, track| Box::new(track.subscribe(subscription.clone())),
-				|pending, waiter| pending.poll_ok(waiter).map_err(Into::into),
-			);
-			// A re-request still out may yet move the pin off a closed broadcast.
-			let asking = matches!(subscribing, Some(crate::source::Lookup::Asking { .. }));
-			let (broadcast, mut track) = match opened {
+			let (broadcast, mut track) = match opening.poll_ok(waiter) {
 				Poll::Ready(Ok(opened)) => opened,
-				// The sibling identity going is the rendition's end, whatever its track did.
-				Poll::Ready(Err(_)) | Poll::Pending
-					if binding.sibling()
-						&& !asking && matches!(binding.poll_broadcast(&kio::Waiter::noop()), Poll::Ready(Ok(held)) if held.poll_closed(waiter).is_ready()) =>
-				{
+				// The sibling identity going for good is the rendition's end, whatever its track did:
+				// a cold claim's broadcast closing hands off to its job instead.
+				Poll::Ready(Err(_)) | Poll::Pending if binding.sibling() && binding.poll_closed(waiter).is_ready() => {
 					return self.end();
 				}
 				Poll::Ready(Err(err)) => return self.lose(err),
@@ -924,10 +920,9 @@ impl ExportSource {
 	#[cfg(test)]
 	fn identity_ended(&self, waiter: &kio::Waiter) -> bool {
 		let identity = match &self.state {
-			SourceState::Requesting(requesting) if requesting.binding.sibling() => match &requesting.subscribing {
-				Some(crate::source::Lookup::Opening { broadcast, .. }) => Some(broadcast),
-				_ => None,
-			},
+			SourceState::Requesting(requesting) if requesting.binding.sibling() => {
+				return requesting.binding.poll_closed(waiter).is_ready();
+			}
 			SourceState::Active(active) => active.identity.as_ref(),
 			_ => None,
 		};

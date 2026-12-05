@@ -7,7 +7,7 @@ use std::task::{Poll, ready};
 use bytes::Buf;
 use moq_mux::catalog::hang::Extra;
 
-use crate::consumer::{MoqBroadcastConsumer, MoqFetchGroupOptions, MoqGroupConsumer, MoqSubscription, map_fetch_error};
+use crate::consumer::{MoqBroadcastConsumer, MoqFetchGroupOptions, MoqGroupConsumer, MoqSubscription};
 use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
 use crate::ffi::Polled;
@@ -1969,14 +1969,23 @@ impl MoqMediaCatalogConsumer {
 			.driver
 			.watch(async {
 				// Through the broadcast's source, which follows a cold claim onto its job and settles
-				// the identity its renditions then read.
-				let (_, track) = broadcast
+				// the identity its renditions then read. Resolved on the consumer's own subscription,
+				// so a refusal of it fails here.
+				let (_, consumer) = broadcast
 					.binding(None)?
-					.track(hang::catalog::Catalog::DEFAULT_NAME)
+					.open(
+						hang::catalog::Catalog::DEFAULT_NAME,
+						(
+							move |_: &moq_net::broadcast::Consumer, track| {
+								Some(hang::catalog::Consumer::<hang::catalog::Extra>::new(track, delay))
+							},
+							|consumer: &mut Option<hang::catalog::Consumer<hang::catalog::Extra>>, waiter: &kio::Waiter| {
+								ready!(consumer.as_mut().expect("answers once").poll_info(waiter))?;
+								Poll::Ready(Ok(consumer.take().expect("answers once")))
+							},
+						),
+					)
 					.await?;
-				// Resolve on the consumer's own subscription, so a refusal of it fails here.
-				let mut consumer = hang::catalog::Consumer::new(track, delay);
-				kio::wait(|waiter| consumer.poll_info(waiter)).await?;
 				Ok(Arc::new(MoqMediaCatalogConsumer {
 					reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
 				}))
@@ -2010,7 +2019,7 @@ impl MoqMediaTrackConsumer {
 		// Parse the container before resolving or subscribing so we don't leave a dangling
 		// subscription if init parsing fails.
 		let media = media_container(container, kind)?;
-		let (_, track) = broadcast.resolve_inner(reference.as_deref(), &name).await?;
+		let binding = broadcast.binding(reference.as_deref())?;
 		let (subscription, delay) = match subscription {
 			Some(subscription) => subscription.resolve()?,
 			None => (
@@ -2020,9 +2029,10 @@ impl MoqMediaTrackConsumer {
 		};
 		let playout = moq_mux::container::Playout::new(delay, warmup);
 		let subscription = playout.subscription(subscription);
+		// Through the binding, which follows a cold claim onto its job.
 		let track = broadcast
 			.driver
-			.watch(async { Ok(track.subscribe(subscription).await?) })
+			.watch(async { Ok(binding.subscribe(&name, subscription).await?.1) })
 			.await?;
 		let consumer = playout.consumer(track, media);
 		Ok(Arc::new(MoqMediaTrackConsumer {
@@ -2070,11 +2080,9 @@ impl MoqMediaGroupConsumer {
 		// Parse the container before fetching so invalid CMAF init data does not leave a
 		// dynamic group request waiting for a consumer that can never read it.
 		let media = media_container(container, kind)?;
-		let (_, track) = broadcast.resolve_inner(reference.as_deref(), &name).await?;
 		let options = options.map(moq_net::group::Fetch::from);
 		let group = broadcast
-			.driver
-			.watch(async { track.fetch_group(start, options).await.map_err(map_fetch_error) })
+			.fetch(broadcast.binding(reference.as_deref())?, &name, start, options)
 			.await?;
 		Ok(Arc::new(MoqMediaGroupConsumer::from_inner(
 			group,

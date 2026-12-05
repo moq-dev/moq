@@ -51,13 +51,28 @@ pub async fn run(moq: MoqSide, args: Args, net: crate::Net) -> anyhow::Result<()
 /// with the live subscription that delivers it, when one does. Keep that while reading: the
 /// group carries no demand of its own (see [`moq_net::track::Subscriber::newest_group`]).
 async fn fetch_group(
-	track: &moq_net::track::Consumer,
+	binding: &moq_mux::Binding,
+	name: &str,
 	start: Option<u64>,
-) -> moq_net::Result<(moq_net::group::Consumer, Option<moq_net::track::Subscriber>)> {
+) -> moq_mux::Result<(moq_net::group::Consumer, Option<moq_net::track::Subscriber>)> {
+	// Through the binding, which follows a cold claim onto its job.
 	if let Some(start) = start {
-		return Ok((track.fetch_group(start, None).await?, None));
+		let (_, group) = binding
+			.open(
+				name,
+				(
+					move |_: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer| {
+						track.fetch_group(start, None).into_inner()
+					},
+					|fetching: &mut moq_net::track::Fetching, waiter: &kio::Waiter| {
+						kio::Task::poll(fetching, waiter).map_err(Into::into)
+					},
+				),
+			)
+			.await?;
+		return Ok((group, None));
 	}
-	let mut subscriber = track.subscribe(None).await?;
+	let (_, mut subscriber) = binding.subscribe(name, None).await?;
 	let group = subscriber
 		.newest_group()
 		.await?
@@ -140,13 +155,8 @@ async fn fetch_from<C>(
 			.await
 			.with_context(|| format!("broadcast `{}` not found", crate::display_name(path)))?
 			.context("went offline before serving")?;
-		// The track answers through a binding, which follows a cold claim onto its job.
-		let (_broadcast, track) = moq_mux::Source::new(consumer, broadcast)
-			.bind(None)?
-			.track(&args.track)
-			.await
-			.with_context(|| format!("track `{}` not found", args.track))?;
-		let (mut group, _feed) = fetch_group(&track, args.group)
+		let binding = moq_mux::Source::new(consumer, broadcast).bind(None)?;
+		let (mut group, _feed) = fetch_group(&binding, &args.track, args.group)
 			.await
 			.with_context(|| match args.group {
 				Some(start) => format!("group {start} of `{}` not found", args.track),

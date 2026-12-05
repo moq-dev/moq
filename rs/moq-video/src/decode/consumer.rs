@@ -224,7 +224,18 @@ impl Consumer {
 		name: impl Into<String>,
 		options: Options,
 	) -> Result<Self, Error> {
-		let (reader, control, max_age) = Reader::open(broadcast, catalog, &name.into(), &options).await?;
+		Self::from_binding(&moq_mux::Binding::new(broadcast.clone()), catalog, name, options).await
+	}
+
+	/// [`new`](Self::new), subscribing through `binding`, which follows a cold on-demand claim
+	/// onto its job (see [`moq_mux::Binding::subscribe`]).
+	pub async fn from_binding(
+		binding: &moq_mux::Binding,
+		catalog: &VideoConfig,
+		name: impl Into<String>,
+		options: Options,
+	) -> Result<Self, Error> {
+		let (reader, control, max_age) = Reader::open(binding, catalog, &name.into(), &options).await?;
 		let retune = reader.retune.clone();
 		Ok(Self {
 			name: reader.decoder.name().to_owned(),
@@ -386,7 +397,7 @@ impl Reader {
 	/// Subscribe per `options`, starting at the live edge when the caller asked for
 	/// [`Start::Latest`].
 	async fn open(
-		broadcast: &moq_net::broadcast::Consumer,
+		binding: &moq_mux::Binding,
 		catalog: &VideoConfig,
 		name: &str,
 		options: &Options,
@@ -412,14 +423,16 @@ impl Reader {
 		// latest group. `Start::Oldest` states none, which reaches back as far as the max delay
 		// allows.
 		let playout = moq_mux::container::Playout::new(stated(options), std::time::Duration::ZERO);
-		let track = broadcast.track(hang::catalog::Reference::track(catalog, name))?;
 		// The whole delay from the first request, as the container keeps it, so the publisher
 		// never sees a stated zero min before the container's update.
 		let subscription = playout.subscription(
 			moq_net::track::Subscription::default()
 				.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)]),
 		);
-		let mut subscriber = track.subscribe(subscription).await?;
+		let (_, mut subscriber) = binding
+			.subscribe(hang::catalog::Reference::track(catalog, name), subscription)
+			.await
+			.map_err(Error::from_mux)?;
 		// The live edge is known only once the feed is live: a warm copy still waiting on its
 		// source reports nothing yet. Opening waits for it, or the track's end, as `Start::Latest`
 		// promises.

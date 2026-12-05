@@ -425,14 +425,21 @@ impl crate::catalog::Entry<'_, JsonConfig> {
 		if !matches!(self.config().mode, Mode::Snapshot | Mode::Stream) {
 			return Err(crate::Error::UnsupportedMode(self.config().mode.to_string()));
 		}
-		let binding = source.bind(self.config().broadcast.as_ref())?;
-		let mut subscribe = EntrySubscribe {
-			binding,
-			name: self.config().track(self.name()).to_string(),
-			config: self.config().clone(),
-			lookup: None,
-		};
-		kio::wait(|waiter| subscribe.poll(waiter)).await
+		let config = self.config().clone();
+		let (_, consumer) = source
+			.bind(self.config().broadcast.as_ref())?
+			.open(
+				self.config().track(self.name()),
+				(
+					move |_: &moq_net::broadcast::Consumer, track| Opening::<T>::new(track, &config),
+					|opening: &mut crate::Result<Opening<T>>, waiter: &kio::Waiter| match opening {
+						Ok(opening) => opening.poll(waiter),
+						Err(err) => Poll::Ready(Err(err.clone())),
+					},
+				),
+			)
+			.await?;
+		Ok(consumer)
 	}
 }
 
@@ -484,33 +491,6 @@ impl<T: DeserializeOwned> Opening<T> {
 			inner,
 			mode: self.mode.clone(),
 		}))
-	}
-}
-
-/// [`Entry::subscribe`](crate::catalog::Entry::subscribe): the entry's broadcast, then its track.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-struct EntrySubscribe<T> {
-	binding: crate::Binding,
-	name: String,
-	config: JsonConfig,
-	lookup: Option<crate::source::Lookup<crate::Result<Opening<T>>>>,
-}
-
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-impl<T: DeserializeOwned> EntrySubscribe<T> {
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Consumer<T>>> {
-		let config = &self.config;
-		let (_, consumer) = ready!(self.binding.poll_open(
-			&self.name,
-			&mut self.lookup,
-			waiter,
-			|_, track| Opening::new(track, config),
-			|opening, waiter| match opening {
-				Ok(opening) => opening.poll(waiter),
-				Err(err) => Poll::Ready(Err(err.clone())),
-			},
-		))?;
-		Poll::Ready(Ok(consumer))
 	}
 }
 
