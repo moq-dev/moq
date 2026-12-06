@@ -5,16 +5,30 @@ import { error } from "../error.ts";
 import { wireOf } from "../wire.ts";
 import type { Session } from "./session.ts";
 
-/** What one dial presents, decided from its URL, the offered versions, and the tokens. @internal */
-export interface Presentation {
-	/** The URL to dial, carrying the connection credential when an offered version has no SETUP token. */
-	url: URL;
-	/** The token SETUP carries, unless the URL brought its own credential. */
-	setup?: string;
-	/** The credential the connection presents, from the URL or SETUP. Never also presented on AUTH. */
-	connection?: string;
-	/** Whether the URL carries it for a relay that takes no token of its own, so its replacements wait for the next dial instead of riding AUTH. */
-	carried?: boolean;
+/**
+ * What one dial presents, decided from its URL, the offered versions, and the tokens: the URL
+ * to dial, and `via` what its connection credential rides, which no AUTH stream also carries.
+ *
+ * @internal
+ */
+export type Presentation = { url: URL } & Via;
+
+type Via =
+	/** No token yet. */
+	| { via: "none"; connection?: undefined; setup?: undefined }
+	/** The URL's own `jwt`, a per-peer credential, so every token rides AUTH. */
+	| { via: "peer"; connection: string; setup?: undefined }
+	/**
+	 * The URL's `auth` parameter, even before any token: the relay takes no token of its own, so
+	 * the first token's replacements wait for the next dial instead of riding AUTH.
+	 */
+	| { via: "auth"; connection?: string; setup?: undefined }
+	/** SETUP, and the URL's `jwt` too when an offered version has no SETUP token. */
+	| { via: "setup"; setup: string; connection?: undefined };
+
+/** The credential `presented` gives the connection, from the URL or SETUP. */
+function connectionOf(presented: Presentation): string | undefined {
+	return presented.via === "setup" ? presented.setup : presented.connection;
 }
 
 /** Where a dial carries its connection credential. @internal */
@@ -37,15 +51,16 @@ export interface Carrier {
  */
 export function credential(url: URL, tokens: readonly string[], carrier: Carrier): Presentation {
 	const jwt = url.searchParams.get("jwt");
-	if (jwt) return { url, connection: jwt };
+	if (jwt) return { via: "peer", url, connection: jwt };
 	const first = tokens[0];
 	if (carrier.urlAuth) {
 		// Even with no token yet, so one that arrives later waits for the next dial.
-		const carried = { url, carried: true };
-		return first === undefined ? carried : { ...carried, url: withAuth(url, first), connection: first };
+		return first === undefined
+			? { via: "auth", url }
+			: { via: "auth", url: withAuth(url, first), connection: first };
 	}
-	if (first === undefined) return { url };
-	return { url: carrier.setupToken ? url : withJwt(url, first), setup: first, connection: first };
+	if (first === undefined) return { via: "none", url };
+	return { via: "setup", url: carrier.setupToken ? url : withJwt(url, first), setup: first };
 }
 
 /**
@@ -85,13 +100,13 @@ function withAuth(url: URL, credential: string): URL {
  * @internal
  */
 export function extra(credential: Presentation, tokens: readonly string[]): string[] {
-	const reserved = credential.carried ? tokens[0] : undefined;
-	return [...new Set(tokens)].filter((token) => token !== credential.connection && token !== reserved);
+	const connection = connectionOf(credential);
+	const reserved = credential.via === "auth" ? tokens[0] : undefined;
+	return [...new Set(tokens)].filter((token) => token !== connection && token !== reserved);
 }
 
 interface Entry {
 	auth?: Pending;
-	pending: boolean;
 	/** Withdrawn by us, so its rejected answer is no refusal. */
 	withdrawn: boolean;
 	/** The peer's first verdict: `null` once granted, its refusal, or undefined while unanswered. */
@@ -129,7 +144,7 @@ export class Held {
 
 	/** The credential the latest dial presented as the connection's, which no AUTH stream carries. */
 	get connection(): string | undefined {
-		return this.#credential.connection;
+		return connectionOf(this.#credential);
 	}
 
 	/** Whether `token` rides its own AUTH stream. */
@@ -179,7 +194,7 @@ export class Held {
 	}
 
 	#present(token: string): Entry {
-		const entry: Entry = { pending: true, withdrawn: false };
+		const entry: Entry = { withdrawn: false };
 		const refused = (err: unknown) => {
 			if (entry.withdrawn) return;
 			if (err instanceof Unsupported) console.debug("the peer takes no tokens in band");
@@ -193,7 +208,6 @@ export class Held {
 			refused(err);
 			entry.answer = error(err);
 			entry.end = entry.answer;
-			entry.pending = false;
 			return entry;
 		}
 		entry.auth = auth;
@@ -208,7 +222,6 @@ export class Held {
 				},
 			)
 			.finally(() => {
-				entry.pending = false;
 				this.#changed.update((n) => n + 1);
 				this.#settle();
 			});
@@ -227,7 +240,7 @@ export class Held {
 	}
 
 	#settle() {
-		if ([...this.#entries.values()].some((entry) => entry.pending)) return;
+		if ([...this.#entries.values()].some((entry) => entry.answer === undefined)) return;
 		for (const entry of this.#retiring) this.#withdraw(entry);
 		this.#retiring = [];
 	}
@@ -257,7 +270,11 @@ export function heldOf(connection: Session): Held | undefined {
 
 /** The latest dial's session, whose own answer to the connection credential counts. */
 interface Connected {
+	/** The connection credential its dial presented. */
+	dialed?: string;
 	credential: Getter<Error | null | undefined>;
+	/** Stops watching {@link credential}. */
+	unwatch: () => void;
 	/** Why the session closed, once it did. */
 	closed?: Error;
 }
@@ -281,8 +298,6 @@ export class Verdict {
 	#fresh: string[];
 	// The first verdict on the latest set: null once granted.
 	#latched?: { outcome: Error | null };
-	// The connection credential the latest dial presented, once it connected.
-	#dialed?: string;
 	#connected?: Connected;
 	#held?: Held;
 	// Why the loop ended, which answers a set no session will.
@@ -293,8 +308,6 @@ export class Verdict {
 	// Bumped whenever an input changes, so a waiting answer looks again.
 	#epoch = new Signal(0);
 	#stops: (() => void)[] = [];
-	// Stops watching the latest session's credential.
-	#unwatch?: () => void;
 
 	constructor(source: Getter<readonly string[]>, handle: Handle) {
 		this.#source = source;
@@ -326,9 +339,7 @@ export class Verdict {
 		this.#sync();
 		this.#record();
 		this.#gaveUp = undefined;
-		this.#dialed = undefined;
-		this.#connected = undefined;
-		this.#release();
+		this.#disconnect();
 		this.#notify();
 	}
 
@@ -336,14 +347,17 @@ export class Verdict {
 	connected(session: Session): void {
 		this.#sync();
 		this.#record();
-		this.#release();
+		this.#disconnect();
 		const held = heldOf(session);
 		if (held && held !== this.#held) this.#stops.push(held.changed.subscribe(() => this.#notify()));
 		this.#held = held;
-		this.#dialed = held?.connection;
-		const connected: Connected = { credential: wireOf(session).auth.credential };
+		const credential = wireOf(session).auth.credential;
+		const connected: Connected = {
+			dialed: held?.connection,
+			credential,
+			unwatch: credential.subscribe(() => this.#notify()),
+		};
 		this.#connected = connected;
-		this.#unwatch = connected.credential.subscribe(() => this.#notify());
 		void session.closed.then((end) => {
 			// The close is the answer of a session still unanswered: the loop redials with the same credential.
 			connected.closed = end ?? new Error("the session closed before the peer accepted its credential");
@@ -368,7 +382,7 @@ export class Verdict {
 		this.#sync();
 		this.#record();
 		this.#closed ??= err;
-		this.#release();
+		this.#connected?.unwatch();
 		for (const stop of this.#stops.splice(0)) stop();
 		this.#notify();
 	}
@@ -387,9 +401,10 @@ export class Verdict {
 		this.#latched = undefined;
 	}
 
-	#release(): void {
-		this.#unwatch?.();
-		this.#unwatch = undefined;
+	/** Forget the latest session: a new dial answers the connection credential from here. */
+	#disconnect(): void {
+		this.#connected?.unwatch();
+		this.#connected = undefined;
 	}
 
 	#notify(): void {
@@ -400,7 +415,7 @@ export class Verdict {
 
 	/** The connection credential the latest dial presented, when the tokens still name it. */
 	#named(): string | undefined {
-		const connection = this.#dialed;
+		const connection = this.#connected?.dialed;
 		return connection !== undefined && this.#tokens.includes(connection) ? connection : undefined;
 	}
 

@@ -16,6 +16,7 @@ const URL_CARRIED = { setupToken: false };
 test("versions with a SETUP token keep the credential out of the URL", () => {
 	const dial = credential(URL_, ["a", "b"], SETUP);
 	expect(dial.url.href).toBe(URL_.href);
+	expect(dial.via).toBe("setup");
 	expect(dial.setup).toBe("a");
 	expect(extra(dial, ["a", "b", "b"])).toEqual(["b"]);
 });
@@ -31,6 +32,7 @@ test("a URL credential sends every other token on AUTH", () => {
 	const url = new URL("https://relay.example.com/room?jwt=peer");
 	const dial = credential(url, ["a", "peer"], URL_CARRIED);
 	expect(dial.url.href).toBe(url.href);
+	expect(dial.via).toBe("peer");
 	expect(dial.setup).toBeUndefined();
 	expect(extra(dial, ["a", "peer"])).toEqual(["a"]);
 });
@@ -56,6 +58,7 @@ test("the auth parameter carries the first token alone, in place of SETUP and jw
 	const dial = credential(url, ["a b", "c"], carrier);
 	// Replaced, not repeated, and never also in SETUP.
 	expect(dial.url.href).toBe("https://relay.example.com/room?x=1&auth=a+b");
+	expect(dial.via).toBe("auth");
 	expect(dial.setup).toBeUndefined();
 	expect(dial.connection).toBe("a b");
 	expect(extra(dial, ["a b", "c"])).toEqual(["c"]);
@@ -75,15 +78,12 @@ test("the auth parameter carries the first token alone, in place of SETUP and jw
 
 test("with no token yet, the auth parameter still keeps a later first token off AUTH", () => {
 	const dial = credential(URL_, [], { setupToken: false, urlAuth: true });
-	expect(dial.url.href).toBe(URL_.href);
-	expect(dial.setup).toBeUndefined();
+	expect(dial).toEqual({ via: "auth", url: URL_ });
 	expect(extra(dial, ["later", "c"])).toEqual(["c"]);
 });
 
 test("no tokens present nothing", () => {
-	const dial = credential(URL_, [], URL_CARRIED);
-	expect(dial.url.href).toBe(URL_.href);
-	expect(dial.setup).toBeUndefined();
+	expect(credential(URL_, [], URL_CARRIED)).toEqual({ via: "none", url: URL_ });
 });
 
 /** A handle whose answers the test releases one token at a time. */
