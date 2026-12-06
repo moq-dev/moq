@@ -812,10 +812,14 @@ describe("holding more than its floor", () => {
 	it("anchors an empty ring on a successor instead of filling a hole", () => {
 		const buffer = createBuffered(100);
 		write(buffer, 0, 100, { channels: 1, value: 0.1 });
+		buffer.end(100_000);
 		read(buffer, 100, 1);
 		expect(buffer.length).toBe(0);
+		expect(read(buffer, 100, 1)[0].length).toBe(0);
+		expect(buffer.silent).toBe(true);
 
 		buffer.truncate(200_000);
+		expect(buffer.silent).toBe(true);
 		write(buffer, 200, 100, { channels: 1, value: 0.9 });
 		expect(buffer.length).toBe(100);
 		expect(buffer.timestamp).toBe(200_000);

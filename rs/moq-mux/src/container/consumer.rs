@@ -821,8 +821,16 @@ impl<F: Container> Consumer<F> {
 	}
 
 	/// Whether the error that ended the reader was its track's own failure, rather than its media.
-	pub(crate) fn lost(&self) -> bool {
+	pub fn lost(&self) -> bool {
 		matches!(self.reader, Reader::Lost)
+	}
+
+	/// Whether the subscribed track has declared its exclusive end.
+	pub fn finishing(&mut self) -> bool {
+		match &mut self.reader {
+			Reader::Reading(track) => matches!(track.poll_finished(&kio::Waiter::noop()), Poll::Ready(Ok(_))),
+			_ => false,
+		}
 	}
 
 	/// Read media or a clean group boundary without waiting for a successor group.
@@ -1153,7 +1161,7 @@ impl<F: Container> Consumer<F> {
 					&& let Reader::Failed(_, err) = std::mem::replace(&mut self.reader, Reader::Lost)
 				{
 					// The caller only gets the bare error, with nothing to say which track died.
-					tracing::warn!(track = &*self.name, error = ?err, "track failed; ending the reader");
+					tracing::debug!(track = &*self.name, error = ?err, "track failed; ending the reader");
 					return Poll::Ready(Err(err));
 				}
 				return Poll::Ready(Ok(None));

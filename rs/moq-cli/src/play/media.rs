@@ -153,8 +153,7 @@ impl<O: Output> Media<O> {
 		let mut catalogs = catalog::Consumer::<()>::new(&broadcast, self.args.catalog_format(&self.broadcast))
 			.await
 			.context("failed to subscribe to the catalog")?;
-		// Applied by hand rather than with `select`, which drops disabled renditions: a disabled
-		// rendition stops now, while one that leaves the catalog plays out its tail.
+		// Inspect disabled entries before filtering the catalog for new selections.
 		let selection = self.args.select.selection(None);
 		let mut tasks = tokio::task::JoinSet::new();
 		let mut playback = Playback::default();
@@ -388,7 +387,7 @@ impl<O: Output> Media<O> {
 								if audio.hand_over(next)
 									&& let Some(running) = audio.running()
 								{
-									running.data.retire.notify_one();
+									running.data.retire(Retirement::Drain);
 								}
 							}
 							Some(ready) => {
@@ -415,7 +414,7 @@ impl<O: Output> Media<O> {
 										.map(|(_, at)| at),
 								};
 								let (stop, stopped) = tokio::sync::oneshot::channel();
-								let retire = Arc::new(tokio::sync::Notify::new());
+								let (retire, mut retired) = tokio::sync::watch::channel(None);
 								let demand = Demand {
 									name: ready.name,
 									_stop: stop,
@@ -425,12 +424,15 @@ impl<O: Output> Media<O> {
 								// A snapshot that arrived while it opened kept the opening but may have raised its delay.
 								demand.hold(&self.args, playback.latest().and_then(|snapshot| snapshot.audio.renditions.get(&demand.name)).and_then(|config| config.delay));
 								let consumer = ready.consumer;
-								let retired = retire.clone();
 								// The tail carries its own track, which the half may no longer hold
 								// as running by the time it is collected.
 								let track = ready.reference.clone();
 								tasks.spawn(async move {
-									let result = until_stopped(play_audio(consumer, player, retired.notified()), stopped).await;
+									let retirement = async move {
+										let _ = retired.wait_for(Option::is_some).await;
+										retired.borrow().unwrap_or(Retirement::Drain)
+									};
+									let result = until_stopped(play_audio(consumer, player, retirement), stopped).await;
 									(Kind::Audio, task, result.map(|(finished, tail)| {
 										let tail = tail.flatten();
 										(finished && tail.is_some(), tail.map(|tail| (tail, track)))
@@ -504,11 +506,6 @@ impl<O: Output> Media<O> {
 								}) {
 									playback.stop(&mut video);
 								}
-								if audio.running().is_some_and(|running| {
-									snapshot.audio.renditions.get(&running.data.demand.name).is_some_and(|config| !config.enabled)
-								}) {
-									playback.stop(&mut audio);
-								}
 								// An opening that would try a disabled rendition is picked again, even
 								// while the half waits for a stopped rendition to end.
 								if video.opening().is_some_and(|opening| {
@@ -562,20 +559,19 @@ impl<O: Output> Media<O> {
 										_ => {}
 									}
 								}
-								// Audio plays out the tail of the track it left, then picks again.
-								let moved = audio.running().is_some_and(|running| {
+								let retirement = audio.running().and_then(|running| {
 									let name = &running.data.demand.name;
-									snapshot
-										.audio
-										.renditions
-										.get(name)
-										.is_some_and(|config| Track::of(&source, config, name) != running.track)
+									match snapshot.audio.renditions.get(name) {
+										None => Some(Retirement::Withdraw),
+										Some(config) if Track::of(&source, config, name) != running.track => Some(Retirement::Drain),
+										_ => None,
+									}
 								});
-								if moved
-									&& audio.retire()
+								if let Some(retirement) = retirement
+									&& (retirement == Retirement::Withdraw || audio.retire())
 									&& let Some(running) = audio.running()
 								{
-									running.data.retire.notify_one();
+									running.data.retire(retirement);
 								}
 								if let Some(running) = video.running() {
 									let demand = &running.data.demand;
@@ -1088,13 +1084,32 @@ impl Demand {
 	}
 }
 
-/// The audio rendition a half is playing: what ends it, and what ends it as though its track
-/// finished, playing out what its sink holds, once the catalog moves it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement {
+	/// A selection change lets already queued audio play through.
+	Drain,
+	/// A catalog withdrawal cuts audio unless the publisher committed an end.
+	Withdraw,
+}
+
+/// The audio rendition a half is playing, including how a catalog update can retire it.
 struct Listening {
 	demand: Demand,
-	retire: Arc<tokio::sync::Notify>,
+	retire: tokio::sync::watch::Sender<Option<Retirement>>,
 	/// Better-ranked renditions whose broadcasts were still pending when this one was picked.
 	outranked: Option<Outranked>,
+}
+
+impl Listening {
+	fn retire(&self, reason: Retirement) {
+		self.retire.send_if_modified(|pending| {
+			if pending.is_some_and(|current| current == reason || current == Retirement::Withdraw) {
+				return false;
+			}
+			*pending = Some(reason);
+			true
+		});
+	}
 }
 
 /// The video rendition a half is playing: what ends it, and how it is shown, kept for when a
@@ -1311,7 +1326,7 @@ impl<S: Sink> Drop for Reported<S> {
 async fn play_audio<O: Output>(
 	consumer: moq_audio::decode::Consumer,
 	playback: AudioPlayback<O>,
-	retired: impl Future<Output = ()>,
+	retired: impl Future<Output = Retirement>,
 ) -> anyhow::Result<Option<Tail<<O::Speaker as Speaker>::Sink>>> {
 	enum InputEnd {
 		Drain(Option<Duration>),
@@ -1480,6 +1495,7 @@ async fn play_audio<O: Output>(
 	let receive = async {
 		let mut stated = stated.clone();
 		let mut retired = std::pin::pin!(retired);
+		let mut withdrawing_finished = false;
 		// Media went missing since the last frame, so the next one does not continue it.
 		let mut lost = false;
 		// Declared ends no frame has crossed yet. A short utterance can declare its
@@ -1505,20 +1521,24 @@ async fn play_audio<O: Output>(
 			// Stop reading while play is held with more than the age budget queued,
 			// so the subscription evicts the excess instead of this queue growing
 			// without bound.
-			while received
+			let held = received
 				.lock()
 				.unwrap()
 				.front()
-				.is_some_and(|(.., queued): &(_, _, _, Instant)| queued.elapsed() > max_delay + schedule.delay())
-			{
-				tokio::select! {
-					() = popped.notified() => {}
-					Ok(()) = stated.changed() => retarget(*stated.borrow_and_update()),
-				}
-			}
+				.is_some_and(|(.., queued): &(_, _, _, Instant)| queued.elapsed() > max_delay + schedule.delay());
 			let event = tokio::select! {
-				event = consumer.read() => event,
-				() = &mut retired => Ok(None),
+				biased;
+				reason = &mut retired, if !withdrawing_finished => match reason {
+					Retirement::Drain => Ok(None),
+					Retirement::Withdraw if consumer.track_finishing() => {
+						withdrawing_finished = true;
+						continue;
+					}
+					Retirement::Withdraw if !ends.is_empty() => Ok(None),
+					Retirement::Withdraw => return Ok(InputEnd::Cut),
+				},
+				event = consumer.read(), if !held => event,
+				() = popped.notified(), if held => continue,
 				Ok(()) = stated.changed() => {
 					retarget(*stated.borrow_and_update());
 					continue;
@@ -1531,15 +1551,11 @@ async fn play_audio<O: Output>(
 			};
 			consumer.fold();
 			let event = match event {
-				Err(err) if !matches!(err, moq_audio::Error::Decode(_)) => {
+				Err(err) if consumer.track_lost() => {
+					tracing::debug!(%err, "audio rendition stopped");
 					if ends.is_empty() {
-						// The catalog can withdraw this rendition before or after its track
-						// goes away. Drop its sink and keep following the catalog.
-						tracing::warn!(%err, "audio rendition stopped");
 						return Ok(InputEnd::Cut);
 					}
-					// A declared end already committed this tail to playout.
-					tracing::debug!(%err, "audio rendition stopped after a declared end");
 					Ok(None)
 				}
 				event => event,
@@ -2203,7 +2219,9 @@ mod tests {
 			stretch: Duration::ZERO,
 			resume: None,
 		};
-		let _sink = play_audio(consumer, playback, std::future::ready(())).await.unwrap();
+		let _sink = play_audio(consumer, playback, std::future::ready(Retirement::Drain))
+			.await
+			.unwrap();
 	}
 
 	/// A replacement retired before it wrote anything hands on the switch point it inherited, so
@@ -2236,7 +2254,7 @@ mod tests {
 			stretch: Duration::ZERO,
 			resume: Some(at),
 		};
-		let tail = play_audio(consumer, playback, std::future::ready(()))
+		let tail = play_audio(consumer, playback, std::future::ready(Retirement::Drain))
 			.await
 			.unwrap()
 			.unwrap();
@@ -3625,6 +3643,39 @@ mod tests {
 
 		assert!(played(&recorder, OLD).0 < 60 * PACKET_DURATION);
 		assert_eq!(played(&recorder, NEW).0, 30 * PACKET_DURATION);
+	}
+
+	/// Catalog withdrawal reaches the speaker even when the old track's close has not arrived yet.
+	#[tokio::test(start_paused = true)]
+	async fn catalog_withdrawal_cuts_queued_audio_before_the_track_closes() {
+		const OLD: f32 = 0.25;
+		let delay = Duration::from_millis(200);
+		let origin = moq_tokio::origin::spawn();
+		let (_route, mut catalog, mut old) = publish(&origin);
+		let recorder = Recorder::default();
+		let player = tokio::spawn(media(&origin, delay, recorder.clone()).run());
+
+		write(&mut old, 30, OLD).await;
+		for index in 30..60 {
+			old.write(packet(index, OLD)).unwrap();
+		}
+		kio::clock::sleep(PACKET_DURATION).await;
+		let cut = Instant::now();
+		catalog
+			.mutate(
+				|catalog| {
+					catalog.audio.renditions.remove("audio");
+				},
+				None,
+			)
+			.unwrap();
+
+		kio::clock::sleep(delay).await;
+		let played = recorder.played();
+		assert!(played.iter().any(|packet| packet.sample == OLD));
+		assert!(played.iter().all(|packet| packet.to <= cut), "{played:?}");
+		drop(old);
+		settle(player, &recorder).await;
 	}
 
 	/// A catalog moves the rendition to another track while the old one still

@@ -14,3 +14,10 @@ test("Rust and TypeScript use the same agent catalog and records", () => {
 	for (const value of fixture.timeline) expect(TimelineSchema.parse(value)).toEqual(value);
 	for (const value of fixture.invalidEvents) expect(RecordSchema.safeParse(value).success).toBe(false);
 });
+
+test("a future agent section leaves base catalog tracks readable", () => {
+	const catalog = CatalogSchema.parse(fixture.futureCatalog);
+	expect(catalog.agent).toBeUndefined();
+	expect(catalog.audio?.renditions.voice?.codec).toBe("opus");
+	expect(() => CatalogSchema.parse({ agent: { version: 1, channels: [] } })).toThrow();
+});

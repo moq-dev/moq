@@ -312,7 +312,7 @@ export class AudioRingBuffer {
 	truncate(timestamp: number): void {
 		// A replacement taking over an empty ring starts at its own timestamp.
 		if (this.length <= 0) {
-			this.reset();
+			this.next();
 			return;
 		}
 		const target = Math.round((timestamp / 1_000_000) * this.rate);

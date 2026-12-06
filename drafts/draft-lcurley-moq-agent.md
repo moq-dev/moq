@@ -36,7 +36,7 @@ Media uses the ordinary Hang renditions. The agent catalog extension advertises 
 {::boilerplate bcp14-tagged}
 
 Paths, broadcasts, tracks, groups, and frames follow {{moql}}. The catalog and media follow {{hang}}.
-All application payloads are UTF-8 JSON {{!RFC8259}}. Receivers MUST refuse repeated object member names.
+Window payloads are UTF-8 JSON {{!RFC8259}}. Receivers MUST refuse repeated object member names in those payloads.
 Integers in the schemas below range from 0 through 2^53-1. A question mark marks a member a publisher can omit.
 
 # Catalog
@@ -62,17 +62,18 @@ The recommended suffix for agent output broadcasts is `.agent.hang`. Discovery M
 # Window Encoding {#window}
 
 Events and measurements use the `moq-json` window convention. A publisher compresses each track using {{moqflate}}.
+Each item is a conversation record ({{events}}) or a latency measurement ({{timeline}}), according to the advertised track.
 Frame zero of each group is a snapshot of a retained suffix:
 
 ~~~
-{ "offset": integer, "start"?: integer, "records": [Record, ...] }
+{ "offset": integer, "start"?: integer, "records": [Item, ...] }
 ~~~
 
 `offset` is the index of the oldest retained record, starting at zero. `start` is the index of the first record present in the snapshot and defaults to `offset`. It MUST be at least `offset`.
 The group's next record index is `start + len(records)`. Subsequent frames contain one of:
 
 ~~~
-{ "push": Record }
+{ "push": Item }
 { "pop": integer }
 ~~~
 
@@ -87,6 +88,8 @@ Each record carries a publisher's `epoch` string, its `seq` integer, and an `eve
 ~~~
 Record = { "epoch": string, "seq": integer, "event": Event }
 ~~~
+
+Deployments agree on a common conversation root. A `Peer.path` names a broadcast relative to that root. Each peer MUST map the publication paths visible through its local Origin onto that root before addressing or comparing peers, including when a local Origin strips a prefix.
 
 One publisher writes each events track. It uses a fresh epoch for a new logical session or after losing its sequence and receipt state. A transport reconnect preserves that state and the epoch.
 Start `seq` at zero and increment it for each new event. A receiver keys logical events by the publisher's broadcast path, epoch, and sequence.
@@ -146,7 +149,7 @@ The publisher drops acknowledged prompts and results from rejoin state. A tool c
 The window's transport checkpoints MUST include the latest application checkpoint and the events after it in order to support joins. Publish a new application checkpoint before the old one would leave that recoverable suffix.
 Read-only subscribers do not acknowledge and incur no per-peer replay state.
 
-# Latency Timeline
+# Latency Timeline {#timeline}
 
 An optional timeline window exposes diagnostic records of the form:
 
@@ -180,11 +183,11 @@ An agent can send synthesized audio ahead of its presentation time. It bounds th
 
 On barge-in, the agent first drops the outgoing audio producer without a clean finish and publishes a catalog without that rendition. It publishes the successor `<name>-<n>` with a fresh track identity only when the next turn's first audio is ready. It anchors that audio to the media clock at publication time.
 Equivalently, for a write-ahead chunk with media PTS `p` mapped onto the publisher's pacing clock at `d`, the current media time is `p + (now - d)`. The publisher advances this mapping through any wait for the successor and does not carry the outgoing turn's future end forward.
-The removal, discard, and re-anchoring behavior is the Hang audio rendition lifecycle ({{hang}}).
+The agent leaves an interruptible utterance unfinished and sends no media end for it. The removal, discard, and re-anchoring behavior is the Hang audio rendition lifecycle ({{hang}}).
 
 # Broadcast Discovery
 
-Deployments configure the Origin prefixes and grant permissions to write or subscribe. Inputs are attributed to the publisher's broadcast path.
+Deployments configure the Origin prefixes under the common conversation root and grant permissions to write or subscribe. Inputs are attributed to the publisher's broadcast path relative to that root.
 
 - In a shared room, each participant publishes an independently named input broadcast under the room's participant prefix. The agent follows those announcements and publishes one output broadcast. Participants and read-only spectators can subscribe to that same output.
 - In dedicated mode, the service and client agree on request and output prefixes. A request is an input broadcast at `<request-prefix>/<id>.hang`. The worker isolates one conversation per request ID and serves `<output-prefix>/<id>.agent.hang`. It can start from an announcement under the request prefix or a lazy subscription under the output prefix. Both triggers refer to the same path pair. A lazy subscriber can wait for that output while the worker resolves the input.

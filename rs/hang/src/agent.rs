@@ -14,8 +14,30 @@ pub const VERSION: u64 = 1;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Extension {
 	/// Track names and role for an agent or participant broadcast.
-	#[serde(skip_serializing_if = "Option::is_none")]
+	#[serde(
+		default,
+		deserialize_with = "supported_config",
+		skip_serializing_if = "Option::is_none"
+	)]
 	pub agent: Option<Config>,
+}
+
+fn supported_config<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Config>, D::Error> {
+	#[serde_with::serde_as]
+	#[derive(Deserialize)]
+	struct Version {
+		#[serde_as(as = "Number")]
+		version: u64,
+	}
+
+	let Some(value) = Option::<serde_json::Value>::deserialize(deserializer)? else {
+		return Ok(None);
+	};
+	let Version { version } = Version::deserialize(&value).map_err(serde::de::Error::custom)?;
+	if version != VERSION {
+		return Ok(None);
+	}
+	Config::deserialize(&value).map(Some).map_err(serde::de::Error::custom)
 }
 
 /// The conversational role of the catalog's publisher.
@@ -70,7 +92,7 @@ pub struct Turn {
 /// A conversation peer's address and logical session epoch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
-	/// The peer's broadcast path.
+	/// The peer's broadcast path relative to the conversation root.
 	pub path: String,
 	/// The epoch the peer announced on its events track.
 	pub epoch: String,
@@ -285,6 +307,20 @@ mod tests {
 
 	use super::*;
 	use crate::Catalog;
+
+	#[test]
+	fn a_future_agent_section_leaves_base_catalog_tracks_readable() {
+		let fixture: Value = serde_json::from_str(include_str!("../fixtures/agent.json")).unwrap();
+		let typed: Catalog<Extension> = serde_json::from_value(fixture["futureCatalog"].clone()).unwrap();
+		assert!(typed.ext.agent.is_none());
+		assert!(typed.audio.renditions.contains_key("voice"));
+		assert!(
+			serde_json::from_value::<Catalog<Extension>>(serde_json::json!({
+				"agent": { "version": 1, "channels": [] }
+			}))
+			.is_err()
+		);
+	}
 
 	#[test]
 	fn agent_json_matches_typescript() {

@@ -472,6 +472,17 @@ impl Consumer {
 		backpressure
 	}
 
+	/// Whether the reader has returned its track's failure.
+	pub fn track_lost(&self) -> bool {
+		// A terminal track error waits behind pending packets, which can have their own errors.
+		self.track.lost() && matches!(self.ended, Some(None))
+	}
+
+	/// Whether the subscribed track has declared its exclusive end.
+	pub fn track_finishing(&mut self) -> bool {
+		self.track.finishing()
+	}
+
 	/// When the packet behind the latest decoded frame landed in this node's cache
 	/// ([`moq_mux::container::Consumer::arrival`]), which a hole or a gate holding it encoded
 	/// may have kept well before [`read`](Self::read) handed the frame over.

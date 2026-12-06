@@ -13,6 +13,19 @@ const phase = z.enum(["listening", "thinking", "speaking"]);
 const turn = z.object({ id: z.string(), phase });
 const peer = z.object({ path: z.string(), epoch: z.string() });
 const receipt = z.object({ peer, through: u53Schema });
+function isJson(value: unknown, depth = 0): value is z.core.util.JSONType {
+	if (value === null || typeof value === "boolean" || typeof value === "string") return true;
+	if (typeof value === "number") return Number.isFinite(value);
+	// Match the container nesting bound enforced by the window parser.
+	if (typeof value !== "object" || depth >= 128) return false;
+	const proto = Object.getPrototypeOf(value);
+	if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return false;
+	return Object.values(value).every((child) => isJson(child, depth + 1));
+}
+
+// Keep arbitrary JSON members, including an own "__proto__" key.
+const json = z.custom<z.core.util.JSONType>(isJson);
+
 const request = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("prompt"), to: peer, text: z.string() }),
 	z.object({
@@ -21,14 +34,14 @@ const request = z.discriminatedUnion("kind", [
 		turn: z.string(),
 		call: z.string(),
 		name: z.string(),
-		arguments: z.json(),
+		arguments: json,
 	}),
 	z.object({
 		kind: z.literal("toolResult"),
 		to: peer,
 		call: z.string(),
 		ok: z.boolean(),
-		value: z.json(),
+		value: json,
 	}),
 ]);
 
@@ -52,8 +65,14 @@ export type Config = z.infer<typeof ConfigSchema>;
 export const CatalogSchema = z.extend(RootSchema, {
 	agent: z.optional(
 		z.pipe(
-			z.nullable(ConfigSchema),
-			z.transform((value) => value ?? undefined),
+			z.nullable(z.looseObject({ version: u53Schema })),
+			z.transform((value, ctx) => {
+				if (value?.version !== VERSION) return undefined;
+				const config = ConfigSchema.safeParse(value);
+				if (config.success) return config.data;
+				ctx.issues.push({ code: "custom", message: config.error.message, input: value });
+				return undefined;
+			}),
 		),
 	),
 });

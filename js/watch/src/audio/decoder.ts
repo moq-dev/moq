@@ -150,9 +150,9 @@ type Consumed = { path: Moq.Path.Valid; codec: string; consumer: Container.Consu
 type Phase =
 	// Not decoding. A stop keeps the last consumer, so a rendition resumed after a pause or a mute
 	// continues its estimate: the listener's stop says nothing about the path.
-	| { kind: "stopped"; consumer?: Consumed }
+	| { kind: "stopped"; consumer?: Consumed; paused?: boolean }
 	// Decoding the rendition at `key` into the ring, which an underrun or a stall is counted against.
-	| { kind: "running"; key: Key; consumer?: Consumed }
+	| { kind: "running"; key: Key; track: string; delivery: { finished: boolean }; consumer?: Consumed }
 	// The source failed to decode, and stays failed until another source is selected.
 	| { kind: "failed"; failure: Failure };
 
@@ -611,10 +611,13 @@ export class Decoder {
 		// Closing this effect releases both its container reader and track subscription.
 		const failure = new Signal<Error | undefined>(undefined);
 		const rendition: Key = { path: broadcast.in.name.peek(), id: track };
+		const name = Catalog.track(playback, track);
 		// A swap or a resume keeps the outgoing consumer, whose estimate the replacement may continue.
 		this.#phase.set({
 			kind: "running",
 			key: rendition,
+			track: name,
+			delivery: { finished: false },
 			consumer: phase.kind === "failed" ? undefined : phase.consumer,
 		});
 		let attempt: Effect | undefined;
@@ -639,12 +642,20 @@ export class Decoder {
 		if (this.#stream !== undefined && this.#stream !== active.closed) {
 			this.sync.reset();
 			this.reset();
-		} else if (phase.kind === "running" && phase.key.id !== track) {
+		} else if (phase.kind === "stopped" && phase.paused && this.#ring.peek()?.ending) {
+			// Resume a local pause at the live edge, even if the paused audio had a declared end.
+			this.reset();
+		} else if (phase.kind === "running") {
 			// A catalog can advance straight to the successor without showing the empty snapshot.
 			// The outgoing rendition is only eligible for a seamless handover while it is offered.
 			const renditions = this.source.out.catalog.peek()?.renditions;
 			const outgoing = renditions && Object.hasOwn(renditions, phase.key.id) && renditions[phase.key.id];
-			if (!outgoing || outgoing.enabled === false) this.#discardUnfinished();
+			if (
+				(!outgoing || outgoing.enabled === false || Catalog.track(outgoing, phase.key.id) !== phase.track) &&
+				this.#discardUnfinished(phase.delivery.finished)
+			) {
+				this.#track.reset();
+			}
 		}
 		this.#stream = active.closed;
 
@@ -662,7 +673,7 @@ export class Decoder {
 			run.cleanup(() => this.#finish.set(undefined));
 			const sub = subscribeMedia(run, {
 				broadcast: active,
-				track: Catalog.track(playback, track),
+				track: name,
 				priority: this.in.priority,
 				delay: new Derived([this.#subscribeMinDelay, this.#subscribeMaxDelay], (min, max) => ({ min, max })),
 			});
@@ -670,7 +681,7 @@ export class Decoder {
 			// only feeds the arrival estimate. Both share one upstream request, at the wider budget.
 			const read = subscribeMedia(run, {
 				broadcast: active,
-				track: Catalog.track(playback, track),
+				track: name,
 				priority: this.in.priority,
 				delay: new Derived([this.#subscribeMinDelay, this.#readMaxDelay], (min, max) => ({ min, max })),
 			});
@@ -990,7 +1001,19 @@ export class Decoder {
 			predecessor: continues ? outgoing.consumer : undefined,
 			ordered,
 		});
-		effect.cleanup(() => consumer.close());
+		effect.cleanup(() => {
+			// Snapshot the publisher's outcome before our own close can report a clean end.
+			phase.delivery.finished ||= ordered.closed.peek() === null || consumer.finished.peek();
+			consumer.close();
+		});
+		effect.spawn(async () => {
+			try {
+				await ordered.finished();
+				phase.delivery.finished = true;
+			} catch {
+				// A withdrawn subscription has no clean track end.
+			}
+		});
 		this.#phase.set({ ...phase, consumer: { path, codec: config.codec, consumer } });
 
 		// Opus states its duration only per packet, so the same codec continuing keeps the outgoing
@@ -1054,18 +1077,26 @@ export class Decoder {
 	#retire(failure?: Failure): void {
 		const phase = this.#phase.peek();
 		// The instant-mode effect already flushes the ring.
-		if (phase.kind === "running" && !this.sync.out.instant.peek()) this.#discardUnfinished();
+		if (phase.kind === "running" && !this.sync.out.instant.peek()) this.#discardUnfinished(phase.delivery.finished);
 		if (failure) this.#phase.set({ kind: "failed", failure });
-		else if (phase.kind === "running") this.#phase.set({ kind: "stopped", consumer: phase.consumer });
+		else if (phase.kind === "running") {
+			this.#phase.set({ kind: "stopped", consumer: phase.consumer, paused: !this.in.enabled.peek() });
+		}
 		this.#measured.set(undefined);
 		// Its arrivals stop holding the clock's reference.
 		this.#track.reset();
 	}
 
-	#discardUnfinished(): void {
-		if (this.#ring.peek()?.ending) return;
+	#discardUnfinished(finished: boolean): boolean {
+		if (this.#ring.peek()?.ending) return false;
+		if (finished) {
+			// The catalog can leave before the decode loop reads a FIN that already arrived.
+			this.#declare(this.#decodeBuffered.peek().at(-1)?.end.asMicros() ?? 0);
+			return false;
+		}
 		this.reset();
 		this.#handover = new Handover();
+		return true;
 	}
 
 	// The ring, once the worklet has loaded. Decoding waits for it, so the frames that arrive first

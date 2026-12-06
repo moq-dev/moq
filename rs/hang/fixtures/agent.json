@@ -19,6 +19,19 @@
 		},
 		{}
 	],
+	"futureCatalog": {
+		"audio": {
+			"renditions": {
+				"voice": {
+					"codec": "opus",
+					"sampleRate": 48000,
+					"numberOfChannels": 2,
+					"container": { "kind": "legacy" }
+				}
+			}
+		},
+		"agent": { "version": 2, "channels": ["conversation"] }
+	},
 	"events": [
 		{
 			"epoch": "reply-1",
@@ -84,7 +97,8 @@
 					"call": "call-1",
 					"name": "clock",
 					"arguments": {
-						"zone": "UTC"
+						"zone": "UTC",
+						"__proto__": { "data": true }
 					}
 				}
 			}
@@ -111,7 +125,8 @@
 							"call": "call-1",
 							"name": "clock",
 							"arguments": {
-								"zone": "UTC"
+								"zone": "UTC",
+								"__proto__": { "data": true }
 							}
 						}
 					}

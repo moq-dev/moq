@@ -424,6 +424,7 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 			producer.removeTrack("audio");
 			track = publish();
 		},
+		finishTrack: () => track.finish(),
 		queued,
 		enabled,
 		decoding,
@@ -453,12 +454,12 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 		track: () => source.out.track.peek(),
 		restore: (patch: Record<string, unknown> = {}) =>
 			catalog.set({ audio: { renditions: { audio: Catalog.AudioConfigSchema.parse({ ...audio, ...patch }) } } }),
-		successor: () => {
+		successor: (id = "audio-2") => {
 			producer.removeTrack("audio");
 			track = defined(
 				producer.createTrack("audio-2", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }),
 			);
-			catalog.set({ audio: { renditions: { "audio-2": audio } } });
+			catalog.set({ audio: { renditions: { [id]: { ...audio, track: "audio-2" } } } });
 		},
 		// Serve another broadcast from the next subscription, its timeline starting over.
 		replace: () => {
@@ -977,6 +978,40 @@ describe("Decoder across a rendition's absence", () => {
 		}
 	});
 
+	it("drains the decoded tail if the track finishes before catalog withdrawal", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
+			// The track has reached its end. The mocked container still has a read parked.
+			playback.finishTrack();
+			playback.remove();
+			await waitFor(playback.track, (value) => value === undefined);
+			await yieldNow();
+			expect(playback.resets()).toBe(0);
+			expect(drain(ring)).toBeGreaterThan(0);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("cuts an unfinished tail when the same rendition names a different track", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
+			playback.successor("audio");
+			await waitFor(playback.subscriptions, (value) => value >= 2);
+			expect(playback.track()).toBe("audio");
+			expect(playback.resets()).toBe(1);
+			expect(drain(ring)).toBe(0);
+		} finally {
+			playback.close();
+		}
+	});
+
 	it("cuts the outgoing audio when the catalog coalesces straight to the successor", async () => {
 		const playback = await play(Duration.millis(100));
 		try {
@@ -984,11 +1019,13 @@ describe("Decoder across a rendition's absence", () => {
 			const [ring] = playback.rings();
 			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
 
+			expect(playback.sync.out.reference.peek()).toBeDefined();
 			playback.remove();
 			playback.successor();
 			await waitFor(playback.track, (value) => value === "audio-2");
 			await waitFor(playback.resets, (value) => value > 0);
 			expect(drain(ring)).toBe(0);
+			expect(playback.sync.out.reference.peek()).toBeUndefined();
 
 			const before = playback.inserted().length;
 			const timestamps = await playback.play(12);
@@ -2048,6 +2085,7 @@ it("waits for video support before allowing audio-only startup", async () => {
 	const source = new VideoSource({
 		broadcast: {
 			out: {
+				active: new Signal(undefined),
 				catalog: new Signal({
 					video: {
 						renditions: {

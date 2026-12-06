@@ -4,6 +4,7 @@
 import { $ZodTypeInternals } from "zod/v4/core";
 import { $loose } from "zod/v4/core";
 import { $strip } from "zod/v4/core";
+import { JSONType } from "zod/mini";
 import { RelativeBroadcast } from "@moq/hang/catalog";
 import { U53 } from "@moq/hang/catalog";
 import { U8 } from "@moq/hang/catalog";
@@ -13,7 +14,6 @@ import { ZodMiniCustom } from "zod/mini";
 import { ZodMiniDefault } from "zod/mini";
 import { ZodMiniDiscriminatedUnion } from "zod/mini";
 import { ZodMiniEnum } from "zod/mini";
-import { ZodMiniJSONSchema } from "zod/mini";
 import { ZodMiniLiteral } from "zod/mini";
 import { ZodMiniNullable } from "zod/mini";
 import { ZodMiniNumber } from "zod/mini";
@@ -30,25 +30,15 @@ export namespace Agent {
 	export type Catalog = infer<typeof Agent.CatalogSchema>;
 	export const CatalogSchema: ZodMiniObject<{
 		agent: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniObject<{
-			events: ZodMiniString<string>;
-			role: ZodMiniEnum<{
-				agent: "agent";
-				participant: "participant";
-			}>;
-			timeline: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniString<string>>, ZodMiniTransform<string | undefined, string | null>>>;
-			tools: ZodMiniBoolean<boolean>;
 			version: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
-		}, $strip>>, ZodMiniTransform<{
+		}, $loose>>, ZodMiniTransform<{
 			events: string;
 			role: "agent" | "participant";
 			timeline?: string | undefined;
 			tools: boolean;
 			version: U53;
 		} | undefined, {
-			events: string;
-			role: "agent" | "participant";
-			timeline?: string | undefined;
-			tools: boolean;
+			[x: string]: unknown;
 			version: U53;
 		} | null>>>;
 		audio: ZodMiniOptional<ZodMiniObject<{
@@ -280,7 +270,7 @@ export namespace Agent {
 						path: ZodMiniString<string>;
 					}, $strip>;
 				}, $strip>, ZodMiniObject<{
-					arguments: ZodMiniJSONSchema;
+					arguments: ZodMiniCustom<JSONType, JSONType>;
 					call: ZodMiniString<string>;
 					kind: ZodMiniLiteral<"toolCall">;
 					name: ZodMiniString<string>;
@@ -297,7 +287,7 @@ export namespace Agent {
 						epoch: ZodMiniString<string>;
 						path: ZodMiniString<string>;
 					}, $strip>;
-					value: ZodMiniJSONSchema;
+					value: ZodMiniCustom<JSONType, JSONType>;
 				}, $strip>], "kind">;
 				seq: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
 			}, $strip>>;
@@ -332,7 +322,7 @@ export namespace Agent {
 					path: ZodMiniString<string>;
 				}, $strip>;
 			}, $strip>, ZodMiniObject<{
-				arguments: ZodMiniJSONSchema;
+				arguments: ZodMiniCustom<JSONType, JSONType>;
 				call: ZodMiniString<string>;
 				kind: ZodMiniLiteral<"toolCall">;
 				name: ZodMiniString<string>;
@@ -349,7 +339,7 @@ export namespace Agent {
 					epoch: ZodMiniString<string>;
 					path: ZodMiniString<string>;
 				}, $strip>;
-				value: ZodMiniJSONSchema;
+				value: ZodMiniCustom<JSONType, JSONType>;
 			}, $strip>], "kind">;
 		}, $strip>, ZodMiniObject<{
 			kind: ZodMiniLiteral<"ack">;
