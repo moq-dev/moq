@@ -106,3 +106,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(verus_k
 allow_attributes_without_reason = "warn"
 # `#[expect]` fails once its lint stops firing.
 allow_attributes = "warn"
+# Every unsafe block states its safety invariant inline.
+undocumented_unsafe_blocks = "warn"

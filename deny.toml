@@ -86,6 +86,25 @@ allow-wildcard-paths = true
 crate = "rind"
 deny-multiple-versions = true
 
+# kuic is the only QUIC stack we develop; sh/rs/arch.py checks direct dependencies, these the whole graph.
+[[bans.deny]]
+crate = "quinn"
+
+[[bans.deny]]
+crate = "quinn-proto"
+
+[[bans.deny]]
+crate = "quinn-udp"
+
+[[bans.deny]]
+crate = "noq"
+
+[[bans.deny]]
+crate = "noq-proto"
+
+[[bans.deny]]
+crate = "noq-udp"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
