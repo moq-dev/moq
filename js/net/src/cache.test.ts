@@ -21,7 +21,7 @@ async function withClock(fn: (clock: { advance: (ms: number) => Promise<void> })
 
 // A track caching into `pool`, as a broadcast's tracks do.
 function pooled(pool: cache.Pool, name = "test"): TrackProducer {
-	const producer = new TrackProducer(name);
+	const producer = new TrackProducer(name, {});
 	hooks.poolTrack(producer, pool);
 	return producer.accept({ maxAge: null });
 }
