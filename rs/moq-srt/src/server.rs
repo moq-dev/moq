@@ -636,7 +636,10 @@ pub(crate) async fn serve_publish(
 	// Run the read/feed loop so an error surfaces here instead of unwinding past
 	// the publisher, which would drop it (and its tracks) with a bare Error::Dropped.
 	let result: Result<()> = async {
-		while let Some((_instant, bytes)) = socket.try_next().await? {
+		while let Some((sent, bytes)) = socket.try_next().await? {
+			// TSBPD releases a payload one receive latency after the sender sent it. Counting the
+			// clock from the send time keeps that latency out of the broadcast's wall clock.
+			publisher.set_lag(Instant::now().saturating_duration_since(Instant::from_std(sent)));
 			publisher.feed(bytes)?;
 		}
 		Ok(())

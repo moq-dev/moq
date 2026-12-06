@@ -680,13 +680,23 @@ struct Imported {
 
 /// Import `data` on a catalog with the default clock.
 async fn import_stream(data: &[u8]) -> Imported {
+	import_stream_sent(&[(data, None)]).await
+}
+
+/// Import each chunk on a catalog with the default clock, told it was sent `lag` ago when given.
+async fn import_stream_sent(chunks: &[(&[u8], Option<std::time::Duration>)]) -> Imported {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
 
 	let before = kio::clock::wall();
-	import.decode(data).unwrap();
+	for &(data, lag) in chunks {
+		if let Some(lag) = lag {
+			import.set_lag(lag);
+		}
+		import.decode(data).unwrap();
+	}
 	let after = kio::clock::wall();
 	let _finished = import.finish().unwrap();
 
@@ -724,6 +734,37 @@ async fn import_publishes_stream_pts_on_an_arrival_clock() {
 		*shifted.arrival.start() - skew <= wall && wall <= *shifted.arrival.end(),
 		"the stream is live on arrival"
 	);
+}
+
+/// A transport that held the stream (SRT's receive latency) says when it was sent, and the catalog
+/// clock maps the first frame to that send time instead of its later arrival.
+#[kio::test]
+async fn import_places_the_clock_at_the_send_time() {
+	let data: &[u8] = super::fixture::BBB_CBR;
+	let lag = std::time::Duration::from_secs(60);
+	let arrived = import_stream(data).await;
+	let sent = import_stream_sent(&[(data, Some(lag))]).await;
+
+	// The simulated wall clock stands still, so both arrive at the same instant.
+	assert_eq!(sent.arrival, arrived.arrival);
+	let moved = arrived.clock.wall().as_micros().unwrap() - sent.clock.wall().as_micros().unwrap();
+	assert_eq!(moved, lag.as_micros(), "the stream is placed at its send time");
+}
+
+/// Input that carries no timestamp (here the SDT, PAT and PMT) does not fix the send time: the
+/// first PTS or PCR is placed at the send time of the input that carried it.
+#[kio::test]
+async fn import_places_the_clock_at_the_send_time_of_the_first_timestamp() {
+	let data: &[u8] = super::fixture::BBB_CBR;
+	let (tables, media) = data.split_at(3 * 188);
+	let pids: Vec<u16> = tables.chunks(188).map(packet_pid).collect();
+	assert_eq!(pids, [0x11, 0, 0x1000], "the first chunk carries no PES or PCR");
+	let lag = std::time::Duration::from_secs(30);
+	let arrived = import_stream(data).await;
+	let sent = import_stream_sent(&[(tables, Some(std::time::Duration::from_secs(60))), (media, Some(lag))]).await;
+
+	let moved = arrived.clock.wall().as_micros().unwrap() - sent.clock.wall().as_micros().unwrap();
+	assert_eq!(moved, lag.as_micros(), "placed at the media's send time");
 }
 
 fn packet_pid(pkt: &[u8]) -> u16 {

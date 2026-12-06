@@ -236,6 +236,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	scrambled: HashSet<u16>,
 	/// Whether input is still accepted: [`finish`](Self::finish) or a failure ends it.
 	input: crate::container::Input,
+	/// When the transport says the latest input was sent; see [`set_lag`](Self::set_lag).
+	sent: Option<kio::clock::Wall>,
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Import<E> {
@@ -325,7 +327,30 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			described: false,
 			scrambled: HashSet::new(),
 			input: crate::container::Input::Open,
+			sent: None,
 		}
+	}
+
+	/// Tell the importer the bytes it decodes next were sent `lag` ago, as a transport that
+	/// holds them (SRT's receive latency) knows. The first timestamp places the timebase at the
+	/// send time of the input that carried it instead of at its arrival here, keeping that hold
+	/// out of the wall clock; later calls change nothing once it is placed.
+	pub fn set_lag(&mut self, lag: std::time::Duration) {
+		self.set_sent(kio::clock::wall().checked_sub(lag));
+	}
+
+	/// Record when the bytes decoded next were sent, as [`set_lag`](Self::set_lag) does.
+	pub(super) fn set_sent(&mut self, sent: Option<kio::clock::Wall>) {
+		self.sent = sent;
+	}
+
+	/// Anchor the timebase on `pts`, placing the first at the send time if one is known.
+	fn anchor(&mut self, pts: Timestamp) -> Result<Offset> {
+		if let (None, Some(sent)) = (self.timebase.offset(), self.sent) {
+			// A refusal (an unset host wall clock) leaves the timebase to its arrival.
+			let _ = self.timebase.place(pts, sent);
+		}
+		Ok(self.timebase.anchor(pts)?)
 	}
 
 	/// Shift this program's timestamps through `timebase`, a timestamp base of the catalog `reserved`
@@ -1328,7 +1353,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					*self.unplaced.entry(pid.as_u16()).or_default() += 1;
 					return Ok(());
 				};
-				let offset = self.timebase.anchor(Timestamp::from_scale(ticks, 90_000)?)?;
+				let offset = self.anchor(Timestamp::from_scale(ticks, 90_000)?)?;
 				(Some(ticks), offset)
 			}
 			None => (None, Offset::default()),
@@ -1493,7 +1518,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// including across a wrap before a later PMT adds a media stream.
 			self.pts.unwrap(raw / 300);
 			let ticks = u64::try_from(self.pts.pcr(raw)).map_err(|_| moq_net::TimeOverflow)?;
-			self.timebase.anchor(Timestamp::from_scale(ticks, PCR_HZ)?)?;
+			self.anchor(Timestamp::from_scale(ticks, PCR_HZ)?)?;
 			self.initial_reservation = None;
 		}
 		let sample = self.placement.pcr(raw, offset + PCR_OFFSET);
