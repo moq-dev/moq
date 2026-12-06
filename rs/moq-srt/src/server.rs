@@ -84,52 +84,10 @@ impl Default for Config {
 /// standard for TS-over-SRT and a clean fit under the typical SRT MTU.
 const SRT_PAYLOAD: usize = 7 * 188;
 
-/// Coalesce TS bytes that share one SRT pacing instant.
-#[derive(Default)]
-struct SrtChunker {
-	buffer: bytes::BytesMut,
-	send_at: Option<Instant>,
-}
-
-impl SrtChunker {
-	/// Add one muxer frame, flushing a partial chunk before its pacing instant changes.
-	fn push(&mut self, send_at: Instant, payload: &[u8]) -> Vec<(Instant, bytes::Bytes)> {
-		if payload.is_empty() {
-			return Vec::new();
-		}
-
-		let mut chunks = Vec::new();
-		if self.send_at.is_some_and(|buffered_at| buffered_at != send_at) {
-			chunks.extend(self.flush());
-		}
-
-		self.send_at = Some(send_at);
-		self.buffer.extend_from_slice(payload);
-		while self.buffer.len() >= SRT_PAYLOAD {
-			chunks.push((send_at, self.buffer.split_to(SRT_PAYLOAD).freeze()));
-		}
-
-		if self.buffer.is_empty() {
-			self.send_at = None;
-		}
-		chunks
-	}
-
-	/// Flush the final partial payload, if any.
-	fn flush(&mut self) -> Option<(Instant, bytes::Bytes)> {
-		let send_at = self.send_at.take()?;
-		debug_assert!(!self.buffer.is_empty());
-		Some((send_at, self.buffer.split().freeze()))
-	}
-}
-
-/// Turns the muxer's frames into SRT payloads stamped with the instant each
-/// should be transmitted at.
+/// Stamps the muxer's paced runs for SRT's receiver clock.
 ///
-/// MPEG-TS is a continuous byte stream, so bytes that share a pacing instant are
-/// coalesced and sliced on a fixed boundary. A partial payload is flushed before
-/// the instant changes: one SRT message has only one TSBPD timestamp, so mixing
-/// frames would re-stamp the earlier bytes with the frame that completed the chunk.
+/// Each run goes out immediately, including one that only carries a PCR. A late
+/// read can combine runs, which are split at the SRT payload size.
 ///
 /// Each payload is paced on the media clock: the [`Instant`] handed to `send` is
 /// the payload's origin time feeding the receiver's TSBPD, which reconstructs the
@@ -145,13 +103,12 @@ struct Egress {
 	/// The first payload's send instant, the floor every later one is clamped up to
 	/// (see [`clamp_to_floor`]).
 	floor: Option<Instant>,
-	chunker: SrtChunker,
 	/// The muxer generation the pacer's anchor belongs to.
 	discontinuity: u64,
 }
 
 impl Egress {
-	/// Pace one muxer frame, returning the SRT payloads it completed.
+	/// Stamp one muxer run and split it into SRT payloads.
 	///
 	/// `discontinuity` is the muxer's counter for `frame`. A change means the muxer
 	/// restarted its program clock (a marker breaking the timeline, or a switch to another
@@ -162,23 +119,22 @@ impl Egress {
 	/// receiver sees the program stop until the media climbs back. Make the frame
 	/// the live edge instead, and pace the rest of the generation off it.
 	fn push(&mut self, frame: &Frame, discontinuity: u64, now: Instant) -> Vec<(Instant, bytes::Bytes)> {
-		if discontinuity == self.discontinuity {
-			let send_at = clamp_to_floor(self.pacer.pace(frame.timestamp, now), &mut self.floor);
-			return self.chunker.push(send_at, &frame.payload);
-		}
-
+		let send_at = if discontinuity == self.discontinuity {
+			self.pacer.pace(frame.timestamp, now)
+		} else {
+			self.pacer.hurry(frame.timestamp, now)
+		};
 		self.discontinuity = discontinuity;
-		// The old generation's tail keeps the instant it was paced at: it is media that
-		// already happened, and the new generation's stamp would claim otherwise.
-		let mut chunks = Vec::from_iter(self.chunker.flush());
-		let send_at = clamp_to_floor(self.pacer.hurry(frame.timestamp, now), &mut self.floor);
-		chunks.extend(self.chunker.push(send_at, &frame.payload));
-		chunks
-	}
-
-	/// Flush the final partial payload, if any.
-	fn flush(&mut self) -> Option<(Instant, bytes::Bytes)> {
-		self.chunker.flush()
+		let send_at = clamp_to_floor(send_at, &mut self.floor);
+		(0..frame.payload.len())
+			.step_by(SRT_PAYLOAD)
+			.map(|from| {
+				(
+					send_at,
+					frame.payload.slice(from..(from + SRT_PAYLOAD).min(frame.payload.len())),
+				)
+			})
+			.collect()
 	}
 }
 
@@ -665,8 +621,8 @@ pub(crate) async fn serve_publish(
 /// (`m=request`).
 ///
 /// Waits for the broadcast to be announced (so a caller may connect before the
-/// publisher), then packs the muxer's output into [`SRT_PAYLOAD`]-sized SRT
-/// messages. Returns once the broadcast ends or the caller disconnects.
+/// publisher), then sends the muxer's paced runs as SRT messages of at most
+/// [`SRT_PAYLOAD`] bytes. Returns once the broadcast ends or the caller disconnects.
 pub(crate) async fn serve_subscribe(
 	origin: &origin::Consumer,
 	path: &str,
@@ -715,9 +671,6 @@ pub(crate) async fn serve_subscribe(
 		}
 	}
 
-	if let Some((at, payload)) = egress.flush() {
-		socket.send((at.into_std(), payload)).await?;
-	}
 	socket.close().await?;
 
 	Ok(())
@@ -783,28 +736,6 @@ mod tests {
 	use super::*;
 	use bytes::Bytes;
 	use std::time::Duration;
-
-	/// Regression for #2978: a frame that completes a chunk must not re-stamp bytes
-	/// already buffered from an earlier pacing instant.
-	#[test]
-	fn chunker_flushes_before_the_pacing_instant_changes() {
-		let first = moq_net::clock::Instant::now();
-		let second = first.saturating_add(Duration::from_millis(25));
-		let mut chunker = SrtChunker::default();
-
-		assert!(chunker.push(first, &[1; 188]).is_empty());
-		let flushed = chunker.push(second, &[2; SRT_PAYLOAD - 188]);
-		assert_eq!(flushed.len(), 1);
-		assert_eq!(flushed[0].0, first);
-		assert_eq!(flushed[0].1.as_ref(), &[1; 188]);
-
-		let completed = chunker.push(second, &[3; 188]);
-		assert_eq!(completed.len(), 1);
-		assert_eq!(completed[0].0, second);
-		assert_eq!(&completed[0].1[..SRT_PAYLOAD - 188], &[2; SRT_PAYLOAD - 188]);
-		assert_eq!(&completed[0].1[SRT_PAYLOAD - 188..], &[3; 188]);
-		assert!(chunker.flush().is_none());
-	}
 
 	/// Regression: srt-tokio's 32-packet default sender buffer evicts unsent packets
 	/// once a burst overflows it, wedging the connection within the first few messages
@@ -1084,43 +1015,28 @@ mod tests {
 		}
 	}
 
-	/// The old generation's buffered tail goes out under the instant it was paced at.
-	/// One SRT message carries one TSBPD timestamp, and the chunker only splits when
-	/// the instant changes, so the flush has to be explicit: a new clock paced within the
-	/// same clock tick would otherwise fold media that already played into the new
-	/// program's first payload.
+	/// Each run leaves with its own timestamp, even when shorter than an SRT payload.
 	#[test]
-	fn a_new_clock_flushes_the_partial_chunk_first() {
+	fn short_runs_leave_immediately_with_their_own_timestamp() {
 		const SLOT: Duration = Duration::from_millis(25);
 		let start = moq_net::clock::Instant::now();
 		let mut egress = Egress::default();
 
-		// A partial chunk buffered under the first generation, then a new clock paced at
-		// the very same instant.
-		assert!(egress.push(&frame(600_000_000, &[1; 188]), 0, start).is_empty());
-		let chunks = egress.push(&frame(0, &[2; SRT_PAYLOAD]), 1, start);
-		assert_eq!(chunks.len(), 2, "the old tail is its own payload");
-		assert_eq!(chunks[0].1.as_ref(), [1u8; 188].as_slice());
-		assert_eq!(chunks[1].1.as_ref(), [2u8; SRT_PAYLOAD].as_slice());
+		let clock = egress.push(&frame(600_000_000, &[1; 188]), 0, start);
+		assert_eq!(clock, [(start, Bytes::from_static(&[1; 188]))]);
 
-		// And a tail paced earlier keeps that earlier instant rather than the new clock's.
-		assert!(
-			egress
-				.push(&frame(25_000, &[3; 188]), 1, start.saturating_add(SLOT))
-				.is_empty()
-		);
-		let chunks = egress.push(&frame(0, &[4; SRT_PAYLOAD]), 2, start.saturating_add(2 * SLOT));
+		let next = start.saturating_add(SLOT);
+		let catch_up = egress.push(&frame(600_025_000, &[2; SRT_PAYLOAD + 188]), 0, next);
 		assert_eq!(
-			chunks[0].0,
-			start.saturating_add(SLOT),
-			"the old tail keeps its own instant"
+			catch_up,
+			[
+				(next, Bytes::from_static(&[2; SRT_PAYLOAD])),
+				(next, Bytes::from_static(&[2; 188]))
+			]
 		);
-		assert_eq!(chunks[0].1.as_ref(), [3u8; 188].as_slice());
-		assert_eq!(
-			chunks[1].0,
-			start.saturating_add(2 * SLOT),
-			"the new generation is the live edge"
-		);
+
+		let switched = egress.push(&frame(0, &[3; 188]), 1, next);
+		assert_eq!(switched, [(next, Bytes::from_static(&[3; 188]))]);
 	}
 
 	/// End to end over a real SRT receiver: a publisher that declares a marker after

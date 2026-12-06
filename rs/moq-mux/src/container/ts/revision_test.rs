@@ -113,7 +113,7 @@ async fn reexport_frames(spans: &[(u16, &Span<'_>)], opening: u64, intervals: u6
 					.await
 					.unwrap();
 				let opened = match rate {
-					Some(rate) => opened.with_mux_rate(rate),
+					Some(rate) => opened.with_mux_rate(rate).unwrap(),
 					None => opened,
 				};
 				let export = export.insert(opened.with_replay());
@@ -1458,7 +1458,7 @@ async fn a_pmt_moved_while_its_tables_go_out_moves_behind_them() {
 	let (_, mut audio) = aac_track(&mut broadcast, &mut catalog, Some(AUDIO_PID));
 	let mut frames = Vec::new();
 	let start = kio::clock::now();
-	let mut export = export_of(&consumer).await.with_mux_rate(rate(4));
+	let mut export = export_of(&consumer).await.with_mux_rate(rate(4)).unwrap();
 	for millis in (0..6_000).step_by(50) {
 		kio::clock::sleep_until(start.saturating_add(Duration::from_millis(millis))).await;
 		match millis {
@@ -1831,7 +1831,7 @@ async fn the_clock_moves_behind_the_last_packet_of_the_pmt_naming_its_pid() {
 	let (_, mut other) = aac_track(&mut broadcast, &mut catalog, Some(OTHER_AUDIO_PID));
 	let mut frames = Vec::new();
 	let start = kio::clock::now();
-	let mut export = export_of(&consumer).await.with_mux_rate(rate(4));
+	let mut export = export_of(&consumer).await.with_mux_rate(rate(4)).unwrap();
 	// Frames 50 ms apart, for room beside the tables; the second track's from 500 ms, for room
 	// beside the first tables.
 	for millis in (0..6_000).step_by(50) {
@@ -1906,6 +1906,7 @@ async fn a_rate_change_applies_behind_the_revision_it_comes_with() {
 	catalog.finish().unwrap();
 	drain(&mut export, &mut frames).await;
 
+	let frames = super::fixture::slots(&frames);
 	let revised = frames
 		.iter()
 		.position(|frame| {

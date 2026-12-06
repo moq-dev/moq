@@ -192,6 +192,20 @@ impl Spread {
 	fn done(&self) -> bool {
 		self.sent == self.runs
 	}
+
+	/// When the next run is due, until the object has gone out.
+	pub(super) fn deadline(&self) -> Option<Instant> {
+		(!self.done()).then(|| self.due(self.sent))
+	}
+
+	pub(super) fn poll_take(&mut self, timer: &mut Option<Pin<Box<Sleep>>>, waiter: &kio::Waiter) -> Poll<Frame> {
+		loop {
+			if let Some(run) = self.take(kio::clock::now()) {
+				return Poll::Ready(run);
+			}
+			std::task::ready!(poll_deadline(timer, self.deadline().expect("an unsent run"), waiter));
+		}
+	}
 }
 
 impl Release {
@@ -333,16 +347,12 @@ impl Release {
 			self.spread = Some(Spread::new(ready.item.frame, start, next));
 		}
 		if let Some(spread) = self.spread.as_mut() {
-			loop {
-				if let Some(run) = spread.take(kio::clock::now()) {
-					if spread.done() {
-						self.spread = None;
-						self.timer = None;
-					}
-					return Poll::Ready(Ok(Some(run)));
-				}
-				std::task::ready!(poll_deadline(&mut self.timer, spread.due(spread.sent), waiter));
+			let run = std::task::ready!(spread.poll_take(&mut self.timer, waiter));
+			if spread.done() {
+				self.spread = None;
+				self.timer = None;
 			}
+			return Poll::Ready(Ok(Some(run)));
 		}
 		let ended = match &self.track {
 			Some(_) => !matches!(self.feed, Feed::Reading) && self.clock.is_empty(),
@@ -568,7 +578,7 @@ impl Release {
 	}
 }
 
-fn poll_deadline(timer: &mut Option<Pin<Box<Sleep>>>, wake: Instant, waiter: &kio::Waiter) -> Poll<()> {
+pub(super) fn poll_deadline(timer: &mut Option<Pin<Box<Sleep>>>, wake: Instant, waiter: &kio::Waiter) -> Poll<()> {
 	if wake <= kio::clock::now() {
 		return Poll::Ready(());
 	}

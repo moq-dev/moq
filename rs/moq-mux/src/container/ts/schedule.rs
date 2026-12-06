@@ -1295,7 +1295,7 @@ impl Schedule {
 			(None, Some(first)) => Some(first),
 			// Skip the empty slots of a long gap, keeping the second before what comes next.
 			(Some(next), first) => {
-				let mut target = first.or(known);
+				let mut target = first.into_iter().chain(known).min();
 				// The opening's PCR interval runs slot by slot to its gate, so what it holds goes
 				// out on a clock the reader has measured.
 				if self.opening || !self.unclocked.is_empty() {
@@ -1307,10 +1307,17 @@ impl Schedule {
 	}
 
 	/// The next slot to lay out, and the first slot a unit still to be pushed could go out in
-	/// once every unit that may ride it is known: the `known` that settles it.
-	pub fn upcoming(&self) -> Option<(u128, u128)> {
-		let index = self.index(None)?;
+	/// once every unit that may ride it is known: the `known` that settles it. A running
+	/// clock can settle the very next slot before one with queued media comes due.
+	pub fn upcoming(&self, continuous: bool) -> Option<(u128, u128)> {
+		let index = self.next.filter(|_| continuous).or_else(|| self.index(None))?;
 		Some((index, index + 1))
+	}
+
+	/// Skip slots in an empty grid after its sink fell behind.
+	pub fn skip_empty(&mut self, index: u128) {
+		debug_assert!(self.is_empty());
+		self.next = Some(index);
 	}
 
 	/// Lay out the next slot, if it is settled.
