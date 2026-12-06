@@ -5303,6 +5303,10 @@ fn min_packet_space(space: SpaceId) -> usize {
 }
 
 /// The error for a frame of `ty`, one of RFC 10069's, on a connection without multipath
+///
+/// Out of line: `frame::Iter` already refuses these frames, so `process_payload` never builds it.
+#[cold]
+#[inline(never)]
 fn multipath_frame(ty: frame::FrameType) -> TransportError {
 	let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
 	err.frame = Some(ty);
