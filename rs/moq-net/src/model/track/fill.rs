@@ -20,7 +20,7 @@ use std::{
 
 use rangemap::{RangeMap, RangeSet};
 
-use super::{Info, Order, Position, TrackState};
+use super::{Info, Order, Position, TrackState, demand};
 use crate::{Error, Result, StreamError, group, util::SendCell};
 
 /// The fills a track's readers asked for, queued or taken by a handler, under one lock.
@@ -150,23 +150,14 @@ struct Asks {
 
 impl Asks {
 	fn add(&mut self, asking: &Asking) {
-		*self.priorities.entry(asking.priority).or_default() += 1;
+		demand::add(&mut self.priorities, asking.priority);
 		if asking.order == Order::Descending {
 			self.descending += 1;
 		}
 	}
 
 	fn remove(&mut self, asking: &Asking) {
-		fn take<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K) {
-			let btree_map::Entry::Occupied(mut entry) = counts.entry(key) else {
-				unreachable!("only a counted ask is removed");
-			};
-			*entry.get_mut() -= 1;
-			if *entry.get() == 0 {
-				entry.remove();
-			}
-		}
-		take(&mut self.priorities, asking.priority);
+		demand::remove(&mut self.priorities, asking.priority);
 		if asking.order == Order::Descending {
 			self.descending -= 1;
 		}
