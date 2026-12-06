@@ -4,7 +4,7 @@
 
 `moq-net`'s track resume, multi-hop failover, and stale-copy recovery state machines (`rs/moq-net/src/model/{resume,front,track}.rs`) run directly as pure `kla` machines checked in `cargo nextest` (covering safety, liveness, and source-closure-before-copy-failure), every unverified implicit invariant in these paths is extracted and proved or refuted with a counterexample fix/quest, and `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` (along with the `verify-resume` and `verify-failover` skills) are deleted.
 
-Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/m5/rs2ts-js.md)); no new TLA+ models; coordinate with resume-track-consolidation (deleted 2026-12-06 as unimplementable as planned, so that gate is removed; the idea lives on in [moq-dev/moq#10821](https://github.com/moq-dev/moq/issues/10821)) and [route-forward-states](/quest/m4/route-forward-states.md) rather than duplicating their refactors.
+Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/m5/rs2ts-js.md)); no new TLA+ models; coordinate with [route-forward-states](/quest/m4/route-forward-states.md) rather than duplicating its refactor.
 
 ## Plan
 
