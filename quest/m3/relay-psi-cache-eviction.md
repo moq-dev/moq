@@ -31,5 +31,7 @@ Public API: a consumer pin handle in `moq-net`'s cache, and possibly `[cache]` f
 ## Related
 
 - [Cache capacity under subscriber rejoins with stats enabled](https://github.com/moq-dev/moq/pull/10369) - regression coverage for `0.22.0`
+- [Tiered RAM-governed live-group cache and warm-start head](/quest/m3/unbounded-groups/dynamic-tail.md) - unpins already-read live-group bytes (Tiers 1-3) while keeping Tier 0, origin floors, and consumer pins protected
+- [Idle expiry evicts instead of failing Old](/quest/m3/idle-expiry-evicted.md) - keeps `Pool::expiry()` as pure cache eviction without clamping `max_age`
 - [Cache fair share across tenants](/quest/m4/cache-fairness.md) - cross-tenant eviction policy
 - [Cluster pin](/quest/m3/cluster-pin.md) - carries a pin to the relay that origin-serves the broadcast; owns [#10371](https://github.com/moq-dev/moq/issues/10371)
