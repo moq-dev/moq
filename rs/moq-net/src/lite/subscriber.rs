@@ -8049,50 +8049,70 @@ mod tests {
 		assert_eq!(group.start, 5, "the group that arrived is kept");
 	}
 
-	/// Before lite-07 a SUBSCRIBE_DROP reads as stale, but a group a fill still owes is left to
-	/// the fill's recovery, which asks with no max delay: the publisher answers both, and which
-	/// lands first must not decide what the reader gets. The rest of the run is given up.
+	/// Before lite-07 a SUBSCRIBE_DROP reads as stale, but from lite-05 a group a whole-group fill
+	/// still owes is left to the fill's recovery, which asks with no max delay: the publisher
+	/// answers both, and which lands first must not decide what the reader gets. The rest of the
+	/// run is given up. That includes a whole-group fill split off a partial one already covering
+	/// the group, even once that one is abandoned. Before lite-05 nothing recovers a fill, so the drop is recorded for it too.
 	#[kio::test]
 	#[expect(clippy::single_range_in_vec_init, reason = "the owed runs are a list, here one")]
 	async fn a_fill_recovery_answers_a_group_the_subscription_drops() {
-		for version in [Version::Lite05, Version::Lite06] {
-			let budget = Duration::from_millis(500);
-			let (serve, mut serving, tail, _broadcast) = serving_at(version, budget).await;
-			let lag = Some(Duration::from_secs(10));
-			let mut reader = serving
-				.serving
-				.subscribe(
-					crate::track::Subscription::default().with_ranges([crate::track::Range::from(
-						crate::track::Start::Live {
-							min: lag,
-							max: Some(budget),
+		for version in [Version::Lite03, Version::Lite04, Version::Lite05, Version::Lite06] {
+			// A partial fetch first, and whether it is abandoned before the drop.
+			for (partial_first, abandoned) in [(false, false), (true, false), (true, true)] {
+				let budget = Duration::from_millis(500);
+				let (serve, mut serving, tail, _broadcast) = serving_at(version, budget).await;
+				let lag = Some(Duration::from_secs(10));
+				let mut reader = serving
+					.serving
+					.subscribe(
+						crate::track::Subscription::default().with_ranges([crate::track::Range::from(
+							crate::track::Start::Live {
+								min: lag,
+								max: Some(budget),
+							},
+						)]),
+					);
+				serving.serving.answer_join(lag, None, Some(0), Duration::MAX);
+				let _requests = serving.serving.requests();
+				let mut partial = partial_first.then(|| {
+					serving.serving.consume().fetch_group(
+						1,
+						group::Fetch {
+							frame_start: 5,
+							..Default::default()
 						},
-					)]),
+					)
+				});
+				let fetch = serving.serving.consume().fetch_group(1, None);
+				if abandoned {
+					partial = None;
+				}
+				assert_eq!(
+					serving.serving.fills_owe(0..4).iter().cloned().collect::<Vec<_>>(),
+					[1..2],
+					"{version:?}, partial first {partial_first}, abandoned {abandoned}: the whole fetch's fill owes group 1"
 				);
-			serving.serving.answer_join(lag, None, Some(0), Duration::MAX);
-			let requests = serving.serving.requests();
-			let fetch = serving.serving.consume().fetch_group(1, None);
-			let _fill = requests.requested_fill_group().await.unwrap();
-			assert_eq!(
-				serving.serving.fills_owe(0..4).iter().cloned().collect::<Vec<_>>(),
-				[1..2],
-				"{version:?}: the fetch's fill owes group 1"
-			);
 
-			serving
-				.apply_response(
-					&serve,
-					lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: 1..3 }),
-				)
-				.unwrap();
-			assert!(tail.read().covers(1..3), "{version:?}: accounted for");
-			let waiter = kio::Waiter::noop();
-			assert_eq!(
-				reader.poll_drop(&waiter),
-				Poll::Ready((2..3, track::Hole::superseded())),
-				"{version:?}: only the group no fill owes is given up"
-			);
-			drop(fetch);
+				serving
+					.apply_response(
+						&serve,
+						lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: 1..3 }),
+					)
+					.unwrap();
+				assert!(tail.read().covers(1..3), "{version:?}: accounted for");
+				let given = match version.has_track_stream() {
+					true => 2..3,
+					false => 1..3,
+				};
+				let waiter = kio::Waiter::noop();
+				assert_eq!(
+					reader.poll_drop(&waiter),
+					Poll::Ready((given, track::Hole::superseded())),
+					"{version:?}, partial first {partial_first}, abandoned {abandoned}"
+				);
+				drop((fetch, partial));
+			}
 		}
 	}
 
@@ -16753,7 +16773,12 @@ impl ServeLoop {
 						if let Ok(mut tail) = active.tail.write() {
 							tail.account(groups.clone(), now);
 						}
-						let owed = self.serving.fills_owe(groups.clone());
+						// Before lite-05 nothing recovers a fill: it waits on this feed, so the
+						// drop is recorded for it too.
+						let owed = match serve.subscriber.version.has_track_stream() {
+							true => self.serving.fills_owe(groups.clone()),
+							false => rangemap::RangeSet::new(),
+						};
 						let mut given = rangemap::RangeSet::new();
 						given.insert(groups.clone());
 						for owed in owed.iter() {

@@ -2823,9 +2823,14 @@ export class Subscriber {
 				started = true;
 				// Below its start the publisher, asked with no max delay, lacks them.
 				const from = resp.start.start ?? groups.end;
-				answered = max(groups.start, min(from, groups.end));
-				giveUp(groups.start, answered, passing(new NotFound(`group ${groups.start}`)));
+				giveUp(
+					groups.start,
+					max(groups.start, min(from, groups.end)),
+					passing(new NotFound(`group ${groups.start}`)),
+				);
 				onStart(resp.start.start);
+				// After `onStart`, which narrows a time probe's groups to the group it starts.
+				answered = max(groups.start, min(from, groups.end));
 			} else if ("skip" in resp) {
 				// Never produced: final, as the subscription feeding the copy records it.
 				const { start, end } = resp.skip;
@@ -2978,7 +2983,9 @@ export class Subscriber {
 					// is left to the fill's recovery, which asks with no max delay: the publisher answers
 					// both, and which lands first must not decide what the reader gets. Mirrors the Rust
 					// `ServeLoop::apply_response`.
-					for (const given of runGaps(hooks.fillsOwe(entry.track, start, end), start, end))
+					// Before lite-05 nothing recovers a fill, so the drop is recorded for it too.
+					const owed = hasTrackStream(this.version) ? hooks.fillsOwe(entry.track, start, end) : [];
+					for (const given of runGaps(owed, start, end))
 						hooks.dropTrackGroups(entry.track, given.start, given.end, { reason: "old" });
 					refusal = stale(new StreamError(StreamCode.Old));
 				} else {
