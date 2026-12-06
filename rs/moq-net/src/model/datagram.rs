@@ -692,9 +692,16 @@ impl Consumer {
 	/// [`Self::poll_recv`] with the key a legacy hop delivered the datagram under, if one did.
 	pub(crate) fn poll_recv_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Delivered>>> {
 		let cursor = self.cursor;
+		let counted = self.slot.is_some();
 		let now = super::clock::wall();
 		let state = ready!(self.state.poll(waiter, |state| {
-			match state.end.is_some() || state.has_next(cursor, now) {
+			let next = state.has_next(cursor, now);
+			// With nothing fresh to read, still drop what expired, so an idle track doesn't hold
+			// a stale burst until its next write. Through the shared borrow, which wakes nobody.
+			if !next && counted {
+				state.held.borrow_mut().trim(now);
+			}
+			match state.end.is_some() || next {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
 			}
@@ -944,6 +951,52 @@ mod tests {
 		producer.write(Datagram::new(seq(4), "x")).unwrap();
 		kio::clock::sleep(MAX_AGE).await;
 		assert_eq!(sequence(&mut stalled), 4);
+	}
+
+	/// A read that finds nothing fresh still drops an expired burst, so an idle track with
+	/// readers doesn't hold it until its next write, and wakes no parked reader doing so.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_read_finding_nothing_fresh_drops_the_expired_burst() {
+		struct Count(std::sync::atomic::AtomicUsize);
+		impl std::task::Wake for Count {
+			fn wake(self: Arc<Self>) {
+				self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			}
+		}
+		let held = |producer: &Producer| producer.state.read().held.borrow().buffer.len();
+
+		let mut producer = Info::default().produce("dg");
+		let mut idle = producer.consume();
+		let mut parked = producer.consume();
+		for sequence in 0..3 {
+			producer.write(Datagram::new(seq(sequence), "x")).unwrap();
+		}
+		for expected in 0..3 {
+			assert_eq!(sequence(&mut parked), expected);
+		}
+		let count = Arc::new(Count(Default::default()));
+		let waiter = kio::Waiter::new(std::task::Waker::from(count.clone()));
+		assert!(parked.poll_recv(&waiter).is_pending());
+
+		kio::clock::sleep(MAX_AGE + Duration::from_millis(1)).await;
+		assert_eq!(held(&producer), 3, "nothing trims on its own");
+		assert!(recv(&mut idle).is_pending());
+		assert_eq!(held(&producer), 0, "the pending read dropped the expired burst");
+		assert_eq!(count.0.load(std::sync::atomic::Ordering::SeqCst), 0, "nobody was woken");
+
+		// Likewise on a finished track, where the read ends instead.
+		for sequence in 3..6 {
+			producer.write(Datagram::new(seq(sequence), "x")).unwrap();
+		}
+		for expected in 3..6 {
+			assert_eq!(sequence(&mut parked), expected);
+		}
+		producer.clone().finish();
+		kio::clock::sleep(MAX_AGE + Duration::from_millis(1)).await;
+		assert_eq!(held(&producer), 3);
+		assert!(matches!(recv(&mut idle), Poll::Ready(Ok(None))));
+		assert_eq!(held(&producer), 0, "the final read dropped the expired burst");
 	}
 
 	#[test]
