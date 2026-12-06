@@ -36,9 +36,10 @@
 //!
 //! The two roles combine into a tee: [`Client::forward`] opens a publish at a remote
 //! server, and [`Publish::forward`] accepts a client's publish into an origin while
-//! relaying its audio, video, and script data messages (enhanced-RTMP multitrack
+//! relaying its audio, video, and AMF0 script data messages (enhanced-RTMP multitrack
 //! included) to that remote as received. Nothing is transcoded, so the remote must take the client's
-//! codecs and framing.
+//! codecs and framing. A data message [`kodecs_rtmp`] cannot decode as AMF0 (an AMF3 body, or
+//! AMF0 values such as dates and long strings) ends the publish, as it does for [`Publish::accept`].
 //!
 //! A command-line interface is provided by the `moq-cli` binary, on top of this
 //! library.
@@ -69,6 +70,7 @@ mod dial;
 mod error;
 mod flv;
 mod metadata;
+#[cfg_attr(not(test), expect(dead_code, reason = "no ingest path paces its reads with it yet"))]
 mod receive;
 mod server;
 mod session;
@@ -78,7 +80,6 @@ const DEFAULT_DELAY: Duration = Duration::from_millis(500);
 
 pub use dial::{Client, Connect, Forward, Message, MessageKind, Pull, Push};
 pub use error::{Error, Result};
-pub use receive::Receive;
 pub use server::{
 	Conn, Export, Import, Importer, Play, Publish, Published, Request, Server, Stream, Tls, configure_socket,
 };

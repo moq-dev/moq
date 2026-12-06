@@ -69,7 +69,7 @@ pub struct Config {
 	/// The most bytes a group may hold, snapshot and deltas together.
 	///
 	/// A delta that would pass it rolls a fresh snapshot instead, and a snapshot past it is refused
-	/// with [`FrameTooLarge`](moq_net::Error::FrameTooLarge). Lowering it lets a test reach the limit
+	/// with [`FrameTooLarge`](moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)). Lowering it lets a test reach the limit
 	/// without megabytes of JSON; a value above 32 MiB, what moq-net's group cache holds, is clamped
 	/// to it.
 	///
@@ -188,13 +188,9 @@ impl<T> Drop for Pending<'_, T> {
 ///
 /// ```ignore
 /// if let Some(frame) = encoder.update(&value)? {
-///     container.write(moq_mux::container::Frame {
-///         timestamp,
-///         decode: None,
-///         duration: None,
-///         payload: frame.payload.clone(),
-///         keyframe: frame.keyframe,
-///     })?; // an early return here drops `frame`, resetting the encoder
+///     container.write(
+///         moq_mux::container::Frame::new(timestamp, frame.payload.clone()).with_keyframe(frame.keyframe),
+///     )?; // an early return here drops `frame`, resetting the encoder
 ///     frame.commit();
 /// }
 /// ```
@@ -361,7 +357,7 @@ impl<T> Encoder<T> {
 	/// stays readable rather than superseded by a frame moq-net would refuse on write.
 	fn check_snapshot(&self, snapshot: &[u8]) -> Result<()> {
 		match snapshot.len() as u64 > self.max_group_bytes {
-			true => Err(moq_net::Error::FrameTooLarge.into()),
+			true => Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into()),
 			false => Ok(()),
 		}
 	}
@@ -929,7 +925,9 @@ mod test {
 			assert!(
 				matches!(
 					encoder.update(&json!({ "v": "x".repeat(1000) })),
-					Err(crate::Error::Net(moq_net::Error::FrameTooLarge))
+					Err(crate::Error::Net(moq_net::Error::Stream(
+						moq_net::StreamError::FrameTooLarge
+					)))
 				),
 				"deltas {deltas}"
 			);

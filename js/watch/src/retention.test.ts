@@ -144,7 +144,7 @@ test("a long subscription through the player path leaves nothing behind", async 
 
 			const timestamp = next.frame.timestamp;
 			audio.received(timestamp);
-			const presented = effect.race(audio.wait(timestamp, signal));
+			const presented = effect.race([audio.wait(timestamp, signal)]);
 			presenting.add(presented);
 			void presented.then((ready) => {
 				presenting.delete(presented);

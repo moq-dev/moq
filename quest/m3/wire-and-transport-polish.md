@@ -2,8 +2,8 @@
 
 ## Goal
 
-`moq-tokio` exposes stream TLS certificates and rejects WebTransport requests gracefully, `qmux`
-validates rate caps consistently, and `moq-hls` escapes DASH `$` templates and
+`moq-tokio` exposes stream TLS certificates and rejects WebTransport requests gracefully, `qmux`'s
+`ws.rs` docs are current, and `moq-hls` escapes DASH `$` templates and
 sanitizes playlist query strings.
 
 ## Plan
@@ -18,9 +18,9 @@ severity bugs).
    `self.tls_stream` in `Server::certificates()` when QUIC TLS is absent, and
    wait gracefully on stream finish in `Request::reject` instead of abruptly
    dropping the connection.
-2. **`rs/qmux/src/config.rs:147-151` & `rs/qmux/src/ws.rs:222,396`**: reject
-   invalid rate caps consistently with `set_limits`, and fix stale
-   `with_session_config` doc comments in `ws.rs`.
+2. **`rs/qmux/src/ws.rs:222,396`**: fix stale `with_session_config` doc
+   comments in `ws.rs` (rate caps are refused consistently since
+   [moq-dev/moq#10684](https://github.com/moq-dev/moq/pull/10684)).
 3. **`rs/moq-hls/src/export/mpd.rs:153-158` &
    `rs/moq-hls/src/export/playlist.rs:66-118`**: escape `$` as `$$` in DASH
    MPD query strings (per ISO/IEC 23009-1 template substitution) and sanitize

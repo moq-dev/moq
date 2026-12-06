@@ -14,9 +14,6 @@ use super::{Event, Id, Kind, Shown};
 pub(crate) struct Reader<A, K = Id> {
 	shown: BTreeMap<(K, Path), Shown<A>>,
 	events: Vec<Event<A, K>>,
-	/// Per claim this node has shown, how many times it forgot that claim.
-	#[cfg(test)]
-	forgot: BTreeMap<(K, Path), u32>,
 }
 
 impl<A, K> Default for Reader<A, K> {
@@ -24,8 +21,6 @@ impl<A, K> Default for Reader<A, K> {
 		Self {
 			shown: BTreeMap::new(),
 			events: Vec::new(),
-			#[cfg(test)]
-			forgot: BTreeMap::new(),
 		}
 	}
 }
@@ -124,16 +119,7 @@ impl<A: Clone + Eq + std::fmt::Debug, K: Clone + Ord + std::fmt::Debug> Reader<A
 	}
 
 	fn log(&mut self, id: K, claim: Path, kind: Kind, item: A) {
-		#[cfg(test)]
-		let forgot = *self.forgot.entry((id.clone(), claim.clone())).or_insert(0);
-		self.events.push(Event {
-			id,
-			claim,
-			kind,
-			item,
-			#[cfg(test)]
-			forgot,
-		});
+		self.events.push(Event { id, claim, kind, item });
 	}
 }
 

@@ -465,7 +465,10 @@ async fn an_unwatched_missing_path_is_unroutable_after_sync() {
 		let result = kio::clock::timeout(SETTLE, lazy.subscriber.consume().request("missing", None))
 			.await
 			.expect("the peer synced");
-		assert!(matches!(result, Err(Error::Unroutable)), "{version}");
+		assert!(
+			matches!(result, Err(Error::Stream(moq_net::StreamError::Unroutable))),
+			"{version}"
+		);
 		assert_eq!(lazy.requests(), 1, "{version}");
 		let broadcast = lazy.subscriber.consume().request("a/x", None).await.unwrap();
 		kio::clock::sleep(LINGERED).await;

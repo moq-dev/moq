@@ -5,7 +5,7 @@ import { ProtocolViolation, StreamCode, StreamError } from "../error.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { hooks } from "../internal.ts";
 import { GRACE } from "../ledger.ts";
-import { createMockTransportPair, manual } from "../mock.ts";
+import { createMockTransportPair, frameText, manual } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream } from "../stream.ts";
 import { withMax } from "../subscription.test-util.ts";
@@ -96,7 +96,7 @@ async function readAll(group: GroupConsumer | undefined): Promise<string[]> {
 	if (!group) throw new Error("no group");
 	const out: string[] = [];
 	for (;;) {
-		const next = await group.readString();
+		const next = await group.readFrame().then(frameText);
 		if (next === undefined) return out;
 		out.push(next);
 	}
@@ -135,7 +135,7 @@ test("a group read across PUBLISH_DONE is delivered whole", async () => {
 	await done(TRACK_ENDED, 1n);
 
 	const received = await reader.recvGroup();
-	expect(await received?.readString()).toBe("0.0");
+	expect(await received?.readFrame().then(frameText)).toBe("0.0");
 	group.write(object("0.1"));
 	group.finish();
 	expect(await readAll(received)).toEqual(["0.1"]);

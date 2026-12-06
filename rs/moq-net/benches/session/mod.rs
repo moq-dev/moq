@@ -568,11 +568,7 @@ fn at(group: &group::Producer) -> Timestamp {
 
 /// The groups from the one starting at `key` onward.
 fn from(key: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(key),
-		end: None,
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(key))
 }
 
 fn write_group(track: &track::Producer, payload: &Bytes, frames: usize) -> u64 {

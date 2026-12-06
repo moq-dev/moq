@@ -22,7 +22,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [A stalled route yields to its standby](/quest/m3/route-health/failover.md) - route-health failover integration tests (`Stall::Headers`)
-- [Consolidate moq-net track and resume state machines](/quest/m3/resume-track-consolidation.md) - broader resume consolidation
 
 ## Closes
 

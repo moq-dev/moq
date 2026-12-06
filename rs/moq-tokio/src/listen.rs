@@ -14,11 +14,18 @@ pub enum Bind {
 }
 
 impl Bind {
-	/// The socket address this names, resolving a host now.
+	/// The socket address this names, resolving a host now to its first address,
+	/// since the listener binds one UDP socket.
 	pub fn resolve(&self) -> std::io::Result<std::net::SocketAddr> {
+		use std::net::ToSocketAddrs;
 		match self {
 			Self::Addr(addr) => Ok(*addr),
-			Self::Host(host, port) => crate::util::resolve(Some(&format!("{host}:{port}")), ""),
+			// The formatted form, so a bracketed IPv6 host an embedder builds by hand
+			// (`[::1]`) parses as an address.
+			Self::Host(host, port) => format!("{host}:{port}")
+				.to_socket_addrs()?
+				.next()
+				.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no addresses resolved")),
 		}
 	}
 }
@@ -275,10 +282,10 @@ impl std::fmt::Debug for Reset {
 
 /// The QUIC listener settings with defaults applied, produced by [`Config::resolve`].
 ///
-/// Exhaustive on purpose, unlike [`crate::connect::Resolved`]: a QUIC runtime outside
-/// this crate destructures it without `..`, so a setting added here fails to compile
-/// until every runtime honors or refuses it.
+/// Non-exhaustive because it gains a field for every knob [`Config`] gains: a QUIC
+/// runtime outside this crate must honor or refuse each one it reads.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Resolved {
 	/// The QUIC listen address; unset leaves the choice of default to the runtime.
 	pub bind: Option<Bind>,
@@ -800,6 +807,13 @@ mod tests {
 	}
 
 	#[test]
+	fn bind_host_resolves_dns() {
+		let addr = Bind::Host("localhost".to_string(), 0).resolve().unwrap();
+		assert!(addr.ip().is_loopback());
+		assert_eq!(addr.port(), 0);
+	}
+
+	#[test]
 	fn cli_load_balancer_survives_the_merge_round_trip() {
 		let config = config_from(["test", "--listen-lb-id", "ab", "--listen-lb-nonce", "9"]);
 		let encoded = toml::Value::try_from(config).expect("serialize");
@@ -1030,6 +1044,7 @@ mod duration_tests {
 /// QUIC-LB settings for a listener, unset until a server ID is supplied.
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct LoadBalancer {
 	/// Server ID to embed in connection IDs for QUIC-LB compatibility.
 	/// If set, connection IDs will be derived semi-deterministically.

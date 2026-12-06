@@ -36,7 +36,3 @@ Decided 2026-11-05 (maintainer):
 Public API: none. Wire: fMP4 text `lang` changes from `eng` to `en` and
 from `und` to unset; fMP4 audio and TS audio `lang` become set where they
 were unset.
-
-## Required
-
-- [Audio renditions carry a language](/quest/m3/audio-lang.md) - adds the audio `lang` field this fills in

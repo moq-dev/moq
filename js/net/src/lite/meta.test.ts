@@ -70,8 +70,8 @@ async function chain(up: Version, down: Version, via: (typeof VIA)[number], info
 	const table = new OriginProducer();
 	const sessions = await Promise.all([
 		connect({ url, transport: upstream.client, publish: source.consume() }),
-		accept({ transport: upstream.server, url, version: up }),
-		accept({ transport: downstream.server, url, version: down, publish: relay.consume() }),
+		accept({ transport: upstream.server, url }),
+		accept({ transport: downstream.server, url, publish: relay.consume() }),
 		connect({ url, transport: downstream.client }),
 	]);
 	const [, ingest, , viewer] = sessions;

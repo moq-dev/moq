@@ -96,9 +96,10 @@ Two ways to serve `rtmps://`:
 ### Forwarding a publish
 
 `Publish::forward` tees an accepted publish: it publishes into the origin like
-`accept` and relays the client's audio, video, and script data messages (captions
-and enhanced-RTMP multitrack included) to a remote server unchanged, with their
-timestamps. It takes the remote publish still being opened and starts it once
+`accept` and relays the client's audio, video, and AMF0 script data messages
+(captions and enhanced-RTMP multitrack included) to a remote server unchanged, with
+their timestamps. A data message `kodecs-rtmp` cannot decode as AMF0 (an AMF3 body,
+or AMF0 values such as dates and long strings) ends the publish, as it does for `accept`. It takes the remote publish still being opened and starts it once
 the broadcast path is reserved: the client hears it succeeded only once the
 remote agreed, is rejected when the remote refuses, and a client that leaves
 first drops the dial unfinished:

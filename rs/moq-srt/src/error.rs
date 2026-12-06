@@ -21,6 +21,14 @@ pub enum Error {
 	/// The remote resource contains delimiters reserved by the SRT stream-id syntax.
 	#[error("invalid SRT resource: {0}")]
 	InvalidResource(String),
+
+	/// A passphrase of this many bytes, outside the 10 to 79 SRT takes.
+	#[error("an SRT passphrase is 10 to 79 bytes, not {0}")]
+	InvalidPassphrase(usize),
+
+	/// The caller encrypts, but was accepted without a passphrase, so it was refused.
+	#[error("the SRT caller encrypts, but no passphrase was given")]
+	Encrypted,
 }
 
 impl From<std::io::Error> for Error {

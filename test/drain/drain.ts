@@ -165,7 +165,7 @@ void (async () => {
 				ended = "the subscription finished";
 				return;
 			}
-			const text = await group.readString();
+			const text = await group.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload));
 			if (text !== String(group.start)) {
 				corrupt ??= `group ${group.start} carried ${text}`;
 				return;

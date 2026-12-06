@@ -101,62 +101,75 @@ func (r *Request) Cancel() {
 	r.inner.Cancel()
 }
 
-// ServerOption configures a server created with Listen.
-type ServerOption func(*serverConfig)
-
-type serverConfig struct {
-	tlsCert     []string
-	tlsKey      []string
-	tlsGenerate []string
-	versions    []string
-	quic        QUICConfig
-	publish     *OriginProducer
-	consume     *OriginProducer
+// ServerConfig configures a server created with Listen, mirroring moq-ffi's
+// MoqServerConfig as ClientConfig does MoqClientConfig. Empty and nil fields keep
+// the native defaults.
+type ServerConfig struct {
+	// Bind is the address to bind, e.g. "127.0.0.1:4443", "[::]:443", or
+	// "localhost:0". Empty binds "[::]:443".
+	Bind string
+	// Versions restricts the protocol versions accepted, spelled like
+	// "moq-lite-03". Empty accepts every supported version.
+	Versions []string
+	// TLS is the served TLS identity.
+	TLS ServerTLS
+	// QUIC tunes the QUIC transport of every incoming connection, as
+	// ClientConfig.QUIC does for a client; Keylog without SSLKEYLOGFILE fails Listen.
+	QUIC QUICConfig
+	// Implementation is your own space-separated "name/version" product tokens,
+	// advertised ahead of this module's, as ClientConfig.Implementation is.
+	Implementation string
+	// Publish is the origin whose broadcasts are served to every incoming
+	// session: create routes on it to publish. With neither Publish nor Consume
+	// set, each session gets its own fresh origin.
+	Publish *OriginProducer
+	// Consume is the origin that receives broadcasts published by incoming
+	// sessions. Pass the publish origin here too, created with OriginConfig.Proxy,
+	// to let sessions see each other's broadcasts.
+	Consume *OriginProducer
 }
 
-// WithTLSCert sets paths to TLS certificate chains.
-func WithTLSCert(paths ...string) ServerOption {
-	return func(c *serverConfig) { c.tlsCert = paths }
+// ServerTLS is the served TLS identity for a ServerConfig.
+type ServerTLS struct {
+	// Cert is PEM certificate chain files, one per identity, paired with Key in order.
+	Cert []string
+	// Key is PEM private key files, paired with Cert in order.
+	Key []string
+	// Generate is hostnames to generate a self-signed certificate for. Clients
+	// must pin its fingerprint (Server.CertFingerprints) or skip verification.
+	Generate []string
 }
 
-// WithTLSKey sets paths to TLS private keys.
-func WithTLSKey(paths ...string) ServerOption {
-	return func(c *serverConfig) { c.tlsKey = paths }
-}
-
-// WithTLSGenerate generates a self-signed certificate for the given hostnames.
-func WithTLSGenerate(hostnames ...string) ServerOption {
-	return func(c *serverConfig) { c.tlsGenerate = hostnames }
-}
-
-// WithServerVersions restricts the protocol versions accepted, spelled like
-// "moq-lite-03". By default every supported version is accepted.
-func WithServerVersions(versions ...string) ServerOption {
-	accepted := append([]string(nil), versions...)
-	return func(c *serverConfig) { c.versions = accepted }
-}
-
-// WithServerQUIC tunes the QUIC transport of every incoming connection, as ClientConfig.QUIC
-// does for a client; on Keylog without SSLKEYLOGFILE fails Listen.
-func WithServerQUIC(config QUICConfig) ServerOption {
-	return func(c *serverConfig) { c.quic = config }
-}
-
-// WithServerPublishOrigin sets the origin whose broadcasts are served to every incoming
-// session: create routes on it to publish. Without it, each session gets its own fresh origin.
-func WithServerPublishOrigin(o *OriginProducer) ServerOption {
-	return func(c *serverConfig) { c.publish = o }
-}
-
-// WithServerConsumeOrigin sets the origin that receives broadcasts published by incoming
-// sessions. Without it, each session gets its own fresh origin; pass the publish origin here
-// too, created with OriginConfig.Proxy, to let sessions see each other's broadcasts.
-func WithServerConsumeOrigin(o *OriginProducer) ServerOption {
-	return func(c *serverConfig) { c.consume = o }
+func (c ServerConfig) ffi() (ffi.MoqServerConfig, error) {
+	quic, err := c.QUIC.ffi()
+	if err != nil {
+		return ffi.MoqServerConfig{}, err
+	}
+	cfg := ffi.MoqServerConfig{
+		Versions: c.Versions,
+		Tls: ffi.MoqServerTls{
+			Cert:     c.TLS.Cert,
+			Key:      c.TLS.Key,
+			Generate: c.TLS.Generate,
+		},
+		Quic:           quic,
+		Implementation: productTokens(c.Implementation),
+	}
+	// Go's empty string is the native null, which binds the default address.
+	if c.Bind != "" {
+		cfg.Bind = &c.Bind
+	}
+	if c.Publish != nil {
+		cfg.Publish = &c.Publish.inner
+	}
+	if c.Consume != nil {
+		cfg.Consume = &c.Consume.inner
+	}
+	return cfg, nil
 }
 
 // Server accepts incoming sessions. Sessions are isolated from each other unless the
-// server is given shared origins (WithServerPublishOrigin, WithServerConsumeOrigin).
+// server is given shared origins (ServerConfig.Publish, ServerConfig.Consume).
 type Server struct {
 	inner     *ffi.MoqServer
 	localAddr string
@@ -164,35 +177,13 @@ type Server struct {
 }
 
 // Listen binds the server and starts accepting. Cancel ctx to abort the bind.
-func Listen(ctx context.Context, bind string, opts ...ServerOption) (*Server, error) {
-	var cfg serverConfig
-	for _, opt := range opts {
-		opt(&cfg)
-	}
-	quic, err := cfg.quic.ffi()
+func Listen(ctx context.Context, config ServerConfig) (*Server, error) {
+	native, err := config.ffi()
 	if err != nil {
 		return nil, err
 	}
 
-	config := ffi.MoqServerConfig{
-		Bind:     &bind,
-		Versions: cfg.versions,
-		Tls: ffi.MoqServerTls{
-			Cert:     cfg.tlsCert,
-			Key:      cfg.tlsKey,
-			Generate: cfg.tlsGenerate,
-		},
-		Quic:           quic,
-		Implementation: &implementation,
-	}
-	if cfg.publish != nil {
-		config.Publish = &cfg.publish.inner
-	}
-	if cfg.consume != nil {
-		config.Consume = &cfg.consume.inner
-	}
-
-	inner, err := ffi.NewMoqServer(config)
+	inner, err := ffi.NewMoqServer(native)
 	if err != nil {
 		return nil, err
 	}

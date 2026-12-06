@@ -141,7 +141,9 @@ impl<O: Output> Media<O> {
 		broadcast: moq_net::broadcast::Consumer,
 		device: &tokio::sync::OnceCell<O::Speaker>,
 	) -> anyhow::Result<()> {
-		let source = moq_mux::Source::new(self.origin.clone(), broadcast.clone());
+		// The follower hands out each identity, so the source never moves off this one. The
+		// siblings its catalog names follow a cold claim onto its job.
+		let source = moq_mux::Source::pinned(self.origin.clone(), broadcast.clone());
 		let format = self.args.catalog_format(&self.broadcast);
 		let mut echo = self
 			.echo
@@ -724,7 +726,7 @@ impl<O: Output> Media<O> {
 			source,
 			"video",
 			arranged,
-			|rendition, name, config, reference| async move {
+			|binding, name, config, reference| async move {
 				// The window's renderer refuses a GPU surface it cannot import, so
 				// the decoder downloads those instead, all of them on a device
 				// that imports none.
@@ -739,14 +741,15 @@ impl<O: Output> Media<O> {
 					max: Some(self.args.video_delay()),
 				};
 				let playout = moq_mux::container::Playout::new(delay, Duration::ZERO);
-				let track = rendition.track(hang::catalog::Reference::track(&config, &name))?;
 				// The whole delay from the first request, so a cold join never states a
 				// zero minimum before the container's update. A live join: the default
 				// range has no start, so the stated minimum places it behind each hop's
 				// live edge, never at a warm copy's backlog, so it names no cached group
-				// for the shared publisher subscription to rewind to.
-				let subscriber = track
+				// for the shared publisher subscription to rewind to. Through the binding,
+				// which follows a cold claim onto its job.
+				let (_, subscriber) = binding
 					.subscribe(
+						hang::catalog::Reference::track(&config, &name),
 						playout
 							.subscription(moq_net::track::Subscription::default().with_ranges([
 								moq_net::track::Range::ALL.with_priority(hang::catalog::PRIORITY.video),
@@ -789,7 +792,7 @@ impl<O: Output> Media<O> {
 			source,
 			"audio",
 			candidates,
-			|rendition, name, config, reference| async move {
+			|binding, name, config, reference| async move {
 				let mut decode = moq_audio::decode::Options::new();
 				decode.start = moq_audio::decode::Start::Latest;
 				// Floored: the speaker holds at least AUDIO_BUFFER_MIN whatever was
@@ -804,7 +807,8 @@ impl<O: Output> Media<O> {
 				// The sink and the frame-duration math below both assume f32,
 				// so ask for it rather than inheriting the decoder default.
 				decode.output.format = moq_audio::Format::F32;
-				let consumer = moq_audio::decode::Consumer::new(&rendition, &config, &name, decode).await?;
+				// Through the binding, which follows a cold claim onto its job.
+				let consumer = moq_audio::decode::Consumer::from_binding(&binding, &config, &name, decode).await?;
 				Ok(AudioReady {
 					name,
 					reference,
@@ -831,7 +835,7 @@ async fn open_first<C, T, F>(
 	source: &moq_mux::Source,
 	kind: &str,
 	candidates: Vec<(String, C, Track)>,
-	mut open: impl FnMut(moq_net::broadcast::Consumer, String, C, Track) -> F,
+	mut open: impl FnMut(moq_mux::Binding, String, C, Track) -> F,
 ) -> Opened<T>
 where
 	C: hang::catalog::Reference + Clone,
@@ -881,9 +885,9 @@ where
 					*attempt = Attempt::Rejected;
 					reject(name, &err);
 				}
-				Poll::Ready(Ok(rendition)) => {
+				Poll::Ready(Ok(_)) => {
 					*attempt = Attempt::Opening;
-					let opening = open(rendition, name.clone(), config.clone(), reference.clone());
+					let opening = open(binding.clone(), name.clone(), config.clone(), reference.clone());
 					attempts.push(Box::pin(async move { (index, opening.await) }));
 					break;
 				}
@@ -1983,13 +1987,13 @@ mod tests {
 		backpressure.set_latency(Duration::from_millis(100), Duration::from_secs(2));
 		let mut write = |index: u64| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_millis(index * 20).unwrap(),
-					decode: None,
-					duration: None,
-					payload: vec![0; 960 * 4].into(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_millis(index * 20).unwrap(),
+						vec![0; 960 * 4],
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		};
 		for index in 0..3u64 {
@@ -2719,13 +2723,14 @@ mod tests {
 			if at % 20 == 0 && at < 1_200 {
 				let index = at / 20;
 				video
-					.write(moq_mux::container::Frame {
-						timestamp: moq_net::Timestamp::from_millis(at).unwrap(),
-						decode: None,
-						duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
-						keyframe: index == 0,
-						payload: Bytes::from_static(b"picture"),
-					})
+					.write(
+						moq_mux::container::Frame::new(
+							moq_net::Timestamp::from_millis(at).unwrap(),
+							Bytes::from_static(b"picture"),
+						)
+						.with_keyframe(index == 0)
+						.with_duration(Some(moq_net::Timestamp::from_millis(20).unwrap())),
+					)
 					.unwrap();
 				// Audio stops after 200 ms; its backlog lands in one late burst at 800 ms.
 				if !(10..=40).contains(&index) {
@@ -2863,12 +2868,13 @@ mod tests {
 			moq_mux::container::Consumer::new(subscriber, Wire::legacy(moq_mux::container::Kind::Video)),
 			Buffered(Vec::new(), Default::default()),
 		));
-		let picture = |index: u64, keyframe: bool| moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_millis(index * 20).unwrap(),
-			decode: None,
-			duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
-			keyframe,
-			payload: Bytes::from_static(b"picture"),
+		let picture = |index: u64, keyframe: bool| {
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_millis(index * 20).unwrap(),
+				Bytes::from_static(b"picture"),
+			)
+			.with_duration(moq_net::Timestamp::from_millis(20).unwrap())
+			.with_keyframe(keyframe)
 		};
 		for index in 0..3 {
 			let mut pcm = packet(index, 0.25);
@@ -3013,15 +3019,15 @@ mod tests {
 				.finish()
 				.await;
 		});
-		let pcm = |micros: u64, samples: usize, sample: f32| moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			duration: Some(moq_net::Timestamp::from_scale(samples as u64, 44_100).unwrap()),
-			keyframe: true,
-			payload: std::iter::repeat_n(sample.to_le_bytes(), samples)
-				.flatten()
-				.collect::<Vec<_>>()
-				.into(),
+		let pcm = |micros: u64, samples: usize, sample: f32| {
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_micros(micros).unwrap(),
+				std::iter::repeat_n(sample.to_le_bytes(), samples)
+					.flatten()
+					.collect::<Vec<_>>(),
+			)
+			.with_keyframe(true)
+			.with_duration(Some(moq_net::Timestamp::from_scale(samples as u64, 44_100).unwrap()))
 		};
 		for index in 0..4 {
 			producer.write(pcm(index * 23_220, 1024, 0.25)).unwrap();
@@ -3170,12 +3176,13 @@ mod tests {
 			moq_mux::container::Consumer::new(subscriber, Wire::legacy(moq_mux::container::Kind::Video)),
 			Passthrough(None),
 		));
-		let picture = |millis: u64, keyframe: bool| moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_millis(millis).unwrap(),
-			decode: None,
-			duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
-			keyframe,
-			payload: Bytes::from_static(b"picture"),
+		let picture = |millis: u64, keyframe: bool| {
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_millis(millis).unwrap(),
+				Bytes::from_static(b"picture"),
+			)
+			.with_keyframe(keyframe)
+			.with_duration(Some(moq_net::Timestamp::from_millis(20).unwrap()))
 		};
 		let mut video = Some(video);
 		let mut _finished = None;
@@ -3236,13 +3243,11 @@ mod tests {
 		let payload: Vec<u8> = std::iter::repeat_n(sample.to_le_bytes(), PACKET as usize)
 			.flatten()
 			.collect();
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_scale(index * PACKET, SAMPLE_RATE as u64).unwrap(),
-			decode: None,
-			duration: None,
-			payload: Bytes::from(payload),
-			keyframe: true,
-		}
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_scale(index * PACKET, SAMPLE_RATE as u64).unwrap(),
+			Bytes::from(payload),
+		)
+		.with_keyframe(true)
 	}
 
 	fn media(origin: &moq_net::origin::Producer, delay: Duration, output: Recorder) -> Media<Recorder> {
@@ -3289,7 +3294,7 @@ mod tests {
 					// An unknown bitrate ranks below a known one without falsifying PCM metadata.
 					catalog.audio.renditions.get_mut("low").unwrap().bitrate = None;
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		for index in 10..40 {
@@ -3323,7 +3328,7 @@ mod tests {
 					config.broadcast = Some(moq_net::path::Relative::new("./portrait").unwrap());
 					catalog.video.renditions.insert("tall".to_string(), config);
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		let mut audio = rendition(broadcast.broadcast(), &catalog, "audio");
@@ -3360,7 +3365,7 @@ mod tests {
 				|catalog| {
 					catalog.audio.renditions.insert("high".to_string(), config);
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 
@@ -3590,7 +3595,7 @@ mod tests {
 					|catalog| {
 						catalog.audio.renditions.insert("main".to_string(), config);
 					},
-					catalog.next_timestamp(),
+					None,
 				)
 				.unwrap();
 		};
@@ -3859,7 +3864,7 @@ mod tests {
 				|catalog| {
 					catalog.audio.renditions.get_mut("audio").unwrap().bitrate = Some(u64::from(SAMPLE_RATE) * 32);
 				},
-				catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 		let _finished = audio.finish().unwrap();
@@ -4086,19 +4091,13 @@ mod tests {
 			encoder.encode(&frame).unwrap();
 			while let Some(encoded) = encoder.receive().unwrap() {
 				producer
-					.write(moq_mux::container::Frame {
-						timestamp: encoded.timestamp,
-						decode: None,
-						duration: None,
-						payload: encoded.payload,
-						keyframe: index == 0,
-					})
+					.write(moq_mux::container::Frame::new(encoded.timestamp, encoded.payload).with_keyframe(index == 0))
 					.unwrap();
 			}
 		}
 		let _finished = producer.finish().unwrap();
 		let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,

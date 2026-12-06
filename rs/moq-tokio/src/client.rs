@@ -20,7 +20,7 @@ use url::Url;
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Config {
-	/// The dial side of the endpoint: where to connect and how to be trusted.
+	/// The dial template: how to reach a peer and be trusted, whichever peer it is.
 	pub connect: crate::connect::Config,
 
 	/// QUIC socket and transport settings, shared with [`crate::Server`].
@@ -44,6 +44,50 @@ pub enum Sim {
 	Network(crate::sim::Network),
 }
 
+/// What each connection a [`Client`] opens presents to its peer, set with
+/// [`Client::with_credentials`]. Each kind replaces the others.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum Credentials {
+	/// Text tokens, as [`Target::tokens`](crate::connect::Target::tokens) holds them. The
+	/// first is the connection credential, riding SETUP; each other rides its own AUTH
+	/// stream. Change a live connection's with [`Connection::tokens`](crate::Connection::tokens).
+	Tokens(Vec<moq_net::auth::Token>),
+	/// Ask for the tokens of every dial as it starts, for a credential that must be fresh
+	/// when it is presented. See [`Dials`](crate::connection::Dials).
+	///
+	/// They serve one connection: the first this client or a clone of it connects takes them,
+	/// and a later one ends at once with [`Failure::Taken`](moq_net::reconnect::Failure::Taken).
+	Dials(crate::connection::Dials),
+	/// One SETUP token that text tokens cannot hold: one that is not text, or that needs
+	/// its own Token Type, such as a CBOR token. See [`moq_net::Client::with_token`].
+	Setup(moq_net::setup::Token),
+}
+
+impl Default for Credentials {
+	fn default() -> Self {
+		Self::Tokens(Vec::new())
+	}
+}
+
+impl From<Vec<moq_net::auth::Token>> for Credentials {
+	fn from(tokens: Vec<moq_net::auth::Token>) -> Self {
+		Self::Tokens(tokens)
+	}
+}
+
+impl From<crate::connection::Dials> for Credentials {
+	fn from(dials: crate::connection::Dials) -> Self {
+		Self::Dials(dials)
+	}
+}
+
+impl From<moq_net::setup::Token> for Credentials {
+	fn from(token: moq_net::setup::Token) -> Self {
+		Self::Setup(token)
+	}
+}
+
 impl Config {
 	/// Build the [`Client`] this config describes.
 	pub fn init(self) -> crate::Result<Client> {
@@ -64,12 +108,8 @@ pub struct Client {
 	/// raw TCP/UDS qmux and WebSocket). Resolved once in [`Client::new`] so the ALPN list
 	/// can't diverge between transports.
 	pub(crate) versions: moq_net::Versions,
-	/// The URL from [`connect.url`](crate::connect::Config::url), dialed by [`Client::publish`] / [`Client::consume`].
-	connect: Option<Url>,
-	/// The credentials each new connection starts presenting.
-	pub(crate) tokens: Vec<moq_net::auth::Token>,
-	/// Where the next connection asks for each dial's tokens instead, from [`Client::with_dials`].
-	pub(crate) dials: Option<crate::connection::Dials>,
+	/// What each new connection presents, from [`Client::with_credentials`].
+	pub(crate) credentials: Credentials,
 	/// The connect deadline, backoff, and GOAWAY handling each [`Connection`](crate::Connection) runs under.
 	pub(crate) policy: moq_net::reconnect::Config,
 	/// Whether dials present an mTLS client certificate, refusing schemes that can't.
@@ -191,9 +231,7 @@ impl Client {
 			moq,
 			peer_node: None,
 			versions,
-			connect: config.url,
-			tokens: config.tokens,
-			dials: None,
+			credentials: Credentials::default(),
 			policy,
 			client_cert,
 			failover_delay,
@@ -267,33 +305,10 @@ impl Client {
 		self
 	}
 
-	/// Present `token` in SETUP on every session this client dials; see
-	/// [`moq_net::Client::with_token`].
-	///
-	/// For a credential [`connect.tokens`](crate::connect::Config::tokens) cannot hold:
-	/// one that is not text, or that needs its own Token Type, such as a CBOR token. A
-	/// connect token a dial presents in SETUP replaces it for that dial.
-	pub fn with_token(mut self, token: moq_net::setup::Token) -> Self {
-		self.moq = self.moq.with_token(token);
-		self
-	}
-
-	/// Replace the tokens each new [`Connection`](crate::Connection) starts presenting, as
-	/// [`connect.tokens`](crate::connect::Config::tokens) sets them; change a live
-	/// connection's with [`Connection::tokens`](crate::Connection::tokens).
-	pub fn with_tokens(mut self, tokens: Vec<moq_net::auth::Token>) -> Self {
-		self.tokens = tokens;
-		self
-	}
-
-	/// Ask `dials` for the tokens of every dial the next [`Connection`](crate::Connection) makes, as the dial starts,
-	/// instead of presenting [`with_tokens`](Self::with_tokens)' fixed ones: for a credential that
-	/// must be fresh when it is presented. See [`Dials`](crate::connection::Dials).
-	///
-	/// They serve one connection: the first this client or a clone of it connects takes them,
-	/// and a later one ends at once with [`Failure::Taken`](moq_net::reconnect::Failure::Taken).
-	pub fn with_dials(mut self, dials: crate::connection::Dials) -> Self {
-		self.dials = Some(dials);
+	/// Choose what each new [`Connection`](crate::Connection) presents to its peer, replacing
+	/// whatever was chosen before; see [`Credentials`]. Defaults to no tokens.
+	pub fn with_credentials(mut self, credentials: impl Into<Credentials>) -> Self {
+		self.credentials = credentials.into();
 		self
 	}
 
@@ -394,29 +409,6 @@ impl Client {
 		if let Some(quic) = self.quic {
 			quic.close().await;
 		}
-	}
-
-	/// Connect to the configured [`connect.url`](crate::connect::Config::url) URL, publishing
-	/// `origin` to it.
-	///
-	/// Returns `None` when no `--connect` URL was configured, so a caller
-	/// that may run server-only doesn't have to branch on the URL itself.
-	pub fn publish(self, origin: moq_net::origin::Consumer) -> Option<Connecting> {
-		let url = self.connect.clone()?;
-		Some(self.with_publisher(origin).connect(url))
-	}
-
-	/// Connect to the configured [`connect.url`](crate::connect::Config::url) URL, consuming its
-	/// broadcasts into `origin`.
-	///
-	/// A session drop closes and unannounces the broadcasts it fed; the reconnect
-	/// loop re-announces them once a replacement session attaches. Applications
-	/// observe the outage rather than reading from a stale route.
-	///
-	/// Returns `None` when no `--connect` URL was configured.
-	pub fn consume(self, origin: moq_net::origin::Producer) -> Option<Connecting> {
-		let url = self.connect.clone()?;
-		Some(self.with_subscriber(origin).connect(url))
 	}
 
 	/// Dial one attempt of a [`Connection`](crate::Connection)'s policy and complete the MoQ handshake,
@@ -880,8 +872,8 @@ mod tests {
 		}
 	}
 
-	/// A token set on the client reaches the peer's SETUP with its type and bytes intact,
-	/// on every connection, unless a connect token takes its place.
+	/// A SETUP token reaches the peer's SETUP with its type and bytes intact, on every
+	/// connection, until text tokens replace it.
 	#[tokio::test]
 	async fn a_token_keeps_its_type_and_bytes() {
 		kio::clock::host_time(); // real TCP sockets
@@ -905,7 +897,7 @@ mod tests {
 			.init(Default::default())
 			.unwrap()
 			.with_reconnect(false)
-			.with_token(token.clone());
+			.with_credentials(token.clone());
 		let url: Url = format!("tcp://{addr}/").parse().unwrap();
 
 		for round in 0..2 {
@@ -916,14 +908,8 @@ mod tests {
 			let _connection = connection.await.unwrap();
 		}
 
-		// A connect token takes its place in SETUP.
-		let mut config: crate::connect::Config = toml::from_str(r#"tokens = ["text"]"#).unwrap();
-		config.version = vec![version];
-		let client = config
-			.init(Default::default())
-			.unwrap()
-			.with_reconnect(false)
-			.with_token(token);
+		// Text tokens replace it, the first taking its place in SETUP.
+		let client = client.with_credentials(vec!["text".parse::<moq_net::auth::Token>().unwrap()]);
 		let connection = client.connect(url);
 		let request = listener.accept().await.unwrap();
 		let text = moq_net::setup::Token {
@@ -943,18 +929,26 @@ mod tests {
 	#[usage(settings)]
 	struct Cli {
 		#[usage(flatten)]
-		config: crate::connect::Config,
+		dial: crate::connect::Peer,
 	}
 
 	impl Cli {
-		fn config_from<I, T>(args: I) -> crate::connect::Config
+		fn dial_from<I, T>(args: I) -> crate::connect::Peer
 		where
 			I: IntoIterator<Item = T>,
 			T: Into<std::ffi::OsString> + Clone,
 		{
 			let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
 			let args: Vec<_> = args.iter().map(std::ffi::OsString::as_os_str).collect();
-			Cli::try_parse_from(&args).expect("valid test arguments").config
+			Cli::try_parse_from(&args).expect("valid test arguments").dial
+		}
+
+		fn config_from<I, T>(args: I) -> crate::connect::Config
+		where
+			I: IntoIterator<Item = T>,
+			T: Into<std::ffi::OsString> + Clone,
+		{
+			Self::dial_from(args).config
 		}
 	}
 
@@ -962,7 +956,7 @@ mod tests {
 	/// one row per value shape.
 	#[test]
 	fn test_toml_survives_update_from() {
-		let default = format!("{:?}", crate::connect::Config::default());
+		let default = format!("{:?}", crate::connect::Peer::default());
 		for toml in [
 			"tls.insecure = true",
 			r#"resolution_delay = "10ms""#,
@@ -972,13 +966,13 @@ mod tests {
 			r#"bind = "127.0.0.1:1234""#,
 			r#"tls.host_name = "example.host""#,
 		] {
-			let config: crate::connect::Config = toml::from_str(toml).unwrap();
-			let loaded = format!("{config:?}");
+			let dial: crate::connect::Peer = toml::from_str(toml).unwrap();
+			let loaded = format!("{dial:?}");
 			assert_ne!(loaded, default, "{toml} must set a value");
 
-			let mut cli = Cli { config };
+			let mut cli = Cli { dial };
 			cli.update_from(&[]);
-			assert_eq!(format!("{:?}", cli.config), loaded, "{toml}");
+			assert_eq!(format!("{:?}", cli.dial), loaded, "{toml}");
 		}
 	}
 
@@ -1056,13 +1050,44 @@ mod tests {
 	/// Tokens repeat, keep their order, and are refused when empty.
 	#[test]
 	fn test_connect_tokens() {
-		let config = Cli::config_from(["test", "--connect-token", "first", "--connect-token", "second"]);
-		let tokens: Vec<&str> = config.tokens.iter().map(moq_net::auth::Token::as_str).collect();
+		let dial = Cli::dial_from(["test", "--connect-token", "first", "--connect-token", "second"]);
+		let tokens: Vec<&str> = dial.target.tokens.iter().map(moq_net::auth::Token::as_str).collect();
 		assert_eq!(tokens, ["first", "second"]);
 
-		let config: crate::connect::Config = toml::from_str(r#"tokens = ["first"]"#).unwrap();
-		assert_eq!(config.tokens.len(), 1);
-		assert!(toml::from_str::<crate::connect::Config>(r#"tokens = [""]"#).is_err());
+		let dial: crate::connect::Peer = toml::from_str(r#"tokens = ["first"]"#).unwrap();
+		assert_eq!(dial.target.tokens.len(), 1);
+		assert!(toml::from_str::<crate::connect::Peer>(r#"tokens = [""]"#).is_err());
+	}
+
+	/// A `[connect]` section holds the target and the template side by side, round-trips,
+	/// and still refuses a key neither half knows. The template alone refuses the target's keys.
+	#[test]
+	fn a_dial_section_flattens_target_and_template() {
+		let text = r#"
+url = "https://relay.example/anon"
+tokens = ["first"]
+race = "1s"
+tls.insecure = true
+"#;
+		let dial: crate::connect::Peer = toml::from_str(text).expect("parse");
+		assert_eq!(
+			dial.target.url.as_ref().map(Url::as_str),
+			Some("https://relay.example/anon")
+		);
+		assert_eq!(dial.target.tokens.len(), 1);
+		assert_eq!(dial.config.resolve().race, std::time::Duration::from_secs(1));
+		assert_eq!(dial.config.tls.insecure, Some(true));
+
+		let round: crate::connect::Peer = toml::from_str(&toml::to_string(&dial).unwrap()).expect("round trip");
+		assert_eq!(format!("{round:?}"), format!("{dial:?}"));
+
+		for unknown in ["typo = 1", "tls.typo = true"] {
+			assert!(
+				toml::from_str::<crate::connect::Peer>(unknown).is_err(),
+				"{unknown} should be refused"
+			);
+		}
+		assert!(toml::from_str::<crate::connect::Config>(r#"url = "https://relay.example/""#).is_err());
 	}
 
 	#[test]
