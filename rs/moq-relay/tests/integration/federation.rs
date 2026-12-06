@@ -167,7 +167,12 @@ async fn read(origin: &origin::Producer, path: &str) {
 }
 
 /// The cost of the route `origin` serves `path` by, once `ready` accepts it.
-async fn cost_when(step: &str, origin: &origin::Producer, path: &str, ready: impl Fn(Option<u64>) -> bool) -> Option<u64> {
+async fn cost_when(
+	step: &str,
+	origin: &origin::Producer,
+	path: &str,
+	ready: impl Fn(Option<u64>) -> bool,
+) -> Option<u64> {
 	kio::clock::timeout(TIMEOUT, async {
 		loop {
 			let mut changes = origin.consume().routes();
@@ -273,9 +278,15 @@ fn a_partition_heals_onto_the_local_route() {
 		Reader::new(&local1.origin, "tenant-a/cam").await.next().await;
 
 		net.link_up("local1", "local2");
-		cost_when("the local route again", &local1.origin, "tenant-a/cam", |cost| cost == local).await;
+		cost_when("the local route again", &local1.origin, "tenant-a/cam", |cost| {
+			cost == local
+		})
+		.await;
 		Reader::new(&local1.origin, "tenant-a/cam").await.next().await;
-		assert!(through_cdn > local, "{through_cdn:?} through the CDN, {local:?} locally");
+		assert!(
+			through_cdn > local,
+			"{through_cdn:?} through the CDN, {local:?} locally"
+		);
 	});
 }
 
@@ -297,20 +308,32 @@ fn one_copy_crosses_the_primary_uplink_and_fails_over() {
 
 		let _live = publish(&cdn.origin, "tenant-a/live");
 		// Through the primary: its uplink plus the local link, though the backup's own costs 5.
-		cost_when("the backup relay reads through the primary", &backup.origin, "tenant-a/live", |cost| {
-			cost == Some(11)
-		})
+		cost_when(
+			"the backup relay reads through the primary",
+			&backup.origin,
+			"tenant-a/live",
+			|cost| cost == Some(11),
+		)
 		.await;
-		cost_when("the primary reads its own uplink", &primary.origin, "tenant-a/live", |cost| cost == Some(10)).await;
+		cost_when(
+			"the primary reads its own uplink",
+			&primary.origin,
+			"tenant-a/live",
+			|cost| cost == Some(10),
+		)
+		.await;
 		let mut at_primary = Reader::new(&primary.origin, "tenant-a/live").await;
 		let mut at_backup = Reader::new(&backup.origin, "tenant-a/live").await;
 		at_primary.next().await;
 		at_backup.next().await;
 
 		net.link_down("primary", "cdn");
-		cost_when("the backup relay fails over to its own uplink", &backup.origin, "tenant-a/live", |cost| {
-			cost == Some(5)
-		})
+		cost_when(
+			"the backup relay fails over to its own uplink",
+			&backup.origin,
+			"tenant-a/live",
+			|cost| cost == Some(5),
+		)
 		.await;
 		Reader::new(&backup.origin, "tenant-a/live").await.next().await;
 		Reader::new(&primary.origin, "tenant-a/live").await.next().await;
@@ -353,7 +376,10 @@ fn nested_scoped_federation() {
 
 /// The prefixes `paths` name.
 fn prefixes(paths: &[&str]) -> moq_net::Prefixes {
-	paths.iter().map(|path| path.parse::<moq_net::Prefix>().unwrap()).collect()
+	paths
+		.iter()
+		.map(|path| path.parse::<moq_net::Prefix>().unwrap())
+		.collect()
 }
 
 /// Overlapping grants at the CDN, one link's whole tenant and another's `team` subtree:
@@ -367,10 +393,19 @@ fn grants_and_link_scopes_bound_what_crosses() {
 		let whole = relay(
 			&net,
 			"whole",
-			vec![uplink(&net, "cdn").with_import(prefixes(&["live"])).with_export(prefixes(&["cams"]))],
+			vec![
+				uplink(&net, "cdn")
+					.with_import(prefixes(&["live"]))
+					.with_export(prefixes(&["cams"])),
+			],
 		)
 		.await;
-		let team = relay(&net, "team", vec![at(&net, "cdn", "team").with_upstream(true).with_root(TENANT)]).await;
+		let team = relay(
+			&net,
+			"team",
+			vec![at(&net, "cdn", "team").with_upstream(true).with_root(TENANT)],
+		)
+		.await;
 
 		let _team = publish(&team.origin, "tenant-a/team/cam");
 		let _outside = publish(&team.origin, "tenant-a/other/cam");
@@ -388,9 +423,18 @@ fn grants_and_link_scopes_bound_what_crosses() {
 			!routes(&cdn.origin, "tenant-a/other/cam").await,
 			"a claim outside the team grant crossed"
 		);
-		assert!(!routes(&cdn.origin, "tenant-a/mics/b").await, "the link exported past its export");
-		assert!(!routes(&whole.origin, "tenant-a/vod/y").await, "the link imported past its import");
-		assert!(!routes(&team.origin, "tenant-a/live/x").await, "the team grant leaked the tenant");
+		assert!(
+			!routes(&cdn.origin, "tenant-a/mics/b").await,
+			"the link exported past its export"
+		);
+		assert!(
+			!routes(&whole.origin, "tenant-a/vod/y").await,
+			"the link imported past its import"
+		);
+		assert!(
+			!routes(&team.origin, "tenant-a/live/x").await,
+			"the team grant leaked the tenant"
+		);
 	});
 }
 
@@ -428,7 +472,10 @@ fn two_uplinks_are_two_claims_of_one_instance() {
 
 		drop(cam);
 		for (name, origin) in [("cdn1", &cdn1.origin), ("cdn2", &cdn2.origin), ("local", &local.origin)] {
-			assert!(!routes(origin, "tenant-a/cam").await, "{name} kept a withdrawn broadcast");
+			assert!(
+				!routes(origin, "tenant-a/cam").await,
+				"{name} kept a withdrawn broadcast"
+			);
 		}
 	});
 }
@@ -473,9 +520,12 @@ fn a_restarted_local_relay_is_a_new_instance() {
 				break broadcast;
 			}
 		};
-		assert_ne!(first.info().identity, second.info().identity, "the restart continued the old stream");
+		assert_ne!(
+			first.info().identity,
+			second.info().identity,
+			"the restart continued the old stream"
+		);
 		read(&cdn.origin, "tenant-a/cam").await;
 		steady_reader.next().await;
 	});
 }
-

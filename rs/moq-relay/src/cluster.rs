@@ -314,7 +314,11 @@ impl serde::Serialize for Peer {
 	where
 		S: serde::Serializer,
 	{
-		if self.cost.is_none() && self.token.is_none() && !self.upstream && self.priority.is_none() && self.scope.is_empty()
+		if self.cost.is_none()
+			&& self.token.is_none()
+			&& !self.upstream
+			&& self.priority.is_none()
+			&& self.scope.is_empty()
 		{
 			return serializer.serialize_str(&self.url);
 		}
@@ -2467,8 +2471,10 @@ impl Cluster {
 			// A dial ending is ordinary (that peer went away), but discovery ending is
 			// the relay going blind, so `run_mdns` only returns an error.
 			let priority = self.shared.config.lan.priority();
-			mesh.sources
-				.push(Child::new("LAN discovery", Self::run_mdns(commands, discovery, priority)));
+			mesh.sources.push(Child::new(
+				"LAN discovery",
+				Self::run_mdns(commands, discovery, priority),
+			));
 		}
 
 		Ok(mesh)
@@ -4031,7 +4037,8 @@ mod tests {
 	fn peer_object_priority_and_scope() {
 		let json = r#"{"url":"https://cdn.example/","upstream":true,"priority":-1,"root":"tenant-a","mounts":{"shared":"global/shared"},"import":["live"],"export":["cams"]}"#;
 		let object: Peer = serde_json::from_str(json).expect("parse scoped peer");
-		let prefixes = |prefix: &str| -> moq_net::Prefixes { [prefix.parse::<moq_net::Prefix>().unwrap()].into_iter().collect() };
+		let prefixes =
+			|prefix: &str| -> moq_net::Prefixes { [prefix.parse::<moq_net::Prefix>().unwrap()].into_iter().collect() };
 		let built = Peer::new("https://cdn.example/")
 			.with_upstream(true)
 			.with_priority(-1)
@@ -4074,7 +4081,9 @@ mod tests {
 				.with_mount("a", "b")
 				.with_mount("a/c", "d"),
 		];
-		let err = Cluster::new(Options::new(config)).err().expect("overlapping mounts are refused");
+		let err = Cluster::new(Options::new(config))
+			.err()
+			.expect("overlapping mounts are refused");
 		assert!(format!("{err:#}").contains("cdn.example"), "{err:#}");
 	}
 

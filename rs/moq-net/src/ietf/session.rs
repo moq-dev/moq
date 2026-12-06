@@ -360,8 +360,7 @@ impl Launch {
 		// server's publish origin is everything the peer may read, not what it
 		// intends to push. So is a cluster link's, which serves every broadcast its
 		// origin holds: a grant narrower than that only bounds what crosses.
-		let enforce = (client && !linked)
-			.then(|| EnforceGrant::new(auth.clone(), publisher.clone(), session.clone()));
+		let enforce = (client && !linked).then(|| EnforceGrant::new(auth.clone(), publisher.clone(), session.clone()));
 
 		let mut subscriber = Subscriber::new(
 			runtime.clone(),
