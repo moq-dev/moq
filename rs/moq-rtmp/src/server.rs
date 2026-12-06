@@ -1010,16 +1010,18 @@ impl<S: Stream> Live<S> {
 							.map_err(|_| blocked())??;
 						self.unflushed = false;
 					}
-					// Checked before each read, so input that keeps arriving without audio or
-					// video cannot hold the publish open past the deadline.
-					if kio::clock::Instant::now() >= self.media_deadline {
-						return Err(crate::Error::Session(format!(
-							"peer {peer} sent no RTMP media for {PUBLISH_IDLE_TIMEOUT:?}"
-						)));
-					}
+					let idle = || {
+						crate::Error::Session(format!("peer {peer} sent no RTMP media for {PUBLISH_IDLE_TIMEOUT:?}"))
+					};
+					// Past the deadline, only input already waiting is read, and it must carry media
+					// or the unpublish: a caller that paused past the deadline still gets what the
+					// client sent meanwhile, but input without audio or video cannot hold it open.
+					let expired = kio::clock::Instant::now() >= self.media_deadline;
 					let n = tokio::select! {
+						biased;
 						res = self.stream.read(&mut self.buffer) => res?,
-						_ = kio::clock::sleep_until(self.media_deadline) => continue,
+						_ = kio::clock::sleep_until(self.media_deadline), if !expired => continue,
+						_ = std::future::ready(()), if expired => return Err(idle()),
 					};
 					if n == 0 {
 						return Ok(Next::Disconnected);
@@ -1038,8 +1040,16 @@ impl<S: Stream> Live<S> {
 							)
 						)
 					});
+					let finished = results.iter().any(|result| {
+						matches!(
+							result,
+							ServerSessionResult::RaisedEvent(ServerSessionEvent::PublishStreamFinished { .. })
+						)
+					});
 					if media {
 						self.media_deadline = kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT);
+					} else if expired && !finished {
+						return Err(idle());
 					}
 					self.work.extend(results);
 				}
@@ -4381,6 +4391,26 @@ mod tests {
 		assert!(published.next().await.is_err(), "a silent publisher was not idle");
 		assert_eq!(start.elapsed(), Duration::ZERO);
 		assert!(published.next().await.unwrap().is_none(), "an error was not terminal");
+		stay.abort();
+	}
+
+	/// A caller that pauses past the idle deadline, such as while dialing a replacement
+	/// target, still gets the media the client sent meanwhile instead of an idle error.
+	#[tokio::test(start_paused = true)]
+	async fn open_publish_reads_media_waiting_past_the_deadline() {
+		let (encoder, edge) = tokio::io::duplex(64 * 1024);
+		let stay = tokio::spawn(publish_messages(encoder, one_keyframe(), Leave::Stay));
+		let Request::Publish(publish) = Request::handshake(edge, "127.0.0.1:1935".parse().unwrap())
+			.await
+			.unwrap()
+			.unwrap()
+		else {
+			panic!("expected publish");
+		};
+		let mut published = publish.open().await.unwrap();
+		kio::clock::sleep(PUBLISH_IDLE_TIMEOUT + Duration::from_secs(10)).await;
+		assert!(published.next().await.unwrap().is_some(), "media waiting at the deadline was dropped");
+		assert!(published.next().await.unwrap().is_some());
 		stay.abort();
 	}
 }
