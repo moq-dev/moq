@@ -1,14 +1,22 @@
 # Migrating the Dart moq\_ffi package
 
-## Unreleased
+## 0.4 -> 0.22
+
+### Apple builds are arm64 only ([#10302](https://github.com/moq-dev/moq/pull/10302))
+
+The package ships no native library for Intel Macs (`x86_64-apple-darwin`) or the x86\_64 iOS simulator (`x86_64-apple-ios`), and its build hook fails a build that includes `x86_64` with an unsupported-architecture error. That includes the default `flutter build macos --release`, which is universal, and simulator builds with `ONLY_ACTIVE_ARCH=NO`. Set `EXCLUDED_ARCHS = x86_64` on the macOS Runner target (`macos/Runner/Configs/Release.xcconfig` and `Debug.xcconfig`); for iOS simulator builds, build only the active arch or set `EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64`, and use an arm64 simulator. Intel Macs are no longer a supported build or run target.
+
+### Android requires API 26 ([#9908](https://github.com/moq-dev/moq/pull/9908))
+
+The package's Android build requires Android 8.0 (API 26), since video encode and decode use MediaCodec. Raise the app's `minSdk` to 26, or stay on 0.4. The native library no longer bundles `libc++_shared.so`: an app whose own native code links `c++_shared` packages it itself, as the Android Gradle plugin already does for an app with C++ sources.
 
 ### Separate datagram tracks
 
-Generated bindings now expose separate `MoqDatagramProducer`, `MoqDatagramConsumer`, `MoqDatagramInfo`, `MoqDatagramRequest`, and `MoqDatagramRequests` types. Create or subscribe through the broadcast's datagram methods, write with `append` / `insert`, and read with `recv`; stream-track datagram methods are removed. Demand is aggregate subscriber priority, and the broadcast request handler has a separate `datagrams` queue. Regenerate and rebuild native bindings together with your wrapper.
+Generated bindings expose separate `MoqDatagramProducer`, `MoqDatagramConsumer`, `MoqDatagramInfo`, `MoqDatagramRequest`, and `MoqDatagramRequests` types. Create or subscribe through `MoqBroadcastProducer.createDatagrams(name:, info:)` and `MoqBroadcastConsumer.datagrams(name:)`, write with `MoqDatagramProducer.write(datagram:)`, and read with `recv()`; `MoqTrackProducer.appendDatagram` and `MoqTrackConsumer.recvDatagram` are removed. `MoqDatagram` is `{timestamp, payload}` with no `sequence`, keyed by its timestamp, so give each datagram on a track a unique one. Demand is aggregate subscriber priority, and the broadcast request handler has a separate `datagrams()` queue. Regenerate and rebuild native bindings together with your wrapper.
 
-### Viewer targets are bounded ([#7090](https://github.com/moq-dev/moq/pull/7090))
+### `OutOfRangeMoqException` ([#7090](https://github.com/moq-dev/moq/pull/7090))
 
-Viewer ceilings and PROBE target overrides are refused with the new `OutOfRangeMoqException` once they would sum above 2^53 - 1 bps, the most a PROBE target carries; nothing changes on a refusal. `MoqViewers.watch` and `setTarget` and `MoqViewer.update` throw it. Handle the new variant wherever you match the error exhaustively. Regenerate bindings and rebuild the matching native library together.
+`MoqException` gains `OutOfRangeMoqException`, which `MoqViewers.watch`, `setTarget`, and `MoqViewer.update` throw for a viewer ceiling or PROBE target that would sum above 2^53 - 1 bps. Handle the new variant wherever you match the error exhaustively.
 
 ### Media setup refusals are typed
 

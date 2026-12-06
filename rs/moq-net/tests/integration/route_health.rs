@@ -93,7 +93,7 @@ struct Killed {
 /// unless its standby on `M2` moved the track first. `M2`'s route reaches `E` after the
 /// reader subscribes, or before when `early`.
 async fn silent_kill(budget: Duration, detect: Duration, standby: bool, early: bool) -> Killed {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let (p, o, m1, m2, e) = (
 		relay(1, false),
 		relay(2, false),
@@ -346,7 +346,7 @@ struct Stalled {
 /// With `relapse`, `M1` then delivers again and `M2` stalls, and what `E` observed is from that
 /// second stall on.
 async fn payload_stall(stall: Stall, span: Duration, budget: Duration, standby: bool, relapse: bool) -> Stalled {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let (p, o, m1, m2, e, w) = (
 		relay(1, false),
 		relay(2, false),

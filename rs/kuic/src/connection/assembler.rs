@@ -26,7 +26,7 @@ impl Assembler {
 	}
 
 	/// Get the the next chunk
-	pub(super) fn read(&mut self, max_length: usize) -> Option<Chunk> {
+	pub(super) fn read(&mut self, max_length: usize) -> Option<Bytes> {
 		while self.data.front()?.end() <= self.bytes_read {
 			// Next buffer ends before the current read index
 			let front = self.data.pop_front().unwrap();
@@ -49,7 +49,7 @@ impl Assembler {
 
 		let chunk = if max_length < front.bytes.len() {
 			// Take a prefix of the front buffer and reinsert the remainder
-			let chunk = Chunk::new(front.bytes.split_to(max_length));
+			let chunk = front.bytes.split_to(max_length);
 			front.offset += max_length as u64;
 			let idx = self.data.iter().take_while(|other| **other < front).count();
 			self.data.insert(idx, front);
@@ -57,11 +57,11 @@ impl Assembler {
 		} else {
 			// Take the entirety of the front buffer
 			self.allocated -= front.allocation_size;
-			Chunk::new(front.bytes)
+			front.bytes
 		};
 
-		self.bytes_read += chunk.bytes.len() as u64;
-		self.buffered -= chunk.bytes.len();
+		self.bytes_read += chunk.len() as u64;
+		self.buffered -= chunk.len();
 		Some(chunk)
 	}
 
@@ -231,19 +231,6 @@ impl Assembler {
 	}
 }
 
-/// A chunk of data from the receive stream
-#[derive(Debug, PartialEq, Eq)]
-pub struct Chunk {
-	/// The contents of the chunk
-	pub bytes: Bytes,
-}
-
-impl Chunk {
-	fn new(bytes: Bytes) -> Self {
-		Self { bytes }
-	}
-}
-
 #[derive(Debug, Eq)]
 struct Buffer {
 	offset: u64,
@@ -375,17 +362,17 @@ mod test {
 	#[test]
 	fn assemble_ordered() {
 		let mut x = Assembler::new();
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), None);
 		x.insert(0, Bytes::from_static(b"123"), 3).unwrap();
-		assert_matches!(next(&mut x, 1), Some(y) if &y[..] == b"1");
-		assert_matches!(next(&mut x, 3), Some(y) if &y[..] == b"23");
+		assert_matches!(x.read(1), Some(y) if &y[..] == b"1");
+		assert_matches!(x.read(3), Some(y) if &y[..] == b"23");
 		x.insert(3, Bytes::from_static(b"456"), 3).unwrap();
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"456");
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"456");
 		x.insert(6, Bytes::from_static(b"789"), 3).unwrap();
 		x.insert(9, Bytes::from_static(b"10"), 2).unwrap();
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"789");
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"10");
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"789");
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"10");
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
@@ -393,8 +380,8 @@ mod test {
 		let mut x = Assembler::new();
 		x.insert(0, Bytes::from_static(b"123"), 3).unwrap();
 		x.insert(0, Bytes::from_static(b"123"), 3).unwrap();
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"123");
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"123");
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
@@ -403,8 +390,8 @@ mod test {
 		x.insert(0, Bytes::from_static(b"123"), 3).unwrap();
 		x.insert(0, Bytes::from_static(b"123"), 3).unwrap();
 		x.defragment(0);
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"123");
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"123");
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
@@ -412,8 +399,8 @@ mod test {
 		let mut x = Assembler::new();
 		x.insert(0, Bytes::from_static(b"12345"), 5).unwrap();
 		x.insert(1, Bytes::from_static(b"234"), 3).unwrap();
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"12345");
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"12345");
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
@@ -422,8 +409,8 @@ mod test {
 		x.insert(0, Bytes::from_static(b"12345"), 5).unwrap();
 		x.insert(1, Bytes::from_static(b"234"), 3).unwrap();
 		x.defragment(0);
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"12345");
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"12345");
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
@@ -431,8 +418,8 @@ mod test {
 		let mut x = Assembler::new();
 		x.insert(1, Bytes::from_static(b"234"), 3).unwrap();
 		x.insert(0, Bytes::from_static(b"12345"), 5).unwrap();
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"12345");
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"12345");
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
@@ -441,8 +428,8 @@ mod test {
 		x.insert(1, Bytes::from_static(b"234"), 3).unwrap();
 		x.insert(0, Bytes::from_static(b"12345"), 5).unwrap();
 		x.defragment(0);
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"12345");
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"12345");
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
@@ -450,9 +437,9 @@ mod test {
 		let mut x = Assembler::new();
 		x.insert(0, Bytes::from_static(b"123"), 3).unwrap();
 		x.insert(1, Bytes::from_static(b"234"), 3).unwrap();
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"123");
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"4");
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"123");
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"4");
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
@@ -461,8 +448,8 @@ mod test {
 		x.insert(0, Bytes::from_static(b"123"), 4).unwrap();
 		x.insert(1, Bytes::from_static(b"234"), 4).unwrap();
 		x.defragment(0);
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"1234");
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"1234");
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
@@ -472,8 +459,8 @@ mod test {
 		x.insert(2, Bytes::from_static(b"3"), 1).unwrap();
 		x.insert(4, Bytes::from_static(b"5"), 1).unwrap();
 		x.insert(0, Bytes::from_static(b"123456"), 6).unwrap();
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"123456");
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"123456");
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
@@ -484,17 +471,17 @@ mod test {
 		x.insert(4, Bytes::from_static(b"5"), 1).unwrap();
 		x.insert(0, Bytes::from_static(b"123456"), 6).unwrap();
 		x.defragment(0);
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"123456");
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"123456");
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
 	fn assemble_old() {
 		let mut x = Assembler::new();
 		x.insert(0, Bytes::from_static(b"1234"), 4).unwrap();
-		assert_matches!(next(&mut x, 32), Some(y) if &y[..] == b"1234");
+		assert_matches!(x.read(32), Some(y) if &y[..] == b"1234");
 		x.insert(0, Bytes::from_static(b"1234"), 4).unwrap();
-		assert_matches!(next(&mut x, 32), None);
+		assert_matches!(x.read(32), None);
 	}
 
 	#[test]
@@ -529,13 +516,13 @@ mod test {
 		x.insert(7, Bytes::from_static(b"hij"), 4).unwrap();
 		x.insert(11, Bytes::from_static(b"lmn"), 4).unwrap();
 		x.defragment(0);
-		assert_matches!(x.read(usize::MAX), Some(y) if &y.bytes[..] == b"abcdef");
+		assert_matches!(x.read(usize::MAX), Some(y) if &y[..] == b"abcdef");
 		x.insert(5, Bytes::from_static(b"fghijklmn"), 9).unwrap();
-		assert_matches!(x.read(usize::MAX), Some(y) if &y.bytes[..] == b"ghijklmn");
+		assert_matches!(x.read(usize::MAX), Some(y) if &y[..] == b"ghijklmn");
 		x.insert(13, Bytes::from_static(b"nopq"), 4).unwrap();
-		assert_matches!(x.read(usize::MAX), Some(y) if &y.bytes[..] == b"opq");
+		assert_matches!(x.read(usize::MAX), Some(y) if &y[..] == b"opq");
 		x.insert(15, Bytes::from_static(b"pqrs"), 4).unwrap();
-		assert_matches!(x.read(usize::MAX), Some(y) if &y.bytes[..] == b"rs");
+		assert_matches!(x.read(usize::MAX), Some(y) if &y[..] == b"rs");
 		assert_matches!(x.read(usize::MAX), None);
 	}
 
@@ -547,14 +534,14 @@ mod test {
 		x.insert(0, Bytes::from_static(b"a"), 1).unwrap();
 		x.insert(1, Bytes::from_static(b"bcdefghi"), 9).unwrap();
 		x.insert(0, Bytes::from_static(b"abcd"), 4).unwrap();
-		assert_eq!(x.read(usize::MAX), Some(Chunk::new(Bytes::from_static(b"abcd"))));
-		assert_eq!(x.read(usize::MAX), Some(Chunk::new(Bytes::from_static(b"efghi"))));
+		assert_eq!(x.read(usize::MAX), Some(Bytes::from_static(b"abcd")));
+		assert_eq!(x.read(usize::MAX), Some(Bytes::from_static(b"efghi")));
 		assert_eq!(x.read(usize::MAX), None);
 		x.insert(8, Bytes::from_static(b"ijkl"), 4).unwrap();
-		assert_eq!(x.read(usize::MAX), Some(Chunk::new(Bytes::from_static(b"jkl"))));
+		assert_eq!(x.read(usize::MAX), Some(Bytes::from_static(b"jkl")));
 		assert_eq!(x.read(usize::MAX), None);
 		x.insert(12, Bytes::from_static(b"mno"), 3).unwrap();
-		assert_eq!(x.read(usize::MAX), Some(Chunk::new(Bytes::from_static(b"mno"))));
+		assert_eq!(x.read(usize::MAX), Some(Bytes::from_static(b"mno")));
 		assert_eq!(x.read(usize::MAX), None);
 		x.insert(2, Bytes::from_static(b"cde"), 3).unwrap();
 		assert_eq!(x.read(usize::MAX), None);
@@ -565,7 +552,7 @@ mod test {
 		let mut x = Assembler::new();
 		x.insert(0, Bytes::from_static(b"abc"), 3).unwrap();
 		assert_eq!(x.data.len(), 1);
-		assert_eq!(x.read(usize::MAX), Some(Chunk::new(Bytes::from_static(b"abc"))));
+		assert_eq!(x.read(usize::MAX), Some(Bytes::from_static(b"abc")));
 		x.insert(0, Bytes::from_static(b"ab"), 2).unwrap();
 		assert_eq!(x.data.len(), 0);
 		x.insert(2, Bytes::from_static(b"cd"), 2).unwrap();
@@ -726,8 +713,8 @@ mod test {
 		loop {
 			let start = x.bytes_read() as usize;
 			let Some(chunk) = x.read(max) else { break };
-			let end = start + chunk.bytes.len();
-			assert_eq!(&chunk.bytes[..], &stream[start..end]);
+			let end = start + chunk.len();
+			assert_eq!(&chunk[..], &stream[start..end]);
 			for d in &mut delivered[start..end] {
 				assert!(!*d, "offset {start} delivered twice");
 				*d = true;
@@ -742,11 +729,11 @@ mod test {
 		x.insert(0, Bytes::from_static(b"0123456789"), 10).unwrap();
 		x.insert(2, Bytes::from_static(b"23456789abcdef"), 14).unwrap();
 		let chunk = x.read(5).unwrap();
-		assert_eq!(&chunk.bytes[..], b"01234");
+		assert_eq!(&chunk[..], b"01234");
 		assert_sorted(&x);
-		let mut got = chunk.bytes.to_vec();
+		let mut got = chunk.to_vec();
 		while let Some(chunk) = x.read(usize::MAX) {
-			got.extend_from_slice(&chunk.bytes);
+			got.extend_from_slice(&chunk);
 		}
 		assert_eq!(&got[..], b"0123456789abcdef");
 	}
@@ -761,7 +748,7 @@ mod test {
 		assert_sorted(&x);
 		let mut got = Vec::new();
 		while let Some(chunk) = x.read(usize::MAX) {
-			got.extend_from_slice(&chunk.bytes);
+			got.extend_from_slice(&chunk);
 		}
 		assert_eq!(&got[..], b"abcdefghij");
 	}
@@ -772,13 +759,13 @@ mod test {
 		x.insert(0, Bytes::from_static(b"abc"), 3).unwrap();
 		x.insert(2, Bytes::from_static(b"cdefg"), 5).unwrap();
 		x.insert(6, Bytes::from_static(b"gh"), 2).unwrap();
-		assert_eq!(next(&mut x, 2), Some(Bytes::from_static(b"ab")));
+		assert_eq!(x.read(2), Some(Bytes::from_static(b"ab")));
 		assert_eq!(x.unread_before(5), 3);
 		x.truncate(5);
 		assert_sorted(&x);
 		assert_eq!(x.buffered, 4);
-		assert_eq!(next(&mut x, usize::MAX), Some(Bytes::from_static(b"cde")));
-		assert_eq!(next(&mut x, usize::MAX), None);
+		assert_eq!(x.read(usize::MAX), Some(Bytes::from_static(b"cde")));
+		assert_eq!(x.read(usize::MAX), None);
 		assert_eq!(x.unread_before(5), 0);
 		assert_eq!(x.unread_before(9), 4);
 	}
@@ -788,14 +775,14 @@ mod test {
 		let mut x = Assembler::new();
 		x.insert(0, Bytes::from_static(b"0123456789"), 10).unwrap();
 		x.insert(2, Bytes::from_static(b"23456789abcdef"), 14).unwrap();
-		assert_eq!(next(&mut x, 5), Some(Bytes::from_static(b"01234")));
+		assert_eq!(x.read(5), Some(Bytes::from_static(b"01234")));
 		// A badly over-allocated frame forces a compaction from `insert`
 		x.insert(20, Bytes::from_static(b"x"), 40_000).unwrap();
 		assert_sorted(&x);
 		// Only the unread `56789abcdef` and `x` remain
 		assert_eq!(x.buffered, 12);
 		assert_eq!(x.allocated, 12);
-		assert_eq!(next(&mut x, usize::MAX), Some(Bytes::from_static(b"56789abcdef")));
+		assert_eq!(x.read(usize::MAX), Some(Bytes::from_static(b"56789abcdef")));
 	}
 
 	#[test]
@@ -804,15 +791,11 @@ mod test {
 		x.insert(0, Bytes::from_static(b"abcdefgh"), 8).unwrap();
 		x.truncate(5);
 		assert_eq!(x.end, 5);
-		assert_eq!(next(&mut x, 3), Some(Bytes::from_static(b"abc")));
+		assert_eq!(x.read(3), Some(Bytes::from_static(b"abc")));
 		// Truncating below what was already read keeps `end` at the read offset
 		x.truncate(1);
 		assert_eq!(x.end, 3);
 		x.insert(0, Bytes::from_static(b"ab"), 2).unwrap();
-		assert_eq!(next(&mut x, usize::MAX), None);
-	}
-
-	fn next(x: &mut Assembler, size: usize) -> Option<Bytes> {
-		x.read(size).map(|chunk| chunk.bytes)
+		assert_eq!(x.read(usize::MAX), None);
 	}
 }

@@ -274,7 +274,7 @@ mod tests {
 
 	fn probe_catalog() -> VideoConfig {
 		let mut catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,

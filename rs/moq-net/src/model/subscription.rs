@@ -27,9 +27,8 @@ pub struct Subscription {
 	///
 	/// A request to the publisher, aggregated across every live subscriber as the union of
 	/// their ranges, and this subscriber's read filter: it reads only the groups its own
-	/// ranges cover, whatever another subscriber widens the union to.
-	/// [`crate::track::Subscriber::with_range`] narrows the reads further. See [Local cursor
-	/// vs wire preference](crate::track::Subscriber#local-cursor-vs-wire-preference).
+	/// ranges cover, whatever another subscriber widens the union to. See
+	/// [Ranges](crate::track::Subscriber#ranges).
 	pub ranges: Vec<Range>,
 	/// Whether this reader needs the source's live feed, not only its history: a wire
 	/// publisher owes its peer an answer naming the live edge, which only the upstream's own
@@ -140,6 +139,7 @@ pub enum Order {
 /// Each range carries its own [`Self::priority`] and [`Self::order`], so one subscription can
 /// follow the live edge urgently while it backfills history at a lower priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub struct Range {
 	/// Where delivery starts; see [`Start`].
 	pub start: Start,
@@ -201,6 +201,7 @@ impl Policy {
 ///
 /// This is the `Start` Anchor on the moq-lite wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Start {
 	/// The oldest group the publisher still holds: a floor for history, whose groups are
 	/// delivered in full, bounded only by how long the publisher keeps them
@@ -284,7 +285,7 @@ pub enum Start {
 		/// In wall-clock time, a group is measured by how long ago its successor arrived at
 		/// this hop. That bounds what media time can't: a peer whose timestamps stop
 		/// advancing, a successor that never presents a frame, and an untimed track
-		/// (pre-Lite05 moq-lite, or moq-transport without TIMESCALE), which is judged by the
+		/// (pre-Lite05 moq-lite, or moq-transport without `ID_TIMESCALE`), which is judged by the
 		/// wall clock alone. A read waiting in a superseded group wakes at that deadline only
 		/// when something collects the track's cache pool: an origin's driver does, and a
 		/// standalone track needs [`Pool::poll`](crate::cache::Pool::poll) called, as its idle
@@ -343,6 +344,13 @@ impl Range {
 	/// Set which pending group the publisher sends first, returning `self` for chaining.
 	pub fn with_order(mut self, order: Order) -> Self {
 		self.order = order;
+		self
+	}
+
+	/// Set where delivery stops, including the group containing `end`, or `None` to keep
+	/// following the live edge, returning `self` for chaining.
+	pub fn with_end(mut self, end: impl Into<Option<u64>>) -> Self {
+		self.end = end.into();
 		self
 	}
 
@@ -566,6 +574,20 @@ fn spans(ranges: impl IntoIterator<Item = Range>) -> Vec<Range> {
 	union.sort_unstable();
 	union.dedup();
 	union
+}
+
+/// A subscription asking for just `range`.
+impl From<Range> for Subscription {
+	fn from(range: Range) -> Self {
+		Self::default().with_ranges([range])
+	}
+}
+
+/// A subscription asking for every group from where `start` places it, as [`Range::from`] does.
+impl From<Start> for Subscription {
+	fn from(start: Start) -> Self {
+		Range::from(start).into()
+	}
 }
 
 impl Default for Subscription {

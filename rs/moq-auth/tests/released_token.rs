@@ -29,7 +29,7 @@ fn wire(claims: &Claims) -> Value {
 /// The grant a relay hands an auth callback for `claims`, as JSON.
 fn grant(claims: &Claims) -> Value {
 	let mut grant = moq_auth::Grant::default();
-	(grant.publish, grant.subscribe) = (claims.publish.clone(), claims.subscribe.clone());
+	(grant.publish, grant.subscribe) = (claims.publish.clone().into(), claims.subscribe.clone());
 	let wire = serde_json::to_value(&grant).unwrap();
 	assert_eq!(serde_json::from_value::<moq_auth::Grant>(wire.clone()).unwrap(), grant);
 	wire
@@ -113,11 +113,7 @@ fn other_wildcards_are_refused() {
 /// read as the same subtrees, and what moq 0.14.17's writes, which reads back alike.
 #[test]
 fn key_scopes_are_written_as_subtree_patterns() {
-	let scope = moq_auth::Scope {
-		root: "compat".into(),
-		publish: prefixes(&["video"]),
-		subscribe: prefixes(&[""]),
-	};
+	let scope = moq_auth::Scope::new("compat", prefixes(&["video"]), prefixes(&[""]));
 	let wire = serde_json::to_value(&scope).unwrap();
 	assert_eq!(
 		wire,

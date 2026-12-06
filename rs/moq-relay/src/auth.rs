@@ -272,6 +272,8 @@ pub struct Granted {
 	/// Subtrees read from elsewhere on the origin: each path, relative to `root`,
 	/// resolves at the absolute path it maps to.
 	pub mounts: Vec<(Path, Path)>,
+	/// Prefixes, relative to `root`, beneath which the session publishes no hidden path.
+	pub exclude_hidden: Vec<Path>,
 	/// What the session may subscribe to, relative to `root`, and its cap.
 	pub subscribe: moq_auth::Access,
 	/// What the session may publish, relative to `root`, and its cap.
@@ -310,8 +312,12 @@ impl Granted {
 				.map(|(at, target)| Ok((Path::new(at)?, Path::new(target)?)))
 				.collect::<Result<_, _>>()
 				.map_err(invalid)?,
+			exclude_hidden: (grant.publish.exclude_hidden.iter())
+				.map(|prefix| Path::new(prefix.as_str()))
+				.collect::<Result<_, _>>()
+				.map_err(invalid)?,
 			subscribe: grant.subscribe.clone(),
-			publish: grant.publish.clone(),
+			publish: grant.publish.access(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
 			label: Path::new(grant.label.as_deref().unwrap_or_default()).map_err(invalid)?,
 			link: grant.link,
@@ -324,11 +330,12 @@ impl Granted {
 		Self::new(&self.path, grant)
 	}
 
-	/// Whether `other` still covers everything this scopes: the same root and
-	/// mounts, and every path still held.
+	/// Whether `other` still covers everything this scopes: the same root, mounts, and
+	/// hidden exclusions, and every path still held.
 	pub(crate) fn covered_by(&self, other: &Self) -> bool {
 		self.root == other.root
 			&& self.mounts == other.mounts
+			&& self.exclude_hidden == other.exclude_hidden
 			&& other.subscribe.path.covers(&self.subscribe.path)
 			&& other.publish.path.covers(&self.publish.path)
 	}
@@ -512,6 +519,10 @@ impl Lease {
 						}
 						if fresh.mounts != self.token.mounts {
 							return "mounts changed".into();
+						}
+						// A session's routes are filed under the exclusions it had.
+						if fresh.exclude_hidden != self.token.exclude_hidden {
+							return "hidden exclusions changed".into();
 						}
 						// Routes the session already announced were recorded as
 						// entering here or from a peer; a flip would misreport them.
@@ -1084,10 +1095,9 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 	};
 	let mut out = auth.request(transport, path);
 	out.query = request.query().map(str::to_owned);
-	out.token = request.token().map(|token| moq_auth::Token {
-		kind: token.kind,
-		value: token.value.clone(),
-	});
+	out.token = request
+		.token()
+		.map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
 	out.remote = request.remote_addr();
 	out.local = request.local_addr();
 	// Only the SNI: a WebTransport CONNECT authority or WebSocket `Host` is client-chosen
@@ -1114,10 +1124,9 @@ pub(crate) fn request_for_setup(
 	};
 	let mut request = auth.request(transport, if path.is_empty() { "/" } else { path });
 	request.query = query;
-	request.token = setup.token().map(|token| moq_auth::Token {
-		kind: token.kind,
-		value: token.value.clone(),
-	});
+	request.token = setup
+		.token()
+		.map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
 	request.role = setup.role().and_then(role);
 	request.implementation = setup.peer_implementation().map(str::to_owned);
 	request
@@ -1158,12 +1167,12 @@ pub(crate) fn peer(identity: &moq_tokio::tls::PeerIdentity) -> Option<moq_auth::
 		.lineage()
 		.inspect_err(|err| tracing::debug!(%err, %fingerprint, "client certificate lineage"))
 		.unwrap_or_default();
-	Some(moq_auth::Peer {
-		name: identity.name().unwrap_or_else(|| fingerprint.clone()),
-		fingerprint,
-		chain,
-		expires: identity.expiry(),
-		issuer: identity.issuer().unwrap_or_default(),
+	Some({
+		let mut peer = moq_auth::Peer::new(identity.name().unwrap_or_else(|| fingerprint.clone()), fingerprint);
+		peer.chain = chain;
+		peer.expires = identity.expiry();
+		peer.issuer = identity.issuer().unwrap_or_default();
+		peer
 	})
 }
 
@@ -1522,20 +1531,6 @@ mod tests {
 		assert!(error.to_string().contains("verifications"), "{error}");
 	}
 
-	/// Public rules grant a certificate what they grant anyone, so a client CA
-	/// needs an auth server, and `init` refuses it like `validate` does.
-	#[test]
-	fn a_client_ca_needs_an_auth_server() {
-		let public = config(None, &["anon"]);
-		let err = public.validate(true).unwrap_err().to_string();
-		assert!(err.contains("--auth-public ignores"), "{err}");
-		let Err(err) = public.init("relay-1", &moq_tokio::tls::Connect::default(), true) else {
-			panic!("init accepted a client CA under public rules");
-		};
-		assert!(err.to_string().contains("--auth-public ignores"), "{err}");
-		assert!(config(Some("http://127.0.0.1:4440/"), &[]).validate(true).is_ok());
-	}
-
 	/// The public rules are rooted at `/`, like a token with an empty root. The empty
 	/// prefix reads the same either way, which is how rooting them at the dialed path went
 	/// unnoticed: `anon` at `/rooms/123` granted `rooms/123/anon`.
@@ -1578,10 +1573,7 @@ mod tests {
 			.init("relay-1", &moq_tokio::tls::Connect::default(), false)
 			.unwrap();
 		let mut setup = auth.request(moq_auth::Transport::Quic, "/");
-		setup.token = Some(moq_auth::Token {
-			kind: moq_auth::Token::CAT,
-			value: b"anything".to_vec(),
-		});
+		setup.token = Some(moq_auth::Token::new(moq_auth::Token::CAT, b"anything".to_vec()));
 		let Err(err) = auth.admit(setup).await else {
 			panic!("a token was admitted on the public grant");
 		};
@@ -1601,12 +1593,11 @@ mod tests {
 			.unwrap();
 		let anonymous = auth.request(moq_auth::Transport::Quic, "/anon/room");
 		let mut certificate = anonymous.clone();
-		certificate.tls = Some(moq_auth::Peer {
-			name: "edge0".into(),
-			fingerprint: "ab".repeat(32),
-			chain: vec!["ab".repeat(32)],
-			expires: None,
-			issuer: "CN=cluster".into(),
+		certificate.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge0", "ab".repeat(32));
+			peer.chain = vec!["ab".repeat(32)];
+			peer.issuer = "CN=cluster".into();
+			peer
 		});
 		for request in [anonymous, certificate] {
 			let lease = auth.admit(request).await.unwrap();
@@ -1624,12 +1615,10 @@ mod tests {
 			.init("relay-1", &moq_tokio::tls::Connect::default(), false)
 			.unwrap();
 		let mut request = auth.request(moq_auth::Transport::Quic, "/anon/room");
-		request.tls = Some(moq_auth::Peer {
-			name: "edge0".into(),
-			fingerprint: "ab".repeat(32),
-			chain: Vec::new(),
-			expires: None,
-			issuer: "CN=cluster".into(),
+		request.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge0", "ab".repeat(32));
+			peer.issuer = "CN=cluster".into();
+			peer
 		});
 		assert!(matches!(auth.admit(request).await, Err(Error::Request(_))));
 	}

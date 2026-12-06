@@ -6,11 +6,11 @@ import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { Broadcast } from "../broadcast";
-import { serveCatalog } from "../catalog";
-import { Estimator, Order } from "../order";
-import { Slot } from "../publication";
-import { type Config, Encoder } from "./encoder";
+import { Broadcast } from "../broadcast.ts";
+import { serveCatalog } from "../catalog.ts";
+import { Estimator, Order } from "../order.ts";
+import { Slot } from "../publication.ts";
+import { type Config, Encoder } from "./encoder.ts";
 
 // A live join reaching `ms` back, whose groups stay wanted that long.
 const within = (ms: number): Moq.Track.Subscription => ({
@@ -209,7 +209,7 @@ test("encoding tracks encoder config in its child effect", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 
-	const track = new Moq.Track.Producer("video/hd").accept({ timescale: Moq.Time.Timescale.MICRO });
+	const track = new Moq.Track.Producer("video/hd", { timescale: Moq.Time.Timescale.MICRO });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
@@ -252,7 +252,7 @@ test("an on-demand gap marks a discontinuity and leaves the broadcast-owned trac
 	using _videoEncoder = installFakeVideoEncoder();
 	const discontinuity = spyOn(Container.Legacy.Producer.prototype, "discontinuity");
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const live = new Signal<Moq.Track.Producer | undefined>(track);
 	const rendition = {
 		slot: new Signal(undefined),
@@ -309,7 +309,7 @@ test("an on-demand gap marks a discontinuity and leaves the broadcast-owned trac
 test("a bandwidth estimate updates the bitrate without blanking the config or re-probing", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const sub = track.subscribe();
 	const rendition = {
 		slot: new Signal(undefined),
@@ -392,7 +392,7 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 		using _videoEncoder = installFakeVideoEncoder();
 		FakeVideoEncoder.quantizer = quantizer;
 
-		const { Fanout } = await import("../fanout");
+		const { Fanout } = await import("../fanout.ts");
 		let controller!: ReadableStreamDefaultController<VideoFrame>;
 		const fanout = new Fanout(
 			new ReadableStream<VideoFrame>({
@@ -402,7 +402,7 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 			}),
 			{ clone: (frame) => frame, release: () => {} },
 		);
-		const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MILLI, priority: 60 });
+		const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MILLI, priority: 60 });
 		const sub = track.subscribe();
 		const rendition = {
 			slot: new Signal(undefined),
@@ -443,10 +443,12 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 			if (mode === "quantizer") expect(first?.avc?.quantizer).toBe(26);
 			else expect(first?.avc).toBeUndefined();
 
-			// A grant below the cap: constant mode reconfigures for it, quantizer mode spends less.
+			// A grant below the cap: quantizer mode spends less immediately.
 			estimate.set(200_000);
 			await settle();
-			expect(encoder.out.resolved.peek()?.bitrate).toBe(200_000);
+			const applied = mode === "quantizer" ? 200_000 : cap;
+			expect(encoder.out.resolved.peek()?.bitrate).toBe(applied);
+			expect(encoder.out.stats.peek().bitrate).toBe(applied);
 			if (mode === "quantizer") {
 				expect(live.configs).toHaveLength(1);
 				// The first keyframe, never output by this fake, still fills the smaller bucket, so the
@@ -457,7 +459,10 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 				expect(live.options).toHaveLength(1);
 				expect(encoder.out.stats.peek().skipped).toBe(skipped + 1);
 			} else {
-				expect(live.configs.map((config) => config.bitrate)).toEqual([cap, 200_000]);
+				controller.enqueue({ timestamp: 33_333, close: () => {} } as unknown as VideoFrame);
+				await clock.advance(PROBE);
+				expect(live.options.at(-1)?.keyFrame).toBe(false);
+				expect(live.configs.map((config) => config.bitrate)).toEqual([cap]);
 			}
 
 			// A zero grant, as higher priorities taking the whole estimate leave: every frame is held
@@ -475,16 +480,44 @@ for (const quantizer of ["honored", "ignored", "refused"] as const) {
 			expect(live.options).toHaveLength(encoded);
 			expect(encoder.out.stats.peek().skipped).toBe(skipped + 1);
 
-			// The grant recovers: constant mode configures again and encodes the next frame.
-			estimate.set(10_000_000);
+			// Recovery allows the next frame through. The next planned keyframe takes the latest grant.
+			const recovered = mode === "constant" ? 400_000 : 10_000_000;
+			estimate.set(recovered);
 			await settle();
 			expect(encoder.out.resolved.peek()?.bitrate).toBe(cap);
-			if (mode === "constant") expect(live.configs.at(-1)?.bitrate).toBe(cap);
-			else expect(live.configs).toHaveLength(1);
 			controller.enqueue({ timestamp: 100_000, close: () => {} } as unknown as VideoFrame);
 			await clock.advance(PROBE);
 			expect(encoder.out.error.peek()).toBeUndefined();
 			expect(live.options).toHaveLength(encoded + 1);
+			expect(live.options.at(-1)?.keyFrame).toBe(false);
+			expect(live.configs).toHaveLength(1);
+
+			if (mode === "constant") {
+				estimate.set(300_000);
+				await settle();
+				expect(live.configs.map((config) => config.bitrate)).toEqual([cap]);
+				controller.enqueue({ timestamp: 2_000_000, close: () => {} } as unknown as VideoFrame);
+				await clock.advance(PROBE);
+				expect(live.options).toHaveLength(encoded + 2);
+				expect(live.options.at(-1)?.keyFrame).toBe(true);
+				expect(live.configs.map((config) => config.bitrate)).toEqual([cap, 300_000]);
+				expect(encoder.out.resolved.peek()?.bitrate).toBe(300_000);
+				expect(encoder.out.stats.peek().bitrate).toBe(300_000);
+
+				// A user cap still takes effect before the next frame, even without an estimate.
+				estimate.set(undefined);
+				encoder.config.set({ maxBitrate: 150_000 });
+				await settle();
+				expect(live.configs.map((config) => config.bitrate)).toEqual([cap, 300_000, 150_000]);
+				expect(encoder.out.resolved.peek()?.bitrate).toBe(150_000);
+
+				// An increase uses the grant from the raised ceiling before the next frame too.
+				estimate.set(1_000_000);
+				await settle();
+				encoder.config.set({ maxBitrate: 400_000 });
+				await settle();
+				expect(live.configs.at(-1)?.bitrate).toBe(400_000);
+			}
 		} finally {
 			encoder.close();
 			fanout.close();
@@ -539,7 +572,7 @@ test("a codec without a constant bitrate is skipped, since a variable one has no
 
 // The broadcast's current catalog, read through a fresh subscriber, which the producer seeds.
 async function readCatalog(broadcast: Broadcast): Promise<Catalog.Root | undefined> {
-	const track = new Moq.Track.Producer("catalog.json").accept({ timescale: Moq.Time.Timescale.MILLI });
+	const track = new Moq.Track.Producer("catalog.json", { timescale: Moq.Time.Timescale.MILLI });
 	const effect = new Effect();
 	serveCatalog(broadcast.catalog, track, effect);
 	try {
@@ -562,7 +595,7 @@ test("every published config fits a probe for its own codec", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 	FakeVideoEncoder.accepted = [];
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const sub = track.subscribe();
 	const rendition = {
 		slot: new Signal(undefined),
@@ -986,7 +1019,7 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 		close(): void {}
 	}
 
-	const { Fanout } = await import("../fanout");
+	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
 	const fanout = new Fanout(
 		new ReadableStream<VideoFrame>({
@@ -997,7 +1030,7 @@ test("disabling encodes one black keyframe and keeps the rendition with enabled:
 		{ clone: (frame) => frame.clone(), release: (frame) => frame.close() },
 	);
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
@@ -1168,7 +1201,7 @@ test("the probe encodes with the frame rate and bitrate ceiling", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
 	const probe = spyOn(FakeVideoEncoder, "isConfigSupported");
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const sub = track.subscribe();
 	const rendition = {
 		slot: new Signal(undefined),
@@ -1336,7 +1369,7 @@ async function installRecording() {
 	const videoFrame = Object.getOwnPropertyDescriptor(globalThis, "VideoFrame");
 	Object.defineProperty(globalThis, "VideoFrame", { configurable: true, value: FakeVideoFrame, writable: true });
 
-	const { Fanout } = await import("../fanout");
+	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
 	const fanout = new Fanout(
 		new ReadableStream<VideoFrame>({
@@ -1375,7 +1408,7 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 	test(`a stalled final black frame cannot block ${stop}`, async () => {
 		using recording = await installRecording();
 		const enabled = new Signal(true);
-		const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO });
+		const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO });
 		const rendition = {
 			slot: new Signal(undefined),
 			config: new Signal(undefined),
@@ -1416,9 +1449,7 @@ for (const stop of ["resume", "close", "detach", "track closed", "track replaced
 			else if (stop === "detach") broadcast.set(undefined);
 			else if (stop === "track closed") track.close();
 			else if (stop === "track replaced")
-				rendition.track.set(
-					new Moq.Track.Producer("replacement").accept({ timescale: Moq.Time.Timescale.MICRO }),
-				);
+				rendition.track.set(new Moq.Track.Producer("replacement", { timescale: Moq.Time.Timescale.MICRO }));
 			else enabled.set(true);
 			await settle();
 			expect(closed.mock.calls.length).toBeGreaterThan(before);
@@ -1450,7 +1481,7 @@ async function recordKeyframes(
 ): Promise<number[]> {
 	using recording = await installRecording();
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, ...info });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, ...info });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
@@ -1804,7 +1835,7 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		const failure = new Error("GPU encoder failed");
 		live.fail(failure);
 		await flush();
-		expect(subscriber.closed.peek()).toBe(failure);
+		expect(subscriber.closed.peek()).toMatchObject({ code: Moq.StreamCode.Cancel });
 		expect(encoder.out.error.peek()).toBe(failure);
 		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
 		expect((await catalog.latest())?.value.video?.renditions["video/hd"]?.enabled).toBe(false);
@@ -1978,7 +2009,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 		close(): void {}
 	}
 
-	const { Fanout } = await import("../fanout");
+	const { Fanout } = await import("../fanout.ts");
 	let controller!: ReadableStreamDefaultController<VideoFrame>;
 	const fanout = new Fanout(
 		new ReadableStream<VideoFrame>({
@@ -1989,7 +2020,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 		{ clone: (frame) => frame.clone(), release: (frame) => frame.close() },
 	);
 
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO });
 	const rendition = {
 		slot: new Signal(undefined),
 		config: new Signal(undefined),
@@ -2063,7 +2094,7 @@ test("a shrinking capture resizes in band below the advertised ceiling", async (
 // catalog. Only a rise does.
 test("the catalog bitrate and frame rate only rise", async () => {
 	using _videoEncoder = installFakeVideoEncoder();
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO, priority: 60 });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO, priority: 60 });
 	const sub = track.subscribe();
 	const rendition = {
 		slot: new Signal(undefined),

@@ -129,7 +129,7 @@ client = moq.Client(
 
 ### Connection
 
-- **`connect(url, *, bind=None, versions=(), timeout=None, timeout_unlimited=False, race=None, resolution_delay=None, tls=None, quic=None, websocket=None, once=False, backoff=None, publish=None, consume=None)`**. Shorthand for `Client(...)`; use as `async with moq.connect(url) as client:`. The names and nesting mirror moq-ffi's `MoqClientConfig`.
+- **`connect(url, *, bind=None, versions=(), timeout=None, timeout_unlimited=False, race=None, resolution_delay=None, tls=None, quic=None, websocket=None, once=False, backoff=None, implementation=None, publish=None, consume=None)`**. Shorthand for `Client(...)`; use as `async with moq.connect(url) as client:`. The names and nesting mirror moq-ffi's `MoqClientConfig`.
 - **`Client(url, *, ...)`**, taking the same arguments. Async context manager for connecting to a relay. Entering returns once the first session is established, and raises the first dial's error (such as a refused credential) instead of retrying it.
   - `versions`. Protocol versions to offer, most preferred first (e.g. `"moq-lite-03"`); empty offers all, which `versions()` lists.
   - `timeout`, `race`, `resolution_delay`. Bound one connect attempt (zero is refused; `timeout_unlimited=True` waits forever) and pace Happy Eyeballs.
@@ -143,10 +143,11 @@ client = moq.Client(
   - `quic=QuicConfig(...)`. QUIC tuning: `max_streams` raises the peer's inbound stream cap; `idle_timeout` (`idle_timeout_unlimited=True` never drops an idle connection locally), `ping_interval` (`None` derives it from the idle timeout; zero is refused), `gso`, `mtu_discovery`, `congestion_control` (a `CongestionControl`: `CongestionControl.bbr()`, `.cubic()`, or `.unlimited()`), and `qlog` (a trace directory, which must exist). `keylog=True` writes TLS session secrets to the file `SSLKEYLOGFILE` names, for decrypting a capture; without `SSLKEYLOGFILE` the client or server refuses to build.
   - `websocket=WebSocketConfig(...)`. The fallback raced against QUIC: `enabled=False` turns it off, and `delay` is QUIC's head start.
   - `once`, `backoff`. Redial an established session with a `Backoff` when the transport drops; `once=True` dials once.
+  - `implementation`. The application's product tokens, such as `"my-app/1.2"`, advertised to the peer ahead of this package's own.
   - `.session`. The established `Session` (or `None` before entering / after exit).
-- **`Server(bind="[::]:443", *, tls_cert=(), tls_key=(), tls_generate=(), versions=(), quic=None, publish=None, consume=None)`**. Async context manager + async iterator of incoming `Request`s.
-  - `quic=QuicConfig(...)`. QUIC tuning, as for `Client`.
-  - `publish`, `consume`. The origins every session serves from and publishes into. With neither, each session gets its own isolated origin; pass the same `OriginProducer` to both to relay between sessions, and register routes on it with `origin.route(...)`.
+- **`Server(bind="[::]:443", *, tls_cert=(), tls_key=(), tls_generate=(), versions=(), quic=None, implementation=None, publish=None, consume=None)`**. Async context manager + async iterator of incoming `Request`s.
+  - `quic=QuicConfig(...)`, `implementation`. QUIC tuning and product tokens, as for `Client`.
+  - `publish`, `consume`. The origins every session serves from and publishes into. With neither, each session gets its own isolated origin; pass the same `OriginProducer(proxy=True)` to both to relay between sessions, and register routes on it with `origin.route(...)`.
   - `.local_addr`. The bound address (useful when binding to port `0`).
   - `.cert_fingerprints()`. SHA-256 fingerprints of the configured TLS certificates, for `serverCertificateHashes` browser cert pinning.
 - **`Request`**. An incoming session, yielded by `async for request in server`.
@@ -162,8 +163,8 @@ client = moq.Client(
   - `.stats() → ConnectionStats`. Snapshot RTT, bandwidth estimates, and byte/packet counters.
   - `.state()` and `await .state_changed(after)`. Read one lifecycle snapshot and wait with its revision; reconnects share the same session.
   - `.allocator() → Allocator`. Divide the send estimate between encoders and app-owned tracks.
-  - `.viewers() → Viewers`. Divide the receive estimate between watched broadcasts: `.watch(max_bps) → Viewer` claims up to a ceiling, `Viewer.rate()` reads its slice (`None` while there is no estimate), and dropping the viewer releases it. The summed ceilings are the PROBE target; `.set_target(bps)` overrides it (`0` sends none, `None` follows the viewers again).
-  - `.grants() → GrantConsumer`. On `moq-lite-07-wip`, `.grant()` reads the peer's `Grant` and `async for grant in session.grants()` follows it.
+  - `.viewers() → Viewers`. Divide the receive estimate between watched broadcasts: `.watch(max_bps) → Viewer` claims up to a ceiling, `Viewer.rate()` reads its slice (`None` while there is no estimate), and dropping or `.cancel()`ing the viewer releases it. The summed ceilings are the PROBE target; `.set_target(bps)` overrides it (`0` sends none, `None` follows the viewers again).
+  - `.grants() → GrantConsumer`. On `moq-lite-07`, `.grant()` reads the peer's `Grant` and `async for grant in session.grants()` follows it.
   - `.tokens() → Tokens | None`. A client session's credentials: `.set([...])` replaces them without reconnecting and `await .answered()` raises the relay's refusal.
   - `.credential(token) → Credential`. Present a request token for a route or claim to carry with `.set_auth(credential)`. `await .answered()` raises the peer's refusal (`Unsupported` on moq-lite without AUTH); `.cancel()`, or leaving an `async with`, withdraws it unless a route or claim still names it.
 
@@ -182,10 +183,10 @@ client = moq.Client(
   - `await .ready(size)` (`GroupProducer`) waits until a frame of `size` bytes fits a window ahead of the fastest reader. Await it before each write for backpressure. A writer that doesn't wait sheds the front of the group instead.
   - `.append_group(payload, timestamp)` (`TrackProducer`) starts the next group with its first frame, at that frame's timestamp, and declares the groups between it and the previous append skipped.
   - `.requests()` (`TrackProducer`) returns a `TrackRequests` that writes out of order: `.create_group(payload, timestamp)` creates a group at any start, below the newest group or not, `.skip_groups(start, end)` skips groups `start` up to the exclusive `end`, and `.drop_groups(start, end)` drops them as not found. Groups below the newest one stay owed to readers while a `TrackRequests` lives; once the last is cancelled, the unproduced ones are skipped.
-  - `.finish()` ends at the live edge; the handle remains so `.abort()` can still run.
+  - `.finish()` ends at the live edge, or past the highest group `.drop_groups` gave up above it; the handle remains for groups below the end until `.close()`.
   - `.abort()` (`GroupProducer`) gives up the group for now: its readers end with a cancel, and a reader still owed it asks the track's requests again. `.skip()` gives it up for good: it will never be produced.
-  - `.finish_at(final_start)` declares the first group that will never be produced; lower groups stay writable through `.requests().create_group(...)`.
-  - `.abort(error_code)` (`TrackProducer`) terminates the track with an application error.
+  - `.finish_at(final_start)` declares the first group that will never be produced, failing at or below a group `.drop_groups` gave up; lower groups stay writable through `.requests().create_group(...)`.
+  - `.close()` (`TrackProducer`) releases the track without finishing it: a track nobody wants ends cleanly, and a reader that still does reads `Dropped` unless the track served a request, which the broadcast's next request for it then serves.
   - `.largest() -> Position | None` (`TrackProducer`) reports the newest group written, at its newest frame. Datagrams are numbered apart from groups and never move it.
 
 ### Media
@@ -211,7 +212,7 @@ client = moq.Client(
 - `await media.TrackConsumer.subscribe(broadcast, id, rendition, *, subscription=None)`
   decodes live media from a catalog rendition: its ID (catalog key) and its `Video` or `Audio`
   config. It follows the rendition's `broadcast` and `track` itself and yields `MediaFrame`,
-  `Gap`, or `End`. An encoder end is not iterator EOF; media can resume after it.
+  `Gap`, `End`, or `Unknown` (a read kind this version cannot name; read past it). An encoder end is not iterator EOF; media can resume after it.
 - `await media.GroupConsumer.fetch(broadcast, id, rendition, start, *, options=None)`
   fetches and decodes exactly one group of a catalog rendition.
 - `media.GroupConsumer(group, id, rendition)` decodes a raw group with a catalog rendition's
@@ -262,20 +263,20 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 
 ### Origin (advanced)
 
-- **`OriginProducer(*, cache_capacity_bytes=None, standby=False)`**. Manage broadcast announcements. Set `cache_capacity_bytes` to bound cached groups under this origin, and `standby` to move a track read through a peer to the next-best route to the same publisher once the route it reads falls behind.
+- **`OriginProducer(*, cache_capacity_bytes=None, proxy=False, standby=False)`**. Manage broadcast announcements. Set `cache_capacity_bytes` to bound cached groups under this origin, `proxy` to forward broadcasts between sessions as a relay does (on moq-lite-07, an origin otherwise sends a peer only the broadcasts published on it), and `standby` to move a track read through a peer to the next-best route to the same publisher once the route it reads falls behind.
   - `.consume() → OriginConsumer`
-  - `.route(path, *, hidden=False, cost=0, identity=None, epoch=0) → Route`. An exact route owning a new broadcast, visible at once unless `hidden`, under a fresh identity unless `identity` names an `Identity`.
-  - `.claim(prefix, *, hidden=False, cost=0, identity=None, epoch=0) → Claim`. Claim `prefix` and every path beneath it, yielding the requests there.
+  - `.route(path, *, hidden=False, cost=0, identity=None) → Route`. An exact route owning a new broadcast, visible at once unless `hidden`, under a fresh identity by default. For a stable stream, pass `identity=moq.StableIdentity(id=camera, epoch=run)` to `.route()` or `.claim()`.
+  - `.claim(prefix, *, hidden=False, cost=0, identity=None) → Claim`. Claim `prefix` and every path beneath it, yielding the requests there.
 - **`Route`**. An exact route on an origin, owning one broadcast. Hold it: dropping or cancelling it retracts it, and so does closing its broadcast.
   - `.broadcast → BroadcastProducer`. The broadcast the route owns.
-  - `.identity → Identity | None`. The stream it serves now, kept across `withdraw()` and `announce()`, or `None` once cancelled without one. Unless one is named, a job's route takes its claim's when it first announces or when `.identity` first reads it. Read first, the job announces under it, and `announce()` fails with `Unroutable` once the claim has moved past it.
-  - `.announce()`, `.withdraw()`, `.set_cost(cost)`, `.set_auth(credential)`. Show, hide, re-price, or swap its request credential (`None` for the session's scope) in place; `announce`, `set_cost`, and `set_auth` raise `Closed` once the broadcast closed.
+  - `.identity → Identity`. The stream it serves, minted at creation unless one is named, kept across `withdraw()`, `announce()`, and cancellation.
+  - `.announce()`, `.withdraw()`, `.set_cost(cost)`, `.set_auth(credential)`. Show, hide, re-price, or swap its request credential (`None` for the session's scope) in place; `announce`, `set_cost`, and `set_auth` raise `Closed` once the broadcast closed, and a job's `announce` and `set_cost` raise `Unroutable` when it would cost more than its visible claim at the claim's own prefix.
 - **`Claim`**. A prefix route on an origin. Hold it: dropping or cancelling it retracts it and rejects the requests still waiting.
-  - `.identity → Identity`. The stream it serves now, kept across `withdraw()` and `announce()`. Unless one is named, it moves to a fresh one each time a job holding it ends.
-  - `.announce()`, `.withdraw()`, `.set_cost(cost)`, `.set_auth(credential)`. Show, hide, re-price, or swap its request credential (`None` for the session's scope) in place.
-  - `await .requested() → BroadcastRequest | None`, or async iteration. Call `.serve(consumer)` to answer with held content under the claim's continuous group starts, `.route(hidden=..., ...)` for the path's own route, which continues the claim's identity until the job ends and then moves the claim to a fresh one (unless either names an identity: a named claim lends none, and a named job keeps its own), or `.reject(code)` to fail the requester.
+  - `.identity → Identity`. The stream it serves, minted at creation unless one is named, and kept whatever its jobs do.
+  - `.announce()`, `.withdraw()`, `.set_cost(cost)`, `.set_auth(credential)`. Show, hide, re-price, or swap its request credential (`None` for the session's scope) in place; `announce` and `set_cost` raise `Unroutable` when the claim would cost less than a visible job's route at its own prefix.
+  - `await .requested() → BroadcastRequest | None`, or async iteration. Call `.serve(consumer)` to answer with held content under the claim's continuous group starts, `.route(hidden=..., ...)` for the path's own route, a job under an identity of its own (readers that resolved the path through the claim meet it as a new stream), or `.reject(code)` to fail the requester.
 - **`OriginConsumer`**. Discover broadcasts.
-  - `.announced(prefix) → AnnounceConsumer` (async iterator of `AnnounceEvent`: `AnnounceEventPresent` or `AnnounceEventAbsent`, each carrying an `Announce` whose `.route.identity` names the stream; another identity taking a path over keeps it present, so `follow` the path to see that); lists `prefix` and every path beneath it, while each `Announce.prefix` stays origin-relative
+  - `.announced(prefix) → AnnounceConsumer` (async iterator of `AnnounceEvent`: `AnnounceEventPresent` or `AnnounceEventAbsent`, each carrying an `Announce` whose `.route.identity` names the stream, or `AnnounceEventUnknown` to read past; another identity taking a path over keeps it present, so `follow` the path to see that); lists `prefix` and every path beneath it, while each `Announce.prefix` stays origin-relative
   - `.follow(path, identity=None) → Following` (awaitable, waits until something serves the path, then returns each stream that takes over, or `None` once the path goes offline; an `identity` follows only that stream)
   - `.request(path, identity=None) → BroadcastConsumer` (awaitable; owns discovery and resolves one stream, or raises once synced without a route; an `identity` refuses any other stream)
 

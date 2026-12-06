@@ -28,15 +28,14 @@ type relay struct {
 }
 
 // startRelay binds a relay at addr (an ephemeral loopback port when addr is
-// host:0) and accepts sessions until ctx ends. Every session shares one origin,
-// so one client's broadcast reaches another. Close releases the socket before
-// it returns, so a restart reuses the port with no retry.
+// host:0) and accepts sessions until ctx ends. Every session shares one proxy origin, so one
+// client's broadcast reaches another. Close releases the socket before it
+// returns, so a restart reuses the port with no retry.
 func startRelay(t *testing.T, ctx context.Context, addr string) *relay {
 	t.Helper()
 
-	origin := moq.NewOriginProducer()
-	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"),
-		moq.WithServerPublishOrigin(origin), moq.WithServerConsumeOrigin(origin))
+	origin := moq.NewOriginProducerWithConfig(moq.OriginConfig{Proxy: true})
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: addr, TLS: moq.ServerTLS{Generate: []string{"localhost"}}, Publish: origin, Consume: origin})
 	if err != nil {
 		t.Fatalf("relay did not bind %s: %v", addr, err)
 	}
@@ -110,8 +109,8 @@ func waitConnects(t *testing.T, ctx context.Context, session *moq.Session, want 
 	}
 }
 
-// awaitAnnouncement drains announcements until path is present.
-func awaitAnnouncement(t *testing.T, ctx context.Context, announced *moq.AnnounceConsumer, path string) {
+// awaitAnnouncement drains announcements until path is present, returning its route.
+func awaitAnnouncement(t *testing.T, ctx context.Context, announced *moq.AnnounceConsumer, path string) moq.RouteInfo {
 	t.Helper()
 
 	for {
@@ -123,7 +122,7 @@ func awaitAnnouncement(t *testing.T, ctx context.Context, announced *moq.Announc
 			t.Fatalf("announcement stream ended before %q", path)
 		}
 		if ann, ok := event.(moq.AnnounceEventPresent); ok && ann.Announce.Prefix == path {
-			return
+			return ann.Announce.Route
 		}
 	}
 }
@@ -135,7 +134,7 @@ func TestServerCloseReleasesPort(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), reconnectTimeout)
 	defer cancel()
 
-	first, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"))
+	first, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:0", TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +144,7 @@ func TestServerCloseReleasesPort(t *testing.T) {
 	}
 
 	// No retry: the port is already free.
-	second, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"))
+	second, err := moq.Listen(ctx, moq.ServerConfig{Bind: addr, TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		t.Fatalf("rebind %s: %v", addr, err)
 	}
@@ -159,16 +158,16 @@ func TestListenQUICConfig(t *testing.T) {
 	defer cancel()
 	t.Setenv("SSLKEYLOGFILE", "")
 
-	server, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUIC(moq.QUICConfig{Keylog: false}))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:0", TLS: moq.ServerTLS{Generate: []string{"localhost"}}, QUIC: moq.QUICConfig{Keylog: false}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = server.Close()
 
-	if _, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUIC(moq.QUICConfig{Keylog: true})); !errors.Is(err, moq.ErrConfig) {
+	if _, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:0", TLS: moq.ServerTLS{Generate: []string{"localhost"}}, QUIC: moq.QUICConfig{Keylog: true}}); !errors.Is(err, moq.ErrConfig) {
 		t.Fatalf("keylog without SSLKEYLOGFILE: got %v, want ErrConfig", err)
 	}
-	if _, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithServerQUIC(moq.QUICConfig{IdleTimeout: ptr(-time.Millisecond)})); err == nil {
+	if _, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:0", QUIC: moq.QUICConfig{IdleTimeout: ptr(-time.Millisecond)}}); err == nil {
 		t.Fatal("a negative idle timeout was accepted")
 	}
 }
@@ -217,7 +216,7 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 	}
 	defer announced.Cancel()
 
-	awaitAnnouncement(t, ctx, announced, "live")
+	first := awaitAnnouncement(t, ctx, announced, "live")
 
 	before, err := subscriber.Request(ctx, "live", nil)
 	if err != nil {
@@ -257,8 +256,13 @@ func TestReconnectAcrossRelayRestart(t *testing.T) {
 		t.Fatalf("not serving after reconnect: %+v", state)
 	}
 
-	// The publisher re-announces the broadcast the fresh relay never saw.
-	awaitAnnouncement(t, ctx, announced, "live")
+	// The publisher re-announces the broadcast the fresh relay never saw. A minted
+	// identity (moq-lite-06) is the session's, so it arrives as a new route; the
+	// route's own identity (moq-lite-07) is one stream across the restart, so the
+	// announcement rides out the gap and the request below waits for the route.
+	if first.Identity.IsMinted() {
+		awaitAnnouncement(t, ctx, announced, "live")
+	}
 
 	// The subscriber resolves the re-announced broadcast again and receives
 	// frames, which is how a worker follows a relay restart: the old handle's

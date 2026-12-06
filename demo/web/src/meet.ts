@@ -130,14 +130,15 @@ function join(): void {
 		enabled: true,
 	});
 	local = new Local({
-		connection,
+		origin: connection.origin,
+		bandwidth: connection.allocator,
 		identity,
 		enabled: true,
 		user: { id: name, name },
 	});
 	local.camera.enabled.set(true);
 	local.microphone.enabled.set(true);
-	room = new Room({ connection, identity });
+	room = new Room({ origin: connection.origin, viewers: connection.viewers, identity });
 
 	const localCanvas = document.createElement("canvas");
 	tile("local", name, localCanvas, true);
@@ -164,11 +165,11 @@ function join(): void {
 	const members = new Map<string, Member>();
 	session.run((effect) => {
 		if (!room) return;
-		const remotes = effect.get(room.remotes);
+		const remotes = effect.get(room.out.remotes);
 		const live = new Set<string>();
 
 		for (const [id, remote] of remotes) {
-			for (const member of [effect.get(remote.camera), effect.get(remote.screen)]) {
+			for (const member of [effect.get(remote.out.camera), effect.get(remote.out.screen)]) {
 				if (!member) continue;
 				const key = `${id}/${member.kind}`;
 				live.add(key);

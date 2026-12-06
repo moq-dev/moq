@@ -38,13 +38,14 @@ from moq_ffi import (
 _MICROSECOND = timedelta(microseconds=1)
 
 
-def _implementation() -> str:
-    """This package's product token, which its sessions advertise ahead of moq-ffi's."""
+def _implementation(prefix: str | None) -> str:
+    """The caller's product tokens, if any, then this package's, which moq-ffi advertises ahead of its own."""
     try:
-        return f"moq-py/{metadata.version('moq-rs')}"
+        own = f"moq-py/{metadata.version('moq-rs')}"
     except metadata.PackageNotFoundError:
         # Imported from a source tree rather than an installed distribution.
-        return "moq-py/dev"
+        own = "moq-py/dev"
+    return own if prefix is None else f"{prefix} {own}"
 
 
 def _strs(value: Sequence[str], name: str) -> list[str]:
@@ -395,11 +396,17 @@ class ClientTls:
 
 @dataclass(frozen=True)
 class QuicConfig:
-    """QUIC transport tuning for a :class:`Client` or :class:`Server`; WebSocket ignores it.
+    """QUIC transport tuning for a :class:`Client` or :class:`Server`.
+
+    A client's WebSocket fallback takes only ``max_streams``, ``idle_timeout``, ``idle_timeout_unlimited``,
+    and ``ping_interval``, with a 30 s idle timeout when ``idle_timeout`` is ``None`` and
+    ``idle_timeout_unlimited`` is false.
 
     ``max_streams`` caps the concurrent streams the peer may open toward this endpoint
     (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
-    raised. ``idle_timeout`` is how long an idle connection survives, and
+    raised. ``idle_timeout`` is how long an idle connection survives (``None`` keeps each transport's
+    own default, which ``idle_timeout_defaults()`` reports; set, it governs the WebSocket fallback
+    too), and
     ``idle_timeout_unlimited=True`` never drops one locally instead; ``ping_interval`` is how often
     an idle one sends a PING, derived from the idle timeout when ``None``. A zero idle timeout or
     PING interval is refused. ``gso`` and ``mtu_discovery`` leave the

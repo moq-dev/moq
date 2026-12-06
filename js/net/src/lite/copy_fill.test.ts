@@ -23,7 +23,6 @@ import { Timescale, Timestamp } from "../time.ts";
 import type { FillGroups, Producer, Subscriber, Subscription } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import * as Lite from "./index.ts";
-import { Publisher as LitePublisher } from "./publisher.ts";
 import { Subscriber as LiteSubscriber } from "./subscriber.ts";
 
 const enc = new TextEncoder();
@@ -126,7 +125,7 @@ function sorted(got: Map<bigint, string>): [bigint, string][] {
 const ALL = [0n, 1n, 2n, 3n, 4n].map((key): [bigint, string] => [key, `live ${key}`]);
 
 test("copy fill: lite-07 fills below a start resolved from the budget, as far as the reader's own budget reaches", async () => {
-	const peer = await peers(Lite.ALPN_07_WIP);
+	const peer = await peers(Lite.ALPN_07);
 	try {
 		populate(peer.track);
 		const narrow = peer.remote.track("video").subscribe(NARROW);
@@ -171,7 +170,7 @@ function timed(from: bigint): [bigint, string][] {
 // The copy's upstream subscription asks for the oldest group, since one reader starts there, yet
 // each reader starts where it would on the origin.
 test("copy fill: lite-07 starts an oldest reader and a live join on one copy where each asked", async () => {
-	const peer = await peers(Lite.ALPN_07_WIP, true);
+	const peer = await peers(Lite.ALPN_07, true);
 	try {
 		populateTimed(peer.track);
 		const live = peer.remote.track("video").subscribe(joining(1500));
@@ -192,7 +191,7 @@ test("copy fill: lite-07 starts an oldest reader and a live join on one copy whe
 // A live join reaching back past what the copy holds can't be proven from its groups, so the copy
 // asks its upstream with a range of that lag, and the reader starts where the origin does.
 test("copy fill: lite-07 asks upstream for a live join reaching back past what the copy holds", async () => {
-	const peer = await peers(Lite.ALPN_07_WIP, true);
+	const peer = await peers(Lite.ALPN_07, true);
 	try {
 		populateTimed(peer.track);
 		// 0.5 s behind the newest frame is 3.5 s, in the group from 3 s, so the copy holds that and
@@ -221,7 +220,7 @@ test("copy fill: lite-07 asks upstream for a live join reaching back past what t
 // at the origin: the publisher answers the copy's range empty, which says the join starts past its
 // end. Mirrors the Rust `a_join_ending_before_its_start_ends_empty_through_a_relay`.
 test("copy fill: lite-07 ends a live join answered empty", async () => {
-	const peer = await peers(Lite.ALPN_07_WIP, true);
+	const peer = await peers(Lite.ALPN_07, true);
 	try {
 		populateTimed(peer.track);
 		// 1 s behind the newest frame at 4 s is 3 s, past the range's end at 1 s.
@@ -300,7 +299,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 	},
 );
 
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 	"copy fill: %s fills what the copy evicted from the publisher's archive",
 	async (alpn) => {
 		const clock = new Manual();
@@ -344,15 +343,14 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 );
 
 // A finished lite-07 copy asks upstream for a time start a reader waits on that the copy can't place,
-// while a recovery is still out: its subscription stays open for the run a reader is still owed, and
-// the publisher answers a range asked after the track ended. Mirrors the Rust
+// on its own subscription while a different recovery is still out. Mirrors the Rust
 // `finished_copy_history::a_finished_copy_asks_for_a_time_it_cannot_place`.
 test("copy fill: a finished lite-07 copy asks for a time it cannot place", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
 	let answer = () => {};
 	const peer = await peers(
-		Lite.ALPN_07_WIP,
+		Lite.ALPN_07,
 		false,
 		new Promise<void>((resolve) => {
 			answer = resolve;
@@ -401,7 +399,7 @@ test("copy fill: a finished lite-07 copy asks for a time it cannot place", async
 // second reader ask for a run the copy evicted: the copy's tail settled what its subscription
 // owed, not this, so the run still goes upstream. Mirrors the Rust
 // `finished_copy_history::a_finished_copy_reads_back_what_it_evicted`.
-test.each([Lite.ALPN_07_WIP])("copy fill: %s reads back what a finished copy evicted", async (alpn) => {
+test.each([Lite.ALPN_07])("copy fill: %s reads back what a finished copy evicted", async (alpn) => {
 	const clock = new Manual();
 	const installed = clock.install();
 	const peer = await peers(alpn);
@@ -440,7 +438,7 @@ async function unwanted(group: { demand(): { wanted: { peek(): boolean; changed(
 }
 
 test("copy fill: a filled group stops downloading once every reader left or passed it, read again or not", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connectSession({ url, transport: pair.client }),
@@ -509,7 +507,7 @@ test("copy fill: a filled group stops downloading once every reader left or pass
 test("copy fill: a filled group nobody holds any more stops downloading", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connectSession({ url, transport: pair.client }),
@@ -582,7 +580,7 @@ test("copy fill: a filled group nobody holds any more stops downloading", async 
 test("copy fill: a group reset to make room ends", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connectSession({ url, transport: pair.client }),
@@ -656,114 +654,95 @@ test("copy fill: a group reset to make room ends", async () => {
 });
 
 // A copy holding group 2 from frame 3 only, as one whose subscription started mid-group does, asks
-// its publisher for the head over FETCH once a bounded reader wants the group whole. The publisher
-// refused group 2 to the subscription and has it only once the FETCH asks. On lite-07 that refusal's
-// SUBSCRIBE_DROP reaches the copy after the head is asked, and leaves the head to its FETCH.
-test.each([Lite.ALPN_07_WIP])(
-	"%s: a bounded reader of a copy's headless group gets it whole over FETCH",
-	async (alpn) => {
-		// The copy the session receives, caught as its subscription starts.
-		let copy: Producer | undefined;
-		const internal = LiteSubscriber.prototype as unknown as {
-			runResponses: (stream: unknown, entry: { track: Producer }) => Promise<void>;
-		};
-		const runResponses = internal.runResponses;
-		const spy = spyOn(internal, "runResponses").mockImplementation(function (
-			this: unknown,
-			stream: unknown,
-			entry: { track: Producer },
-		) {
-			copy ??= entry.track;
-			return runResponses.call(this, stream, entry);
-		});
-		// The groups the publisher serves over FETCH, in order.
-		const fetched: bigint[] = [];
-		const runFetch = LitePublisher.prototype.runFetch;
-		const fetchSpy = spyOn(LitePublisher.prototype, "runFetch").mockImplementation(function (
-			this: LitePublisher,
-			msg,
-			stream,
-		) {
-			fetched.push(msg.group);
-			return runFetch.call(this, msg, stream);
-		});
-
-		const pair = createMockTransportPair(alpn);
-		const origin = new OriginProducer();
-		const [client, server] = await Promise.all([
-			connectSession({ url, transport: pair.client }),
-			acceptSession({ transport: pair.server, url, publish: origin.consume() }),
-		]);
-		const broadcast = origin.route(Path.from("room")).broadcast;
-		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-		write(hooks.createEmpty(track, 3n), 3n, "live");
-		// The archive has group 2 once `archived`, and never refuses it as lost.
-		let archived = false;
-		const requests = track.requests();
-		void (async () => {
-			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
-				for (let key = fill.wanted(); key !== undefined; key = fill.wanted()) {
-					if (key !== 2n || !archived) {
-						fill.refuseGroups(key, key + 1n, new StreamError(StreamCode.NotFound));
-						continue;
-					}
-					const group = defined(fill.accept(key));
-					for (let frame = 0; frame < 5; frame++)
-						group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
-					group.finish();
+// its publisher for the head once a bounded reader wants the group whole. The publisher refused
+// group 2 to the subscription and has it only once the fill asks. On lite-07 that refusal's
+// SUBSCRIBE_DROP reaches the copy after the head is asked, and leaves the head to its fill.
+test.each([Lite.ALPN_07])("%s: a bounded reader of a copy's headless group gets it whole", async (alpn) => {
+	// The copy the session receives, caught as its subscription starts.
+	let copy: Producer | undefined;
+	const internal = LiteSubscriber.prototype as unknown as {
+		runResponses: (stream: unknown, entry: { track: Producer }) => Promise<void>;
+	};
+	const runResponses = internal.runResponses;
+	const spy = spyOn(internal, "runResponses").mockImplementation(function (
+		this: unknown,
+		stream: unknown,
+		entry: { track: Producer },
+	) {
+		copy ??= entry.track;
+		return runResponses.call(this, stream, entry);
+	});
+	const pair = createMockTransportPair(alpn);
+	const origin = new OriginProducer();
+	const [client, server] = await Promise.all([
+		connectSession({ url, transport: pair.client }),
+		acceptSession({ transport: pair.server, url, publish: origin.consume() }),
+	]);
+	const broadcast = origin.route(Path.from("room")).broadcast;
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	write(hooks.createEmpty(track, 3n), 3n, "live");
+	// The archive has group 2 once `archived`, and never refuses it as lost.
+	let archived = false;
+	const requests = track.requests();
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+			for (let key = fill.wanted(); key !== undefined; key = fill.wanted()) {
+				if (key !== 2n || !archived) {
+					fill.refuseGroups(key, key + 1n, new StreamError(StreamCode.NotFound));
+					continue;
 				}
-				fill.close();
+				const group = defined(fill.accept(key));
+				for (let frame = 0; frame < 5; frame++)
+					group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
+				group.finish();
 			}
-		})();
-		const remote = wireOf(client).consume(Path.from("room"));
-		try {
-			// Reads from the oldest group, so a bounded reader widens nothing.
-			const open = remote.track("video").subscribe(withMax({ delay: { max: null } }));
-			expect((await open.recvGroup())?.start).toBe(3n);
-			if (!copy) throw new Error("no copy");
-			const tail = hooks.receiveGroup(copy, { start: 2n, offset: 3 });
-			for (const frame of [3, 4])
-				tail.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
-			tail.finish();
-			archived = true;
-			const before = fetched.length;
-
-			const bounded = remote.track("video").subscribe(
-				withMax({
-					ranges: [{ start: 2n, end: 2n }],
-					delay: { max: null },
-				}),
-			);
-			const group = await bounded.recvGroup();
-			if (!group) throw new Error("no group");
-			const got: string[] = [];
-			for (let frame = await group.readFrame(); frame; frame = await group.readFrame())
-				got.push(dec.decode(frame.payload));
-			expect(got).toEqual(["c0", "c1", "c2", "c3", "c4"]);
-			// Fills go over SUBSCRIBE, never FETCH.
-			expect(fetched.slice(before).filter((group) => group === 2n)).toEqual([]);
-			bounded.close();
-			open.close();
-		} finally {
-			spy.mockRestore();
-			fetchSpy.mockRestore();
-			remote.close();
-			requests.close();
-			broadcast.close();
-			client.abort();
-			server.abort();
-			origin.close();
+			fill.close();
 		}
-	},
-);
+	})();
+	const remote = wireOf(client).consume(Path.from("room"));
+	try {
+		// Reads from the oldest group, so a bounded reader widens nothing.
+		const open = remote.track("video").subscribe(withMax({ delay: { max: null } }));
+		expect((await open.recvGroup())?.start).toBe(3n);
+		if (!copy) throw new Error("no copy");
+		const tail = hooks.receiveGroup(copy, { start: 2n, offset: 3 });
+		for (const frame of [3, 4])
+			tail.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
+		tail.finish();
+		archived = true;
+
+		const bounded = remote.track("video").subscribe(
+			withMax({
+				ranges: [{ start: 2n, end: 2n }],
+				delay: { max: null },
+			}),
+		);
+		const group = await bounded.recvGroup();
+		if (!group) throw new Error("no group");
+		const got: string[] = [];
+		for (let frame = await group.readFrame(); frame; frame = await group.readFrame())
+			got.push(dec.decode(frame.payload));
+		expect(got).toEqual(["c0", "c1", "c2", "c3", "c4"]);
+		bounded.close();
+		open.close();
+	} finally {
+		spy.mockRestore();
+		remote.close();
+		requests.close();
+		broadcast.close();
+		client.abort();
+		server.abort();
+		origin.close();
+	}
+});
 
 // A publisher whose cache holds group 2 from frame 3 only has its serving reader fetch the head
 // from the track's handler and serves the group whole to a subscriber reading whole groups, as the
 // Rust `position_group` does: a cache only makes things faster. A refused head drops the group.
 // Routed, the publisher serves a relay's front, whose route copy asks that route's handler.
 test.each([
-	[Lite.ALPN_07_WIP, "local"],
-	[Lite.ALPN_07_WIP, "routed"],
+	[Lite.ALPN_07, "local"],
+	[Lite.ALPN_07, "routed"],
 ] as const)("%s: a %s publisher fetches a headless group's head", async (alpn, via) => {
 	for (const refuse of [false, true]) {
 		const pair = createMockTransportPair(alpn);

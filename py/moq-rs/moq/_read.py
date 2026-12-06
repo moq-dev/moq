@@ -1,4 +1,4 @@
-"""The breaks between decoded frames, shared by encoded and decoded media consumers."""
+"""Media breaks and unnamed read kinds, shared by encoded and decoded media consumers."""
 
 from __future__ import annotations
 
@@ -32,6 +32,11 @@ class End:
     """
 
     end: Timestamp
+
+
+@dataclass(frozen=True)
+class Unknown:
+    """A read kind this version cannot name yet, carrying no media: read past it."""
 
 
 def _gap(timestamp: MoqTimestamp, duration: timedelta) -> Gap:

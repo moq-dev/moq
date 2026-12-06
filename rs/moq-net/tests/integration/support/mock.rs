@@ -494,6 +494,8 @@ struct Side {
 	stats_reads: AtomicUsize,
 	/// Whether reading the stats panics; see [`MockSession::panic_on_stats`].
 	panic_on_stats: AtomicBool,
+	/// Run on every stats read; see [`MockSession::on_stats`].
+	on_stats: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 	/// The wire counters [`poll::Session::wire`] exposes, which a test updates as a transport would.
 	wire: moq_net::transport::Wire,
 	/// Whether [`poll::Session::probe`] reports a sender; see [`MockSession::set_probe`].
@@ -689,6 +691,11 @@ impl poll::Session for MockSession {
 			"injected transport panic"
 		);
 		self.side.stats_reads.fetch_add(1, Ordering::Relaxed);
+		// Cloned out so the hook may call back into this session.
+		let hook = self.side.on_stats.lock().unwrap().clone();
+		if let Some(hook) = hook {
+			hook();
+		}
 		*self.side.stats.lock().unwrap()
 	}
 
@@ -775,6 +782,12 @@ impl MockSession {
 	/// read requests.
 	pub fn panic_on_stats(&self) {
 		self.side.panic_on_stats.store(true, Ordering::Relaxed);
+	}
+
+	/// Run `hook` whenever the session reads this side's transport stats, as a transport that
+	/// reads the session's own stats while reporting its metrics would.
+	pub fn on_stats(&self, hook: impl Fn() + Send + Sync + 'static) {
+		*self.side.on_stats.lock().unwrap() = Some(Arc::new(hook));
 	}
 
 	/// Never confirm a close this side makes, as a WebTransport close waits for a peer
@@ -1035,6 +1048,7 @@ pub fn create_mock_session_pair(config: memory::Config) -> (MockSession, MockSes
 			stats: Default::default(),
 			stats_reads: Default::default(),
 			panic_on_stats: Default::default(),
+			on_stats: Default::default(),
 			receive_window: Default::default(),
 			wire: Default::default(),
 			probing: Default::default(),

@@ -6,12 +6,12 @@ import { Connection } from "./connection.ts";
 import { Goaway } from "./goaway.ts";
 import { ProbeLevel, Setup } from "./setup.ts";
 import { DataType, StreamId } from "./stream.ts";
-import { ALPN_04, ALPN_05, ALPN_06, ALPN_07_WIP, Version } from "./version.ts";
+import { ALPN_04, ALPN_05, ALPN_06, ALPN_07, Version } from "./version.ts";
 
 const versions = [
 	[ALPN_05, Version.DRAFT_05],
 	[ALPN_06, Version.DRAFT_06],
-	[ALPN_07_WIP, Version.DRAFT_07],
+	[ALPN_07, Version.DRAFT_07],
 ] as const;
 async function settle(): Promise<void> {
 	await new Promise<void>((resolve) => {

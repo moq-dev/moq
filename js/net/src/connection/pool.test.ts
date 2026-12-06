@@ -609,6 +609,45 @@ test("auth eviction lets a later handle dial fresh and the old lease still clean
 	second.close();
 });
 
+test("pooled report readers share the transport poll until the last reader leaves", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_06, { stats: { bytesSent: 42 } });
+	let pulls = 0;
+	const stats = pair.client.getStats.bind(pair.client);
+	pair.client.getStats = () => {
+		pulls++;
+		return stats();
+	};
+	globalThis.WebTransport = function StubWebTransport() {
+		void accept(pair.server, url);
+		return pair.client;
+	} as unknown as typeof WebTransport;
+	const first = new Connection({ url });
+	const second = new Connection({ url });
+	try {
+		await advance();
+		const setup = pulls;
+		await advance(100);
+		expect(pulls).toBe(setup);
+		const stopFirst = first.sample.subscribe(() => {});
+		const stopSecond = second.sample.subscribe(() => {});
+		await advance();
+		expect(pulls).toBe(setup + 1);
+		expect(first.sample.peek()?.bytesSent).toBe(42);
+		stopFirst();
+		pair.client.stats.bytesSent = 84;
+		await advance(100);
+		expect(second.sample.peek()?.bytesSent).toBe(84);
+		expect(pulls).toBe(setup + 2);
+		stopSecond();
+		await advance(100);
+		expect(second.sample.peek()).toBeUndefined();
+		expect(pulls).toBe(setup + 2);
+	} finally {
+		first.close();
+		second.close();
+	}
+});
+
 test("pooled probe readers share demand and carry it through reconnects", async () => {
 	const pairs: ReturnType<typeof createMockTransportPair>[] = [];
 	const statsCalls: number[] = [];
@@ -747,7 +786,7 @@ test("a handle's announcements sync with the shared origin", async () => {
 
 test("shared connections distinguish ordered versions", async () => {
 	const dials = stubTransports();
-	const versions = ["moq-lite-07-wip", "moq-lite-06", "moq-lite-05"];
+	const versions = ["moq-lite-07", "moq-lite-06", "moq-lite-05"];
 	const first = new Connection({ url, versions, share: true });
 	const same = new Connection({ url, versions: [...versions], share: true });
 	const reversed = new Connection({ url, versions: [...versions].reverse(), share: true });
@@ -769,10 +808,10 @@ test("shared connections distinguish ordered versions", async () => {
 
 test("a caller cannot mutate acquired versions", async () => {
 	const dials = stubTransports();
-	const versions = ["moq-lite-07-wip", "moq-lite-05"];
+	const versions = ["moq-lite-07", "moq-lite-05"];
 	const first = new Connection({ url, versions });
 	versions.reverse();
-	const original = new Connection({ url, versions: ["moq-lite-07-wip", "moq-lite-05"] });
+	const original = new Connection({ url, versions: ["moq-lite-07", "moq-lite-05"] });
 	const changed = new Connection({ url, versions });
 	try {
 		await advance();
@@ -861,7 +900,7 @@ test("GOAWAY keeps version pools distinct at the redirected URL", async () => {
 		void accept(pair.server, new URL(address));
 		return pair.client;
 	} as unknown as typeof WebTransport;
-	const versions = ["moq-lite-07-wip", "moq-lite-06"];
+	const versions = ["moq-lite-07", "moq-lite-06"];
 	const first = new Connection({ url, versions });
 	const resident = new Connection({ url: moved });
 	let joined: Connection | undefined;

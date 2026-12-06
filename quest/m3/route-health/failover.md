@@ -32,6 +32,13 @@ separate prerequisite quest), which
 [ranked-reader routing](/quest/m3/cache-routing/select.md) reuses once its
 warm-wire decision is made.
 
+Decided 2026-12-06 (maintainer, /quest-run on
+[moq-dev/moq#10314](https://github.com/moq-dev/moq/pull/10314)): ✅ land the
+Rust standby first and build the copy layer here (rejected: building it in
+that PR); ✅ port the JS standby here (rejected: porting it in that PR).
+[#10337](https://github.com/moq-dev/moq/issues/10337) and
+[#10339](https://github.com/moq-dev/moq/issues/10339) stay follow-up issues.
+
 - The Rust front holds a detour's alternate as its own source
   (`Alternate::Attached` in `rs/moq-net/src/model/front.rs`), and a route
   already materialized for the path attaches without another pull

@@ -3,14 +3,8 @@
 //! `--drain-timeout` promises that the first shutdown signal sends every session
 //! a GOAWAY and keeps serving for that long, so clients reconnect elsewhere
 //! instead of being cut off. This raises a real SIGINT at a relay with a live
-//! session and checks the promise end to end.
-//!
-//! The regression it guards: the accept loop installed its own ctrl-C handler
-//! and reported the interrupt as end-of-stream, so `serve` returned "stopped
-//! accepting connections" in milliseconds and won `Relay::run`'s `select!`
-//! against the drain future that deliberately waits out the window. SIGTERM was
-//! unaffected (only the drain future watches it), which is how the gap stayed
-//! hidden behind systemd while an operator's ctrl-C dropped every session.
+//! session and checks the promise end to end: no accept loop may treat the
+//! interrupt as end-of-stream and return before the drain waits out the window.
 //!
 //! An embedder draining on its own schedule (withdraw from DNS, wait out the
 //! TTL, then drain) turns the relay's signal handling off and fires the trigger

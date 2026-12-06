@@ -1,10 +1,10 @@
 # kongest
 
-BBR3, Cubic, and Unlimited congestion controllers, consumed by kuic and the native transport drivers. Applications pick one through `moq_tokio::quic::CongestionControl`, by algorithm name: `bbr` (BBR3, the default), `cubic`, or `unlimited`.
+BBR3, Cubic, and Unlimited congestion controllers, consumed by kuic and the native transport drivers. Applications pick one through `moq_tokio::quic::CongestionControl`, by algorithm name: `bbr` (BBR3, the default), `cubic`, or `unlimited`. An application may instead implement `Factory` (and `Controller`) itself and install it as `CongestionControl::Custom`, whose `build` the transport calls whenever it needs a fresh controller; `kongest::Instant` re-exports the clock the trait names.
 
-Candidates still under test compile only with the `lab` test-support feature, which the comparisons in kuic and moq-tokio enable as a dev-dependency: the `gcc` and `scream` modules, and BBR3's delay bound (`bbr3::Config::delay_bound`), which brakes when the peer's receive timestamps show the bottleneck queue growing. A winner joins `CongestionControl` as a new variant, or BBR3 as an option, and leaves the feature.
+Candidates still under test compile only with the `lab` test-support feature, which kuic's comparisons enable as a dev-dependency: the `gcc` and `scream` modules, and BBR3's delay bound (`bbr3::Config::delay_bound`), which brakes when the peer's receive timestamps show the bottleneck queue growing. A winner joins `CongestionControl` as a new variant, or BBR3 as an option, and leaves the feature.
 
-The controllers take explicit `kio::clock::Instant` values and never drive a runtime. The `Controller` trait names no transport types: `on_sent` returns an opaque per-packet state that the transport stores and hands back with each acknowledgement or loss, and the controller paces its own sends.
+The controllers take explicit `kio::clock::Instant` values and never drive a runtime. The `Controller` trait names no transport types. Beside each controller the transport keeps a `Delivery`, the path's delivery counters, which stamp every sent packet with a `Packet` the transport stores and hands back with its acknowledgement or loss. Counters and stamps are public, so a controller outside this crate, such as a delivery-rate one, gets the same inputs as BBR3. The controller paces its own sends.
 
 Construct controllers with `Factory::build` on an `Arc<bbr3::Config>`, `Arc<cubic::Config>`, or `Arc<Unlimited>`, and with `lab`, `Arc<gcc::Config>` or `Arc<scream::Config>`. `Unlimited` and `Metrics` live at the crate root, and `gcc::Gcc` and `scream::Scream` in their modules.
 

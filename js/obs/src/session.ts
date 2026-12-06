@@ -61,7 +61,8 @@ export class Session {
 	}
 
 	/** Opens and identifies a session, or throws a {@link ConnectError}. */
-	static async connect(url: URL, password: string | undefined): Promise<Session> {
+	static async connect(url: URL, password: string | undefined, signal?: AbortSignal): Promise<Session> {
+		signal?.throwIfAborted();
 		let socket: WebSocket;
 		try {
 			socket = new WebSocket(url, "obswebsocket.json");
@@ -71,7 +72,8 @@ export class Session {
 		}
 
 		try {
-			await handshake(socket, password);
+			await handshake(socket, password, signal);
+			signal?.throwIfAborted();
 			return new Session(socket);
 		} catch (error) {
 			socket.close();
@@ -154,7 +156,7 @@ function parse(raw: unknown): z.infer<typeof Envelope> | undefined {
 }
 
 // Waits for Hello, answers with Identify, and resolves with the socket once OBS sends Identified.
-async function handshake(socket: WebSocket, password: string | undefined): Promise<void> {
+async function handshake(socket: WebSocket, password: string | undefined, signal?: AbortSignal): Promise<void> {
 	const opened = Promise.withResolvers<void>();
 	const identified = Promise.withResolvers<void>();
 	// A close before the socket opens rejects both; only `opened` is awaited then.
@@ -206,6 +208,11 @@ async function handshake(socket: WebSocket, password: string | undefined): Promi
 		})().catch((error: Error) => identified.reject(error));
 	};
 
+	const cancel = () => {
+		opened.reject(signal?.reason);
+		identified.reject(signal?.reason);
+	};
+	signal?.addEventListener("abort", cancel, { once: true });
 	socket.addEventListener("open", onOpen);
 	socket.addEventListener("close", onClose);
 	socket.addEventListener("message", onMessage);
@@ -214,10 +221,12 @@ async function handshake(socket: WebSocket, password: string | undefined): Promi
 		try {
 			await timeout(HELLO_TIMEOUT, identified.promise);
 		} catch (error) {
+			signal?.throwIfAborted();
 			if (error instanceof ConnectError) throw error;
 			throw new ConnectError("unsupported", "the server did not complete the obs-websocket 5 handshake");
 		}
 	} finally {
+		signal?.removeEventListener("abort", cancel);
 		socket.removeEventListener("open", onOpen);
 		socket.removeEventListener("close", onClose);
 		socket.removeEventListener("message", onMessage);

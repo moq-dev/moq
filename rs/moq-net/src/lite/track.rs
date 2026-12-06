@@ -23,7 +23,7 @@ pub struct Track<'a> {
 	pub identity: Option<crate::Identity>,
 	/// The forwarding node whose claim the request follows, or `None` for whichever the
 	/// publisher selects. Lite07+ only.
-	pub node: Option<crate::route::NodeId>,
+	pub node: Option<crate::route::NodeName>,
 	pub track: Cow<'a, str>,
 }
 
@@ -561,7 +561,7 @@ mod test {
 	fn track_request_names_its_node_on_lite07_only() {
 		let msg = Track {
 			identity: None,
-			node: Some(crate::route::NodeId {
+			node: Some(crate::route::NodeName {
 				relay: 5,
 				marked: false,
 			}),
@@ -576,7 +576,7 @@ mod test {
 
 		// A request may name a node's marked identity, and a Marked past 1 is refused.
 		let marked = Track {
-			node: msg.node.map(|node| crate::route::NodeId { marked: true, ..node }),
+			node: msg.node.map(|node| crate::route::NodeName { marked: true, ..node }),
 			..msg.clone()
 		};
 		let buf = marked.encode_bytes(Version::Lite07).unwrap();

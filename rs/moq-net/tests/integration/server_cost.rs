@@ -54,7 +54,7 @@ async fn link(
 	((connect_mock(options).await, route), receiver)
 }
 
-const VERSIONS: [&str; 3] = ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"];
+const VERSIONS: [&str; 3] = ["moq-lite-06", "moq-lite-07", "moq-transport-18"];
 
 #[kio::test]
 async fn a_server_price_wins_over_the_client_declared_one() {

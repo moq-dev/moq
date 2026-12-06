@@ -18,7 +18,7 @@ import type { DriveState, Gear, TruckStatus } from "./schemas.ts";
 import { TruckStatusSchema } from "./schemas.ts";
 
 /** Configuration for creating a Truck session. */
-export interface TruckConfig {
+interface TruckConfig {
 	/** Broadcast path as announced by the relay, e.g. "carla/truck1/front.hang". */
 	broadcastId: Moq.Path.Valid;
 	/** MoQ connection to the relay. */
