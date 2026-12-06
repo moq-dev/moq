@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use kio::clock::Instant;
@@ -176,12 +176,7 @@ fn monitors() -> Result<Vec<Monitor>, Error> {
 	}
 	.ok()
 	.map_err(|e| error("enumerate monitors", e))?;
-	// What the last readable configuration named each GDI device, and where
-	// the device sat then.
-	static LAST: Mutex<Vec<(String, RECT, Target)>> = Mutex::new(Vec::new());
-	let targets = targets()?;
-	let mut last = LAST.lock().unwrap();
-	let mut named = Vec::new();
+	let mut targets = targets()?;
 	let mut monitors = Vec::with_capacity(handles.len());
 	for handle in handles {
 		let mut info = MONITORINFOEXW::default();
@@ -195,28 +190,16 @@ fn monitors() -> Result<Vec<Monitor>, Error> {
 		let primary = info.monitorInfo.dwFlags & 1 != 0; // MONITORINFOF_PRIMARY
 		let rect = info.monitorInfo.rcMonitor;
 		// Denied the configuration, as on the lock screen and UAC's secure
-		// desktop, a device keeps the name it last had while it sits where it
-		// did; one that moved may be another monitor, so it falls back.
-		let target = match &targets {
-			Some(targets) => targets.get(&device).cloned(),
-			None => last
-				.iter()
-				.find(|(known, at, _)| *known == device && *at == rect)
-				.map(|(_, _, target)| target.clone()),
-		};
-		let (id, name) = match target {
-			Some(target) => {
-				named.push((device, rect, target.clone()));
-				(target.id, target.name)
-			}
-			// A display the configuration lists no monitor for still opens by
-			// its GDI name.
+		// desktop, a display lists by its GDI name: remembering an earlier id
+		// for the device could name another monitor after a dock or undock, so
+		// a saved id fails as unavailable until the configuration reads again.
+		// A display the configuration lists no monitor for also opens by its
+		// GDI name.
+		let (id, name) = match targets.as_mut().and_then(|targets| targets.remove(&device)) {
+			Some(target) => (target.id, target.name),
 			None => (device.clone(), device.trim_start_matches(r"\\.\").to_string()),
 		};
 		monitors.push((!primary, Monitor { handle, id, name, rect }));
-	}
-	if targets.is_some() {
-		*last = named;
 	}
 	monitors.sort_by_key(|(secondary, _)| *secondary);
 	Ok(monitors.into_iter().map(|(_, monitor)| monitor).collect())
@@ -234,7 +217,6 @@ unsafe extern "system" fn collect_monitor(
 }
 
 /// The output behind a GDI device.
-#[derive(Clone)]
 struct Target {
 	/// The [`Display::id`]: the adapter's device path and the target's id on it.
 	id: String,
