@@ -3,7 +3,7 @@
  *
  * @module
  */
-import { Duration, type Instant, now } from "@moq/clock";
+import { Clock, Duration, type Instant } from "@moq/clock";
 import { type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import { StreamCode, StreamError } from "./error.ts";
 import { hooks } from "./internal.ts";
@@ -41,8 +41,9 @@ export interface Info {
 // One shared buffer holds what some consumer has yet to read, only across the hop from a
 // writer to the session that flushes it to the transport: a burst up to Linux's default UDP
 // send buffer, each datagram costing its payload plus ENTRY_COST so empty payloads are bounded
-// too, for at most MAX_AGE, so a reader that stalled resumes live. moq-net's
-// model/datagram.rs holds the same bounds.
+// too, for at most MAX_AGE, so a reader that stalled resumes live. A track measures that age on
+// the clock it captured when created, so installing or closing a clock mid-track never compares
+// instants from two. moq-net's model/datagram.rs holds the same bounds.
 const MAX_BYTES = 212_992;
 const ENTRY_COST = 64;
 const MAX_AGE = Duration.millis(20);
@@ -73,6 +74,7 @@ function expired(stored: Stored, at: Instant): boolean {
 }
 
 class State {
+	clock = Clock.current();
 	info = new Signal<Info | undefined>(undefined);
 	closed = new Once<Error | null>();
 	changed = new Signal(0);
@@ -178,7 +180,12 @@ export class Producer {
 			if (state.consumers.size === 0) return;
 			// A small view must not pin a peer's larger receive buffer.
 			const payload = new Uint8Array(datagram.payload);
-			const stored = { datagram: { timestamp, payload }, wire, unread: state.consumers.size, written: now() };
+			const stored = {
+				datagram: { timestamp, payload },
+				wire,
+				unread: state.consumers.size,
+				written: state.clock.now(),
+			};
 			state.bytes += cost(stored);
 			state.buffer.push(stored);
 			state.trim(stored.written);
@@ -373,7 +380,7 @@ export class Consumer {
 			if (closed instanceof Error) throw closed;
 			this.#cursor = max(this.#cursor, state.offset);
 			// Skip what expired, counting out of each datagram passed, and read the first that has not.
-			const at = now();
+			const at = state.clock.now();
 			const counted = state.consumers.has(this);
 			let stored: Stored | undefined;
 			for (;;) {
@@ -404,7 +411,7 @@ export class Consumer {
 		this.#closed.set(error ?? null);
 		if (this.#state.consumers.delete(this)) {
 			this.#state.countUnread(this.#cursor, -1);
-			this.#state.trim(now());
+			this.#state.trim(this.#state.clock.now());
 		}
 		this.#state.updatePriority();
 	}

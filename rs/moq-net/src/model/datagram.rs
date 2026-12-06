@@ -64,8 +64,9 @@ const MAX_BUFFERED_BYTES: usize = 212_992;
 
 /// How long a track holds a datagram after it was written. Long enough for the session's
 /// sender to be scheduled, short enough that a reader that stalled resumes live rather
-/// than queuing stale datagrams ahead of fresh ones. A datagram is stamped on its writer's
-/// ambient clock and aged on its readers', so writers and readers must share one clock.
+/// than queuing stale datagrams ahead of fresh ones. A track stamps and ages its datagrams on
+/// the one clock it captured when created, read live, so a writer and a reader on different
+/// workers or runtimes agree on a datagram's age.
 const MAX_AGE: Duration = Duration::from_millis(20);
 
 /// What each held datagram costs beyond its payload, so empty payloads are bounded too.
@@ -173,10 +174,11 @@ impl Info {
 	}
 }
 
-#[derive(Default)]
 struct State {
 	// `None` while a request waits for a handler to accept it.
 	info: Option<Info>,
+	// What [`MAX_AGE`] is measured on, for every handle wherever it runs.
+	clock: super::clock::Captured,
 	// Behind a `RefCell` under the state's lock, so a read can count down and drop what
 	// nobody has left to read without marking the state modified, which would wake every
 	// parked consumer: dropping held datagrams never gives one something to read.
@@ -263,11 +265,13 @@ impl State {
 
 	/// Hold `datagram` for the live consumers. With none there is nobody to hold it for: a
 	/// consumer joining later starts past it.
-	fn push(&mut self, datagram: Datagram, wire: Option<u64>, now: Instant) {
+	fn push(&mut self, datagram: Datagram, wire: Option<u64>) {
 		let readers = self.priorities.len();
 		if readers == 0 {
 			return;
 		}
+		// Read under the lock, so the buffer stays in stamp order and the newest is the last to expire.
+		let now = self.clock.now();
 		let stored = Stored {
 			datagram,
 			wire,
@@ -353,8 +357,12 @@ impl Producer {
 	pub(super) fn new(name: Arc<str>, info: Option<Info>) -> Self {
 		let state = State {
 			info,
+			clock: super::clock::Captured::current(),
+			held: Default::default(),
+			end: None,
 			producers: 1,
-			..Default::default()
+			priorities: Default::default(),
+			listed: None,
 		};
 		Self {
 			name,
@@ -426,7 +434,7 @@ impl Producer {
 		state.closed()?;
 		datagram.timestamp = self.info.rescale(datagram.timestamp)?;
 		self.stats.meter().datagram(datagram.payload.len() as u64);
-		state.push(datagram, wire, super::clock::wall());
+		state.push(datagram, wire);
 		Ok(())
 	}
 
@@ -726,19 +734,21 @@ impl Consumer {
 	pub(crate) fn poll_recv_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Delivered>>> {
 		let cursor = self.cursor;
 		let counted = self.slot.is_some();
-		let now = super::clock::wall();
+		let mut now = None;
 		let state = ready!(self.state.poll(waiter, |state| {
-			let next = state.has_next(cursor, now);
+			let at = *now.insert(state.clock.now());
+			let next = state.has_next(cursor, at);
 			// With nothing fresh to read, still drop what expired, so an idle track doesn't hold
 			// a stale burst until its next write. Through the shared borrow, which wakes nobody.
 			if !next && counted {
-				state.held.borrow_mut().trim(now);
+				state.held.borrow_mut().trim(at);
 			}
 			match state.end.is_some() || next {
 				true => Poll::Ready(()),
 				false => Poll::Pending,
 			}
 		}));
+		let now = now.expect("judged under the lock");
 		// Buffered datagrams first: a finished track still delivers them.
 		if !state.has_next(cursor, now) {
 			let end = state.end.clone().expect("ready only once ended or buffered");
@@ -835,9 +845,10 @@ impl Drop for Consumer {
 		if let Some(slot) = self.slot {
 			let mut state = self.state.lock();
 			state.priorities.remove(slot);
+			let now = state.clock.now();
 			let held = state.held.get_mut();
 			held.count_unread(self.cursor, false);
-			held.trim(super::clock::wall());
+			held.trim(now);
 			// Nobody waits for a request no handler accepted yet: withdraw it, so a handler
 			// that stops polling never holds requests nobody reads.
 			if state.priorities.is_empty() && state.info.is_none() {
@@ -984,6 +995,27 @@ mod tests {
 		producer.write(Datagram::new(seq(4), "x")).unwrap();
 		kio::clock::sleep(MAX_AGE).await;
 		assert_eq!(sequence(&mut stalled), 4);
+	}
+
+	/// A writer on a worker whose ambient clock is a stale `Deadlines` sample still stamps a
+	/// fresh datagram: the track stamps and ages on the clock it captured, read live.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_stale_worker_clock_never_ages_a_fresh_datagram() {
+		let mut producer = Info::default().produce("dg");
+		let mut consumer = producer.consume();
+		let live = kio::clock::Clock::current();
+		let worker = kio::clock::Deadlines::new(kio::clock::now());
+		kio::clock::sleep(MAX_AGE * 2).await;
+		{
+			let _entered = worker.enter();
+			assert!(
+				live.now().duration_since(kio::clock::now()) > MAX_AGE,
+				"the worker's clock is stale"
+			);
+			producer.write(Datagram::new(seq(0), "fresh")).unwrap();
+		}
+		assert_eq!(sequence(&mut consumer), 0);
 	}
 
 	/// A read that finds nothing fresh still drops an expired burst, so an idle track with

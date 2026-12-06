@@ -3,6 +3,10 @@ import { Manual } from "@moq/clock/test";
 import { Producer } from "../src/datagram.ts";
 import { Timestamp } from "../src/time.ts";
 
+// Every track captures this frozen clock, so a slow row measures its cost rather than expiring
+// the datagrams its readers have yet to read.
+new Manual().install();
+
 const payload = new Uint8Array(1024);
 async function measure(tracks: number, readers: number): Promise<{ join: number; delivery: number }> {
 	const joining = performance.now();
@@ -31,8 +35,6 @@ async function measure(tracks: number, readers: number): Promise<{ join: number;
 const BURST = 3328;
 const empty = new Uint8Array(0);
 async function burst(tracks: number, readers: number): Promise<number> {
-	// Frozen, so slow readers measure their cost rather than expire the burst's tail.
-	const installed = new Manual().install();
 	const producers = Array.from({ length: tracks }, () => new Producer("bench", {}));
 	const consumers = producers.map((producer) => Array.from({ length: readers }, () => producer.consume()));
 	const start = performance.now();
@@ -46,7 +48,6 @@ async function burst(tracks: number, readers: number): Promise<number> {
 	const elapsed = performance.now() - start;
 	for (const producer of producers) producer.finish();
 	for (const row of consumers) for (const consumer of row) consumer.close();
-	installed.close();
 	return (elapsed * 1e6) / (tracks * readers * BURST);
 }
 await measure(4, 4);

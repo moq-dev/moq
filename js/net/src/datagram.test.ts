@@ -81,6 +81,26 @@ test("a reader that stalls past the age resumes live", async () => {
 	track.finish();
 });
 
+test("a track ages its datagrams on the clock it captured, whichever is installed later", async () => {
+	const track = new Datagram.Producer("test", {});
+	const reader = track.consume();
+	const later = new Manual();
+	await later.advance(Duration.secs(1));
+	const swapped = later.install();
+	try {
+		track.write({ timestamp: seq(0n), payload: new Uint8Array([0]) });
+		expect((await reader.recv())?.timestamp.value).toBe(0);
+		track.write({ timestamp: seq(1n), payload: new Uint8Array([1]) });
+		await clock.advance(Duration.millis(21));
+		track.write({ timestamp: seq(2n), payload: new Uint8Array([2]) });
+		expect((await reader.recv())?.timestamp.value).toBe(2);
+	} finally {
+		swapped.close();
+	}
+	reader.close();
+	track.finish();
+});
+
 test("a shared datagram buffer bounds the bytes a stalled reader holds", async () => {
 	const budget = 212_992;
 	const entry = 64;
