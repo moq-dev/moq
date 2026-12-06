@@ -5,10 +5,10 @@
 `spaces.rs` splits the encryption level's `PacketSpace` (keys, crypto and
 pending frames) from the path's `NumberSpace` (packet numbers, ACKs, sent
 packets), and each `Path<R>` holds its own `[NumberSpace; 3]` behind the
-route's `Spaces` type. The previous keys remember the path their last packet
-went out on. Only the one-path route is compiled, so behavior, the wire, and
-the public API are unchanged, and `size_of::<Conn<One>>()` stays within
-`one_path_layout`'s bound.
+route's `Spaces` type. The previous keys remember the path of the received
+packet that ended their phase. Only the one-path route is compiled, so
+behavior, the wire, and the public API are unchanged, and
+`size_of::<Conn<One>>()` stays within `one_path_layout`'s bound.
 
 ## Plan
 
@@ -18,10 +18,13 @@ and reviewed in parallel with
 [connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md);
 whichever lands second rebases about ten lines.
 
-Lift from PR 9897's head `540565525`:
+Lift from PR 9897's head `540565525`, leaving out every `R::many` branch and
+the abandoned-path ACK loops (the one in `populate_packet` reads an abandoned
+path's spaces), and keep out the hot-path splits
+[the protocol](/quest/m3/quic-multipath/core.md) dropped:
 
 - `spaces.rs`: `PacketSpace` split from `NumberSpace`, the `NumberSpaces`
-  trait over `[NumberSpace; 3]`, `Dedup::any`,
+  trait over `[NumberSpace; 3]`,
   `PacketSpace::{overhead_1rtt, can_send, unacked_crypto}`,
   `NumberSpace::maybe_queue_probe`, and `PacketNumberFilter::{peek,
   allocate}` taking the `NumberSpace`. `Retransmits::retire_cids` goes with
@@ -33,9 +36,14 @@ Lift from PR 9897's head `540565525`:
   `spurious_loss` and `drain_lost` moved out of `connection/mod.rs`.
 - `packet_crypto.rs`: `PrevCrypto<P>` and `decrypt_packet_body` taking the
   path and its number spaces. `phase_start` and `DecryptPacketResult::current`
-  stay with the protocol.
-- `packet_builder.rs`, `bandwidth_probe.rs`, `datagram.rs`, and the test-only
-  `forward.rs`: read the number spaces from the path.
+  stay with the protocol, as do `Dedup::any` and the `received &&` check in
+  `decrypt_packet_body` it feeds, which relaxes key-update validation for
+  multipath and would change the one-path route's behavior.
+- `packet_builder.rs` and `bandwidth_probe.rs`: read the number spaces from
+  the path.
+- `datagram.rs`: `PacketSpace::overhead_1rtt(cid_len, pn_len)`, since the
+  packet space no longer holds the largest acked packet. Connection IDs
+  rewrites the same line.
 - `connection/mod.rs`: the `NumberSpace` uses (about 93) move from
   `self.spaces[s]` to the path's spaces, and the `PacketSpace` uses stay.
 

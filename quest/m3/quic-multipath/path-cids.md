@@ -17,7 +17,10 @@ and reviewed in parallel with
 second rebases about ten lines. Ack frequency rides here rather than alone,
 since it would save little diff for a full measurement and review round.
 
-Lift from PR 9897's head `540565525`:
+Lift from PR 9897's head `540565525`, leaving out every `R::many` branch and
+the abandoned-path loops, and keep out the hot-path splits
+[the protocol](/quest/m3/quic-multipath/core.md) dropped (such as the
+`#[inline]`/`#[inline(never)]` ACK-search split in `ack_frequency.rs`):
 
 - `cid_state.rs`: `Cids { local, remote }`, here rather than in
   `multipath.rs`, since both routes use it. `CidState::{lifetime, issued,

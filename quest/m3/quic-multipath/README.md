@@ -275,11 +275,15 @@ decision above (rejected: carrying the whole bump in per-path packet
 protection; per-version assembly labels in rind, so two rinds link side by
 side).
 
-Decided 2026-12-06 (maintainer, from an outside analysis of the XL
-per-path state quest): ✅ it splits into four pieces: the receive fix it
+Decided 2026-12-06 (maintainer, on
+[moq-dev/moq#10787](https://github.com/moq-dev/moq/pull/10787), from an
+outside analysis of the XL per-path state quest): ✅ it splits into four pieces: the receive fix it
 carried lands first on its own, then the path route, then number spaces and
 connection IDs with ack frequency in parallel. That order rewrites about 20
-lines twice (rejected: one XL piece; the receive fix plus one XL piece).
+lines twice. The receive fix had moved into per-path state on 2026-12-03
+only because that quest rewrote `process_payload`; it shares about five
+lines with the refactor (rejected: one XL piece; the receive fix plus one
+XL piece).
 
 The remaining children, in merge order (their `Required` links say what
 waits for what):

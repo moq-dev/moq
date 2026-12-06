@@ -16,8 +16,10 @@ The first of three pieces that per-path state split into on 2026-12-06
 (maintainer, from an outside analysis of the XL quest): ✅ this piece, then
 [number spaces](/quest/m3/quic-multipath/number-spaces.md) and
 [connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md),
-which can be built and reviewed in parallel once this lands (rejected: one
-XL piece; two pieces with this and the rest as one XL). This order rewrites
+which can be built and reviewed in parallel once this lands, after
+[the receive fix](/quest/m3/quic-multipath/frame-drop-glue.md) lands on its
+own (rejected: one XL piece; the receive fix plus one XL piece; decided on
+[moq-dev/moq#10787](https://github.com/moq-dev/moq/pull/10787)). This order rewrites
 about 20 lines twice. Putting the number spaces first would rewrite about 93
 `NumberSpace` sites in `connection/mod.rs` twice. Wrapping the fields in
 `Path<R>` in one PR and threading the path in another would rewrite 43
