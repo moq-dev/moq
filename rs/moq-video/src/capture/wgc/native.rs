@@ -452,8 +452,10 @@ mod tests {
 
 	use std::sync::OnceLock;
 
-	use windows::Win32::Foundation::{COLORREF, LPARAM, LRESULT, WPARAM};
+	use windows::Win32::Foundation::{COLORREF, LPARAM, LRESULT, RECT, WPARAM};
+	use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 	use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+	use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 	use windows::Win32::UI::WindowsAndMessaging::{
 		CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostMessageW, PostThreadMessageW,
 		RegisterClassW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOZORDER, SetCursorPos,
