@@ -43,7 +43,7 @@ pub(super) fn trak(track_id: u32, config: &TextConfig) -> mp4_atom::Trak {
 		mdia: mp4_atom::Mdia {
 			mdhd: mp4_atom::Mdhd {
 				timescale: TIMESCALE.as_u64() as u32,
-				language: super::language::iso639(config.lang.as_deref()),
+				language: crate::container::language::iso639(config.lang.as_deref()),
 				..Default::default()
 			},
 			hdlr: mp4_atom::Hdlr {

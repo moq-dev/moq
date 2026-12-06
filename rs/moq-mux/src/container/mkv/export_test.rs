@@ -1810,7 +1810,7 @@ async fn text_renditions_become_subtitle_tracks() {
 	for field in [
 		MatroskaSpec::TrackType(17),
 		MatroskaSpec::Name("English".into()),
-		MatroskaSpec::Language("und".into()),
+		MatroskaSpec::Language("eng".into()),
 		MatroskaSpec::LanguageIETF("en".into()),
 	] {
 		assert!(entry(srt).contains(&field), "{field:?} in {:?}", entry(srt));

@@ -48,6 +48,9 @@ pub enum Error {
 
 /// One timed text cue, shown from `start` until `end`.
 ///
+/// A [`Decoder`] times every cue in microseconds, so cue times compare as times: a [`Timestamp`]
+/// orders equal times of different scales by scale.
+///
 /// `text` is WebVTT cue text: markup such as `<i>` and `<v Speaker>` spans and character
 /// references, so `&`, `<`, and `>` in plain text arrive escaped. The SubRip writer converts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,15 +86,22 @@ impl Cue {
 	}
 }
 
-/// Escape plain text as WebVTT cue text.
+/// Escape plain text as WebVTT cue text, dropping blank lines, which would end the cue.
 pub(crate) fn escape(text: &str) -> String {
 	let mut output = String::with_capacity(text.len());
-	for c in text.chars() {
-		match c {
-			'&' => output.push_str("&amp;"),
-			'<' => output.push_str("&lt;"),
-			'>' => output.push_str("&gt;"),
-			c => output.push(c),
+	for line in newlines(text).split('\n').filter(|line| !line.trim().is_empty()) {
+		if !output.is_empty() {
+			output.push('\n');
+		}
+		for c in line.chars() {
+			match c {
+				'&' => output.push_str("&amp;"),
+				'<' => output.push_str("&lt;"),
+				'>' => output.push_str("&gt;"),
+				// No WebVTT line may hold a NUL.
+				'\0' => output.push('\u{fffd}'),
+				c => output.push(c),
+			}
 		}
 	}
 	output

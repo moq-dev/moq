@@ -9,7 +9,6 @@
 mod edit;
 mod export;
 mod import;
-mod language;
 pub(crate) mod metadata;
 mod muxer;
 mod sample;

@@ -1531,23 +1531,14 @@ fn build_text_track_entry(track_number: u64, config: &TextConfig) -> MatroskaSpe
 		entry.push(MatroskaSpec::Name(label.clone()));
 	}
 	// Without Language, readers take the track as English.
-	entry.push(MatroskaSpec::Language(iso639_2(config.lang.as_deref())));
+	entry.push(MatroskaSpec::Language(crate::container::language::iso639(
+		config.lang.as_deref(),
+	)));
 	if let Some(lang) = &config.lang {
 		// LanguageBCP47, which readers that know it read instead of Language.
 		entry.push(MatroskaSpec::LanguageIETF(lang.clone()));
 	}
 	MatroskaSpec::TrackEntry(Master::Full(entry))
-}
-
-/// The ISO 639-2 code for BCP 47 `lang` that Matroska's `Language` takes: its primary subtag when
-/// that is three letters, and `und` otherwise, rather than map two-letter codes.
-fn iso639_2(lang: Option<&str>) -> String {
-	let primary = lang.and_then(|lang| lang.split('-').next()).unwrap_or_default();
-	if primary.len() == 3 && primary.bytes().all(|byte| byte.is_ascii_alphabetic()) {
-		primary.to_ascii_lowercase()
-	} else {
-		"und".to_string()
-	}
 }
 
 /// A cue as a Block's payload and BlockAdditional for a track in `format`, per the Matroska codec

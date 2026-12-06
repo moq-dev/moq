@@ -19,6 +19,7 @@ mod decode;
 mod group;
 mod input;
 mod join;
+mod language;
 mod producer;
 mod source;
 #[cfg(test)]

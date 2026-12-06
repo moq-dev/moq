@@ -1,4 +1,4 @@
-//! The `mdhd` language: an ISO 639-2/T code from a catalog's BCP 47 tag.
+//! The ISO 639-2/T language code fMP4's `mdhd` and Matroska's `Language` take, from a catalog's BCP 47 tag.
 
 /// ISO 639-1 codes with their ISO 639-2/T equivalent, sorted for a binary search.
 #[rustfmt::skip]
@@ -36,11 +36,11 @@ const ALPHA2: &[(&str, &str)] = &[
 	("za", "zha"), ("zh", "zho"), ("zu", "zul"),
 ];
 
-/// The ISO 639-2/T code `mdhd` carries for a BCP 47 tag's primary language subtag, or `und`.
+/// The ISO 639-2/T code for a BCP 47 tag's primary language subtag, or `und`.
 ///
 /// A two-letter subtag maps through ISO 639-1; a three-letter one already is a 639-2/T or 639-3
-/// code. Region, script, and variant subtags have no place in `mdhd` and are dropped.
-pub(super) fn iso639(tag: Option<&str>) -> String {
+/// code. Region, script, and variant subtags have no place in either field and are dropped.
+pub(crate) fn iso639(tag: Option<&str>) -> String {
 	let primary = tag
 		.and_then(|tag| tag.split(['-', '_']).next())
 		.unwrap_or_default()

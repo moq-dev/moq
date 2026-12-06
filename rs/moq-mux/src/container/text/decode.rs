@@ -60,12 +60,9 @@ impl Decoder {
 		)
 	}
 
-	/// Decode one frame, returning the cues it makes final, in start order.
+	/// Decode one frame, returning the cues it makes final, in start order, timed in microseconds.
 	pub fn decode(&mut self, frame: &Frame) -> Result<Vec<Cue>, Error> {
-		let timestamp = frame.timestamp;
-		if timestamp.scale().is_none() {
-			return Err(Error::Overflow);
-		}
+		let timestamp = micros(frame.timestamp)?;
 		self.latest = Some(match self.latest {
 			Some(latest) => crate::container::later(latest, timestamp),
 			None => timestamp,
@@ -134,6 +131,7 @@ impl Decoder {
 	/// The publisher declared that its media stops at `end`, ending a `utf8` cue still showing.
 	pub fn end(&mut self, end: Timestamp) -> Option<Cue> {
 		self.group_end();
+		let end = micros(end).ok()?;
 		let Format::Utf8(held) = &mut self.format else {
 			return None;
 		};
@@ -166,6 +164,13 @@ impl Decoder {
 	}
 }
 
+/// `timestamp` in microseconds, the scale every cue time takes so times compare across scales:
+/// [`Timestamp`] orders equal times of different scales by scale.
+fn micros(timestamp: Timestamp) -> Result<Timestamp, Error> {
+	let value = timestamp.as_micros().map_err(|_| Error::Overflow)?;
+	Timestamp::from_micros(u64::try_from(value).map_err(|_| Error::Overflow)?).map_err(|_| Error::Overflow)
+}
+
 /// `timestamp` plus `duration`, at microsecond precision.
 fn add(timestamp: Timestamp, duration: Timestamp) -> Result<Timestamp, Error> {
 	let start = timestamp.as_micros().map_err(|_| Error::Overflow)?;
@@ -178,7 +183,7 @@ fn add(timestamp: Timestamp, duration: Timestamp) -> Result<Timestamp, Error> {
 /// leaves a paragraph open.
 fn ttml(payload: &[u8], end: Option<Timestamp>) -> Result<Vec<Cue>, Error> {
 	let nanos = |value: u128| -> Result<Timestamp, Error> {
-		Timestamp::from_nanos(u64::try_from(value).map_err(|_| Error::Overflow)?).map_err(|_| Error::Overflow)
+		Timestamp::from_micros(u64::try_from(value / 1000).map_err(|_| Error::Overflow)?).map_err(|_| Error::Overflow)
 	};
 	let mut cues = Vec::new();
 	for paragraph in crate::container::ttml::paragraphs(payload).map_err(Error::InvalidTtml)? {
@@ -200,7 +205,7 @@ mod tests {
 	use super::*;
 
 	fn ms(value: u64) -> Timestamp {
-		Timestamp::from_millis(value).unwrap()
+		Timestamp::from_micros(value * 1000).unwrap()
 	}
 
 	fn frame(at: u64, payload: &str) -> Frame {
