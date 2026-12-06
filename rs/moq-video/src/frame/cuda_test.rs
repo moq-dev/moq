@@ -432,14 +432,15 @@ async fn vulkan_cuda_three_view_workload() {
 		let timestamp = moq_net::Timestamp::from_micros(tick_index * 33_333).unwrap();
 
 		for (slot, hd, small, signal) in &mut views {
-			let (frame, completion) = publish
+			let (frame, completion) = publish.measure(|| {
 				// SAFETY: this iteration's upload already submitted the release.
-				.measure(|| unsafe {
+				unsafe {
 					slot.take()
 						.unwrap()
 						.publish(Timeline::new(*signal, *signal + 1).unwrap())
-				})
-				.unwrap();
+				}
+				.unwrap()
+			});
 
 			let converted = convert
 				.measure(|| converter.reserve().expect("a free buffer").convert(&frame))

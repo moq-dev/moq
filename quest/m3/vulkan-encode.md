@@ -109,13 +109,14 @@ Building it:
 Test: an ignored hardware test in `just rs gpu`'s AMD branch renders on one
 `VkDevice` and exports `OPAQUE_FD` memory and a timeline. It encodes H.264
 and H.265 at two sizes, checks that the output decodes, and checks that the
-slots recycle. A second ignored test runs `render::Export::new` with
+slots recycle. A second ignored test runs `render::Exporter::new` with
 `Kind::Auto` on the Radeon with both this backend and VA-API enabled and
 checks it picks this encoder over `Route::Gpu`. Gate the backend behind its own feature. Turn it on by default
 only if it costs nothing beyond cargo, per the rule in
 `rs/moq-video/Cargo.toml`.
 
-Public API: a new encoder backend and feature. Wire: none.
+Public API: a new encoder backend and feature, and an unsafe Vulkan slot
+contract for native producers. Wire: none.
 
 ## Hosts
 

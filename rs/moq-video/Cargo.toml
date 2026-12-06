@@ -174,7 +174,6 @@ ndk = { version = "0.9", optional = true, default-features = false, features = [
 
 [target.'cfg(target_os="linux")'.dependencies]
 ash = { workspace = true, optional = true }
-naga = { workspace = true, optional = true, features = ["wgsl-in", "spv-out"] }
 # xdg-desktop-portal ScreenCast and Camera negotiation for the `pipewire` feature
 # (pure Rust, zbus over DBus). The ScreenCast portal owns source selection: the
 # user picks a monitor or window in a compositor dialog, and we get back a PipeWire fd +
@@ -230,6 +229,7 @@ libc = { workspace = true }
 libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }
+naga = { workspace = true, optional = true, features = ["wgsl-in", "spv-out"] }
 # PipeWire video stream for a portal's node or a camera node, behind the
 # `pipewire` feature.
 # Links libpipewire-0.3 via pkg-config at build time; bindgen needs libclang.

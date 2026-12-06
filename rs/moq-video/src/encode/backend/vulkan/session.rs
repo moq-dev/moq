@@ -393,8 +393,8 @@ impl Picture<'_> {
 		reference: Option<&mut Setup>,
 		codec: &mut CodecInfo,
 	) where
-		Setup: for<'a> vk::ExtendsVideoReferenceSlotInfoKHR,
-		CodecInfo: for<'a> vk::ExtendsVideoEncodeInfoKHR,
+		Setup: vk::ExtendsVideoReferenceSlotInfoKHR,
+		CodecInfo: vk::ExtendsVideoEncodeInfoKHR,
 	{
 		let session = self.session;
 		let api = &session.device.raw;

@@ -58876,6 +58876,16 @@ rec {
             features = [ "backtrace" ];
           }
           {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+          }
+          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -59429,6 +59439,42 @@ rec {
               "net"
               "os-ext"
             ];
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "std" ];
           }
           {
             name = "nom";
@@ -60350,6 +60396,16 @@ rec {
             features = [ "backtrace" ];
           }
           {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "arrayvec";
+            packageId = "arrayvec";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+          }
+          {
             name = "base64";
             packageId = "base64 0.23.1";
           }
@@ -60923,6 +60979,42 @@ rec {
               "net"
               "os-ext"
             ];
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga";
+            packageId = "naga";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "glsl-out"
+              "hlsl-out"
+              "spv-out"
+              "wgsl-in"
+            ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "std" ];
+          }
+          {
+            name = "naga-types";
+            packageId = "naga-types";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "std" ];
           }
           {
             name = "nom";

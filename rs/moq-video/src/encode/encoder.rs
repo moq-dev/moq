@@ -442,6 +442,7 @@ impl Config {
 
 	/// [`probe`](Self::probe), encoding `frame` rather than a CPU picture and handing back the
 	/// throwaway encoder, so the probe also proves the encoder reads that kind of surface.
+	#[cfg(feature = "render")]
 	pub(crate) async fn probe_frame(&self, frame: Frame) -> Result<(hang::catalog::VideoConfig, super::Sink), Error> {
 		// A `Sink` rather than an `Encoder`: this runs on whatever executor thread the caller is on,
 		// and the Windows backend's COM apartment has to be opened and closed on one thread.
