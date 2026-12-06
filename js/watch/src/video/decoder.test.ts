@@ -1986,4 +1986,55 @@ describe("Decoder in a group", () => {
 			clock.installed.close();
 		}
 	});
+
+	// A codec that returns nothing until it holds `deferred` chunks, as with B-frame reorder or Chrome
+	// holding pictures for a camera SPS (#9701), joining 3 s ahead of the group's slowest member: its
+	// own 100 ms target lets only the four chunks within it of the keyframe past the gate, so one
+	// needing a fifth would show nothing for the whole wait. Until it answers, up to 16 more chunks
+	// skip the gate.
+	it.each([
+		["at once", 0, 4],
+		["after a fifth chunk", 4, 5],
+		["after 30 chunks", 29, 20],
+	] as const)(
+		"shows a grouped tile's poster from a codec answering %s, priming at most 16 chunks",
+		async (_, deferred, fed) => {
+			const clock = manualAt(1000);
+			const group = new Timeline();
+			const zero = { wall: Catalog.u53(0), timescale: 1_000_000 };
+			const slow = new Sync({ timeline: group, clock: zero });
+			const behind = slow.track({ target: new Signal<Duration | undefined>(Duration.millis(20)), video: true });
+			const feeds = new Feeds();
+			const owed = Array.from({ length: deferred }, (_, i) => (Math.round(((i + 30) * 1000) / 30) + 3000) * 1000);
+			const playback = await guardedPlayback("legacy", [], owed, false, 0, {
+				initial: "auto",
+				feeds,
+				timeline: group,
+				clock: zero,
+			});
+			try {
+				// Its audio joins first, so the tile is in step before its first picture arrives; then one
+				// second of video at 30 fps, well inside the 3 s wait, so the gate releases none on its own.
+				for (let i = 0; i < 60; i++) {
+					const ms = Math.round((i * 1000) / 30);
+					if (i >= 30) feeds.push(0, sample(0n, (ms + 3000) * 1000, i === 30));
+					playback.audio.received(Duration.millis(ms + 3000));
+					behind.received(Duration.millis(ms));
+					await clock.advance(1000 / 30);
+				}
+				expect(playback.sync.out.delay.peek().asMillis()).toBeGreaterThan(2900);
+				// The chunks within its target of the keyframe, plus what priming let through until the codec
+				// answered or the allowance ran out.
+				expect(playback.submitted.length).toBe(fed);
+				// Answered, the poster shows at once; a codec needing more than the allowance still waits.
+				if (deferred < fed) expect(playback.decoder.out.frame.peek()?.timestamp).toBe(4_000_000);
+				else expect(playback.decoder.out.frame.peek()).toBeUndefined();
+			} finally {
+				playback.close();
+				slow.close();
+				group.close();
+				clock.installed.close();
+			}
+		},
+	);
 });

@@ -898,15 +898,21 @@ describe("group", () => {
 
 		// A codec opened on the frame at 1000 decodes what sits within A's 20 ms target of it at once, so
 		// its poster shows, though each is due 3 s later.
-		await a.video.ready(Duration.millis(1000), Duration.millis(1000));
-		await a.video.ready(Duration.millis(1020), Duration.millis(1000));
-		const past = a.video.ready(Duration.millis(1021), Duration.millis(1000));
+		const opened = { opening: Duration.millis(1000), prime: false };
+		expect(await a.video.ready(Duration.millis(1000), opened)).toBe(false);
+		expect(await a.video.ready(Duration.millis(1020), opened)).toBe(false);
+		const past = a.video.ready(Duration.millis(1021), opened);
 		await flush();
 		expect(Bun.peek.status(past)).toBe("pending");
+		// Priming, as a codec yet to answer, it goes on at once too, reporting the hold it skipped; one
+		// the gate would let through anyway reports none, so it costs no priming allowance.
+		expect(await a.video.ready(Duration.millis(1021), { ...opened, prime: true })).toBe(true);
+		expect(await a.video.ready(Duration.millis(1020), { ...opened, prime: true })).toBe(false);
 
 		// One opened earlier holds the frame at 1000, due at 8020: it may decode from 8000, 20 ms ahead
 		// of its turn, not on arrival.
-		const ready = a.video.ready(Duration.millis(1000), Duration.ZERO);
+		const held = { opening: Duration.ZERO, prime: false };
+		const ready = a.video.ready(Duration.millis(1000), held);
 		const due = a.video.wait(Duration.millis(1000));
 		await clock.advance(Duration.millis(2999));
 		expect(Bun.peek.status(ready)).toBe("pending");
@@ -919,11 +925,13 @@ describe("group", () => {
 		await past;
 
 		// The slowest member decodes as its frames arrive, and a player alone whenever asked.
-		await b.video.ready(Duration.millis(1000), Duration.ZERO);
-		await alone.video.ready(Duration.millis(9000), Duration.ZERO);
+		await b.video.ready(Duration.millis(1000), held);
+		await alone.video.ready(Duration.millis(9000), held);
+		// Neither holds a frame, so priming skips no hold.
+		expect(await alone.video.ready(Duration.millis(9000), { ...held, prime: true })).toBe(false);
 
 		// Its own target rising lets a parked frame decode that much sooner.
-		const later = a.video.ready(Duration.millis(2000), Duration.ZERO);
+		const later = a.video.ready(Duration.millis(2000), held);
 		await clock.advance(Duration.millis(500));
 		expect(Bun.peek.status(later)).toBe("pending");
 		a.target.set(Duration.millis(600));

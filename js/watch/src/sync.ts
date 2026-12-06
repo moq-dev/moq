@@ -155,6 +155,13 @@ export type SyncOutput = {
  */
 export type Span = { start: Duration; end: Duration; lead?: Duration; complete?: boolean };
 
+/**
+ * What lets a frame past the decode gate early: one within the delay of `opening`, the first fed
+ * to the codec since it opened, and any while `prime`, as a codec yet to answer may need more input.
+ * @internal
+ */
+export type Gate = { opening: Duration; prime: boolean };
+
 /** What a track holds in the shared clock. @internal */
 export type TrackProps = {
 	/** The track's "auto" playout target, unset until it has one. */
@@ -587,20 +594,23 @@ export class Clock {
 	// alone at its own delay. Resolves at once alone, where nothing arrives further ahead than the need,
 	// and for a frame within the need of `opening`, the first fed to the codec since it opened, so a
 	// joining tile shows its poster at once without decoding its whole wait before the codec answers.
+	// With `prime`, a frame the gate would hold goes on at once instead, and resolves true so the caller
+	// can count it against its priming allowance.
 	// Never drops a frame: whether it presents is `wait()`'s call once decoded, and a frame whose
 	// timeline ended meanwhile goes on at once, for `wait()` to drop.
-	async ready(part: Part, timestamp: Duration, opening: Duration, signal?: AbortSignal): Promise<void> {
+	async ready(part: Part, timestamp: Duration, gate: Gate, signal?: AbortSignal): Promise<boolean> {
 		const epoch = this.epoch.peek();
 		const own = part.epoch.peek();
 		for (;;) {
-			if (this.closed.peek() || signal?.aborted) return;
-			if (this.epoch.peek() !== epoch || part.epoch.peek() !== own) return;
+			if (this.closed.peek() || signal?.aborted) return false;
+			if (this.epoch.peek() !== epoch || part.epoch.peek() !== own) return false;
 			const lock = this.lock();
-			if (lock === undefined) return;
+			if (lock === undefined) return false;
 			const need = this.need.peek().asMillis();
-			if (timestamp.asMillis() - opening.asMillis() <= need) return;
+			if (timestamp.asMillis() - gate.opening.asMillis() <= need) return false;
 			const sleep = lock + timestamp.asMillis() - need - wall();
-			if (sleep < 5) return;
+			if (sleep < 5) return false;
+			if (gate.prime) return true;
 			// A rising need releases it sooner; the verdict carries any move of the lock.
 			await this.sleep(part, sleep, signal, [this.need]);
 		}
@@ -683,11 +693,12 @@ export class Track {
 	/**
 	 * Resolve once a frame at `timestamp` may be decoded: at once alone, and in step with a timeline
 	 * once it sits within this player's own delay of its turn, so the gap to a slower member is held
-	 * encoded. A frame within that delay of `opening`, the first fed to the codec since it opened,
-	 * decodes at once. Never drops it; {@link Track.wait} decides that once it is decoded.
+	 * encoded. A frame within that delay of `gate.opening` decodes at once, and with `gate.prime` so
+	 * does any other, resolving true when the gate would have held it. Never drops it;
+	 * {@link Track.wait} decides that once it is decoded.
 	 */
-	ready(timestamp: Duration, opening: Duration, signal?: AbortSignal): Promise<void> {
-		return this.#clock.ready(this.#part, timestamp, opening, signal);
+	ready(timestamp: Duration, gate: Gate, signal?: AbortSignal): Promise<boolean> {
+		return this.#clock.ready(this.#part, timestamp, gate, signal);
 	}
 
 	/**
