@@ -16017,6 +16017,7 @@ rec {
             features = [
               "async"
               "manual"
+              "model"
               "sim"
               "serde"
             ];
