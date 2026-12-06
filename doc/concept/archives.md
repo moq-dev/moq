@@ -33,15 +33,13 @@ the media catalog or follow its references into other broadcasts: the host
 must record those broadcasts separately too.
 
 Across our publishers and relays, track discovery needs **moq-lite 07
-(`moq-lite-07-wip`, opt-in) on every hop**. Older moq-lite versions cannot list
+(`moq-lite-07`) on every hop**. Older moq-lite versions cannot list
 tracks, and our moq-transport publishers refuse SUBSCRIBE\_TRACKS. Rust can list
 a third-party moq-transport publisher that supports that request, but that
 does not make a moq-transport hop through our publishers support recording.
-No default version set includes it, so both ends of each hop must opt in: the
-publishing and recording clients with `--connect-version moq-lite-07-wip`, and
-each relay by listing it in [`listen.version`](/bin/relay/config#listen), plus
-`connect.version` for its cluster links. A relay left at its default versions
-cannot negotiate moq-lite 07.
+Every default version set prefers moq-lite 07, so a hop falls back only where
+one end predates it or a [`listen.version`](/bin/relay/config#listen) or
+`connect.version` list leaves it out.
 
 Recording asks for history: everything the publisher still caches, delivered in
 full and bounded only by the publisher's max age. Groups are stored in start
@@ -68,8 +66,10 @@ segment. Within one broadcast prefix:
 - Data objects are keyed by their first group's start and frame index. On a
   timed track a group's start is its time, so the sorted key listing is the
   index, with no manifest or timeline object.
-- Each track's `end` records its final position or stream error. The broadcast's
-  `.end` marks the recording complete, after its track markers are written.
+- Each track's `end` records the final position of a clean end. A track that
+  stopped without finishing has none, and replay ends it cleanly after its
+  newest stored group, so everything recorded stays playable. The broadcast's
+  `.end` marks the recording complete.
 
 Objects coalesce content by duration, using media time for timed tracks and
 wall time for untimed ones. A flush deadline also stores idle tracks, splitting

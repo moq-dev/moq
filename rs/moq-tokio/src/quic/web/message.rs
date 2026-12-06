@@ -39,24 +39,6 @@ impl ConnectRequest {
 		self
 	}
 
-	/// Offer more subprotocols.
-	pub fn with_protocols(mut self, protocols: impl IntoIterator<Item = String>) -> Self {
-		self.protocols.extend(protocols);
-		self
-	}
-
-	/// Append a header without replacing earlier values.
-	pub fn with_header(mut self, name: http::HeaderName, value: http::HeaderValue) -> Self {
-		self.headers.append(name, value);
-		self
-	}
-
-	/// Extend the headers, replacing values for names present in `headers`.
-	pub fn with_headers(mut self, headers: http::HeaderMap) -> Self {
-		self.headers.extend(headers);
-		self
-	}
-
 	pub(crate) fn from_proto(request: web_transport_proto::ConnectRequest) -> Self {
 		Self {
 			url: request.url,

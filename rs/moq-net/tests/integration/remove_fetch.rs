@@ -17,7 +17,7 @@ use support::harness::{MockConnectOptions, connect_mock};
 use support::mock::MockSession;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const LITE07: &str = "moq-lite-07-wip";
+const LITE07: &str = "moq-lite-07";
 const SUBSCRIBE: u8 = 2;
 const FETCH: u8 = 3;
 
@@ -294,7 +294,11 @@ async fn one_shot_subscribe_fin_cancel_stops_pending_fill() {
 
 		let fetching =
 			kio::clock::sim::spawn(async move { remote.track("video").unwrap().fetch_group(42, None).await });
-		let fill = requests.requested_fill().await.expect("fill arrives");
+		let fill = requests
+			.requested_fill()
+			.await
+			.expect("fill arrives")
+			.expect("a live track");
 		assert_eq!(fill.start().group, 42);
 		assert_eq!(fill.end(), 43);
 

@@ -22,10 +22,8 @@ interface Wire {
 	name: string;
 	protocol: string;
 	version?: number;
-	/** Whether a timed track arrives timed. */
+	/** Whether a timed track arrives timed, with per-frame timestamps. */
 	declares: boolean;
-	/** Whether a timed track carries per-frame timestamps (false for draft-22's legacy 0x08 shim). */
-	perFrame?: boolean;
 }
 
 const WIRES: Wire[] = [
@@ -34,9 +32,11 @@ const WIRES: Wire[] = [
 	{ name: "lite-04", protocol: Lite.ALPN_04, declares: false },
 	{ name: "lite-05", protocol: Lite.ALPN_05, declares: false },
 	{ name: "lite-06", protocol: Lite.ALPN_06, declares: false },
-	{ name: "lite-07-wip", protocol: Lite.ALPN_07_WIP, declares: true, perFrame: true },
-	{ name: "ietf-22", protocol: Ietf.ALPN.DRAFT_22, declares: true, perFrame: false },
-	{ name: "ietf-23", protocol: Ietf.ALPN.DRAFT_23, declares: true, perFrame: true },
+	{ name: "lite-07", protocol: Lite.ALPN_07, declares: true },
+	{ name: "ietf-18", protocol: Ietf.ALPN.DRAFT_18, declares: true },
+	{ name: "ietf-20", protocol: Ietf.ALPN.DRAFT_20, declares: true },
+	{ name: "ietf-22", protocol: Ietf.ALPN.DRAFT_22, declares: true },
+	{ name: "ietf-23", protocol: Ietf.ALPN.DRAFT_23, declares: true },
 ];
 
 /**
@@ -104,7 +104,7 @@ async function republish(input: BroadcastConsumer): Promise<BroadcastProducer> {
 			video.close();
 		} catch (err) {
 			// An upstream abort goes downstream as an abort, never as a clean end.
-			video.abort(err instanceof Error ? err : new Error(String(err)));
+			hooks.abortTrack(video, err instanceof Error ? err : new Error(String(err)));
 		} finally {
 			copy.close();
 		}
@@ -179,7 +179,7 @@ for (const wire of WIRES) {
 	// Lite-07 stamps each scale-less frame with its group's start as a bare number, which the
 	// subscriber checks against the GROUP, so a start past 0 tells it apart from no stamp, or a
 	// clock, at all. Lite-05/06 drop the stamp, and the receiver supplies the same key.
-	if (wire.name === "lite-07-wip" || wire.name === "lite-05" || wire.name === "lite-06") {
+	if (wire.name === "lite-07" || wire.name === "lite-05" || wire.name === "lite-06") {
 		test(`${wire.name}: an untimed group past 0 arrives stamped with its start`, async () => {
 			const key = Timestamp.unscaled(9n);
 			const { frames } = await roundTrip(wire, undefined, [key, key], 9n);
@@ -197,10 +197,7 @@ for (const wire of WIRES) {
 
 		if (wire.declares) {
 			expect(info.timescale).toBe(Timescale.MICRO);
-			// A group starts at its first frame, so one carrying no time per frame stamps its start.
-			expect(frames.map((frame) => frame.timestamp?.asMicros())).toEqual(
-				wire.perFrame ? [1_000, 1_234] : [1_000, 1_000],
-			);
+			expect(frames.map((frame) => frame.timestamp?.asMicros())).toEqual([1_000, 1_234]);
 		} else {
 			// No trusted units on the wire, and no arrival time made up in their place: each frame
 			// carries only its group's key.

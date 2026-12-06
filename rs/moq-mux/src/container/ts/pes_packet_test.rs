@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use super::catalog::Ext;
-use super::fixture::{Flags, MS, Mux, WRAP};
+use super::fixture::{Flags, MS, Mux, WRAP, clock_field, pes_bare, pes_with};
 
 const PMT_PID: u16 = 0x20;
 const VIDEO_PID: u16 = 0x100;
@@ -105,38 +105,6 @@ impl Feed {
 	fn bytes(&self) -> Vec<u8> {
 		self.mux.bytes()
 	}
-}
-
-/// A PES with an optional header: `marker` is its first flags byte, `flags` its second, `fields`
-/// the optional fields those flags name, then `stuffing` bytes of 0xFF.
-fn pes_with(stream_id: u8, marker: u8, flags: u8, fields: &[u8], stuffing: usize, payload: &[u8]) -> Vec<u8> {
-	let header = fields.len() + stuffing;
-	let mut pes = vec![0, 0, 1, stream_id];
-	pes.extend_from_slice(&((3 + header + payload.len()) as u16).to_be_bytes());
-	pes.extend_from_slice(&[marker, flags, header as u8]);
-	pes.extend_from_slice(fields);
-	pes.resize(pes.len() + stuffing, 0xff);
-	pes.extend_from_slice(payload);
-	pes
-}
-
-/// A PES of a `stream_id` with no optional header.
-fn pes_bare(stream_id: u8, payload: &[u8]) -> Vec<u8> {
-	let mut pes = vec![0, 0, 1, stream_id];
-	pes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-	pes.extend_from_slice(payload);
-	pes
-}
-
-/// A 33-bit PTS or DTS field behind its 4-bit `prefix`.
-fn clock_field(prefix: u8, ticks: u64) -> [u8; 5] {
-	[
-		prefix << 4 | ((ticks >> 29) & 0x0e) as u8 | 1,
-		(ticks >> 22) as u8,
-		((ticks >> 14) & 0xfe) as u8 | 1,
-		(ticks >> 7) as u8,
-		((ticks << 1) & 0xfe) as u8 | 1,
-	]
 }
 
 /// The value of a PTS or DTS field.
@@ -999,8 +967,8 @@ async fn a_dropped_private_stream_finishes_and_its_reused_pid_opens_a_new_track(
 }
 
 /// A PMT dropping a private stream before any media timestamp anchors the clock refuses the
-/// import, as end of input does, rather than drop the PES it holds; aborting the import then
-/// ends the stream's track with its cause.
+/// import, as end of input does, rather than drop the PES it holds; dropping the import then
+/// leaves the stream's track unfinished.
 #[tokio::test(start_paused = true)]
 async fn a_private_stream_dropped_before_the_media_clock_refuses_the_import() {
 	let mut feed = Feed::new(0x06, KLVA);
@@ -1020,9 +988,9 @@ async fn a_private_stream_dropped_before_the_media_clock_refuses_the_import() {
 		matches!(&err, super::Error::Malformed(msg) if msg.contains("without a media timestamp")),
 		"{err:#}"
 	);
-	imported.import.abort(moq_net::Error::Unsupported);
+	drop(imported.import);
 	let (_, end) = held.await.unwrap();
-	assert!(end.as_ref().is_err_and(|err| err.contains("unsupported")), "{end:?}");
+	assert!(end.is_err(), "{end:?}");
 }
 
 /// A PMT dropping a private stream past a lone PCR ends it as end of input would: the PES no

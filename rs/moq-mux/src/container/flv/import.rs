@@ -131,7 +131,7 @@ impl VideoStream {
 		}
 	}
 
-	/// End the track for a successor or a drop, leaving a record no keyframe followed unpublished.
+	/// End the track for a successor or the finish, leaving a record no keyframe followed unpublished.
 	fn end(&mut self) -> crate::Result<()> {
 		match self {
 			Self::H264 { import, .. } => import.end(),
@@ -146,14 +146,6 @@ impl VideoStream {
 			Self::H264 { import, .. } => import.finish_in_place(),
 			Self::H265 { import, .. } => import.finish_in_place(),
 			Self::Plain(plain) => plain.track.end(),
-		}
-	}
-
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::H264 { import, .. } => import.abort(err),
-			Self::H265 { import, .. } => import.abort(err),
-			Self::Plain(plain) => plain.track.abort(err),
 		}
 	}
 }
@@ -575,10 +567,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// FLV stores DTS in the tag; PTS is DTS plus the composition offset.
 		let pts_ms = (dts as i64) + (composition_time as i64);
 		if pts_ms < 0 {
-			return Err(crate::Error::NegativeFlvPts {
+			return Err(crate::Error::Flv(crate::container::flv::Error::NegativePts {
 				dts_ms: dts,
 				composition_time_ms: composition_time,
-			});
+			}));
 		}
 		if !self.video.contains_key(&track_id) {
 			tracing::debug!("video frame before sequence header, dropping");
@@ -846,11 +838,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	/// Finish every track, flushing the current group, and return the [`Finished`] import.
 	///
-	/// Every track ends even when one fails to, aborting with the cause, so a failed finish can't
-	/// be retried.
+	/// Every track ends even when one fails to, and a failed finish drops them all unfinished, so
+	/// it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<E>> {
 		self.finish_in_place()?;
-		Ok(Finished { import: self })
+		Ok(Finished { _import: self })
 	}
 
 	fn finish_in_place(&mut self) -> crate::Result<()> {
@@ -881,26 +873,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		result
 	}
-
-	/// Abort every track with `err`, so consumers see the real cause instead of the
-	/// generic [`moq_net::Error::Dropped`] a bare drop surfaces. The counterpart to
-	/// [`Self::finish`] for a failed teardown (e.g. the RTMP client disconnected).
-	/// Consumes the importer.
-	///
-	/// Unlike a drop, this leaves the tracks' HLS records to the catalog, whose abort fails them
-	/// rather than ending them as a complete recording.
-	pub fn abort(mut self, err: moq_net::Error) {
-		for stream in std::mem::take(&mut self.video).into_values() {
-			stream.abort(err.clone());
-		}
-		for stream in std::mem::take(&mut self.audio).into_values() {
-			stream.track.abort(err.clone());
-		}
-	}
 }
 
 /// An FLV import that [finished](Import::finish): every track has ended, and they can still be
-/// read or aborted, but it takes no more input.
+/// read, but it takes no more input.
 ///
 /// Dropping it retires the tracks and their catalog renditions, as dropping the [`Import`] does.
 ///
@@ -911,28 +887,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 /// ```
 #[must_use = "dropping it retires the tracks and their catalog renditions"]
 pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
-	import: Import<E>,
-}
-
-impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
-	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
-	/// clean end instead once every group below its end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
-	}
-}
-
-impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
-	fn drop(&mut self) {
-		let (video, audio) = (std::mem::take(&mut self.video), std::mem::take(&mut self.audio));
-		let video = video.into_values().map(|mut stream| stream.end());
-		let audio = audio.into_values().map(|mut stream| stream.track.end());
-		for result in video.chain(audio) {
-			if let Err(err) = result {
-				tracing::warn!(%err, "failed to end a dropped FLV track");
-			}
-		}
-	}
+	/// Held so the tracks stay published until this drops.
+	_import: Import<E>,
 }
 
 /// The multitrack framing common to every track in one tag: the layout and the

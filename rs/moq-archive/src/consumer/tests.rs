@@ -800,10 +800,10 @@ async fn an_archive_without_markers_stays_open() {
 	);
 }
 
-/// Closing the broadcast ends a followed archive and cancels the tracks it still served live,
-/// the open newest group included.
+/// Closing the broadcast ends a followed archive and the tracks it still served live, the open
+/// newest group included, as unroutable: a reader looks for another route.
 #[tokio::test(start_paused = true)]
-async fn closing_the_broadcast_cancels_the_live_tracks() {
+async fn closing_the_broadcast_ends_the_live_tracks_as_unroutable() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
@@ -816,16 +816,13 @@ async fn closing_the_broadcast_cancels_the_live_tracks() {
 	broadcast.close();
 	run.await.unwrap().unwrap();
 	let err = group.read_frame().await.unwrap_err();
-	assert!(
-		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
-		"{err}"
-	);
+	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
 }
 
-/// A continuation that skips frames of the open group fails the replay, and the open group is
-/// aborted with the track rather than dropped.
+/// A continuation that skips frames of the open group fails the replay, and the open group ends
+/// short with the track, unroutable once the replay closed its broadcast.
 #[tokio::test(start_paused = true)]
-async fn a_gapped_continuation_aborts_the_open_group() {
+async fn a_gapped_continuation_drops_the_open_group() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
@@ -839,16 +836,13 @@ async fn a_gapped_continuation_aborts_the_open_group() {
 	archive.object("video", 2, vec![frames(true, 0, 2..3)]).await;
 	assert!(matches!(run.await.unwrap(), Err(Error::Sequence)));
 	let err = group.read_frame().await.unwrap_err();
-	assert!(
-		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal)),
-		"{err}"
-	);
+	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
 }
 
-/// A store failure ends the replay and aborts every served track with it, the open newest group
-/// included, so readers see the failure rather than a dropped producer.
+/// A store failure ends the replay, closes the broadcast, then drops every served track, the
+/// open newest group included: a reader looks for another route.
 #[tokio::test(start_paused = true)]
-async fn a_store_failure_aborts_the_served_tracks() {
+async fn a_store_failure_drops_the_served_tracks() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
@@ -860,24 +854,25 @@ async fn a_store_failure_aborts_the_served_tracks() {
 
 	archive.store.inner().fail_lists();
 	assert!(run.await.unwrap().is_err());
-	let failed = |err: &moq_net::Error| matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal));
 	let err = group.read_frame().await.unwrap_err();
-	assert!(failed(&err), "{err}");
+	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
 	let Err(err) = reader.next_group().await else {
-		panic!("the track is aborted");
+		panic!("the track is dropped");
 	};
-	assert!(failed(&err), "{err}");
+	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
 }
 
-/// A completed archive ends each track at its recorded end, mid-group included, and an
-/// errored track replays its stored groups, then its error.
+/// A completed archive ends each track at its recorded end, mid-group included (even when the
+/// last group lost its frame 0 and is dropped), and a track with none just past its newest
+/// stored group.
 #[tokio::test(start_paused = true)]
 async fn a_completed_archive_ends_as_recorded() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.track("audio", 0, true).await;
-	archive.track("errored", 0, true).await;
+	archive.track("dropped", 0, true).await;
 	archive.track("tail", 0, true).await;
+	archive.track("headless", 0, true).await;
 	archive
 		.object("video", 0, vec![frames(true, 0, 0..2), frames(true, 1, 0..2)])
 		.await;
@@ -885,14 +880,17 @@ async fn a_completed_archive_ends_as_recorded() {
 		.object("audio", 0, vec![frames(true, 0, 0..2), frames(true, 1, 0..2)])
 		.await;
 	archive
-		.object("errored", 0, vec![frames(true, 0, 0..1), frames(true, 1, 0..1)])
+		.object("dropped", 0, vec![frames(true, 0, 0..1), frames(true, 1, 0..1)])
 		.await;
 	archive.end("video", End::Finish(At { group: 2, frame: 0 })).await;
 	archive.end("audio", End::Finish(At { group: 1, frame: 2 })).await;
-	archive.end("errored", End::Error(64 + 7)).await;
 	// Empty groups store no object, only the end past them.
 	archive.object("tail", 0, vec![frames(true, 0, 0..1)]).await;
 	archive.end("tail", End::Finish(At { group: 4, frame: 0 })).await;
+	// The last group's head was pruned, so replay drops it, then ends inside it as recorded.
+	archive.object("headless", 0, vec![frames(true, 0, 0..1)]).await;
+	archive.object("headless", 2, vec![frames(true, 1, 2..4)]).await;
+	archive.end("headless", End::Finish(At { group: 1, frame: 4 })).await;
 	archive.complete().await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
@@ -904,25 +902,24 @@ async fn a_completed_archive_ends_as_recorded() {
 		assert_eq!(reader.finished().await.unwrap(), end, "{track}");
 	}
 
-	// Every stored group, then the error the source ended with, and still fetchable after.
-	let mut reader = subscribe(&broadcast, "errored").await;
+	// A track that stopped without finishing replays every stored group, then ends cleanly just
+	// past the newest.
+	let mut reader = subscribe(&broadcast, "dropped").await;
 	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
 	assert_eq!(next(&mut reader).await.unwrap(), (1, expected(true, 1, 0..1)));
-	let end = timeout(Duration::from_secs(10), reader.next_group())
-		.await
-		.expect("the track ends");
-	let end = end.map(|group| group.map(|group| group.start));
-	assert!(
-		matches!(end, Err(moq_net::Error::Stream(moq_net::StreamError::App(7)))),
-		"{end:?}"
-	);
-	assert_eq!(fetch(&broadcast, "errored", 0).await.unwrap(), expected(true, 0, 0..1));
+	assert!(next(&mut reader).await.is_none());
+	assert_eq!(reader.finished().await.unwrap(), Position::group(2));
+	assert_eq!(fetch(&broadcast, "dropped", 0).await.unwrap(), expected(true, 0, 0..1));
 
 	// The sequences the archive holds nothing for are skipped, and the end settles over them.
 	let mut reader = subscribe(&broadcast, "tail").await;
 	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
 	assert!(next(&mut reader).await.is_none());
 	assert_eq!(reader.finished().await.unwrap(), Position::group(4));
+
+	let mut reader = subscribe(&broadcast, "headless").await;
+	assert_eq!(reader.finished().await.unwrap(), Position::new(1, 4));
+	assert_eq!(fetch(&broadcast, "headless", 0).await.unwrap(), expected(true, 0, 0..1));
 }
 
 /// Markers written while the consumer follows end the tracks then.

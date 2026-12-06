@@ -149,7 +149,7 @@ impl Decoders {
 		config.description = None;
 		config.container = Container::Legacy;
 		match &mut config.codec {
-			VideoCodec::H264(h264) => h264.inline = true,
+			VideoCodec::H264(h264) => h264.in_band = true,
 			VideoCodec::H265(h265) => h265.in_band = true,
 			_ => {}
 		}
@@ -291,7 +291,7 @@ fn codec(config: &VideoConfig) -> Option<Codec> {
 }
 
 fn is_supported_av1(av1: &AV1) -> bool {
-	av1.bitdepth == 8 && !av1.mono_chrome && av1.chroma_subsampling_x && av1.chroma_subsampling_y
+	av1.bit_depth == 8 && !av1.mono_chrome && av1.chroma_subsampling_x && av1.chroma_subsampling_y
 }
 
 /// Resolve the configured rungs against the source: derive geometry from the
@@ -442,11 +442,6 @@ impl Derived {
 	pub(crate) fn finish(&mut self) -> Result<(), Error> {
 		Ok(self.producer.finish()?)
 	}
-
-	/// End the derivative catalog with `err`, keeping an earlier clean finish or error.
-	pub(crate) fn abort(&self, err: moq_net::Error) {
-		self.producer.clone().abort(err);
-	}
 }
 
 /// The source `sync.clock` the derivative first published under, which a later snapshot cannot move.
@@ -567,7 +562,7 @@ mod tests {
 
 	fn source(width: u32, height: u32, bitrate: Option<u64>) -> VideoConfig {
 		let mut config = VideoConfig::new(H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x64,
 			constraints: 0,
 			level: 40,
@@ -784,7 +779,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 120,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
@@ -836,7 +831,7 @@ mod tests {
 		let VideoCodec::H264(h264) = &mut before.codec else {
 			unreachable!()
 		};
-		h264.inline = false;
+		h264.in_band = false;
 		before.description = Some(bytes::Bytes::from_static(b"old avcC"));
 
 		let mut after = before.clone();
@@ -879,7 +874,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &entry.codec else {
 			panic!("expected H.264, got {}", entry.codec)
 		};
-		assert!(h264.inline, "an avc3 rung carries its parameter sets in band");
+		assert!(h264.in_band, "an avc3 rung carries its parameter sets in band");
 		assert_eq!(entry.coded_width, Some(640));
 		assert_eq!(entry.coded_height, Some(360));
 		assert_eq!(entry.bitrate, Some(600_000));
@@ -1043,7 +1038,7 @@ mod tests {
 	async fn skips_unsupported_av1_source() {
 		let mut video = Video::default();
 		let mut av1 = VideoConfig::new(hang::catalog::AV1 {
-			bitdepth: 10,
+			bit_depth: 10,
 			..hang::catalog::AV1::default()
 		});
 		av1.coded_width = Some(3840);
@@ -1384,7 +1379,7 @@ mod tests {
 
 		let mut output = moq_net::broadcast::Info::default().produce();
 		let mut derived = moq_mux::catalog::Producer::new(&mut output, moq_mux::catalog::Config::default()).unwrap();
-		let mut guard = derived.modify(derived.next_timestamp()).unwrap();
+		let mut guard = derived.modify(None).unwrap();
 		populate(&mut guard, &source.snapshot(), &[], None).unwrap();
 		guard.commit().unwrap();
 		let adopted = derived.clock();
@@ -1395,7 +1390,6 @@ mod tests {
 			.json_snapshot::<u32>(
 				output.create_track("status", info).unwrap(),
 				moq_mux::json::Config::default(),
-				moq_mux::json::Options::default(),
 			)
 			.unwrap();
 		let mut subscriber = status.consume();

@@ -19,9 +19,11 @@
 //!   may split between frames across objects, which the frame index keeps unique and ordered.
 //!   Every object is written once. If the last frame already flushed when the group declares
 //!   its end, a separate object contains only that end and takes the next unused frame index.
-//! - `<track>/end`: how the track's last run ended, `{"finish":{"group":5,"frame":0}}` for a
-//!   clean end at that exclusive position or `{"error":52}` for the stream error code. It sorts
-//!   after every object key, and DVR pruning never deletes it.
+//! - `<track>/end`: the track's clean end, `{"finish":{"group":5,"frame":0}}` for that exclusive
+//!   position. A track whose last run stopped without finishing has none, and a completed
+//!   archive's replay ends it cleanly just past its newest stored group. A later run that
+//!   continues the track deletes it first. It sorts after every object key, and DVR pruning never
+//!   deletes it.
 //! - `.end`, empty: the broadcast ended and no track will be added. It is written after every
 //!   track's `end`; without it the archive is still growing, or its producer stopped early.
 //!
@@ -76,6 +78,9 @@
 
 pub mod consumer;
 mod error;
+/// Test support for the `fuzz/` harness: the target body and its seeds.
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz;
 /// The `.info` object holding a track's immutable properties.
 pub mod info;
 mod layout;

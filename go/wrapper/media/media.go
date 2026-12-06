@@ -467,7 +467,7 @@ func FlvContainerFormat() *ContainerFormat {
 const (
 	// DecodeStartOldest decodes everything the track still holds: what a recorder, an export, or anything reading a finished track wants.
 	DecodeStartOldest = ffi.MoqDecodeStartOldest
-	// DecodeStartLatest joins at the newest group and skips the cached backlog: what a live player wants, so reopening a decoder does not replay what it already played.
+	// DecodeStartLatest joins at the group covering the live edge less the playout delay (plus an audio track's warmup), as far back as the max delay and the track's max age keep groups, and skips the older cached backlog: what a live player wants. A reopened decoder reaches back over media it may already have played, which a player switching renditions trims at what it played last.
 	DecodeStartLatest = ffi.MoqDecodeStartLatest
 )
 
@@ -599,7 +599,7 @@ func (m *TrackStreamProducer) producer() ffi.MoqMediaProducer {
 	return ffi.MoqMediaProducerStream{Producer: m.inner}
 }
 
-// Read is one encoded frame, a ReadGap, or a ReadEnd, in delivery order.
+// Read is one encoded frame, a ReadGap, a ReadEnd, or a ReadUnknown, in delivery order.
 type Read interface{ read() }
 
 // ReadFrame is an encoded frame and its container metadata.
@@ -615,9 +615,13 @@ type ReadGap struct {
 // are its remaining media; the first at or past End comes from a fresh encoder.
 type ReadEnd struct{ End moq.Timestamp }
 
-func (ReadFrame) read() {}
-func (ReadGap) read()   {}
-func (ReadEnd) read()   {}
+// ReadUnknown is a read this version of the package cannot name yet; skip it.
+type ReadUnknown struct{}
+
+func (ReadFrame) read()   {}
+func (ReadGap) read()     {}
+func (ReadEnd) read()     {}
+func (ReadUnknown) read() {}
 
 func mediaRead(raw ffi.MoqMediaRead) (Read, error) {
 	switch read := raw.(type) {
@@ -627,6 +631,8 @@ func mediaRead(raw ffi.MoqMediaRead) (Read, error) {
 		return ReadGap{Timestamp: read.Timestamp, Duration: read.Duration}, nil
 	case ffi.MoqMediaReadEnd:
 		return ReadEnd{End: read.End}, nil
+	case ffi.MoqMediaReadUnknown:
+		return ReadUnknown{}, nil
 	}
 	return nil, fmt.Errorf("unknown media read: %T", raw)
 }

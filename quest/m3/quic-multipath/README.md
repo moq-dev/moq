@@ -261,11 +261,19 @@ calls it.
 Decided 2026-12-04 (maintainer, on
 [moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551#issuecomment-7406366936)):
 ✅ per-path packet protection absorbs path-nonce, the piece that was to bump
-rind-rustls to its per-path release. [moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551) stays a draft on a temporary pin
-of rind-rustls until that release, then takes the release, recounts, and
-runs `just test interop --all`. Per-path state, and so the protocol, wait on
-it (rejected: a separate bump PR,
+rind-rustls to its per-path release. Per-path state, and so the protocol, wait
+on it (rejected: a separate bump PR,
 [moq-dev/moq#10465](https://github.com/moq-dev/moq/pull/10465), now closed).
+
+Decided 2026-12-05 (maintainer, on
+[moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)): ✅ that
+release, rind-rustls 0.23.5, needs rind 0.5, and fat LTO can't link two rinds,
+so a separate PR moved every crate to rind 0.5 and str0m 0.26
+([moq-dev/moq#10725](https://github.com/moq-dev/moq/pull/10725)); per-path
+packet protection keeps only kuic's code. This supersedes the bump half of the
+decision above (rejected: carrying the whole bump in per-path packet
+protection; per-version assembly labels in rind, so two rinds link side by
+side).
 
 The remaining children, in merge order (their `Required` links say what
 waits for what):

@@ -3,9 +3,9 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
 import { Effect, Once, Signal } from "@moq/signals";
+import { hooks } from "../../net/src/internal.ts";
 import { nextMedia, subscribeMedia } from "./media.ts";
-
-const flush = () => yieldNow();
+import { waitFor } from "./wait-for.test-util.ts";
 
 test("media joins live at its min delay, retunes only the join's max, and updates its priority", async () => {
 	let initial: Moq.Track.Subscription | undefined;
@@ -41,17 +41,18 @@ test("media joins live at its min delay, retunes only the join's max, and update
 	expect(initial).toEqual({ ranges: live(250) });
 
 	delay.set({ min: Duration.millis(100), max: Duration.millis(500) });
-	await flush();
+	await waitFor(current, (value) => value?.ranges?.[0]?.start !== undefined && updates.length > 0);
 	expect(updates.at(-1)).toEqual({ ranges: live(500) });
 
 	// A new min moves no join: the range resolves once, and placing it anew would skip media
 	// buffered behind the new start.
 	delay.set({ min: Duration.millis(300), max: Duration.millis(500) });
-	await flush();
+	// Changing only the minimum should leave the last subscription update unchanged.
+	await yieldNow();
 	expect(updates.at(-1)).toEqual({ ranges: live(500) });
 
 	priority.set(-3);
-	await flush();
+	await waitFor(current, (value) => value?.ranges?.[0]?.priority === -3);
 	expect(updates.at(-1)).toEqual({ ranges: live(500, -3) });
 
 	effect.close();
@@ -69,7 +70,7 @@ for (const end of [
 		const consumer = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 		try {
 			const pending = nextMedia(consumer, new AbortController().signal);
-			track.abort(end);
+			hooks.abortTrack(track, end);
 			if (end instanceof Moq.Errors.Stream) expect(await pending).toBeUndefined();
 			else await expect(pending).rejects.toBe(end);
 		} finally {

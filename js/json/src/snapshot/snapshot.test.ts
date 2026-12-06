@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Errors as NetError, StreamCode, Time, Track } from "@moq/net";
@@ -541,6 +541,38 @@ test("a refresh reuses the newest timestamp", async () => {
 	expect(timestamps).toEqual([0, 30]);
 });
 
+// Nobody awaits a refresh, so its failure stops publishing: later updates and the finish report it,
+// and the track is released, so a reader waiting past the last value ends rather than waiting on a
+// producer that will never publish again.
+test("a failed refresh stops publishing and releases the track", async () => {
+	const track = new Track.Producer("test").accept({
+		timescale: Time.Timescale.MILLI,
+		refresh: { ratio: 1 },
+		maxAge: null,
+	});
+	const producer = new Producer<Value>({ track });
+	for (let n = 0; n <= 3; n++) producer.update({ n }, Time.Timestamp.fromMillis(n * 10));
+
+	const failure = new Error("refused");
+	const append = spyOn(Track.Producer.prototype, "appendGroup").mockImplementation(() => {
+		throw failure;
+	});
+	const joiner = track.subscribe();
+	try {
+		await settle();
+	} finally {
+		append.mockRestore();
+	}
+	expect(() => producer.update({ n: 4 }, Time.Timestamp.fromMillis(40))).toThrow(failure);
+	expect(() => producer.finish()).toThrow(failure);
+	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+
+	// Closing after the failure changes nothing, and later calls still report the cause.
+	producer.close();
+	expect(() => producer.update({ n: 5 }, Time.Timestamp.fromMillis(50))).toThrow(failure);
+	joiner.close();
+});
+
 // A delta may carry its group's start, but a new group must start past it, so a refresh whose newest
 // timestamp is still the group's own start waits for a later update, then restates the value there. (Mirrors the Rust
 // `a_refresh_after_older_updates_waits_for_a_later_one`.)
@@ -803,8 +835,46 @@ test("snapshot consumer reads past any failed group and ends only with the track
 	});
 	expect((await next)?.value).toEqual({ ok: false });
 
-	track.abort(new NetError.Stream(StreamCode.Internal));
+	hooks.abortTrack(track, new NetError.Stream(StreamCode.Internal));
 	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Internal });
+});
+
+// A frame that fails to decode leaves no base for the rest of its group, so the consumer drops that
+// group and resyncs from the next snapshot instead of ending or applying deltas to stale state.
+test("snapshot consumer resyncs from the next group after a frame that fails to decode", async () => {
+	const encode = (text: string) => new TextEncoder().encode(text);
+	const at = (ms: number) => Time.Timestamp.fromMillis(ms);
+	const bad = [
+		encode('{"a":1,"a":2}'), // repeated key
+		encode('{"a":'), // malformed JSON
+		new Uint8Array([0x22, 0xff, 0x22]), // invalid UTF-8
+	];
+	// A held subscription, so `next()` reads the first group instead of skipping to the newest.
+	const track = (groups: Uint8Array[][]) => {
+		const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI, maxAge: null });
+		const consumer = new Consumer<Value>({ track, delay: Duration.millis(30_000) });
+		let ms = 0;
+		for (const [first, ...rest] of groups) {
+			const group = track.appendGroup({ payload: first, timestamp: at(++ms) });
+			for (const frame of rest) group.writeFrame({ payload: frame, timestamp: at(++ms) });
+			group.finish();
+		}
+		track.finish();
+		return consumer;
+	};
+	for (const payload of bad) {
+		const snapshot = encode('{"keep":true,"n":0}');
+		const delta = encode('{"n":1}');
+		// A malformed delta drops the rest of its group; the next group's snapshot is read.
+		expect(await drain(track([[snapshot, payload, delta], [encode('{"n":3}')]]))).toEqual([
+			{ keep: true, n: 0 },
+			{ n: 3 },
+		]);
+		// Catching up through a backlog yields nothing from the group it fails in.
+		expect(await drainLatest(track([[snapshot, payload, delta]]))).toEqual([]);
+		// A malformed snapshot: the delta after it is not applied as a snapshot.
+		expect(await drain(track([[payload, delta]]))).toEqual([]);
+	}
 });
 
 test("a value that fails the schema rejects the read", async () => {
@@ -905,25 +975,21 @@ test("each state reads back with its frame's timestamp", async () => {
 	expect(head?.at?.as(Time.Timescale.MILLI)).toBe(3_000);
 });
 
-// Mirrors the Rust `snapshot::Finished` doctest: the value `finish` returns takes no update, at
-// compile time and at run time.
-test("finishing returns a value that publishes nothing", () => {
+test("a finished producer publishes nothing", () => {
 	const producer = new Producer<Value>({ track: new Track.Producer("test") });
 	producer.update({ a: 1 }, key());
-	const finished = producer.finish();
-	// @ts-expect-error a finished value takes no update
-	expect(() => finished.update({ a: 2 }, key())).toThrow();
+	producer.finish();
+	expect(() => producer.update({ a: 2 }, key())).toThrow();
 });
 
-test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
+test("closing a producer ends readers short, and a later finish changes nothing", async () => {
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Value>({ track });
 	const producer = new Producer<Value>({ track });
 	producer.update({ n: 0 }, key());
 	expect((await consumer.next())?.value).toEqual({ n: 0 });
 
-	const failure = new Error("source failed");
-	producer.abort(failure);
+	producer.close();
 	producer.finish();
-	await expect(consumer.next()).rejects.toBe(failure);
+	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Cancel });
 });

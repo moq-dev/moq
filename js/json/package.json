@@ -24,12 +24,10 @@
 		"@moq/net": "workspace:^",
 		"@moq/signals": "workspace:^"
 	},
-	"peerDependencies": {
-		"zod": "^4.5.0"
-	},
 	"devDependencies": {
 		"@types/bun": "^1.4.5",
 		"fast-check": "^4.11.0",
-		"typescript": "7.0.2"
+		"typescript": "7.0.2",
+		"zod": "^4.6.7"
 	}
 }

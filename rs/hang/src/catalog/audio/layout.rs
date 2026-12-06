@@ -34,7 +34,7 @@ impl AudioLayout {
 }
 
 impl FromStr for AudioLayout {
-	type Err = crate::Error;
+	type Err = std::convert::Infallible;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
 		Ok(match s {

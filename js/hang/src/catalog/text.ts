@@ -120,8 +120,8 @@ export const TranscriptSchema = z
 				z.object({
 					label: z.string(),
 					value: z.string(),
-					start_word: index,
-					end_word: index,
+					/** Half-open range `[start, end)` of indices into the segment's `words`, not seconds. */
+					words: z.object({ start: index, end: index }),
 					confidence,
 				}),
 			),
@@ -134,7 +134,7 @@ export const TranscriptSchema = z
 				!entities ||
 				(final &&
 					words !== undefined &&
-					entities.every((e) => e.start_word < e.end_word && e.end_word <= words.length)),
+					entities.every((e) => e.words.start < e.words.end && e.words.end <= words.length)),
 			"invalid transcript entity range",
 		),
 	);

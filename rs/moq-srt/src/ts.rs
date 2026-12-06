@@ -178,17 +178,6 @@ impl Publisher {
 		span.in_scope(|| log.finish(&stats));
 		Ok(moq_mux::Linger::new(broadcasts, ended, linger))
 	}
-
-	/// Abort the published tracks with `err` so subscribers see the real cause
-	/// (the SRT caller dropped, a demux error) rather than a generic `Error::Dropped`.
-	///
-	/// Consumes the publisher and closes the broadcasts.
-	pub fn abort(self, err: moq_net::Error) {
-		match self.importer {
-			Importer::One(republish) => republish.abort(err),
-			Importer::All(programs) => programs.abort(err),
-		}
-	}
 }
 
 /// The least delay an egress muxes at, `moq export ts`'s default: the send-ahead that fills a
@@ -248,6 +237,8 @@ impl Subscriber {
 			Err(moq_net::Error::Closed) => return Ok(None),
 			Err(err) => return Err(err.into()),
 		};
+		// The first identity followed may be a cold claim's, which the catalog follows onto its
+		// job; the follower governs every change after that.
 		let source = moq_mux::Source::new(origin.clone(), broadcast);
 		let catalog = source.catalog::<ts::Ext>(moq_mux::catalog::CatalogFormat::Hang).await?;
 		let export = ts::Export::new(source, catalog, options.latency.max(MIN_DELAY));

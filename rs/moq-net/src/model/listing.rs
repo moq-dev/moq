@@ -1042,24 +1042,6 @@ mod tests {
 		assert_eq!(drain(&mut tracks), ["~d:b", "-b"]);
 	}
 
-	/// A listed track asked for again because its producer dropped while read is listed again
-	/// once its handler serves it.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_renewed_track_is_listed_again() {
-		let broadcast = Info::new().produce();
-		let mut requests = broadcast.requests();
-		let consumer = broadcast.consume();
-		let mut tracks = consumer.tracks().unwrap();
-		let track = broadcast.create_track("a", track::Info::timed()).unwrap();
-		let _reader = consumer.track("a").unwrap().subscribe(None).await.unwrap();
-		assert_eq!(drain(&mut tracks), ["synced", "+a"]);
-		drop(track);
-		assert_eq!(drain(&mut tracks), ["-a"]);
-		let _next = requests.assert_request().accept(track::Info::timed());
-		assert_eq!(drain(&mut tracks), ["+a"]);
-	}
-
 	/// Dropping a listed track's producer wakes a listing reader once the broadcast unlocks,
 	/// so an inline executor can look the broadcast up again from the wake.
 	#[test]
@@ -1074,28 +1056,6 @@ mod tests {
 		let waiter = reenter.waiter();
 		assert!(tracks.poll_next(&waiter).is_pending());
 		drop(track);
-		assert!(reenter.woken());
-	}
-
-	/// Accepting a renewal wakes a listing reader once the broadcast unlocks, so an inline
-	/// executor can look the broadcast up again from the wake.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn relisting_wakes_a_reader_after_unlocking() {
-		let broadcast = Info::new().produce();
-		let mut requests = broadcast.requests();
-		let consumer = broadcast.consume();
-		let mut tracks = consumer.tracks().unwrap();
-		let track = broadcast.create_track("a", track::Info::timed()).unwrap();
-		let _reader = consumer.track("a").unwrap().subscribe(None).await.unwrap();
-		drop(track);
-		let request = requests.assert_request();
-		assert_eq!(drain(&mut tracks), ["synced"]);
-
-		let reenter = Reenter::new(&consumer);
-		let waiter = reenter.waiter();
-		assert!(tracks.poll_next(&waiter).is_pending());
-		let _next = request.accept(track::Info::timed());
 		assert!(reenter.woken());
 	}
 
@@ -1318,40 +1278,6 @@ mod tests {
 		};
 		assert_eq!(&frame.payload[..], [7]);
 		drop(a);
-		assert_eq!(drain(&mut tracks), NONE);
-	}
-
-	/// An abort handle ends a listed track the way its producer's abort does: unlisted, with
-	/// its name free for a new track.
-	#[test]
-	fn an_abort_handle_unlists_the_track_it_ends() {
-		let broadcast = Info::new().produce();
-		let a = broadcast.create_track("a", None).unwrap();
-		let handle = a.abort_handle();
-		let mut tracks = broadcast.consume().tracks().unwrap();
-		assert_eq!(drain(&mut tracks), ["+a", "synced"]);
-		assert!(!handle.is_closed());
-		handle.abort(Error::Stream(crate::StreamError::Cancel));
-		assert!(handle.is_closed());
-		assert_eq!(drain(&mut tracks), ["-a"]);
-		assert!(a.append_empty(crate::Timestamp::unscaled(0)).is_err());
-		let _again = broadcast.create_track("a", None).unwrap();
-		assert_eq!(drain(&mut tracks), ["+a"]);
-	}
-
-	/// An abort handle keeps no track open: once every producer dropped, the track closed and
-	/// the handle does nothing.
-	#[test]
-	fn an_abort_handle_keeps_no_dropped_track_alive() {
-		let broadcast = Info::new().produce();
-		let a = broadcast.create_track("a", None).unwrap();
-		let handle = a.abort_handle();
-		let mut tracks = broadcast.consume().tracks().unwrap();
-		assert_eq!(drain(&mut tracks), ["+a", "synced"]);
-		drop(a);
-		assert!(handle.is_closed());
-		assert_eq!(drain(&mut tracks), ["-a"]);
-		handle.abort(Error::Stream(crate::StreamError::Cancel));
 		assert_eq!(drain(&mut tracks), NONE);
 	}
 

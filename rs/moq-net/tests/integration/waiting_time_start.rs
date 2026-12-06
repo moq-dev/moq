@@ -31,7 +31,7 @@ fn origin(hop: u64) -> moq_net::origin::Producer {
 }
 
 async fn link(from: &moq_net::origin::Producer, to: &moq_net::origin::Producer) -> MockPair {
-	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 	options.server_publish = Some(from.consume());
 	options.client_subscribe = Some(to.clone());
 	connect_mock(options).await
@@ -69,7 +69,7 @@ impl Fixture {
 		broadcast.announce().unwrap();
 		let requests = track.requests();
 		let serving = kio::clock::sim::spawn(async move {
-			while let Ok(fill) = requests.requested_fill().await {
+			while let Ok(Some(fill)) = requests.requested_fill().await {
 				if (fill.start().group..fill.end()).contains(&FILLED)
 					&& let Ok(Some(group)) = fill.accept(FILLED, None)
 				{
@@ -255,7 +255,7 @@ async fn a_looked_up_time_start_reads_before_a_held_later_group() {
 	// The handler creates the live group too, above the history it still serves.
 	let writer = requests.clone();
 	let serving = kio::clock::sim::spawn(async move {
-		while let Ok(fill) = requests.requested_fill().await {
+		while let Ok(Some(fill)) = requests.requested_fill().await {
 			if (fill.start().group..fill.end()).contains(&10)
 				&& let Ok(Some(group)) = fill.accept(10, None)
 			{

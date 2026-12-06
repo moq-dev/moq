@@ -272,7 +272,8 @@ impl Request {
 		self.respond(ConnectResponse::new(http::StatusCode::OK)).await
 	}
 
-	/// Refuse with a 4xx or 5xx status code, ending the handshake.
+	/// Refuse with a 4xx or 5xx response, which may carry headers such as `Retry-After`,
+	/// ending the handshake.
 	///
 	/// Returns once the peer has the response, or after a grace period if it
 	/// never acknowledges one, and closes the connection deliberately. The
@@ -280,14 +281,18 @@ impl Request {
 	/// ours) stay open until then: RFC 9114 makes closing one a connection
 	/// error, so tearing them down here would show the peer an H3 failure
 	/// instead of the status it was sent.
-	pub async fn reject(mut self, status: u16) -> Result<(), Error> {
-		let code = http::StatusCode::from_u16(status)
-			.ok()
-			.filter(|code| code.is_client_error() || code.is_server_error())
-			.ok_or(HandshakeError::Status(status))?;
-		let response = proto::ConnectResponse::new(code);
+	pub async fn reject(mut self, response: impl Into<ConnectResponse>) -> Result<(), Error> {
+		let response = response.into();
+		if !response.status.is_client_error() && !response.status.is_server_error() {
+			return Err(HandshakeError::Status(response.status.as_u16()).into());
+		}
+		if let Some(protocol) = &response.protocol
+			&& !self.request.protocols.contains(protocol)
+		{
+			return Err(HandshakeError::Protocol(protocol.clone()).into());
+		}
 		let mut buf = Vec::new();
-		response.encode(&mut buf).map_err(Error::connect)?;
+		response.to_proto().encode(&mut buf).map_err(Error::connect)?;
 		write_all(&mut self.send, &buf).await?;
 		let send = self.send.finish();
 
@@ -1505,12 +1510,14 @@ mod tests {
 	#[test]
 	fn connect_debug_redacts_credentials() {
 		let url = url::Url::parse("https://user:hunter2@relay.example/anon?jwt=SECRET#SECRET").unwrap();
-		let request = ConnectRequest::new(url)
-			.with_header(
-				http::header::AUTHORIZATION,
-				http::HeaderValue::from_static("Bearer SECRET"),
-			)
-			.with_header(http::header::COOKIE, http::HeaderValue::from_static("session=SECRET"));
+		let mut request = ConnectRequest::new(url);
+		request.headers.append(
+			http::header::AUTHORIZATION,
+			http::HeaderValue::from_static("Bearer SECRET"),
+		);
+		request
+			.headers
+			.append(http::header::COOKIE, http::HeaderValue::from_static("session=SECRET"));
 		let debug = format!("{request:?}");
 		assert!(debug.contains("relay.example/anon"), "{debug}");
 		for secret in ["SECRET", "hunter2", "jwt="] {

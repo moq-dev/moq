@@ -19,10 +19,6 @@ Steps:
 
 Public API: none. Wire: none.
 
-## Related
-
-- [Verify WGC on real hardware](/quest/m3/capture-wgc.md) - open WGC hardware PR ([moq-dev/moq#10168](https://github.com/moq-dev/moq/pull/10168))
-
 ## Closes
 
 - [#10332](https://github.com/moq-dev/moq/issues/10332)

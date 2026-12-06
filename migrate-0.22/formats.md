@@ -9,6 +9,8 @@ Baseline: `origin/release` source (moq-mux 0.10.25). Many PRs dated before the m
 - "Selection never holds a disabled rendition ([#7942](https://github.com/moq-dev/moq/pull/7942))": `select::Broadcast::retain(&mut catalog)` has the same signature as release, and `select::Selected` never shipped ([#7156](https://github.com/moq-dev/moq/pull/7156) added it, #7942 removed it). Replace with:
   > `select::Broadcast::retain` and `catalog::Select` never select a rendition the catalog marks `enabled: false`, and drop one already selected on the snapshot that disables it. No API change.
 
+- "Shared H.265 SPS parsing": drop. `codec::h265::Sps` and `VideoSignal` never shipped (release's `sps` module is private), and [#10179](https://github.com/moq-dev/moq/pull/10179) made them private on main, where `kodecs-h265` parses H.265.
+
 - "The async API is opt-in": `follow::Instances` is `follow::Identities` ([#9720](https://github.com/moq-dev/moq/pull/9720)), `rate::Follower` is `rate::Grant` ([#9923](https://github.com/moq-dev/moq/pull/9923)), and `timeline::Resume` never shipped ([#6517](https://github.com/moq-dev/moq/pull/6517) removed it on main). Replace `follow::Instances` with `follow::Identities` and `rate::Follower` with `rate::Grant` in the list, delete `timeline::Resume` from it, and delete the sentence "`timeline::Resume::ready` borrows the resume instead of consuming it, and".
 
 - "`follow::Instances` folds into `Following` ([#7678](https://github.com/moq-dev/moq/pull/7678))": drop. Release had no `follow` module; `Source::follow` returning `follow::Identities` is new API.
@@ -62,11 +64,14 @@ Baseline: `origin/release` source (moq-mux 0.10.25). Many PRs dated before the m
   > The broadcast clock is advertised as `sync.clock` rather than a root `clock`.
   > `container::fmp4::Muxer::fragment` takes a third argument, where the content ends, which times the last sample when neither its codec nor a duration marker does; pass `None` to keep the old behavior.
 
-- "JSON snapshot encoder options move to `json::Options`": release had `json::Config::delta_ratio`, never `deltas`; merge with "JSON `delta_ratio` is `deltas`". `Info::refresh` is `track::Refresh` ([#9054](https://github.com/moq-dev/moq/pull/9054)). Replace with:
-  > ### JSON snapshot deltas move to `json::Options`
+- "JSON snapshot encoder options move to `json::Options`": release had `json::Config::delta_ratio`, never `deltas`, and `json::Options` is merged back into `json::Config`; merge with "JSON `delta_ratio` is `deltas`". `Info::refresh` is `track::Refresh` ([#9054](https://github.com/moq-dev/moq/pull/9054)). Replace with:
+  > ### JSON snapshot `delta_ratio` is `deltas`
   >
-  > `json::Config::delta_ratio` and `with_delta_ratio` are replaced by `json::Options::deltas` and `with_deltas` (default `true`), passed as the third argument to `catalog::Producer::json_snapshot`. Pass `json::Options::default()`, or `json::Options::default().with_deltas(false)` where you called `with_delta_ratio(0)`.
+  > `json::Config::delta_ratio` and `with_delta_ratio` are replaced by `json::Config::deltas` and `with_deltas` (default `true`). `catalog::Producer::json_snapshot(track, config)` takes no third argument. Call `json::Config::default().with_deltas(false)` where you called `with_delta_ratio(0)`. A custom catalog entry always publishes with deltas.
   > Snapshot groups roll on joiner demand: create the track with `track::Info::default().with_refresh(track::Refresh::default().with_ratio(n))` and drive `json::Snapshot::refresh` (or `poll_refresh`) beside your updates.
+
+- "The catalog consumer is opaque (#5630)": `catalog::hang::Consumer` is private now, so the `.into()` conversion is gone. Replace the first sentence with:
+  > Construct `catalog::Consumer` with `Consumer::new(broadcast, format).await`, poll a `catalog::Subscribing` from code that can't await, or read a hang catalog track you already hold with `Consumer::hang(track)`; `catalog::Producer::consume` returns one too. Read it through `catalog::Stream`. `catalog::hang::Consumer` and `catalog::msf::Consumer` are private.
 
 - "`Programs::finish` returns the program broadcasts": the snippet no longer compiles; `finish` consumes the `Programs` and returns `programs::Finished` ([#8395](https://github.com/moq-dev/moq/pull/8395)). Replace with:
   > `ts::Programs::finish(&mut self) -> anyhow::Result<()>` is `finish(self) -> Result<ts::programs::Finished>`. Hand its broadcasts, with the handle that owns their tracks, to `moq_mux::Linger` to keep the finished programs up for a fixed time:
@@ -158,11 +163,11 @@ A payload that fails to decode ends `container::Consumer` with that error instea
 
 #### TS import returns `ts::Error` ([#8939](https://github.com/moq-dev/moq/pull/8939))
 
-`ts::Import::decode`, `ts::Programs`, and the TS exports return `ts::Error` (inside `moq_mux::Error::Ts`) instead of `anyhow::Error`. `Error::Other` and `From<anyhow::Error> for Error` are removed. `codec::length_prefixed_to_annexb` returns `moq_mux::Result` instead of `anyhow::Result`. `?` into `anyhow` still works.
+`ts::Import::decode`, `ts::Programs`, and the TS exports return `ts::Error` (inside `moq_mux::Error::Ts`) instead of `anyhow::Error`. `Error::Other` and `From<anyhow::Error> for Error` are removed. `codec::length_prefixed_to_annexb` is removed. `?` into `anyhow` still works.
 
 #### `import::ContainerStream` is gone ([#6449](https://github.com/moq-dev/moq/pull/6449))
 
-Build `import::Demuxer::new(broadcast, reserved, &ContainerInit::new(format, Bytes::new()))` and push every byte through `decode`. `Demuxer::cut` returns a `Result`. The `"m2ts"` alias no longer parses.
+Build `import::Demuxer::new(broadcast, reserved, &ContainerInit::new(format, Bytes::new()))` and push every byte through `decode`. `Demuxer::cut` returns a `Result`. The `"m2ts"` alias no longer parses. A TS import records the `mpegts` section (verbatim PIDs such as SCTE-35 cues) only when the init opts in with `.with_mpegts()`, for an extension implementing `ts::Catalog`.
 
 #### `catalog::hang::Container` is the opaque `catalog::hang::Wire` ([#9923](https://github.com/moq-dev/moq/pull/9923))
 
@@ -324,7 +329,7 @@ An old catalog's `compression` key on a data track stays an unknown member, and 
 #### `Legacy.Producer` finishes instead of closing ([#6750](https://github.com/moq-dev/moq/pull/6750), [#8395](https://github.com/moq-dev/moq/pull/8395))
 
 `Container.Legacy.Producer`'s constructor takes no `props` (`ProducerProps.timeline` went with the archive).
-`close(err?)` is `finish()`, which ends the track and returns a `Legacy.Finished`, or `abort(err)` to end it with an error.
+`close(err?)` is `finish()`, which ends the track and returns a `Legacy.Finished`; to stop without finishing, `close()` it.
 
 #### Catalogs are refused whole when malformed ([#7035](https://github.com/moq-dev/moq/pull/7035), [#8920](https://github.com/moq-dev/moq/pull/8920))
 
@@ -338,7 +343,7 @@ Replaces #9924's `@moq/hang` Impact bullets, whose `Catalog.track` argument orde
 
 `Catalog.TrackSchema` and `Catalog.Track` are gone: use `{ name: string }`.
 `Catalog.u8Schema`, `u53Schema`, `nonzeroU53Schema`, `hexSchema`, and `RelativeBroadcastSchema` are no longer exported. `u8()`, `u53()`, `U8`, `U53`, `Hex`, and `RelativeBroadcast` remain.
-`Container.Loc` is hang's own module holding only `Loc.Format`, which decodes to `Container.Frame`, instead of a re-export of `@moq/loc`: `Loc.Producer`, `Loc.Source`, and `Loc.Frame` are gone from it. Write LOC with `@moq/loc`'s `encode(frame)` onto a `@moq/net` track, and use its `decode(bytes)` for the wire alone.
+`Container.Loc` is hang's own module instead of a re-export of `@moq/loc`: `Loc.Producer` and `Loc.Source` are gone. `Loc.Format` decodes a track to `Container.Frame`; for the wire alone, `Loc.encode(frame)` and `Loc.decode(bytes)` handle one `Loc.Frame` (raw timestamp in its timescale), so write LOC with `Loc.encode` onto a `@moq/net` track ([#10683](https://github.com/moq-dev/moq/pull/10683) folded `@moq/loc` in).
 
 ### Disposition
 
@@ -404,7 +409,7 @@ Replaces #9924's `@moq/hang` Impact bullets, whose `Catalog.track` argument orde
 #### Finishing a producer returns a `Finished` handle ([#8395](https://github.com/moq-dev/moq/pull/8395))
 
 `snapshot::Producer::finish`, `stream::Producer::finish`, and `window::Producer::finish` take `self` and return `Result<Finished<T>>`, where they took `&mut self` and returned `Result<()>`.
-Keep the `Finished` to read the ended track (`consume()`, `demand()`, and for a window `window()` and `range()`) or to `abort` it; drop it otherwise.
+Keep the `Finished` to read the ended track (`consume()`, `demand()`, and for a window `window()` and `range()`); drop it otherwise.
 
 ### Auto-trait changes
 
@@ -456,10 +461,10 @@ Keep the `Finished` to read the ended track (`consume()`, `demand()`, and for a 
 
 ### Missing notes
 
-#### Schemas are `zod/mini` types ([#7601](https://github.com/moq-dev/moq/pull/7601))
+#### Schemas are any `{ parse }` validator ([#7601](https://github.com/moq-dev/moq/pull/7601), [#10695](https://github.com/moq-dev/moq/pull/10695))
 
-`@moq/json` no longer peer-depends on `@zod/mini`: a `schema` option is a `ZodMiniType` from `zod/mini`, part of the `zod` peer.
-Build schemas with `import * as z from "zod/mini"`, and drop `@zod/mini` if nothing else uses it.
+`@moq/json` peer-depends on neither `@zod/mini` nor `zod`: a `schema` option is a `Schema<T>`, any object with `parse(value: unknown): T`.
+Zod schemas still fit unchanged; drop `@zod/mini` and `zod` if nothing else of yours uses them.
 
 ### Disposition
 
@@ -540,7 +545,9 @@ Readers no longer inflate, so move a track's publisher and readers together.
 - Covered by the Missing notes above: 677d0953b2 (folded into `@moq/flate` on `main`, then deleted by [#7046](https://github.com/moq-dev/moq/pull/7046))
 - No note needed: [#4032](https://github.com/moq-dev/moq/pull/4032) (version bump)
 
-## rs/moq-loc (moq-loc 0.2.33 -> 0.22)
+## rs/moq-loc (moq-loc 0.2.33, retired into moq-mux)
+
+[#10683](https://github.com/moq-dev/moq/pull/10683) folds the crate into `moq-mux` as `moq_mux::container::loc` and never publishes it at `0.22`, so the cut writes these notes into `rs/moq-mux`'s guide instead, with `moq_loc::` read as `moq_mux::container::loc::` and the `Frame { .. }` literal as `Frame::new(timestamp, payload)`, since `Frame` is `#[non_exhaustive]`; [#10683](https://github.com/moq-dev/moq/pull/10683)'s Impact section has the note.
 
 ### Missing notes
 
@@ -562,7 +569,9 @@ let bytes = moq_loc::encode(&moq_loc::Frame { timestamp, timescale: None, payloa
 - Covered by the Missing notes above: #9924
 - No note needed: #4437 (internal varint codec swap; `Error` and `decode` unchanged), #4032 (version bump only)
 
-## js/loc (@moq/loc 0.2.4 -> 0.22)
+## js/loc (@moq/loc 0.2.4, retired into @moq/hang)
+
+[#10683](https://github.com/moq-dev/moq/pull/10683) folds the package into `@moq/hang/container` as `Loc` (`Frame`, `encode`, and `decode` beside `Format`) and never publishes it at `0.22`, so the cut writes these notes into `js/hang`'s guide instead, with `@moq/loc` read as `Container.Loc`; [#10683](https://github.com/moq-dev/moq/pull/10683)'s Impact section has the note.
 
 ### Corrections to `## Unreleased`
 
@@ -725,4 +734,4 @@ Decided 2026-12-01 (maintainer, /quest-run); the [delta pass](/quest/m3/release/
   - `moq_json::bench::{diff, Diff}` exists behind the `bench` feature as test support; don't offer it as the replacement for the removed `moq_json::diff`.
 - moq-msf / @moq/msf: release has a backport, [#9288](https://github.com/moq-dev/moq/pull/9288) (98aa7a5763), bounding MSF catalogs at 32 MiB serialized and resolved `initData`, that main never had: main instead shares resolved `initData` (`Arc<str>`, [#7949](https://github.com/moq-dev/moq/pull/7949)), so a catalog over 32 MiB that release refuses would parse on 0.22. Decided 2026-12-01: forward-port a catalog size limit before the cut, by [#10101](https://github.com/moq-dev/moq/pull/10101). moq-msf needs no note, since published 0.5.2 has the same limit. `@moq/msf` needs one, since published 0.3.1 has no byte limit: take it from [#10101](https://github.com/moq-dev/moq/pull/10101)'s Impact into the `js/msf` section, telling publishers to bring existing catalogs within 32 MiB before upgrading readers.
 - moq-archive stays on the experimental 0.0.x line, so its section heading uses the next 0.0.x version, not 0.22.
-- moq-loc and @moq/loc: `## Unreleased` in moq-loc is empty; the cut writes the Missing note above (from #9924's Impact).
+- moq-loc and @moq/loc: retired by [#10683](https://github.com/moq-dev/moq/pull/10683); the cut writes their Missing notes into moq-mux's and `@moq/hang`'s guides, as their sections say.

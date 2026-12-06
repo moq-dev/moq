@@ -1,6 +1,7 @@
 import { beforeEach, expect, spyOn, test } from "bun:test";
 import { StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
+import { hooks } from "../../../net/src/internal.ts";
 import { key, resetKeys } from "../key.test-util.ts";
 import { TAIL_BYTES } from "../limits.ts";
 import { Consumer, Producer, Rolled } from "./index.ts";
@@ -115,22 +116,23 @@ test("a second group is reported while the first is still open", async () => {
 });
 
 for (const compress of [false, true]) {
-	test(`schema validation stays inside the read (compress=${compress})`, async () => {
+	test(`a schema that reads again waits its turn (compress=${compress})`, async () => {
 		const track = new Track.Producer("test").accept({ compression: compress ? "deflate" : "none" });
 		const producer = new Producer<Rec>({ track });
 		producer.append({ n: 1 }, key());
 		producer.finish();
 
+		let reentrant: Promise<unknown> | undefined;
 		const schema = z.pipe(
 			z.object({ n: z.number() }),
 			z.transform((record) => {
-				expect(() => consumer.next()).toThrow("multiple calls to next not supported");
+				reentrant ??= consumer.next();
 				return record.n + 1;
 			}),
 		);
 		const consumer = new Consumer({ track: track.subscribe(), schema });
 		expect((await consumer.next())?.value).toBe(2);
-		expect(await consumer.next()).toBeUndefined();
+		expect(await reentrant).toBeUndefined();
 	});
 }
 
@@ -139,22 +141,26 @@ test("a failed track preserves its error", async () => {
 	const consumer = new Consumer({ track: track.subscribe() });
 	const next = consumer.next();
 	const failure = new Error("source failed");
-	track.abort(failure);
+	hooks.abortTrack(track, failure);
 	await expect(next).rejects.toBe(failure);
 });
 
-test("a second concurrent read is refused rather than served the first one's group", async () => {
-	// Both calls would await the same in-flight `recvGroup`, and the loser would take the winner's
-	// group for a second one and fail a perfectly good log. Rust gets this from `&mut self`.
+test("overlapping reads take turns rather than share the first one's group", async () => {
+	// Run at once, both calls would await the same in-flight `recvGroup`, and the loser would take
+	// the winner's group for a second one and fail a perfectly good log. Rust gets this from `&mut self`.
 	const track = new Track.Producer("test");
 	const producer = new Producer<Rec>({ track });
-	producer.append({ n: 0 }, key());
-	producer.finish();
-
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const first = consumer.next();
-	expect(() => consumer.next()).toThrow("multiple calls to next not supported");
+	const second = consumer.next();
+	const third = consumer.next();
+
+	producer.append({ n: 0 }, key());
+	producer.append({ n: 1 }, key());
+	producer.finish();
 	expect((await first)?.value).toEqual({ n: 0 });
+	expect((await second)?.value).toEqual({ n: 1 });
+	expect(await third).toBeUndefined();
 });
 
 // Counts the reactions `run` attaches to promises still pending once it returns. A promise holds each
@@ -257,30 +263,54 @@ for (const compress of [false, true]) {
 	});
 }
 
-// Mirrors the Rust `stream::Finished` doctest: the log `finish` returns takes no record, at
-// compile time and at run time.
-test("finishing returns a log that appends nothing", async () => {
+test("a finished log appends nothing", async () => {
 	const track = new Track.Producer("test");
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
-	const finished = producer.finish();
-	// @ts-expect-error a finished log appends no record
-	expect(() => finished.append({ n: 1 }, key())).toThrow();
+	producer.finish();
+	expect(() => producer.append({ n: 1 }, key())).toThrow();
 	expect(await drain(track.subscribe())).toEqual([0]);
 });
 
-test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
+// Mirrors the Rust `appending_after_finish_fails_without_aborting`: a stale append is refused
+// without turning the completed log into a failed one.
+test("appending after finish fails without failing the log", async () => {
+	const track = new Track.Producer("test");
+	const producer = new Producer<Rec>({ track });
+	producer.append({ n: 0 }, key());
+	producer.finish();
+
+	expect(() => producer.append({ n: 1 }, key())).toThrow("track is closed");
+	expect(() => producer.finish()).not.toThrow();
+	expect(await drain(track.subscribe())).toEqual([0]);
+});
+
+test("closing a producer ends readers short, and a later finish changes nothing", async () => {
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
 	expect((await consumer.next())?.value).toEqual({ n: 0 });
 
-	const failure = new Error("source failed");
-	producer.abort(failure);
-	producer.abort(new Error("ignored"));
+	producer.close();
+	producer.close();
 	producer.finish();
-	await expect(consumer.next()).rejects.toBe(failure);
+	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Cancel });
+});
+
+// Mirrors the Rust `a_rejected_record_does_not_open_a_group`: a record that can't be encoded ends the
+// log, releasing the track so a reader waiting for the first record ends, and every later call
+// reports the cause.
+test("a record that fails to encode ends the log and reports its cause", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<unknown>({ track: track.subscribe() });
+	const producer = new Producer<unknown>({ track });
+	const next = consumer.next();
+
+	expect(() => producer.append({ n: 1n }, key())).toThrow(TypeError);
+	await expect(next).rejects.toMatchObject({ code: StreamCode.Cancel });
+	expect(() => producer.append({ n: 2 }, key())).toThrow(TypeError);
+	expect(() => producer.finish()).toThrow(TypeError);
 });
 
 test("closing a consumer ends a pending read", async () => {
@@ -297,7 +327,7 @@ test("closing a consumer after the track fails still ends a pending read", async
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const next = consumer.next();
-	track.abort(new Error("source failed"));
+	track.close();
 	consumer.close();
 	expect(await next).toBeUndefined();
 });

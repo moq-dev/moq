@@ -188,14 +188,21 @@ impl Drop for BroadcastProducer {
 	}
 }
 
-/// A handle publishing tracks on a broadcast, which its broadcast ends on close.
+/// A handle publishing tracks on a broadcast, which its broadcast releases on close.
 ///
 /// `Send + Sync`, since any thread may close a broadcast.
 pub(crate) trait Child: Send + Sync {
-	/// End whatever this handle still publishes with `err`, so later calls fail with `Closed`.
+	/// Release whatever this handle still publishes, as dropping it would, so later calls fail
+	/// with `Closed`. Every clone of its producers must go with it, or the track stays open.
 	///
-	/// A track that already finished ends cleanly instead.
-	fn abort(&self, err: moq_net::Error);
+	/// A track that already finished ends at its declared end.
+	fn close(&self);
+
+	/// Whether this only serves a track's fills, which a close cancels before releasing any
+	/// producer: the release could otherwise end its wait with the track's verdict first.
+	fn serves(&self) -> bool {
+		false
+	}
 }
 
 /// What a broadcast holds of its children.
@@ -217,7 +224,7 @@ enum Family {
 /// The track-publishing handles of one broadcast.
 ///
 /// A child that drops without finishing releases its track, which ends cleanly while nobody wants
-/// it, and closing the broadcast aborts every child still open. A finished track stops being served
+/// it, and closing the broadcast releases every child still open. A finished track stops being served
 /// once its last producer drops, and an importer lets go of its producer when it finishes, so the
 /// broadcast keeps finished producers here instead: a subscriber arriving after the end still finds
 /// the track until the broadcast closes.
@@ -243,7 +250,7 @@ impl Children {
 	}
 
 	/// Whether both are the children of one broadcast.
-	fn same(&self, other: &Self) -> bool {
+	pub(crate) fn same(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.family, &other.family)
 	}
 
@@ -252,8 +259,8 @@ impl Children {
 		self.broadcast.upgrade()
 	}
 
-	/// Register a new child so a close ends it. Once the broadcast closed, the child is aborted
-	/// and refused with `Closed`.
+	/// Register a new child so a close releases it. Once the broadcast closed, the child is
+	/// released and refused with `Closed`.
 	pub(crate) fn adopt<T: Child + 'static>(&self, child: Arc<T>) -> Result<Arc<T>, MoqError> {
 		let mut family = self.family.lock().unwrap();
 		match &mut *family {
@@ -266,7 +273,7 @@ impl Children {
 			Family::Released => Ok(child),
 			Family::Closed => {
 				drop(family);
-				child.abort(moq_net::Error::Unroutable);
+				child.close();
 				Err(MoqError::Closed)
 			}
 		}
@@ -285,13 +292,17 @@ impl Children {
 		}
 	}
 
-	/// End every open child with `Unroutable`, then let go of the finished ones.
+	/// Release every open child, then let go of the finished ones.
 	fn close(&self) {
 		let family = std::mem::replace(&mut *self.family.lock().unwrap(), Family::Closed);
 		if let Family::Open { open, kept, .. } = family {
 			// Outside the lock: a child's own finish keeps into it while holding the child's lock.
-			for child in open.iter().filter_map(std::sync::Weak::upgrade) {
-				child.abort(moq_net::Error::Unroutable);
+			let (handlers, producers): (Vec<_>, Vec<_>) = open
+				.iter()
+				.filter_map(std::sync::Weak::upgrade)
+				.partition(|child| child.serves());
+			for child in handlers.into_iter().chain(producers) {
+				child.close();
 			}
 			drop(kept);
 		}
@@ -336,10 +347,23 @@ pub struct MoqTrackRequests {
 }
 
 impl MoqTrackRequests {
-	fn new(inner: moq_net::track::Requests) -> Self {
-		Self {
+	/// Wrap `inner` as a child of the broadcast `children` belongs to, so the broadcast's close
+	/// cancels it, as it does a handler on a request never accepted.
+	fn child(inner: moq_net::track::Requests, children: &Children) -> Result<Arc<Self>, MoqError> {
+		children.adopt(Arc::new(Self {
 			reads: Polled::new(inner),
-		}
+		}))
+	}
+}
+
+impl Child for MoqTrackRequests {
+	fn close(&self) {
+		let _guard = crate::ffi::enter();
+		self.reads.cancel();
+	}
+
+	fn serves(&self) -> bool {
+		true
 	}
 }
 
@@ -392,11 +416,10 @@ impl MoqBroadcastProducer {
 	pub fn consume(&self) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		self.with_state(|state| {
-			Ok(Arc::new(MoqBroadcastConsumer {
-				inner: state.broadcast.consume(),
-				origin: None,
-				driver: state.driver.clone(),
-			}))
+			Ok(Arc::new(MoqBroadcastConsumer::standalone(
+				state.broadcast.consume(),
+				state.driver.clone(),
+			)))
 		})
 	}
 
@@ -440,10 +463,11 @@ impl MoqBroadcastProducer {
 	/// bytes written directly to moq-lite groups with no media framing. `info` sets
 	/// track properties (priority, max age, timescale); omit for defaults.
 	///
-	/// Errors with `Duplicate` while a live track holds the name, including one whose last
-	/// producer was released while read and whose request handler took its renewal. A renewal
-	/// still queued is served by this: with another `info`, its readers end with
-	/// `MalformedTrack` and the new track takes the name.
+	/// Errors with `Duplicate` while a live track holds the name, including one a request handler
+	/// served whose last producer was released while read and whose handler took its renewal. A
+	/// renewal still queued is served by this: with another `info`, its readers end with
+	/// `MalformedTrack` and the new track takes the name. A track published here is never asked for
+	/// again: released unfinished while read, its readers read `Dropped`.
 	pub fn publish_track(&self, name: String, info: Option<MoqTrackInfo>) -> Result<Arc<MoqTrackProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		self.with_state(|state| {
@@ -458,9 +482,8 @@ impl MoqBroadcastProducer {
 
 	/// End the broadcast for good: retract it, serve no new tracks, and finalize the catalog.
 	///
-	/// Every track handle still open on it ends with `Unroutable` (`Internal` to a moq-transport
-	/// reader), and its later calls fail with `Closed`. Finish a track first to end it
-	/// cleanly. Every later call on this producer fails with `Closed`; closing again is a no-op.
+	/// Every track handle still open on it is released, as closing it would be, and its later
+	/// calls fail with `Closed`. Finish a track first to end it cleanly. Every later call on this producer fails with `Closed`; closing again is a no-op.
 	pub fn close(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		// Hold the lock through shutdown so a concurrent close() returns only once it is done.
@@ -468,10 +491,11 @@ impl MoqBroadcastProducer {
 		let Some(mut state) = guard.take() else {
 			return Ok(());
 		};
-		// The children first, so none outlives the broadcast it publishes on, and the broadcast
-		// before the catalog so it ends even if finalizing the catalog fails.
-		state.children.close();
+		// The broadcast first, so a track it releases next reads to its readers as the broadcast
+		// leaving rather than as a renewal to wait on, then its children, so none outlives it, and
+		// both before the catalog so they end even if finalizing the catalog fails.
 		state.broadcast.close();
+		state.children.close();
 		let result = match state.ended {
 			true => Ok(()),
 			false => state.catalog.finish().map_err(Into::into),
@@ -562,15 +586,17 @@ impl MoqTrackRequests {
 	/// Cached groups are served without reaching this method. A reader's time start that no
 	/// cached group places asks for the group starting at that time, as any other.
 	///
-	/// Errors with the abort once the track is aborted. `None` is for a track no reader can ask
-	/// a fill of again, which this handler never sees yet: it holds the track open, so a finished
-	/// or released track keeps asking while its readers do. Call `cancel()` to stop serving it.
+	/// `None` once the track's last producer closed or dropped, finished or not; the broadcast
+	/// holds a finished track for late readers until it closes. This handler doesn't keep the
+	/// track open, so a fill loop ends with it. Errors with the abort once the
+	/// track is aborted. Once its broadcast closes, it ends with `Cancelled` or `None`, whichever
+	/// it sees first. Call `cancel()` to stop serving it sooner.
 	pub async fn requested_fill(&self) -> Result<Option<Arc<MoqFill>>, MoqError> {
 		let fill = self
 			.reads
 			.wait(|requests, waiter| requests.poll_requested_fill(waiter).map_err(Into::into))
 			.await?;
-		Ok(Some(Arc::new(MoqFill::new(fill))))
+		Ok(fill.map(|fill| Arc::new(MoqFill::new(fill))))
 	}
 
 	/// Create a group whose first frame is `frame`, starting at its timestamp, which names it,
@@ -608,12 +634,15 @@ impl MoqTrackRequests {
 	/// Readers waiting on them move past without ending, and a relay forwards the drop. Unlike a
 	/// skip it says nothing of whether a group ever existed, so a relay still caching one keeps
 	/// serving it, and a drop is not final: [`create_group`](Self::create_group) may create one
-	/// again. A group already written keeps what it is.
+	/// again, though a reader the drop already moved past never sees it. A group already
+	/// written keeps what it is. Once the track's end is declared, naming a group at or past
+	/// it fails and records nothing.
 	pub fn drop_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.reads
 			.peek(|requests| requests.drop_groups(start..end))
-			.ok_or(MoqError::Cancelled)
+			.ok_or(MoqError::Cancelled)??;
+		Ok(())
 	}
 
 	/// Cancel all current and future `requested_fill()` calls.
@@ -636,15 +665,20 @@ impl MoqTrackRequests {
 /// fills you take concurrently: each waits on its own readers.
 #[derive(uniffi::Object)]
 pub struct MoqFill {
-	inner: moq_net::track::FillGroups,
-	/// The watcher `wanted_changed` advances, kept apart from `inner` so its cursor is its own.
-	changes: Polled<moq_net::track::FillGroups>,
+	/// The fill, held only here so [`cancel`](Self::cancel) releases it. `wanted_changed`
+	/// advances its cursor; the other calls only read it.
+	fill: Polled<moq_net::track::FillGroups>,
+	start: moq_net::track::Position,
+	end: u64,
 }
 
 impl MoqFill {
-	fn new(inner: moq_net::track::FillGroups) -> Self {
-		let changes = Polled::new(inner.clone());
-		Self { inner, changes }
+	fn new(fill: moq_net::track::FillGroups) -> Self {
+		Self {
+			start: fill.start(),
+			end: fill.end(),
+			fill: Polled::new(fill),
+		}
 	}
 }
 
@@ -652,28 +686,33 @@ impl MoqFill {
 impl MoqFill {
 	/// The first group to fill, and the frame within it to start from.
 	pub fn start(&self) -> MoqPosition {
-		self.inner.start().into()
+		self.start.into()
 	}
 
 	/// The exclusive end group.
 	pub fn end(&self) -> u64 {
-		self.inner.end()
+		self.end
 	}
 
-	/// The most urgent delivery priority among the readers waiting on it.
-	pub fn priority(&self) -> i8 {
-		self.inner.priority()
+	/// The most urgent delivery priority among the readers waiting on it now.
+	///
+	/// Fails with [`MoqError::Cancelled`] after [`cancel`](Self::cancel).
+	pub fn priority(&self) -> Result<i8, MoqError> {
+		self.fill.peek(|fill| fill.priority()).ok_or(MoqError::Cancelled)
 	}
 
-	/// Which end to fill first.
-	pub fn order(&self) -> MoqOrder {
-		self.inner.order().into()
+	/// Which end to fill first now, as the readers waiting on it change.
+	///
+	/// Fails with [`MoqError::Cancelled`] after [`cancel`](Self::cancel).
+	pub fn order(&self) -> Result<MoqOrder, MoqError> {
+		self.fill.peek(|fill| fill.order().into()).ok_or(MoqError::Cancelled)
 	}
 
-	/// The next group still owed in the fill's order, or null once every group is answered or
-	/// no reader waits on the fill. It does not wait for the readers; `wanted_changed` does.
+	/// The next group still owed in the fill's order, or null once every group is answered,
+	/// no reader waits on the fill, or it was cancelled. It does not wait for the readers;
+	/// `wanted_changed` does.
 	pub fn wanted(&self) -> Option<u64> {
-		self.inner.wanted()
+		self.fill.peek(|fill| fill.wanted()).flatten()
 	}
 
 	/// The next group to serve: `wanted` once it changed and every group this fill accepted
@@ -683,7 +722,7 @@ impl MoqFill {
 	pub async fn wanted_changed(&self) -> Result<Option<u64>, MoqError> {
 		// Polled in place: a cancelled call left unfreed must not advance the
 		// watcher and swallow the change the next call waits for.
-		self.changes
+		self.fill
 			.wait(|fill, waiter| Poll::Ready(Ok(ready!(fill.poll_wanted_changed(waiter)))))
 			.await
 	}
@@ -693,29 +732,38 @@ impl MoqFill {
 	/// frame 0 must be stamped at `start`, the group's name, or its write fails.
 	pub fn accept(&self, start: u64) -> Result<Arc<MoqGroupProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let group = self.inner.accept(start, None)?.ok_or(moq_net::Error::Duplicate)?;
+		let group = self
+			.fill
+			.peek(|fill| fill.accept(start, None))
+			.ok_or(MoqError::Cancelled)??
+			.ok_or(moq_net::Error::Duplicate)?;
 		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
 	}
 
 	/// Name groups `start` up to the exclusive `end` as never to be delivered.
 	pub fn drop_groups(&self, start: u64, end: u64) {
 		let _guard = crate::ffi::enter();
-		self.inner.drop_groups(start..end);
+		self.fill.peek(|fill| fill.drop_groups(start..end));
 	}
 
 	/// Whether a reader still waits for group `start` from this fill: false once every
-	/// reader took it or narrowed past it, or nobody waits on the fill.
+	/// reader took it or narrowed past it, nobody waits on the fill, or it was cancelled.
 	pub fn is_wanted(&self, start: u64) -> bool {
-		self.inner.is_wanted(start)
+		self.fill.peek(|fill| fill.is_wanted(start)).unwrap_or(false)
 	}
 
 	/// Wait until no reader waits for group `start` from this fill, so stop serving it.
 	pub async fn unwanted(&self, start: u64) -> Result<(), MoqError> {
-		crate::ffi::run(async {
-			self.inner.unwanted(start).await;
-			Ok::<_, MoqError>(())
-		})
-		.await
+		self.fill
+			.wait(|fill, waiter| fill.poll_unwanted(start, waiter).map(Ok))
+			.await
+	}
+
+	/// Release the fill here, not when the handle is, naming whatever is left as dropped
+	/// while a reader still wants it. Current and future waits fail with
+	/// [`MoqError::Cancelled`]; groups already accepted keep filling. Terminal.
+	pub fn cancel(&self) {
+		self.fill.cancel();
 	}
 }
 
@@ -777,6 +825,14 @@ impl MoqTrackRequest {
 				reason: "the request belongs to another broadcast".into(),
 			});
 		}
+		// Refused rather than accepted and released, so its reader learns the broadcast left.
+		if children.is_closed() {
+			self.inner.answer(|request| {
+				request.reject(moq_net::Error::Unroutable);
+				Ok(())
+			})?;
+			return Err(MoqError::Closed);
+		}
 		self.inner.take()
 	}
 }
@@ -800,13 +856,14 @@ impl MoqTrackRequest {
 	/// the transition from request to producer.
 	pub fn requests(&self) -> Result<Arc<MoqTrackRequests>, MoqError> {
 		let _guard = crate::ffi::enter();
-		self.inner
-			.peek(|request| Arc::new(MoqTrackRequests::new(request.requests())))
+		let requests = self.inner.peek(|request| request.requests())?;
+		MoqTrackRequests::child(requests, &self.children)
 	}
 
 	/// Accept the request as a raw track, fixing its [`MoqTrackInfo`] (timescale, etc.).
 	///
-	/// Once the broadcast closed, the track ends with `Unroutable` and this fails with `Closed`.
+	/// Once the broadcast closed, the request is refused with `Unroutable` and this fails with
+	/// `Closed`.
 	///
 	/// A track asked for again, because its producer was released while read, must be accepted
 	/// with the info it was published with, which its readers hold: another ends the track with
@@ -818,8 +875,9 @@ impl MoqTrackRequest {
 		let _guard = crate::ffi::enter();
 		let info = raw_track_info(info)?;
 		self.inner.answer(|request| {
-			// Without a handle keeping it open, the broadcast has ended.
-			let Some(_broadcast) = self.children.broadcast() else {
+			// Without a handle keeping it open, or once closed, the broadcast has ended: refused
+			// rather than accepted and released, so its reader learns the broadcast left.
+			let Some(_broadcast) = self.children.broadcast().filter(|_| !self.children.is_closed()) else {
 				request.reject(moq_net::Error::Unroutable);
 				return Err(MoqError::Closed);
 			};
@@ -843,13 +901,15 @@ impl MoqTrackRequest {
 /// A stream track to which groups and frames can be published.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
-/// `Internal`) with no request handler, or when this producer served such a request and no
-/// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
-/// moq-transport reader sees as `Internal`: its wire has no such code.
+/// does reads `Dropped` (a remote reader sees `Internal`), unless this producer served a track
+/// request and a request handler is live: then the broadcast's next request for the track serves
+/// it, once per join so a handler failing every time cannot loop. Still open when its broadcast
+/// closes, it is released then, and a reader still reading reads `Unroutable`.
 #[derive(uniffi::Object)]
 pub struct MoqTrackProducer {
 	phase: std::sync::Mutex<TrackPhase>,
+	/// The broadcast's children, which this track's request handlers join.
+	family: Children,
 }
 
 /// How far a track binding got.
@@ -861,9 +921,12 @@ enum TrackPhase {
 		family: Children,
 	},
 	/// Finished, and kept by its family until the broadcast closes. It may still take groups
-	/// below its end, and abort.
+	/// below its end.
 	Finished(moq_net::track::Producer),
-	/// Aborted, handed to a typed writer, or ended with its broadcast.
+	/// Being handed to a typed writer, which holds the track meanwhile. A close moves it to
+	/// `Closed`, so a writer that fails to build cannot restore the track.
+	Adopting,
+	/// Closed, handed to a typed writer, or released with its broadcast.
 	#[default]
 	Closed,
 }
@@ -872,33 +935,26 @@ impl TrackPhase {
 	fn raw(&mut self) -> Result<&mut moq_net::track::Producer, MoqError> {
 		match self {
 			Self::Open { raw, .. } | Self::Finished(raw) => Ok(raw),
-			Self::Closed => Err(MoqError::Closed),
-		}
-	}
-
-	/// End the track with `err`, unless it already finished.
-	fn abort(self, err: moq_net::Error) {
-		if let Self::Open { raw, .. } | Self::Finished(raw) = self
-			&& raw.finished().is_none()
-		{
-			let _ = raw.abort(err);
+			Self::Adopting | Self::Closed => Err(MoqError::Closed),
 		}
 	}
 }
 
 impl Child for MoqTrackProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
+		// Taken under the lock, dropped outside it: the release wakes the track's readers.
 		let phase = std::mem::take(&mut *self.phase.lock().unwrap());
-		phase.abort(err);
+		drop(phase);
 	}
 }
 
 impl Drop for MoqTrackProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::enter();
-		// Released, not aborted, so an on-demand track ends without failing a reader that joined
-		// since. A finished track lives on in its broadcast, and may still take groups below its end.
+		// Released, so a track that served a request is asked for again rather than failing a
+		// reader that joined since. A finished track lives on in its broadcast, and may still take
+		// groups below its end.
 		drop(std::mem::take(self.phase.get_mut().unwrap()));
 	}
 }
@@ -911,6 +967,7 @@ impl MoqTrackProducer {
 				raw,
 				family: children.clone(),
 			}),
+			family: children.clone(),
 		}))
 	}
 
@@ -929,26 +986,44 @@ impl MoqTrackProducer {
 	) -> Result<Arc<T>, MoqError> {
 		// Taken for the whole construction, so a racing adopt finds the handle closed. `f` runs
 		// outside the lock: it may take the broadcast's, which a close holds while it takes this one.
-		let mut phase = std::mem::take(&mut *self.phase.lock().unwrap());
-		let raw = phase.raw()?.clone();
-		let family = match &phase {
-			TrackPhase::Open { family, .. } => Some(family),
-			TrackPhase::Finished(_) | TrackPhase::Closed => None,
+		let (raw, phase) = {
+			let mut guard = self.phase.lock().unwrap();
+			let raw = guard.raw()?.clone();
+			(raw, std::mem::replace(&mut *guard, TrackPhase::Adopting))
 		};
-		match (f(raw, family), phase) {
-			(Ok(writer), TrackPhase::Open { family, .. }) => family.adopt(Arc::new(writer)),
-			// A finished track has no family left to join, and ends at its declared end.
-			(Ok(writer), _) => Ok(Arc::new(writer)),
-			(Err(err), phase) => {
-				let family = match &phase {
-					TrackPhase::Open { family, .. } => Some(family.clone()),
-					TrackPhase::Finished(_) | TrackPhase::Closed => None,
-				};
-				*self.phase.lock().unwrap() = phase;
-				// Checked after the restore: a close during `f` found nothing to end, so the
-				// restored track ends here, and a close after the restore ends it there.
+		let family = match &phase {
+			TrackPhase::Open { family, .. } => Some(family.clone()),
+			TrackPhase::Finished(_) | TrackPhase::Adopting | TrackPhase::Closed => None,
+		};
+		let result = f(raw, family.as_ref());
+		let restore = {
+			let mut guard = self.phase.lock().unwrap();
+			match (&result, &*guard) {
+				(Err(_), TrackPhase::Adopting) => {
+					*guard = phase;
+					None
+				}
+				// Built, or closed meanwhile: either way this handle is done with the track.
+				(_, TrackPhase::Adopting) => {
+					*guard = TrackPhase::Closed;
+					Some(phase)
+				}
+				_ => Some(phase),
+			}
+		};
+		// Released outside the lock, which wakes the track's readers.
+		drop(restore);
+		match result {
+			Ok(writer) => match family {
+				Some(family) => family.adopt(Arc::new(writer)),
+				// A finished track has no family left to join, and ends at its declared end.
+				None => Ok(Arc::new(writer)),
+			},
+			Err(err) => {
+				// Checked after the restore: a close of the broadcast during `f` found nothing to
+				// end, so the restored track ends here, and a close after the restore ends it there.
 				if family.is_some_and(|family| family.is_closed()) {
-					Child::abort(self, moq_net::Error::Unroutable);
+					Child::close(self);
 				}
 				Err(err)
 			}
@@ -964,9 +1039,8 @@ impl MoqTrackProducer {
 	/// served. Without a live dynamic handler, a missing group fails with `NotFound`.
 	pub fn requests(&self) -> Result<Arc<MoqTrackRequests>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let mut phase = self.phase.lock().unwrap();
-		let raw = phase.raw()?;
-		Ok(Arc::new(MoqTrackRequests::new(raw.requests())))
+		let requests = self.phase.lock().unwrap().raw()?.requests();
+		MoqTrackRequests::child(requests, &self.family)
 	}
 
 	/// A watch-only handle to this track's name and whether it has subscribers.
@@ -1030,22 +1104,21 @@ impl MoqTrackProducer {
 		Ok(raw.largest().map(MoqPosition::from))
 	}
 
-	/// Abort this track with an application error code.
-	pub fn abort(&self, error_code: u16) -> Result<(), MoqError> {
-		let _guard = crate::ffi::enter();
-		let mut phase = self.phase.lock().unwrap();
-		match std::mem::take(&mut *phase) {
-			TrackPhase::Open { raw, .. } | TrackPhase::Finished(raw) => raw.abort(moq_net::Error::App(error_code))?,
-			TrackPhase::Closed => return Err(MoqError::Closed),
-		}
-		Ok(())
+	/// Release this handle's track without finishing it, as dropping the handle does but without
+	/// waiting for a garbage collector: a track nobody wants ends cleanly, and a reader that still
+	/// does reads `Dropped` unless this track served a request, which the broadcast's next request
+	/// for it serves while a request handler is live. A finished track lives on in its broadcast.
+	/// Later calls fail with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
 	}
 
-	/// End the track at the live edge.
+	/// End the track at the live edge, or past the highest group
+	/// [`MoqTrackRequests::drop_groups`] gave up above it.
 	///
 	/// [`finish_at`](Self::finish_at) declares the boundary ahead of time, so this keeps
-	/// that boundary. The handle remains so a later [`abort`](Self::abort) can still run, and
-	/// the broadcast keeps the finished track until it closes.
+	/// that boundary. The handle remains for groups below that boundary, and the broadcast
+	/// keeps the finished track until it closes.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();
@@ -1062,6 +1135,10 @@ impl MoqTrackProducer {
 				TrackPhase::Finished(raw)
 			}
 			finished @ TrackPhase::Finished(_) => finished,
+			TrackPhase::Adopting => {
+				*phase = TrackPhase::Adopting;
+				return Err(MoqError::Closed);
+			}
 			TrackPhase::Closed => return Err(MoqError::Closed),
 		};
 		Ok(())
@@ -1070,8 +1147,10 @@ impl MoqTrackProducer {
 	/// Declare the exclusive final group start, possibly ahead of the live edge.
 	///
 	/// Groups below `final_start` may still be created afterwards. Groups at or
-	/// above it are rejected. The producer remains open for groups below the boundary;
-	/// call [`finish`](Self::finish) after producing the remaining groups.
+	/// above it are rejected. A boundary at or below a group
+	/// [`MoqTrackRequests::drop_groups`] gave up fails with a protocol violation. The producer
+	/// remains open for groups below the boundary; call [`finish`](Self::finish) after producing
+	/// the remaining groups.
 	pub fn finish_at(&self, final_start: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut phase = self.phase.lock().unwrap();
@@ -1270,6 +1349,37 @@ mod metadata_tests {
 		assert!(matches!(
 			consumer.poll_read_frame(&kio::Waiter::noop()),
 			std::task::Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
+		));
+	}
+
+	/// A close while a typed writer is being built wins over the build failing: the handle stays
+	/// closed and the track ends, instead of being restored for the closed handle to write.
+	#[test]
+	fn a_close_during_a_failed_adoption_keeps_the_handle_closed() {
+		struct Writer;
+		impl Child for Writer {
+			fn close(&self) {}
+		}
+
+		let broadcast = MoqBroadcastProducer::new().unwrap();
+		let track = broadcast.publish_track("data".into(), None).unwrap();
+		let mut reader = None;
+		let adopted = track.adopt(|raw, _| -> Result<Writer, MoqError> {
+			reader = Some(raw.subscribe(None));
+			// Another thread's close, which `adopt` lets run while it builds the writer.
+			track.close();
+			Err(MoqError::Closed)
+		});
+		assert!(adopted.is_err());
+
+		let frame = MoqFrame {
+			payload: b"late".to_vec(),
+			timestamp: crate::media::MoqTimestamp::unscaled(0),
+		};
+		assert!(matches!(track.write_frame(frame), Err(MoqError::Closed)));
+		assert!(matches!(
+			reader.unwrap().poll_recv_group(&kio::Waiter::noop()),
+			std::task::Poll::Ready(Err(moq_net::Error::Dropped))
 		));
 	}
 

@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Errors as NetError, StreamCode, Time, type Timed, Track } from "@moq/net";
 import * as z from "zod/mini";
@@ -101,15 +101,20 @@ test("reset makes the next edit a header", () => {
 	expect(encoder.push({ n: 2 }).keyframe).toBe(true);
 });
 
-test("concurrent consumer reads are rejected", async () => {
+test("overlapping consumer reads take turns", async () => {
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
 	const first = consumer.next();
+	const second = consumer.next();
+	const third = consumer.next();
 
-	expect(() => consumer.next()).toThrow("multiple calls to next not supported");
-	track.finish();
-	track.close();
-	expect(await first).toBeUndefined();
+	producer.push({ n: 0 }, key());
+	producer.push({ n: 1 }, key());
+	producer.finish();
+	expect((await first)?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
+	expect((await second)?.value).toEqual({ push: { index: 1, value: { n: 1 } } });
+	expect(await third).toBeUndefined();
 });
 
 test("writes after finish are rejected before encoding", () => {
@@ -308,6 +313,35 @@ test("a window refresh after an older edit waits for a later one", async () => {
 		[3, 30],
 		[1, 40],
 	]);
+});
+
+// Mirrors the snapshot producer: nobody awaits a refresh, so its failure stops publishing, releasing
+// the track so a reader waiting for the next group ends, and later edits and the finish report it.
+test("a failed window refresh releases the track and reports its cause", async () => {
+	const track = new Track.Producer("test").accept({
+		timescale: Time.Timescale.MILLI,
+		refresh: { ratio: 0 },
+		maxAge: null,
+	});
+	const producer = new Producer<Rec>({ track });
+	producer.push({ n: 0 }, Time.Timestamp.fromMillis(10));
+	producer.push({ n: 1 }, Time.Timestamp.fromMillis(20));
+
+	const failure = new Error("refused");
+	const append = spyOn(Track.Producer.prototype, "appendGroup").mockImplementation(() => {
+		throw failure;
+	});
+	const joiner = track.subscribe();
+	try {
+		await settle();
+	} finally {
+		append.mockRestore();
+	}
+	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(() => producer.push({ n: 2 }, Time.Timestamp.fromMillis(30))).toThrow(failure);
+	expect(() => producer.pop(1, Time.Timestamp.fromMillis(30))).toThrow(failure);
+	expect(() => producer.finish()).toThrow(failure);
+	joiner.close();
 });
 
 test("a window refresh needs a ratio", async () => {
@@ -538,7 +572,7 @@ test("an op that would evict the header rolls first", () => {
 test("a header larger than the group cache is rejected", () => {
 	const encoder = new Encoder<string>();
 
-	expect(() => encoder.push("x".repeat(32 * 1024 * 1024))).toThrow("group cache limit");
+	expect(() => encoder.push("x".repeat(32 * 1024 * 1024))).toThrow(NetError.FrameTooLarge);
 	expect(encoder.window).toEqual([]);
 
 	const frame = encoder.push("ok");
@@ -631,32 +665,14 @@ test("events on a scale-less track carry their keys", async () => {
 	expect(events.every((event) => event.at.scale === undefined)).toBeTrue();
 });
 
-// Mirrors the Rust `window::Finished` doctest: the window `finish` returns still reads, but takes
-// no edit, at compile time and at run time.
-test("finishing returns a window that reads but takes no edit", () => {
+test("a finished window still reads but takes no edit", () => {
 	const producer = new Producer<Rec>({ track: new Track.Producer("test") });
 	producer.push({ n: 1 }, key());
-	const finished = producer.finish();
-	expect(finished.window).toEqual([{ n: 1 }]);
-	expect(finished.offset).toBe(0);
-	expect(finished.range).toEqual({ start: 0, end: 1 });
-	// @ts-expect-error a finished window takes no record
-	expect(() => finished.push({ n: 2 }, key())).toThrow("track is closed");
-});
-
-// Mirrors the Rust `aborting_a_finished_window_still_drains`: an abort after finish changes nothing a
-// reader sees, since every group finished, so one still draining gets the rest and the clean end.
-test("aborting a finished window still drains", async () => {
-	const track = new Track.Producer("test");
-	const consumer = new Consumer<Rec>({ track: track.subscribe() });
-	const producer = new Producer<Rec>({ track });
-	producer.push({ n: 0 }, key());
-	producer.push({ n: 1 }, key());
-	expect((await consumer.next())?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
-
-	producer.finish().abort(new NetError.Stream(StreamCode.Cancel));
-	expect((await consumer.next())?.value).toEqual({ push: { index: 1, value: { n: 1 } } });
-	expect(await consumer.next()).toBeUndefined();
+	producer.finish();
+	expect(producer.window).toEqual([{ n: 1 }]);
+	expect(producer.offset).toBe(0);
+	expect(producer.range).toEqual({ start: 0, end: 1 });
+	expect(() => producer.push({ n: 2 }, key())).toThrow("track is closed");
 });
 
 test("range spans the oldest record to the next, on every layer", async () => {
@@ -710,7 +726,7 @@ test("closing a consumer after the track fails still ends a pending read", async
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const next = consumer.next();
-	track.abort(new Error("source failed"));
+	track.close();
 	consumer.close();
 	expect(await next).toBeUndefined();
 });

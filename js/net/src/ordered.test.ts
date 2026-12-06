@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import { Duration, now, sleep } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Skipped, StreamCode, StreamError } from "./error.ts";
+import { ProtocolViolation, Skipped, StreamCode, StreamError } from "./error.ts";
 import { hooks, staleHole } from "./internal.ts";
 import { manual, settlesWithin, textFrame } from "./mock.ts";
 import { withMax } from "./subscription.test-util.ts";
@@ -174,14 +174,134 @@ test("a gap waits behind what is owed below it, and goes out before the end", ()
 	}));
 
 test("the last gap goes out before the end, and the read then ends", async () => {
+	using clock = manual();
 	const local = new TrackProducer("test");
 	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(local, 0n);
 	drop(local, 1n, 2n);
+	put(local, 2n);
 	local.finish();
-	expect(items(read)).toEqual(["group 0", "gap 1..2 (not found)"]);
-	const end = await Promise.race([read.nextItem(), sleep(Duration.millis(100)).then(() => "hung")]);
-	expect(end).toBeUndefined();
+	expect(items(read)).toEqual(["group 0", "gap 1..2 (not found)", "group 2"]);
+	const end = read.nextItem();
+	expect(await settlesWithin(end, clock)).toBe(true);
+	expect(await end).toBeUndefined();
+});
+
+test("a copy's drop past the end names nothing, as a relay past its SUBSCRIBE_END agrees", async () => {
+	using clock = manual();
+	const copy = receivedTrack();
+	const read = copy.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(copy, 0n, false);
+	drop(copy, 1n, 2n);
+	copy.finish();
+	expect(items(read)).toEqual(["group 0"]);
+	const end = read.nextItem();
+	expect(await settlesWithin(end, clock)).toBe(true);
+	expect(await end).toBeUndefined();
+});
+
+test("finish ends past the publisher's own drops, skipping the keys up to them", async () => {
+	using clock = manual();
+	const cases: [string, bigint[], [bigint, bigint][], bigint, string[]][] = [
+		["no drops", [0n, 1n], [], 2n, ["group 0", "group 1"]],
+		["drops past the newest", [0n, 1n], [[2n, 4n]], 4n, ["group 0", "group 1", "gap 2..4 (not found)"]],
+		["a hole below the drop", [0n, 1n], [[3n, 4n]], 4n, ["group 0", "group 1", "gap 3..4 (not found)"]],
+		["drops only", [], [[1n, 3n]], 3n, ["gap 1..3 (not found)"]],
+		["a drop of key 0", [], [[0n, 1n]], 1n, ["gap 0..1 (not found)"]],
+		["a drop below the newest", [0n, 2n], [[1n, 2n]], 3n, ["group 0", "gap 1..2 (not found)", "group 2"]],
+	];
+	for (const [name, groups, drops, end, read] of cases) {
+		const local = new TrackProducer("test");
+		// Held throughout: readers end without waiting for it to go.
+		const requests = local.requests();
+		const reader = local.subscribe(withMax({ delay: { max: null } })).ordered();
+		for (const key of groups) put(local, key);
+		for (const [start, stop] of drops) requests.dropGroups(start, stop);
+		local.finish();
+		expect(items(reader), name).toEqual(read);
+		const done = reader.nextItem();
+		expect(await settlesWithin(done, clock), name).toBe(true);
+		expect(await done, name).toBeUndefined();
+		expect((await reader.finished()).group, name).toBe(end);
+	}
+});
+
+test("a publisher's own drop and end never cross, and a refused one records nothing", () => {
+	const local = new TrackProducer("test");
+	const requests = local.requests();
+	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(local, 0n);
+	requests.dropGroups(2n, 3n);
+	for (const end of [1n, 2n]) {
+		expect(() => local.finishAt({ group: end, frame: 0 })).toThrow(ProtocolViolation);
+	}
+
+	// An end past the drop is the publisher's: the drop is a gap before it.
+	local.finishAt({ group: 4n, frame: 0 });
+	for (const [start, end] of [
+		[4n, 5n],
+		[6n, 7n],
+		[0n, 5n],
+	] as const) {
+		expect(() => requests.dropGroups(start, end)).toThrow();
+	}
+	requests.dropGroups(4n, 4n);
+	requests.dropGroups(1n, 2n);
+	put(local, 3n);
+	expect(items(read)).toEqual(["group 0", "gap 1..3 (not found)", "group 3"]);
+
+	// A mid-group end's final key is the next group, so its own group may be dropped either way (as
+	// archive replay does for a last group that lost frame 0), the next group may not, and a closed
+	// track still refuses the drop.
+	const mid = { group: 2n, frame: 3 };
+	const before = new TrackProducer("test");
+	put(before, 0n);
+	before.requests().dropGroups(2n, 3n);
+	before.finishAt(mid);
+	const after = new TrackProducer("test");
+	const afterRequests = after.requests();
+	const afterRead = after.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(after, 0n);
+	after.finishAt(mid);
+	afterRequests.dropGroups(2n, 3n);
+	expect(() => afterRequests.dropGroups(3n, 4n)).toThrow();
+	after.close();
+	expect(() => afterRequests.dropGroups(3n, 4n)).toThrow();
+	// A closed track records nothing a reader still draining it would see.
+	afterRequests.dropGroups(1n, 2n);
+	expect(items(afterRead)).toEqual(["group 0", "gap 2..3 (not found)"]);
+
+	// A fill's miss past the newest group answers a reader that asked past what the source had,
+	// not the publisher: the end forgets it rather than refusing.
+	const missed = new TrackProducer("test");
+	missed.requests();
+	const missedRead = missed.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(missed, 0n);
+	drop(missed, 3n, 4n);
+	missed.finish();
+	expect(items(missedRead)).toEqual(["group 0"]);
+});
+
+test("no group follows its gap, whether the gap went out alone or below a held group", () => {
+	const alone = new TrackProducer("test");
+	const first = alone.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(alone, 0n);
+	drop(alone, 1n, 2n);
+	expect(items(first)).toEqual(["group 0", "gap 1..2 (not found)"]);
+	put(alone, 1n);
+	put(alone, 2n);
+	expect(items(first)).toEqual(["group 2"]);
+
+	const held = new TrackProducer("test");
+	const second = held.subscribe(withMax({ delay: { max: null } })).ordered();
+	put(held, 0n);
+	drop(held, 1n, 2n);
+	put(held, 3n);
+	expect(second.tryNextItem()?.kind).toBe("group");
+	const gap = second.tryNextItem();
+	expect(gap?.kind === "gap" && [gap.start, gap.end]).toEqual([1n, 2n]);
+	put(held, 1n);
+	expect(items(second)).toEqual(["group 3"]);
 });
 
 test("a gap is returned once, even when a later drop names it again", () =>
@@ -586,7 +706,6 @@ test("a closed track releases the groups past a held group its live join never p
 	expect(items(ordered)).toEqual(["group 4"]);
 });
 
-// Mirrors the Rust `a_held_group_drains_before_the_tracks_abort`.
 test("a held group drains before the track's abort", async () => {
 	const producer = anchoredTrack();
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
@@ -596,7 +715,7 @@ test("a held group drains before the track's abort", async () => {
 	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
 	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
 	const error = new StreamError(StreamCode.NotFound);
-	producer.abort(error);
+	hooks.abortTrack(producer, error);
 	expect((await ordered.nextItem())?.group?.start).toBe(2n);
 	await expect(ordered.nextItem()).rejects.toBe(error);
 });
@@ -617,7 +736,6 @@ test("a held group's successor rules out a time start past it", () => {
 	expect(items(ordered)).toEqual(["group 4"]);
 });
 
-// Mirrors the Rust `a_held_groups_successor_bounds_it_by_key`.
 test("a held group's successor bounds it by key, not by its first frame's time", () => {
 	const producer = anchoredTrack();
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
@@ -655,7 +773,6 @@ test("a group held behind a gap is passed once an update's waiting time start li
 	expect(items(ordered)).toEqual(["group 10"]);
 });
 
-// Mirrors the Rust `a_held_group_an_answered_time_start_placed_past_is_passed`.
 test("a group held behind a gap is passed once upstream answers an update's time start past it", () => {
 	const producer = receivedTrack();
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
@@ -1061,5 +1178,38 @@ test("a local ordered reader ends its wait however a handler answers", async () 
 		expect(items(ordered), answer).toEqual(want);
 		requests.close();
 		producer.close();
+	}
+});
+
+// A bounded range judges its last group against the track's max age past its end, as a fetch of it
+// does: one with no end of its own whose successor puts it past the max age is old, though nothing
+// in the range follows it. One within the max age is served, and the reader's own budget still
+// judges only within its range. Mirrors the Rust `a_bounded_range_refuses_its_last_group_past_max_age`.
+test("a bounded range refuses its last group past max age", () => {
+	for (const [edge, want] of [
+		[2500, "gap 0..1 (old)"],
+		[1500, "group 0"],
+	] as const) {
+		const producer = new TrackProducer("test").accept({
+			timescale: Timescale.MILLI,
+			maxAge: Duration.millis(1000),
+		});
+		for (const millis of [0, 1000, edge]) {
+			const group = hooks.appendNext(producer);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(millis)));
+			group.finish();
+		}
+		const wide = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 0n }] })).ordered();
+		expect(items(wide)).toEqual([want]);
+		// A range open past a gap leaves the bounded one before it short: group 1 sits in the gap,
+		// so only the whole track puts group 0 past the max age.
+		const tail = producer
+			.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n, end: 0n }, { start: 2n }] }))
+			.ordered();
+		expect(items(tail)).toEqual([want, "group 2"]);
+		// The reader's own budget still judges only within its range: a live join reaching group 0
+		// under a zero budget, as the Rust `within(Duration::ZERO, 0)`.
+		const zero = producer.subscribe(withMax({ delay: { max: Duration.ZERO }, ranges: [{ end: 0n }] })).ordered();
+		expect(items(zero)).toEqual([want]);
 	}
 });

@@ -800,8 +800,7 @@ pub struct moq_datagram {
 /// Publisher-side raw track properties.
 ///
 /// A null [moq_publish_track] `info` pointer uses the moq-net defaults, including a zero max
-/// age, but with a microsecond timescale, and so does a zero-initialized struct. Set
-/// `timescale_present` with a zero `timescale` for a scale-less track.
+/// age and no timescale, and so does a zero-initialized struct. Set `timescale` for a timed track.
 #[repr(C)]
 pub struct moq_track_info {
 	/// Priority, used to break ties between subscriptions of equal subscriber priority.
@@ -816,12 +815,10 @@ pub struct moq_track_info {
 	/// served.
 	pub max_age_unlimited: bool,
 
-	/// Per-frame timescale in ticks per second, or zero for a scale-less track, whose frames
-	/// carry an unscaled key (`has_scale` false) instead of a time. Ignored unless
-	/// `timescale_present` is set.
+	/// Per-frame timescale in ticks per second, such as 1000000 for microseconds, or zero, the
+	/// default, for a scale-less track, whose frames carry an unscaled key (`has_scale` false)
+	/// instead of a time.
 	pub timescale: u64,
-	/// Whether `timescale` is set. When false, a microsecond timescale applies.
-	pub timescale_present: bool,
 
 	/// A joining subscriber asks for a new group once the newest group's bytes after its
 	/// first frame exceed `refresh` times that frame. `0` asks once any frame follows the first.
@@ -859,17 +856,14 @@ impl TryFrom<&moq_track_info> for moq_net::track::Info {
 	type Error = Error;
 
 	fn try_from(info: &moq_track_info) -> Result<Self, Self::Error> {
-		// Raw tracks default to a microsecond timescale; an explicit one below overrides it.
+		let timescale = match info.timescale {
+			0 => None,
+			scale => Some(moq_net::Timescale::new(scale)?),
+		};
 		let mut out = moq_net::track::Info::default()
-			.with_timescale(moq_net::Timescale::MICRO)
+			.with_timescale(timescale)
 			.with_priority(info.priority)
 			.with_max_age((!info.max_age_unlimited).then(|| std::time::Duration::from_micros(info.max_age_us)));
-		if info.timescale_present {
-			out = out.with_timescale(match info.timescale {
-				0 => None,
-				scale => Some(moq_net::Timescale::new(scale)?),
-			});
-		}
 		let refresh = moq_net::track::Refresh::default()
 			.with_ratio(info.refresh_present.then_some(info.refresh))
 			.with_interval(
@@ -1128,6 +1122,16 @@ pub struct moq_stable_identity {
 	pub id: u32,
 	/// Only the highest epoch of this stream is eligible.
 	pub epoch: u64,
+}
+
+/// How [moq_origin_create_with] builds an origin. Zeroed (or NULL) is the default.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct moq_origin_config {
+	/// Forward broadcasts between sessions, as a relay does: a moq-lite-07 peer also sees
+	/// the broadcasts this origin learned from its other sessions. Off, a moq-lite-07 peer
+	/// sees only broadcasts published on this origin. Older versions forward both either way.
+	pub proxy: bool,
 }
 
 /// How a route advertises itself: its visibility at creation, a static cost and, optionally,
@@ -2361,7 +2365,22 @@ pub extern "C" fn moq_session_request_free(request: u32) -> i32 {
 /// Returns a non-zero handle to the origin on success.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_origin_create() -> i32 {
-	ffi::enter(move || State::lock().origin.create())
+	unsafe { moq_origin_create_with(std::ptr::null()) }
+}
+
+/// [moq_origin_create] with a config, such as `proxy` for an origin that relays between sessions.
+///
+/// Returns a non-zero handle to the origin on success.
+///
+/// # Safety
+/// `config` may be NULL for the default, or must point at a readable [moq_origin_config].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moq_origin_create_with(config: *const moq_origin_config) -> i32 {
+	let mut origin = moq_net::origin::Config::default();
+	if let Some(config) = unsafe { config.as_ref() } {
+		origin.proxy = config.proxy;
+	}
+	ffi::enter(move || State::lock().origin.create(origin))
 }
 
 /// Create a route at exactly `path` on an origin, owning a new broadcast to fill.
@@ -2437,7 +2456,7 @@ pub unsafe extern "C" fn moq_origin_claim(
 /// The broadcast a route owns, to fill with the `moq_publish_*` functions.
 ///
 /// Returns the same positive broadcast handle on every call, or a negative code:
-/// `MOQ_ERROR_BROADCAST_NOT_FOUND` once [moq_publish_close] ended the broadcast.
+/// `MOQ_ERROR_NOT_FOUND` once [moq_publish_close] ended the broadcast.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_route_broadcast(route: u32) -> i32 {
 	ffi::enter(move || {
@@ -2446,14 +2465,11 @@ pub extern "C" fn moq_route_broadcast(route: u32) -> i32 {
 	})
 }
 
-/// The stream a route serves now, as a new identity handle the caller frees with
+/// The stream a route serves, as a new identity handle the caller frees with
 /// [moq_identity_free].
 ///
-/// Named options keep one identity. A route from [moq_broadcast_request_route] takes its
-/// claim's current one when it first announces or when this first reads it. Read first,
-/// the job announces under it, and [moq_route_announce] fails with an unroutable error once the
-/// claim has moved past it, so a signer built from it stays valid.
-/// Withdrawing and announcing again keep it.
+/// Minted at creation unless the options named one, including for a route from
+/// [moq_broadcast_request_route]. Withdrawing and announcing again keep it.
 ///
 /// Returns a non-zero identity handle on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -2466,9 +2482,11 @@ pub extern "C" fn moq_route_identity(route: u32) -> i32 {
 
 /// Make a route visible, or keep it so.
 ///
-/// A route from [moq_broadcast_request_route] also answers the requesters waiting on its
-/// path. Fails once its broadcast closed, and when a request's route can never announce
-/// because the request was released or its claim retracted meanwhile.
+/// A route from [moq_broadcast_request_route] also releases the requesters waiting on its
+/// path through the claim, which resolve the route afresh. Fails once its broadcast closed,
+/// and when a request's route can never announce because the request was released or its
+/// claim retracted meanwhile, or would cost more than its visible claim at the claim's own
+/// prefix.
 ///
 /// Returns zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -2498,7 +2516,8 @@ pub extern "C" fn moq_route_withdraw(route: u32) -> i32 {
 /// Re-price a route in place: lower wins among routes covering the same prefix.
 ///
 /// A hidden route keeps the price for when it next announces. Fails once its broadcast
-/// closed. Returns zero on success, or a negative code on failure.
+/// closed, and when a job's route would cost more than its visible claim at the claim's own
+/// prefix. Returns zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_route_set_cost(route: u32, cost: u64) -> i32 {
 	ffi::enter(move || {
@@ -2542,11 +2561,10 @@ pub extern "C" fn moq_route_free(route: u32) -> i32 {
 	})
 }
 
-/// The stream a claim serves now, as a new identity handle the caller frees with
+/// The stream a claim serves, as a new identity handle the caller frees with
 /// [moq_identity_free].
 ///
-/// Named options keep one identity. Unnamed, the claim moves to a fresh one each time a job
-/// holding its current one ends.
+/// Minted at creation unless the options named one, and kept whatever its jobs do.
 ///
 /// Returns a non-zero identity handle on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -2559,7 +2577,8 @@ pub extern "C" fn moq_claim_identity(claim: u32) -> i32 {
 
 /// Make a claim visible, or keep it so.
 ///
-/// Returns zero on success, or a negative code on failure.
+/// Fails, staying hidden, when the claim would cost less than a visible job's route at its
+/// own prefix. Returns zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_claim_announce(claim: u32) -> i32 {
 	ffi::enter(move || {
@@ -2585,8 +2604,9 @@ pub extern "C" fn moq_claim_withdraw(claim: u32) -> i32 {
 
 /// Re-price a claim in place: lower wins among routes covering the same prefix.
 ///
-/// A hidden claim keeps the price for when it next announces. Returns zero on success, or
-/// a negative code on failure.
+/// A hidden claim keeps the price for when it next announces. Fails when the claim would cost
+/// less than a visible job's route at its own prefix. Returns zero on success, or a negative
+/// code on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_claim_set_cost(claim: u32, cost: u64) -> i32 {
 	ffi::enter(move || {
@@ -2653,8 +2673,7 @@ pub unsafe extern "C" fn moq_broadcast_request_path(request: u32, dst: *mut moq_
 /// Serve a held consumer under the claim's identity without announcing an exact route.
 ///
 /// Every answer at this path must continue the same group starts and bytes. Start a new
-/// claim for different content, or route a job, whose end moves the claim to another
-/// identity.
+/// claim for different content, or route a job, a stream of its own.
 /// Consumes the request handle; the consumer remains owned by the caller.
 /// Returns zero on success, or a negative error.
 #[unsafe(no_mangle)]
@@ -2675,14 +2694,14 @@ pub extern "C" fn moq_broadcast_request_serve(request: u32, broadcast: u32) -> i
 /// Answer a broadcast request with the path's own exact route, owning a new broadcast.
 ///
 /// Consumes the request handle and returns a positive route handle, or a negative error.
-/// Unless `options` names an identity, the route takes the one its claim lends when it first
-/// announces or [moq_route_identity] first reads it, so readers that resolved the path through
-/// the claim continue on it; its end then moves the claim to a fresh identity, so a job that
-/// restarts is a new stream. A claim that names its identity lends none, and the route mints
-/// its own. Created visible, it announces now and answers the waiting requesters;
-/// created hidden, they wait until [moq_route_announce], so the job can fill its catalog
-/// first, and freeing the route before then refuses them. Ending the route withdraws only
-/// this path. Unreadable `options` fail without consuming the request.
+/// The route mints its own identity unless `options` names one, so a job that restarts is a
+/// new stream and the claim keeps its identity. A reader that resolved the path through the
+/// claim meets the job's identity as a new stream. Created visible, it announces now and
+/// releases the waiting requesters, which resolve the job; created hidden, they wait until
+/// [moq_route_announce], so the job can fill its catalog first, and freeing the route before
+/// then refuses them. Ending the route withdraws only this path. At the claim's own prefix
+/// the job may cost no more than the claim: a pricier one fails, refusing the requesters.
+/// Unreadable `options` fail without consuming the request.
 ///
 /// # Safety
 /// - `options` may be NULL, or must point at a readable [moq_route_options] with a readable identity record if present.
@@ -3259,7 +3278,7 @@ pub extern "C" fn moq_publish_media_cut(media: u32) -> i32 {
 /// Finish a media track, flushing any buffered frames. No more frames can be written.
 ///
 /// The broadcast keeps the finished track, catalog rendition included, until it closes, so a
-/// late subscriber can still drain it. A failed finish ends the track with its error instead.
+/// late subscriber can still drain it. A failed finish drops the track unfinished instead.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -3412,7 +3431,9 @@ pub extern "C" fn moq_publish_container_cut(container: u32) -> i32 {
 /// Finish every track the container publishes and release the handle.
 ///
 /// The broadcast keeps the finished tracks, catalog renditions included, until it closes, so a
-/// late subscriber can still drain them. A failed finish ends the tracks with its error instead.
+/// late subscriber can still drain them. A failed finish drops the tracks unfinished instead.
+/// A text track whose last cue the input never ended fails on its own, returning a mux error
+/// while the other tracks stay finished.
 ///
 /// Returns zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -3756,15 +3777,14 @@ pub unsafe extern "C" fn moq_publish_track(
 	})
 }
 
-/// Raw track info from an optional C struct, defaulting to a microsecond timescale.
+/// Raw track info from an optional C struct, NULL meaning the defaults.
 ///
 /// # Safety
 /// - `info` must be NULL or a valid pointer to a [moq_track_info] struct.
 pub(crate) unsafe fn parse_track_info(info: *const moq_track_info) -> Result<moq_net::track::Info, Error> {
-	// Default raw tracks to a microsecond timescale even when no info is given.
 	match unsafe { info.as_ref() } {
 		Some(info) => moq_net::track::Info::try_from(info),
-		None => Ok(moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO)),
+		None => Ok(moq_net::track::Info::default()),
 	}
 }
 
@@ -3852,7 +3872,8 @@ pub unsafe extern "C" fn moq_publish_datagrams_write(
 /// Finish a raw track and release its handle. No more groups or frames can be written.
 ///
 /// The broadcast keeps the finished track until it closes, so a late subscriber can still
-/// drain it.
+/// drain it. The end lands past any group [moq_publish_requests_drop] gave up above the newest
+/// one.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -3866,7 +3887,8 @@ pub extern "C" fn moq_publish_track_finish(track: u32) -> i32 {
 /// Declare a raw track's exclusive final group start.
 ///
 /// Groups below `final_start` may still be created. Groups at or above it
-/// are rejected. The track remains open for groups below the boundary. Call
+/// are rejected, and a boundary at or below a group [moq_publish_requests_drop] gave up fails.
+/// The track remains open for groups below the boundary. Call
 /// [moq_publish_track_finish] after producing the remaining groups.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_publish_track_finish_at(track: u32, final_start: u64) -> i32 {
@@ -3903,24 +3925,15 @@ pub unsafe extern "C" fn moq_publish_track_largest(
 	})
 }
 
-/// Abort a raw track with an application error code.
-#[unsafe(no_mangle)]
-pub extern "C" fn moq_publish_track_abort(track: u32, error_code: u16) -> i32 {
-	ffi::enter(move || {
-		let track = ffi::parse_id(track)?;
-		State::lock().publish.track_abort(track, error_code)
-	})
-}
-
-/// Release a raw track handle without finishing or aborting it.
+/// Release a raw track handle without finishing it.
 ///
 /// This is how an on-demand publisher ends a track once its [moq_publish_track_demand] watcher
 /// reports `MOQ_DEMAND_UNWANTED`: a track nobody wants ends cleanly, and a subscriber that joined
-/// since is served by the broadcast's next track request ([moq_publish_requests]), or fails
-/// without a live handler, or when this handle served such a request and no subscriber joined
-/// since. A live [moq_publish_track_requests] handler on the track keeps it open like another
-/// handle, so cancel it with [moq_publish_requests_cancel] too. Returns zero, or a negative
-/// code if the handle is unknown.
+/// since fails, unless this handle served a track request ([moq_track_request_accept]) and a
+/// [moq_publish_requests] handler is live: then the broadcast's next track request serves it, once
+/// per join so a handler failing every time cannot loop. A [moq_publish_track_requests] handler on
+/// the track keeps nothing open: it ends with code 0 once the track is freed. Returns zero, or a
+/// negative code if the handle is unknown.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_publish_track_free(track: u32) -> i32 {
 	ffi::enter(move || {
@@ -4074,7 +4087,9 @@ pub extern "C" fn moq_publish_requests_skip(dynamic: u32, start: u64, end: u64) 
 ///
 /// Readers waiting on them move past without ending. Unlike a skip it says nothing of whether a
 /// group ever existed, and the drop is not final: [moq_publish_requests_create_group] may create
-/// one again. A group already written stays.
+/// one again, though a reader the drop already moved past never sees it. A group already written
+/// stays. Once the track's end is declared, naming a group at or past it fails and records
+/// nothing.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -4129,11 +4144,11 @@ pub unsafe extern "C" fn moq_track_request_requests(
 
 /// Accept a track request as a raw track, resolving the waiting subscribers.
 ///
-/// Consumes the request handle. `info` is as in [moq_publish_track]: NULL for the
-/// microsecond default. Returns a non-zero track handle usable with every
+/// Consumes the request handle. `info` is as in [moq_publish_track]: NULL or zeroed is an
+/// untimed track, so set `timescale` for a timed one. Returns a non-zero track handle usable with every
 /// `moq_publish_track_*` function, or a negative code on failure. Once the request's
 /// broadcast closed, the track ends with `UNROUTABLE` and the call fails with
-/// `MOQ_ERROR_BROADCAST_NOT_FOUND`.
+/// `MOQ_ERROR_NOT_FOUND`.
 ///
 /// A track asked for again, because its handle was freed while read, must be accepted with the
 /// `info` it was published with, which its readers hold: another ends the track, and writes
@@ -4482,9 +4497,8 @@ pub unsafe extern "C" fn moq_publish_json_snapshot(
 		let broadcast = ffi::parse_id(broadcast)?;
 		let name = unsafe { ffi::parse_str(name, name_len)? };
 		let config = unsafe { config.as_ref() }.ok_or(Error::InvalidPointer)?;
-		let entry = moq_mux::json::Config::default();
-		let options = moq_mux::json::Options::default().with_deltas(config.deltas);
-		State::lock().publish.json_snapshot(broadcast, name, entry, options)
+		let entry = moq_mux::json::Config::default().with_deltas(config.deltas);
+		State::lock().publish.json_snapshot(broadcast, name, entry)
 	})
 }
 

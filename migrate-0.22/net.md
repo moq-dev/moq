@@ -162,7 +162,7 @@ Rewrites:
   > session.retag(tier, label);
   > ```
 
-- "One `origin::Route` handle replaces publications and claims": its Before column names intermediate API (`origin::Publication`, `origin::Requests`, `route_prefix`, `prepare`/`publish`, `Route::with_instance`) no release had; [#8292](https://github.com/moq-dev/moq/pull/8292) made a prefix route an `origin::Claim`, [#8063](https://github.com/moq-dev/moq/pull/8063) has a job continue its claim's identity, [#8293](https://github.com/moq-dev/moq/pull/8293) and [#9053](https://github.com/moq-dev/moq/pull/9053) removed `RouteInfo::{hops, is_anonymous, source}` and `Cost::{MAX, DRAIN}`, and [#9720](https://github.com/moq-dev/moq/pull/9720) renamed instance to identity. Replace with:
+- "One `origin::Route` handle replaces publications and claims": its Before column names intermediate API (`origin::Publication`, `origin::Requests`, `route_prefix`, `prepare`/`publish`, `Route::with_instance`) no release had; [#8292](https://github.com/moq-dev/moq/pull/8292) made a prefix route an `origin::Claim`, [#8063](https://github.com/moq-dev/moq/pull/8063) added a claim's exact job routes ([#10495](https://github.com/moq-dev/moq/pull/10495) gave each job its own identity), [#8293](https://github.com/moq-dev/moq/pull/8293) and [#9053](https://github.com/moq-dev/moq/pull/9053) removed `RouteInfo::{hops, is_anonymous, source}` and `Cost::{MAX, DRAIN}`, and [#9720](https://github.com/moq-dev/moq/pull/9720) renamed instance to identity. Replace with:
   > ### One `origin::Route` handle owns each publication ([#7806](https://github.com/moq-dev/moq/pull/7806), [#8292](https://github.com/moq-dev/moq/pull/8292))
   >
   > On the publishing side ownership runs origin → route → broadcast. `origin::Producer::{create_broadcast, publish, dynamic}`, `broadcast::Producer::{announce, unannounce}`, and `origin::Dynamic` are gone.
@@ -180,7 +180,7 @@ Rewrites:
   > | `dynamic.requested_broadcast().await?` (`Result`) | `claim.requested().await` (`Option`, `None` once the claim is retracted or the origin's `Driver` dropped) |
   > | `request.accept(broadcast)` | `request.serve(broadcast)` |
   >
-  > A request can also be answered with an exact route of its own: `request.route(RouteOptions::hidden())?`, fill `route.broadcast()`, then `route.announce()?`. Created visible, it announces at once and answers the waiting requesters. Unless its options name an identity, it continues the claim's identity, so a reader that resolved the path through the claim keeps reading; when it ends, the claim moves to a fresh identity. Dropping a `Request` or a hidden job route before it announces refuses the request.
+  > A request can also be answered with an exact route of its own: `request.route(RouteOptions::hidden())?`, fill `route.broadcast()`, then `route.announce()?`. Created visible, it announces at once and answers the waiting requesters. Unless its options name an identity, it mints its own, a stream of its own: a reader that resolved the path through the claim restarts onto the job, so a remote reader should `follow(path)`, and the claim keeps its identity as its jobs start and end. Dropping a `Request` or a hidden job route before it announces refuses the request.
   > A route and a claim keep their identity across `withdraw()` and `announce()`: re-announcing continues the same stream, and a new run is a new route.
   >
   > The route metadata a reader receives is `origin::RouteInfo` (was `origin::Route`, a struct with public `hops` and `cost`). Read it with `identity()`, `cost()`, and `available()`; applications cannot build or edit one. `Route::{with_hops, with_cost, is_anonymous, source}`, the public `hops` field, `origin::Source`, and `Cost::{MAX, DRAIN}` are gone: a route's hop chain is internal, and a draining route keeps its cost and ranks last.
@@ -420,7 +420,7 @@ Rewrites:
   > ### moq-transport drafts 14 through 17, 19, and 21 are removed ([#6753](https://github.com/moq-dev/moq/pull/6753), [#6754](https://github.com/moq-dev/moq/pull/6754))
   >
   > The `moq-transport-14` through `-17`, `-19`, and `-21` versions no longer parse, their ALPNs are neither offered nor accepted, and a peer offering only those versions, by ALPN or in the moql SETUP, fails the handshake.
-  > Peers must speak moq-transport draft 18, 20, or 22, or moq-lite. `Versions::all()` (the default) offers those and moq-lite 01 through 06; `moq-transport-23` and `moq-lite-07-wip` are opt-in, named explicitly.
+  > Peers must speak moq-transport draft 18, 20, or 22, or moq-lite. `Versions::all()` (the default) offers those and moq-lite 01 through 07; `moq-transport-23` is opt-in, named explicitly.
   > The moql SETUP (no ALPN, or `moql`) now negotiates only moq-lite versions.
 
 - "`Path` and `Relative` have no lifetime": its `AsPath` bullet names `publish` and `create_broadcast`, gone since [#7806](https://github.com/moq-dev/moq/pull/7806). Replace "such as `publish`, `create_broadcast`, `scope`, `mount`, and `request`" with "such as `route`, `claim`, `scope`, `mount`, `request`, and `follow`".
@@ -448,7 +448,7 @@ Rewrites:
   > `group::{Producer, Consumer}::timescale()` return `Option<Timescale>`.
   > A frame or datagram on an untimed track still carries a `Timestamp`: `Timestamp::unscaled(key)`, its group's key with no scale, whose `scale()` is `None`.
   > A write whose timedness does not match its track fails with `TimestampMismatch`.
-  > Tracks from moq-lite before 07 and moq-transport without `TIMESCALE` arrive untimed instead of stamped with their arrival time.
+  > Tracks from moq-lite before 07 and moq-transport without `ID_TIMESCALE` arrive untimed instead of stamped with their arrival time.
   > To keep millisecond timestamps, pass `track::Info::default().with_timescale(Timescale::MILLI)` to `create_track`.
 
 - "Data publishes keep optional timestamps": `moq_net::Timed` is gone ([#8638](https://github.com/moq-dev/moq/pull/8638)). Replace with:
@@ -534,7 +534,7 @@ A moq-lite publisher sends held groups in the subscriber's order; lite-06 cannot
 #### Finishing a track or group returns a `Finished` handle ([#8276](https://github.com/moq-dev/moq/pull/8276))
 
 `group::Producer::finish` and `track::Producer::finish` take the producer by value and return `Result<group::Finished>` and `Result<track::Finished>`, where they took `&self` and returned `Result<()>`.
-A finished handle can still be read (`consume`) or aborted; a `track::Finished` can also create an older group below the end (`create_group`, `create_frame`), `subscribe`, and serve `requests()`. Call these on the returned handle where you called them on the producer after finishing.
+A finished handle can still be read (`consume`), and a `group::Finished` given up (`abort`); a `track::Finished` can also create an older group below the end (`create_group`, `create_frame`), `subscribe`, and serve `requests()`. Call these on the returned handle where you called them on the producer after finishing.
 `track::Finished` is `#[must_use]`: dropping the last handle releases the track, so new readers no longer find it. Hold it for as long as late readers should.
 A `track::Producer` is `Clone`: to finish while keeping a handle, finish a clone; the kept one refuses groups at or past the end with `Error::Closed`.
 
@@ -550,7 +550,7 @@ group.finish()?;
 #### `track::Producer::abort_unused` is gone ([#9550](https://github.com/moq-dev/moq/pull/9550))
 
 `track::Producer::abort_unused(err)`, which aborted a track nobody used and handed the producer back otherwise, is removed, and nothing replaces its conditional abort: a reader may join between an idle notification and the drop. Where delivery must continue uninterrupted, keep the producer and pause work while `demand()` reports it unwanted. Otherwise drop the producer, and delete the `Err(producer)` retry loop.
-Dropping the last `track::Producer` without a finish now ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`. While a reader still wants it, the broadcast's live `requests()` handler is asked for the track again and its open groups end with `Error::Old`; with no handler, the reader still reads `Error::Dropped`.
+Dropping the last `track::Producer` without a finish now ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`. While a reader still wants a track a request served, the broadcast's live `requests()` handler is asked for it again and its open groups end with `Error::Old`; a track `create_track` made, or one with no handler, ends the reader with `Error::Dropped` (`Error::Unroutable` once its broadcast closed).
 A re-requested track accepted with an `Info` other than the one it was first accepted with aborts with `Error::MalformedTrack`.
 
 #### A track's request handler serves runs of missed groups ([#6171](https://github.com/moq-dev/moq/pull/6171), [#8017](https://github.com/moq-dev/moq/pull/8017), [#9228](https://github.com/moq-dev/moq/pull/9228))
@@ -625,16 +625,16 @@ let track = broadcast.create_track("video", info)?;
 let track = broadcast.create_track("video", info).ok_or(Error::Duplicate)?;
 ```
 
-#### Origin links, roles, the route hold, and a route's source ([#6470](https://github.com/moq-dev/moq/pull/6470), [#9053](https://github.com/moq-dev/moq/pull/9053))
+#### Origin links, roles, the route hold, and a route's source ([#6470](https://github.com/moq-dev/moq/pull/6470), [#9053](https://github.com/moq-dev/moq/pull/9053), [#9477](https://github.com/moq-dev/moq/pull/9477))
 
 `origin::Producer::peer()` is `with_link(origin::Link::Peer)`, and `upstream()` is `with_link(origin::Link::Upstream)`. The last call wins, so a `Peer` link no longer leaves an upstream handle upstream.
 `moq_net::Role` is `moq_net::setup::Role`.
 `origin::Config::update_hold` and `origin::DEFAULT_UPDATE_HOLD` are no longer public: the hold stays 300 ms, and only a route that arrived over a hop chain (moq-lite 03 to 06, moq-transport) waits it out. Drop any assignment to the field.
-`origin::Source` and `Route::source()` are gone, so a reader can no longer tell whether a route entered from a peer. An embedder that handles each broadcast once, on the node that ingests it, reads `origin::Consumer::local()`, which hides every route a peer or upstream announced.
+`origin::Source` and `Route::source()` are gone. To handle each broadcast once, on the node that ingests it, read `origin::Consumer::local()`, which hides every route a peer or upstream announced, including one announced in-process through a `Link::Peer` or `Link::Upstream` handle. To tell which session a route entered through, read `origin::RouteInfo::peer_node()`: the `NodeId` that session assigned its peer (what `Session::peer_node()` reports) when a session landed the route on a `Link::Peer` or `Link::Upstream` origin, else `None`. It attributes sessions and is not a local-only filter: a route announced in-process through a peer handle reads `None` too.
 
-#### An origin has a Node ID, not a `Hop` ([#8007](https://github.com/moq-dev/moq/pull/8007), [#8959](https://github.com/moq-dev/moq/pull/8959), [#9467](https://github.com/moq-dev/moq/pull/9467))
+#### An origin has a Node ID, not a `Hop` ([#8007](https://github.com/moq-dev/moq/pull/8007), [#8959](https://github.com/moq-dev/moq/pull/8959), [#9467](https://github.com/moq-dev/moq/pull/9467), [#9477](https://github.com/moq-dev/moq/pull/9477))
 
-`Hop`, `Hops`, `InvalidHop`, and `origin::HopLimit` are gone. An origin's Node ID is a `NonZeroU64`, random for each run.
+`Hop`, `Hops`, `InvalidHop`, and `origin::HopLimit` are gone. Every node id is a `moq_net::NodeId`, which is never 0 (`NodeId::new(u64) -> Option<NodeId>`, `NodeId::get()`, and `From` both ways with `NonZeroU64`). An origin's is random for each run.
 
 | Before | After |
 | --- | --- |
@@ -642,8 +642,9 @@ let track = broadcast.create_track("video", info).ok_or(Error::Duplicate)?;
 | `config.hop` | none: a Node ID kept across runs would merge them on moq-lite-07 |
 | `config.max_hops = HopLimit::new(n)?` | `config.max_hops = NonZeroUsize::new(n).context(..)?`; above 32 acts as 32 |
 | `origin.hop().id()` (`Producer` or `Consumer`) | `origin.node().get()` |
-| `Client::with_peer_hop(hop)`, `server::Handshake::with_peer_hop(hop)` | `with_peer_node(NonZeroU64)` |
-| `server::Handshake::peer_hop()` (`Option<Hop>`) | `peer_node()` (`Option<NonZeroU64>`) |
+| `Client::with_peer_hop(hop)`, `server::Handshake::with_peer_hop(hop)` | `with_peer_node(NodeId)` |
+| `server::Handshake::peer_hop()` (`Option<Hop>`) | `declared_node()` (`Option<NodeId>`): the id the peer declared for itself |
+| none | `Session::peer_node()` (`NodeId`): the id this end assigned the peer, pinned by `with_peer_node` or random per session |
 
 A route's hop chain is no longer readable (see `origin::RouteInfo`).
 

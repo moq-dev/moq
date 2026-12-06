@@ -50,7 +50,7 @@ type Seen = std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>;
 /// Serve [`HISTORY`] for every fill, answering a time start with the newest group at or
 /// below it when `by_time`, and key by key otherwise.
 async fn serve(requests: Requests, by_time: bool, seen: Seen) {
-	while let Ok(fill) = requests.requested_fill().await {
+	while let Ok(Some(fill)) = requests.requested_fill().await {
 		seen.lock().unwrap().push((fill.start().group, fill.floor()));
 		drop(kio::clock::sim::spawn(serve_fill(fill, by_time)));
 	}
@@ -100,7 +100,7 @@ async fn read(range: Range, by_time: bool) -> (BTreeSet<u64>, Vec<(u64, u64)>) {
 	}
 
 	let subscriber = produce_origin(2);
-	let _pair = peer("moq-lite-07-wip".parse::<Version>().unwrap(), &publisher, &subscriber).await;
+	let _pair = peer("moq-lite-07".parse::<Version>().unwrap(), &publisher, &subscriber).await;
 	let remote = kio::clock::timeout(TIMEOUT, subscriber.consume().follow("room", None).unwrap().available())
 		.await
 		.expect("resolve timeout")

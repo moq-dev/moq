@@ -21,7 +21,7 @@ reviewer)`, and adds one regression test per bug.
 
 These are non-breaking fixes in shipped lite-07-wip code, so they sit in m3
 with the other lite-07 subscriber fixes, not under
-[lite-07 finalization](/quest/m2/lite07-finalize.md).
+[lite-07 finalization](https://github.com/moq-dev/moq/pull/10595).
 
 1. **A reset before `GROUP_END` leaves inner starts unaccounted for.**
    `settle_reset` pushes `cut` only when `GROUP_END` was already buffered

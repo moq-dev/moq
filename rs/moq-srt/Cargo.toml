@@ -22,6 +22,8 @@ hang = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
 # Pure-Rust SRT (no libsrt / ffmpeg). SRT carries MPEG-TS, demuxed by moq-mux.
+# srt-protocol supplies the per-connection key settings srt-tokio does not re-export.
+srt-protocol = "0.4"
 srt-tokio = "0.4"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
@@ -31,7 +33,6 @@ tracing = { workspace = true }
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
 kio = { workspace = true, features = ["runtime"] }
-srt-protocol = "0.4"
 tracing-subscriber = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
