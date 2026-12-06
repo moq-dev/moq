@@ -2,13 +2,15 @@
 
 ## Goal
 
-On a lite-05/06 copy, a later fetch of a group the publisher lacks gets the same answer as the first fetch, NotFound, however the publisher's two answers interleave. This holds in Rust and JS alike.
+On a lite-05/06 copy, a subscription's `SUBSCRIBE_DROP` landing after a fill's recovery answered or started delivering a group changes nothing that recovery gave: a later fetch of a group the publisher lacks still reads NotFound, and a group still arriving on the recovery arrives whole. This holds in Rust and JS alike.
 
 ## Plan
 
 [moq-dev/moq#10770](https://github.com/moq-dev/moq/pull/10770) made a fill's recovery answer a group that the copy's main subscription drops meanwhile: before lite-07, the main subscription's `SUBSCRIBE_DROP` records no hole for groups a fill still owes. It covers only drops that land while the fill is out.
 
 The publisher answers a missing group on both the recovery (`SUBSCRIBE_START` past it, read as NotFound) and the main subscription (`SUBSCRIBE_DROP`, read as stale before lite-07). When the main drop lands after the recovery already answered, no fill owes the group any more, so the copy records a budget-less Old hole (`Hole::superseded()` in Rust, `{ reason: "old" }` in JS). A second fetch of that group on the same copy then reads Old.
+
+The same late drop also ends a group still arriving on a recovery: once its stream opens, no fill owes the group, so the drop gives it up as stale and aborts the copy mid-stream, and a fetch reading it fails after its first frames. This predates [moq-dev/moq#10770](https://github.com/moq-dev/moq/pull/10770) in both languages.
 
 Options to weigh, in both `rs/moq-net/src/lite/subscriber.rs` (`ServeLoop::apply_response`) and `js/net/src/lite/subscriber.ts`:
 
