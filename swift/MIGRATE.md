@@ -146,7 +146,9 @@ Declare groups you will not produce with `TrackRequests.skipGroups(start:end:)` 
 - `TrackConsumer.update(subscription:)` now `throws`.
 
 ```swift
-let sub = Subscription(delay: Delay(min: nil, max: 0.5), ranges: [Subscription.Range(start: .unscaled(start), priority: 1)])
+// A live read keeping 0.5's half-second age budget: no start, so `delay` places it.
+let sub = Subscription(delay: Delay(min: nil, max: 0.5), ranges: [Subscription.Range(priority: 1)])
+// Skip groups below a former `groupStart` in the read loop instead of starting there.
 ```
 
 ### Reading tracks
