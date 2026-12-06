@@ -227,7 +227,7 @@ test("a group read late keeps the instant it joined, alone, on a track, or resum
 	using clock = manual();
 	const created = clock.now();
 	const alone = new Producer(0n);
-	const track = new TrackProducer("test");
+	const track = new TrackProducer("test", { timescale: Timescale.MILLI });
 	const subscriber = track.subscribe();
 	const live = hooks.createEmpty(track, 0n);
 	live.writeFrame(textFrame("a"));

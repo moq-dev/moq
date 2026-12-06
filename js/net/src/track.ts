@@ -1426,6 +1426,10 @@ export class Demand {
 // static block.
 let makeSubscriber: (name: string, state: TrackState) => Subscriber;
 
+// The info a producer is built with while its info waits on a request's acceptance or the wire.
+// Not exported, so only this package builds a producer without its info.
+const PENDING: InfoInit = Object.freeze({});
+
 /**
  * The write side of a track, mirroring the Rust `Producer`.
  *
@@ -1592,12 +1596,13 @@ export class Producer {
 	#meta = false;
 
 	/**
-	 * An in-process track named `name`. `info` commits its immutable {@link Info}, an omitted
-	 * `maxAge` being zero; see {@link InfoInit.maxAge}. Without it the track has no info to commit:
-	 * its groups still flow, scale-less and keyed as written, but a reader's `info()` waits
-	 * while the track is open. Pass `info` for any track whose readers need its timescale or metadata.
+	 * An in-process track named `name`, committing its immutable {@link Info} from `info`; an
+	 * omitted `maxAge` is zero, the live edge only (see {@link InfoInit.maxAge}), so `{}` takes
+	 * every default.
 	 */
-	constructor(name: string, info?: InfoInit) {
+	constructor(name: string, info: InfoInit) {
+		// Plain JavaScript can still omit it, which would otherwise commit the defaults unasked.
+		if (info === undefined) throw new TypeError("Track.Producer needs its info: pass {} for the defaults");
 		checkName(name);
 		this.name = name;
 		// Whatever serves the track reading a request sends it.
@@ -1658,7 +1663,7 @@ export class Producer {
 			skipUnclaimed: (taken) => this.#skipUnclaimed(taken),
 		});
 		this.#account = this.#openAccount(new cache.Pool({ expiry: cache.DEFAULT_EXPIRY }));
-		if (info !== undefined) this.accept(info);
+		if (info !== PENDING) this.accept(info);
 	}
 
 	// Open this track's account against `pool`, evicting through this producer's cache.
@@ -1820,6 +1825,7 @@ export class Producer {
 	}
 
 	static {
+		hooks.pendingTrack = (name) => new Producer(name, PENDING);
 		hooks.poolTrack = (producer, pool) => {
 			if (!producer.#account.empty || producer.#state.drops.size > 0)
 				throw new Error("track already caches groups");
@@ -2375,7 +2381,8 @@ export class Producer {
 	 * Commit the immutable publisher properties, resolving {@link info}. An omitted `maxAge` is
 	 * zero, the live edge only; see {@link InfoInit.maxAge}. Returns `this`.
 	 *
-	 * @internal Broadcasts and tests only: a track `createTrack` returned is already accepted.
+	 * @internal Only for a producer made by `hooks.pendingTrack`: every other one commits its
+	 * info when constructed.
 	 */
 	accept(info: InfoInit = {}): this {
 		if (this.#state.closed.peek() !== undefined) return this;

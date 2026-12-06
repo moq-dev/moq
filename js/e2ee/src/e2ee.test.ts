@@ -5,11 +5,12 @@ import {
 	Datagram as NetDatagram,
 	Errors as NetError,
 	Group as NetGroup,
-	Track as NetTrack,
+	type Track as NetTrack,
 	StreamCode,
 	Time,
 } from "@moq/net";
 // Only a session mints an identity; @moq/net's own module builds one for the refusal test.
+import { hooks } from "../../net/src/internal.ts";
 import { mint } from "../../net/src/mint.ts";
 import * as Protected from "./broadcast.ts";
 import { Credential } from "./credential.ts";
@@ -888,7 +889,7 @@ test("a refused timestamp does not burn the frame", async () => {
 
 test("produce waits for an unaccepted track's timescale", async () => {
 	const generation = credential().produce("meeting.hang");
-	const net = new NetTrack.Producer(await generation.name("audio"));
+	const net = hooks.pendingTrack(await generation.name("audio"));
 	const consumer = consume(generation).consume(subscribe(net), "audio");
 	const producing = generation.produce(net, "audio");
 	net.accept({ timescale: Time.Timescale.MILLI });
@@ -904,7 +905,7 @@ test("produce waits for an unaccepted track's timescale", async () => {
 	expect(await readText(await recvGroup(consumer))).toBe("frame");
 
 	// A track closed before it is accepted never produces.
-	const closed = new NetTrack.Producer(await generation.name("video"));
+	const closed = hooks.pendingTrack(await generation.name("video"));
 	const refused = generation.produce(closed, "video");
 	closed.close();
 	await expect(refused).rejects.toMatchObject({ code: StreamCode.Cancel });

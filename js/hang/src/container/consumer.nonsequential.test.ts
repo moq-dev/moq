@@ -107,7 +107,7 @@ test("Consumer waits on a non-sequential hang group because it has no per-frame 
 // continuing its timeline reads on without a gap. Sparse sequence numbers leave only the timeline to
 // prove nothing is missing, and the empty group in between says nothing of it.
 test("Consumer reads on without a gap past a group it skipped", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe(), {
 		format: new LegacyFormat("audio"),
 		delay: { max: Duration.millis(500) },
@@ -314,7 +314,7 @@ test("Consumer buffers groups at sparse starts as one range", async () => {
 // a moq-lite-06 hop delivers them: the frames of each in decode order, with no duration. Returns what
 // the reader reads, as Rust's `legacy_video` test helper does.
 async function legacyVideo(groups: number[][]): Promise<string[]> {
-	const track = new Track.Producer("test");
+	const track = hooks.pendingTrack("test");
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new LegacyFormat("video"),
 		delay: { min: null, max: Duration.millis(10_000) },
@@ -412,7 +412,7 @@ test("an open GOP past a lost video group is a gap before its keyframe", async (
 
 // MP2 codes 1152 samples per frame, so its groups bridge as Opus's do, while a lost one is a gap.
 test("MP2 groups at sparse sequences run back to back", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const config = AudioConfigSchema.parse({
 		codec: "mp2",
 		container: { kind: "legacy" },

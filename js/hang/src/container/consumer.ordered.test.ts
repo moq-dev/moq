@@ -225,7 +225,7 @@ test("an open group that never delivers a frame is passed once the reader's wait
 test("an open GOP past keys the reader gave up on waits for its leading picture", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("video");
+	const track = new Track.Producer("video", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const requests = track.requests();
 	const ordered = track.subscribe(subscription({ min: Duration.ZERO, max: Duration.millis(100) })).ordered();
 	const consumer = new Consumer(track.subscribe(within(Duration.secs(2))), {

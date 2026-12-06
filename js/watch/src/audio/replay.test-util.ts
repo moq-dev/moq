@@ -223,7 +223,7 @@ export async function* replay(trace: Arrival[], options: Options): AsyncGenerato
 	const stretch = options.stretch !== undefined ? Duration.millis(options.stretch) : STRETCH;
 	const sync = new Sync({ delay: options.delay, lookahead, stretch });
 	const manual = new Manual();
-	const track = new Track.Producer("audio");
+	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	// The live join max, as the decoder sets it, which the consumer drops aged media at too.
 	const maxDelay = new Derived([sync.out.delay, sync.out.maxDelay], (delay, max) =>
 		audioMaxDelay({ delay, maxDelay: max }),
