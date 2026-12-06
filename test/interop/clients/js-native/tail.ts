@@ -89,7 +89,7 @@ function write(track: Moq.Track.Producer) {
 	track.finishAt({ group: BigInt(GROUPS), frame: 0 });
 	for (let sequence = 0; sequence < GROUPS; sequence++) {
 		if (drop && sequence === 1) {
-			appendNext(track, frames(sequence).slice(0, 1)).abort(new Error("cut"));
+			appendNext(track, frames(sequence).slice(0, 1)).abort();
 			continue;
 		}
 		appendNext(track, frames(sequence)).finish();
@@ -300,7 +300,7 @@ try {
 					],
 				});
 				if (compress)
-					assert.equal((await track.info()).compression, version === "moq-lite-07-wip" ? "deflate" : "none");
+					assert.equal((await track.info()).compression, version === "moq-lite-07" ? "deflate" : "none");
 				const seen: number[] = [];
 				try {
 					if (late) {

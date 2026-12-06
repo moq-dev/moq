@@ -30,24 +30,24 @@ so a dependent on web-transport's `qmux = "0.7"` never resolves to the new API. 
 exempt crates, so raise the root `Cargo.toml`'s workspace `qmux` requirement (`0.7.0`) in the same step, or
 `moq-tokio` and `moq-relay` fail to resolve the path dependency.
 `kuic`, `kuic-sock`, and `kongest` are exempt too, but crates.io has none of them (checked 2026-11-29; `kuic-sock` 2026-11-30), so they first publish at their own `0.1.0` with the token, kuic after `moq-crypto`. `kuic-sock` is `moq-sock` renamed ([moq-dev/moq#10066](https://github.com/moq-dev/moq/pull/10066)); `just api-diff` finds no `kuic-sock` baseline, so compare it against `moq-sock` 0.2.0 by hand. `kio` and `kio-macros` are exempt too and need the same check.
-`release` published main's kio as 0.7.0 on 2026-11-30 (`26b05311bd`, `f3b3f72858`), while `main` still says
-0.6.2 with an Unreleased `MIGRATE.md`: the release-to-main merge keeps release's 0.7.0 version, its
-`CHANGELOG.md` entry, and its `0.6 -> 0.7` `MIGRATE.md` section, and `just api-diff` reports kio unchanged
-against 0.7.0 (checked 2026-12-01). crates.io's `kio-macros` 0.1.0 was published from kixel-ai/kio before
+`release` published main's kio as 0.7.0 on 2026-11-30 (`26b05311bd`, `f3b3f72858`;
+[moq-dev/moq#10064](https://github.com/moq-dev/moq/pull/10064)), so kodecs's `kodecs-rtmp` can depend on it,
+and main's `rs/kio` is 0.7.0 too: the release-to-main merge keeps release's `CHANGELOG.md` entry and its
+`0.6 -> 0.7` `MIGRATE.md` section, and `just api-diff` reports kio unchanged against 0.7.0 (checked
+2026-12-01). At the cut, check kio against crates.io like the rest and bump it past 0.7.0 if it changed since.
+crates.io's `kio-macros` 0.1.0 was published from kixel-ai/kio before
 kio moved back ([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)); set `kio-macros` above
 0.1.0 if it changed, and raise the workspace `kio` and `kio-macros` requirements to
 match before publishing either or a crate that depends on them.
-`kopus` is exempt too, until [opus-safe](/quest/m3/opus-safe/README.md) replaces its
-c2rust surface. crates.io had no `kopus` on 2026-11-29, so it first publishes at its own
-`0.1.x`, before `moq-audio`; once published, check it against the registry like kio.
+`kodecs-opus` and `kodecs-rtmp` publish from moq-dev/kodecs on their own version lines; check that the
+versions `moq-audio` and `moq-rtmp` require are on crates.io before publishing them.
 Also before publishing, claim `@moq/obs` ([moq-dev/moq#8721](https://github.com/moq-dev/moq/pull/8721)) as a
 `0.0.0` placeholder: npm has no entry for it (checked 2026-12-01), so `release-js.yml`'s
 trusted publish would fail. Then create `@moq/obs`'s first trusted publisher, and recreate those
-of `@moq/clock`, `@moq/libav`, `@moq/stats`, and `@moq/video`, which were claimed as `0.0.0`
-placeholders on 2026-11-24. npm expires a trusted publisher that no OIDC
+of `@moq/clock` and `@moq/libav` (which were claimed as `0.0.0` placeholders on 2026-11-24; `@moq/stats` and `@moq/video` were also claimed on 2026-11-24, but [moq-dev/moq#10683](https://github.com/moq-dev/moq/pull/10683) marked both private before `0.22.0`, so they are no longer published). npm expires a trusted publisher that no OIDC
 exchange has validated about 48 hours after it is created, and only the
 package's Settings page shows it as Expired. Revoke each existing one (`npm trust list`,
-`npm trust revoke --id`; `@moq/obs` has none yet) and, for all five, run `npm trust github @moq/<name> --file
+`npm trust revoke --id`; `@moq/obs` has none yet) and, for the remaining published ones (`@moq/obs`, `@moq/clock`, `@moq/libav`), run `npm trust github @moq/<name> --file
 release-js.yml --repository moq-dev/moq --environment npm --allow-publish
 --allow-stage-publish`, then publish within 48 hours.
 Before publishing, confirm moq-dev/web-transport's release config no longer
@@ -61,12 +61,32 @@ its unpublished 0.6.0 (decided 2026-11-01). Run candidate
 compatibility, draft, package, and all-language interop checks, and verify
 publication outcomes. Separate artifact install proofs and package-specific
 tags follow this cut. This planning PR cuts and publishes nothing.
+This cut moves `release` onto the merge queue. Open the cut PR from a branch pinned at the candidate
+SHA, since `main` keeps landing and each landing would drop it from the queue. The cut PR brings `queue.yml` and `queue-pr.yml` and
+removes `check.yml` and `release-gate.yml`, so its own PR runs report neither `Check` nor `Release
+gate`. Before queueing it, the maintainer edits the `release` ruleset (24392632) to require
+`Merge queue / CI` (GitHub Actions) in place of `Check` and `Release gate`, and adds a merge queue rule
+with the merge method `merge`, one entry at a time, and a 240-minute check timeout, which leaves a
+release build its 170-minute limit after waiting behind `main` groups for the shared runners. If `queue-pr.yml` didn't report on the cut PR, dispatch it on `main` for the
+PR's head. The queue then runs `just gate` and the cut's reporting API diff on the merge.
+Decided 2026-12-01 (maintainer, /quest-run, [moq-dev/moq#9760](https://github.com/moq-dev/moq/pull/9760#issuecomment-7332772988)):
+✅ the `release` queue runs `just gate` and `just api-diff --deny` (rejected: Nightly on pushes to
+`release`; local checks only). Its Linux-only coverage, without the old Release gate's feature matrix,
+Platform, and release dry-runs, stays until
+[moq-dev/moq#10164](https://github.com/moq-dev/moq/issues/10164)'s `release-checks.yml` replaces
+`just gate` there (decided 2026-12-01, maintainer, /quest-run,
+[comment](https://github.com/moq-dev/moq/pull/9760#issuecomment-7334718431): ✅ keep this scope, with
+RELEASE.md asking backport authors to run `just rs features` and dispatch `platform.yml`; rejected:
+adding `just rs features` to the queue now). Then kixel-ai/dotfiles enables a `moq-release` queue watcher on nixos
+(`services.quest-land.repositories`, `base = "release"`), so a dropped backport gets the fixer and
+re-enqueues. Enable it only once the ruleset has the merge queue: on a base without one, the watcher
+runs its own serial queue, whose branches nothing in this repository builds.
 After publication, check Release remeasure and its pin-update PR, as
 RELEASE.md describes. Also check that the first release-plz PR after the cut
 gets the regenerated `nix/Cargo.nix` commit
 ([moq-dev/moq#8684](https://github.com/moq-dev/moq/pull/8684)) and passes
-Check: that step has never run (found by the
-[feature review](/quest/m3/release/feature-review.md), 2026-11-14). The pipeline re-measures changed planned-break pins
+the `release` merge queue (`just gate`): that step has never run (found by the
+[feature review](https://github.com/moq-dev/moq/pull/8764), 2026-11-14). The pipeline re-measures changed planned-break pins
 and requests landing through the main merge queue.
 
 This cut carries stats epochs, so it drops
@@ -95,66 +115,109 @@ cut. Once it merges into `release` and
 release-plz has published every package it bumps (the API diff's baselines), a
 PR on `main` sets `phase` in `version.json` to `additive` (the cut PR keeps
 the old phase, so its API diff only reports its breaks) and performs the re-split the root
-[questline](/quest/README.md) describes. This epic's remaining publication and
-adoption quests move to a release epic in m0, m3's other quests sort by kind
-into m1 (additive), m2 (API breaks) and m3 (wire changes), m4 stays, m5 moves
-to m6 with its `Required` and a new empty m5 requires the wire cut too, each
-milestone README's Goal and current Plan rule are rewritten for its new
-role (dated decision entries stay as history), and each audit's
-recurrence names m4 and the wire cut instead of m3 and this path.
+[questline](/quest/README.md) describes (updated 2026-12-04). Default this epic's
+remaining publication and adoption quests to m1's release epic and sort m3's
+other quests by kind into m1 (internal / no public API or wire impact), m2
+(additive public API; no wire changes) and m3 (breaking API and all wire
+changes). Then apply the prerequisite clamp to every sorted quest (publication
+and adoption follow-ups included) so no quest lands earlier than its latest
+`Required` prerequisite, preserving the rule that no quest requires one in a
+later milestone, with one exception: post-publication install or archive proofs
+whose artifacts already shipped in the completed cut (such as
+`release/assets-release.md` and `release/dart-publish.md` once `0.22.0`
+publishes) release into m1 subject to their remaining prerequisites, whereas
+any post-publication proof (and its dependents, such as C publication requiring
+the breaking FFI exporter switch) whose artifact still awaits a future breaking
+cut must not sit in m3 (which `/quest/m4/cycle-cut.md` requires whole). Keep
+pre-publication binding checks in m3, and place future-cut artifact proofs in
+m4 gated on publication of the artifacts they verify (requiring
+`/quest/m4/cycle-cut.md` unless an earlier on-demand API cut ships them) so
+they never block the cut that ships their artifact. Give each wire-only or combined API+wire quest in
+m3 a `## Waiting` item for `Maintainer: version.json phase = "wire"` so wire
+work cannot land during `phase = "api"`. m4 stays as the later-cycle bucket, m5 stays as the
+deferred bucket with its `Required` repointed to `/quest/m4/cycle-cut.md` (no
+m6 is created), the root [quest/README.md](/quest/README.md) and each
+milestone README's Goal and current Plan rule are rewritten for their active
+post-cut roles (dated decision entries stay as history), and each audit's
+recurrence names m4 and `/quest/m4/cycle-cut.md` instead of m3 and this path.
 
 Every cut's PR removes its own path from every `Required`, which releases the
 quests waiting on it, and rewrites every link to a moved path. Each cut
 recurs as one of two quests, which keep their Goal, these recurrence
 paragraphs, and the cut gate template with its decision:
 
-- **The on-demand cut**, `/quest/m0/release/cut.md` in m0's release epic
-  (created if the cut moved nothing there): the next additive or API cut. It
-  has no `Required` and a `## Waiting` item for the maintainer's instruction
-  naming the cut and its kind. Any quest that waits only for the next
-  publication requires it. Every cut's PR, the wire cut's included, removes
-  this path from every `Required` and re-creates it.
-- **The wire cut**, `/quest/m4/wire-cut.md`: the cut that ends the cycle. It
-  requires `/quest/m2/README.md` and `/quest/m3/README.md`, so it becomes
-  ready once the cycle's API breaks, wire changes, and the cut gate in m3
-  have merged, and it has no `## Waiting`, since the maintainer opens the
-  wire phase before that. [m5](/quest/m5/README.md) and m6 require it: the
-  gate that holds later work. The hygiene audits
-  and the vendor sync's children recur behind it in m4. Its PR re-creates it
-  at the same path and keeps the m5 and m6 links, so the gate holds the next
-  cycle too; m5's quests reach m4 in the shift, which is when they can start.
+- **The on-demand cut**, `/quest/m1/release/cut.md` in m1's release epic: an
+  on-demand `additive` patch cut during `phase = "additive"`, or an optional
+  mid-cycle `API` minor cut during `phase = "api"` (before the `wire` phase
+  opens). It has no `Required` and a `## Waiting` item for the maintainer's
+  instruction naming the cut and its kind. Any quest that waits only for the
+  next publication requires it. Every cut's PR, the cycle cut's included,
+  removes this path from every `Required` and re-creates it.
+- **The cycle cut**, `/quest/m4/cycle-cut.md`: the breaking/wire cut that ends
+  the cycle. It requires `/quest/m2/README.md` and `/quest/m3/README.md`, so it
+  becomes ready only once the cycle's additive public API work (m2), breaking
+  API and wire work (m3), and the cut gate in m3 have merged or been explicitly
+  deferred; it has no `## Waiting`, since the maintainer opens the `api` and
+  `wire` phases in `version.json` before m3 runs (after finishing or explicitly
+  deferring the cycle's selected m1 work other than the recurring on-demand cut
+  and post-cut follow-ups, plus m2). Within m3, API-only breaks land during
+  `phase = "api"`, while wire-only and combined API+wire changes carry a
+  `## Waiting` item for `version.json` `phase = "wire"` and land together only
+  once `phase = "wire"` opens. [m5](/quest/m5/README.md) requires
+  `/quest/m4/cycle-cut.md`: the gate that holds deferred work. The hygiene
+  audits and the vendor sync's children recur behind it in m4. Its PR
+  re-creates it at the same path and keeps the m5 link, so the gate holds the
+  next cycle too.
 
-The wire cut lives in m4 because no quest requires one in a later milestone,
-so it sits in or after m3, the last milestone it waits on; m3 can't hold it,
+The cycle cut lives in m4 because no quest requires one in a later milestone,
+so it sits after m3, the last milestone it waits on; m3 can't hold it,
 since a quest can't require the milestone that holds it. A milestone can't
-require the cut it holds either, so m4 stays open and the gate covers the
-milestones after it. The on-demand cut waits on no milestone, so it stays in
-m0, where its publication follow-ups live and anything can require it.
+require the cut it holds either, so m4 stays open and the gate covers m5.
+The on-demand cut waits on no milestone. It lives in m1, with its
+publication follow-ups (decided 2026-12-01, [questline](/quest/README.md);
+rejected: m0, m3, m4). Not m0: anything in m0 blocks every release, so a cut
+there would block itself, and so would follow-ups that run after it. Not m3:
+the cycle cut requires m3 whole, and a cut re-created there would never let it
+start. Not m4: nothing in m1 to m3 could require it. A quest that waits only
+for the next publication joins m1 or later so it can require it.
 
-Each run follows its kind:
+Each run follows its kind (matching the `additive`, `api`, and `wire` phases in
+[Releases](/RELEASE.md#releases)):
 
-- **Additive**: the readiness checks, with the API diff refusing any break.
+- **Additive** (`phase = "additive"`, carrying m1 internal and m2 additive
+  public API work): the readiness checks, with the API diff refusing any break.
   Changed JS packages and binding wrappers take patch bumps on `main` first;
   release-plz proposes the Rust patches.
-- **API or wire**: first re-create the [API shape
-  review](/quest/m3/release/api-review.md), the [feature
-  review](/quest/m3/release/feature-review.md), the [Cargo feature
-  review](/quest/m3/release/feature-flags.md), and the [migration
-  audit](/quest/m3/release/migrate-audit.md) in m0's release
-  epic, each keeping
-  its Goal and recurrence paragraph, scoped to what changed since the last
-  breaking cut and requiring nothing, and add them to the cut's
-  `Required`. Then advance the shared minor with `just version`.
-- **Wire**, which ends the cycle: finalize the cycle's wire version, then,
-  once it merges into `release` and its packages are published, set `phase`
-  back to `additive` on `main`, and shift the milestones: remaining
-  publication and adoption quests to m0, m4's quests other than the wire cut
-  by kind into m1, m2 and m3, m5's to m4, and m6 stays the deferred bucket.
-  Rewrite the Goal and the current Plan rule of each milestone it moves (m4,
-  m5, m6) to match, so no README keeps a rule from an older split.
+- **API or wire** (`phase = "api"` or `phase = "wire"`, carrying m3 work): first
+  re-create the [API shape review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/api-review.md), the
+  [feature review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/feature-review.md), the [Cargo feature
+  review](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/feature-flags.md) (their last versions, deleted 2026-12-05),
+  and the [migration audit](https://github.com/moq-dev/moq/blob/1e1b1a12c5ca1d97c0ea5a16705f66e541cd3ca0/quest/m3/release/migrate-audit.md) (its last version) in m1's release
+  epic, each keeping its recurrence paragraph, with its Goal rescoped to what changed since the last
+  breaking cut and requiring nothing, and add them to the cut's `Required`.
+  Then advance the shared minor with `just version`.
+- **Cycle cut (wire/breaking)**, which ends the cycle: finalize any unpublished
+  wire version (if the cycle opened `phase = "wire"`), then, once it merges into
+  `release` and its packages are published, set `phase` back to `additive` on
+  `main`, and shift the milestones: default remaining publication and adoption
+  quests to m1's release epic, sort m4's quests other than
+  `/quest/m4/cycle-cut.md` by kind into m1 (internal), m2 (additive public API)
+  and m3 (breaking API and all wire changes), clamp every sorted quest so none
+  lands earlier than its latest `Required` prerequisite (releasing proofs whose
+  artifacts shipped in the completed cut into m1 subject to their remaining
+  prerequisites, while keeping post-publication proofs whose artifacts still
+  await a future breaking cut out of m3 and in m4 gated on the cut that
+  publishes their artifact), give every wire-only
+  or combined API+wire quest in m3 a `## Waiting` item for `version.json`
+  `phase = "wire"`, leave m4 empty for the next later cycle (apart from
+  `/quest/m4/cycle-cut.md` and any post-cut artifact proofs gated on it), and
+  keep m5 as the deferred bucket. Rewrite
+  the root [quest/README.md](/quest/README.md) and the Goal and current Plan
+  rule of each milestone it updates to match, so no README keeps a rule from an
+  older split.
 
-The `0.22.0` cut re-creates both quests, points m5's `Required` at the wire
-cut in place of this path, and drops m4's, so m4 opens. It and each wire cut
+The `0.22.0` cut re-creates both quests, points m5's `Required` at the cycle
+cut in place of this path, and drops m4's, so m4 opens. It and each cycle cut
 also re-create the cut gate in m3 from the
 template below; a recurring cut-gate child that the last run re-created in
 m4, such as the [vendor
@@ -207,7 +270,7 @@ break nothing: `main` is no slower than `release`, vendored code has the
 upstream fixes it needs, and the hand-written `libmoq` (retired after `0.22`) is at parity with
 moq-ffi. It has no work of its own and completes when every child merges. It
 recurs once per release cycle, always in m3, and never re-creates itself: m3
-holds it and the cycle's wire cut requires m3, so a copy made before that cut
+holds it and the cycle cut (`/quest/m4/cycle-cut.md`) requires m2 and m3, so a copy made before that cut
 would block it forever. Cuts earlier in the cycle do not wait on it, but each
 confirms on its candidate that the gate's finished checks still hold.
 Re-create its README with that Goal and this recurrence, a fresh "main is no slower than release" child with its Goal and no
@@ -301,7 +364,8 @@ full-codebase audit): ✅ the cut waits on the release-pipeline and packaging
 bugs found in m0: simultaneous apt/rpm/brew tag cancellation and npm publish
 propagation retries, while
 [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md) adds
-`moq-vaapi` after the cut first-publishes it by token (rejected: putting all
+`moq-vaapi` after the cut first-publishes it by token (since moved to
+moq-dev/kodecs as `kodecs-vaapi`, which owns its publisher) (rejected: putting all
 pipeline fixes in m1 without gating the cut; fixing only 3 publish-breaking
 bugs and dropping the rest).
 
@@ -363,20 +427,34 @@ candidate:
   `tests/cluster_drain.rs` (rejected: porting release's behavior and test to main). The cut's release
   notes say that a rollout using `[handoff]` gets the fast drain only once the dialing peers run
   0.22: a dialer from the previous release still waits on the draining relay until `drain_timeout`.
-- The cut PR (head `main`) now runs the full moq-transport matrix and Released wire
-  compatibility in its Release gate, which a backport PR still skips (planned by the audit's
-  PR). Read both results on the cut PR rather than repeating them by hand.
+- Run Released wire compatibility (`just test wire-compat`) on the cut's candidate, or read it
+  from moq's [release checks](/quest/m3/ci/release-checks.md) if they run on the candidate by then. The moq-transport matrix is Interop,
+  signal only since 2026-12-01, so it runs only in the scheduled batches; read the newest
+  Interop run covering the candidate's `main` commit for context, not as a gate.
+- Re-check the `MIGRATE.md` 0.22 sections on the candidate: give every break merged after
+  [moq-dev/moq#10757](https://github.com/moq-dev/moq/pull/10757) (including the `release`-to-`main`
+  merge and the version bump) its entry, and compile-check the guides' new-side examples against
+  the pinned candidate. `sh/migrate.sh` accepts these fixes until `release` ships the sections.
 - Attach each result to the candidate SHA in the cut PR body, so a later push visibly
   invalidates it.
 
-## Required
+Decided 2026-12-02 (maintainer, /quest-run): ✅ `relay-lost-range-update` no longer blocks the 0.22.0 cut; it moves to m3 once its open claim ([moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176)) finishes or is released, unless that fixes it. The hang never reproduced inside moq, and its regression tests from [moq-dev/moq#10051](https://github.com/moq-dev/moq/pull/10051) stay (rejected: keeping the cut blocked until a downstream trace, whether the maintainer or an agent takes it; the trace itself stays the open claim's call).
 
-- [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
-- [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
-- [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
-- [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed
-- [Cargo feature review](/quest/m3/release/feature-flags.md) - every Cargo feature was judged against the feature rules, and approved changes landed
-- [Interop and Video pass on main](/quest/m0/interop-green/README.md) - the cut PR's release gate runs `interop.yml`, which failed on `main` every day through 2026-11-12
-- [Nightly passes on main](/quest/m0/nightly/README.md) - the release gate runs `features.yml`, red in the 2026-11-12 Nightly
-- [A range update a relay forwards upstream always reaches the upstream relay](/quest/m0/relay-lost-range-update.md) - an ordered oldest-first read through a warmed relay can hang (decided 2026-11-30)
-- [Re-run release performance baseline](/quest/m3/release/perf-recheck.md) - fresh `main` vs `origin/release` baseline and Nightly paired regression triage once m2 finishes
+Done in [moq-dev/moq#10176](https://github.com/moq-dev/moq/pull/10176): it fixed `relay-lost-range-update`, so the quest is deleted rather than moved to m3.
+
+Decided 2026-12-03 (maintainer, /quest-run, [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311#issuecomment-7367153433)): ✅ [release checks](/quest/m3/ci/release-checks.md) no longer gate the 0.22.0 cut and moved from m0 to m3's ci epic; its open claim lands whenever it is done (rejected: keeping the cut on it without the `Release blockers / Quest` job; starting kixel-ai/quest's m0-gate ahead of its ordering; unparking kixel-ai/quest's stable chain). Until it lands, `release`'s queue keeps running `just gate` and `just api-diff --deny` as decided above, and the maintainer confirms at the cut that main's `quest/m0/` holds no quest. Backports and release-plz PRs into `release` get no Released wire compatibility run on that path, so a backport touching the wire runs `just test wire-compat` by hand.
+
+Decided 2026-12-03 (maintainer, `/quest-import` of [#10476](https://github.com/moq-dev/moq/issues/10476)): ✅ this cut publishes `@moq/libav` at `js/libav`'s version for the first time (npm has only `0.0.0` and `0.0.0-stage`, checked 2026-12-03), which makes `bun install` work on hosts without Nix again: `js/libav/build.ts` falls back to that npm tarball. After publication, check that `curl -s https://registry.npmjs.org/@moq/libav | jq '.versions | keys'` lists the cut's version, and that `js/common/release.ts` did not skip a first publish (rejected: a separate quest). `js/libav/build.ts` fetches only the exact version in `package.json`, so any later bump of `js/libav` that lands on `main` ahead of its publish reopens the gap on hosts without Nix until that version publishes. Every cut has the same window.
+
+Decided 2026-12-05 (maintainer, "we've done enough API reviews just release it"): ✅ the `0.22.0` cut no longer waits on the API shape review ([moq-dev/moq#10380](https://github.com/moq-dev/moq/pull/10380)), the feature review ([moq-dev/moq#10382](https://github.com/moq-dev/moq/pull/10382)), the Cargo feature review ([moq-dev/moq#10381](https://github.com/moq-dev/moq/pull/10381)), or the release performance recheck; their quests are deleted, and their unfinished work, including the Nightly paired-regression triage and a fresh baseline of the cut (the cut merge's second parent) against the release it replaced (its first parent), moves to [moq-dev/moq#10768](https://github.com/moq-dev/moq/issues/10768) for after the cut (rejected: waiting for their post-m2 re-checks). The cut still waits on m2 and the migration audit. Later API or wire cuts re-create the three reviews as above.
+
+Done in [moq-dev/moq#10757](https://github.com/moq-dev/moq/pull/10757): the migration audit finished, so its quest is deleted and the cut waits only on m2.
+
+Stubs for this cut's top-level release notes, from the [migration audit](https://github.com/moq-dev/moq/pull/10757); the maintainer writes the copy:
+
+- Fixed before the cut: first-party `moq_mux::Source` holders (moq-hls, `moq play`, `moq export`, `moq fetch`, WHEP, outbound WHIP, RTMP, moq-ffi) follow a cold on-demand claim onto its job ([#10521](https://github.com/moq-dev/moq/issues/10521)).
+- Retired packages: the GPU and capture crates moved to moq-dev/kodecs (`rs/moq-video/MIGRATE.md`'s Retired packages), and moq-pattern, moq-flate, moq-binary, Rust moq-room, and MoQ Boy (`rs/moq-net/MIGRATE.md` and `js/net/MIGRATE.md`).
+
+## Closes
+
+- [#10476](https://github.com/moq-dev/moq/issues/10476)

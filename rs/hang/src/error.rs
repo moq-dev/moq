@@ -29,10 +29,6 @@ pub enum Error {
 	#[error("invalid codec")]
 	InvalidCodec,
 
-	/// Failed to parse an integer value.
-	#[error("expected int")]
-	ExpectedInt(#[from] std::num::ParseIntError),
-
 	/// The timestamp is too large.
 	#[error("timestamp overflow")]
 	TimestampOverflow(#[from] moq_net::TimeOverflow),

@@ -19,7 +19,7 @@ use kuic::stream::Dir;
 )]
 mod common;
 
-use common::{Pair, Setup, ThreadCpu, WriteNow, payload};
+use common::{Pair, Setup, StreamsNow, ThreadCpu, WriteNow, payload};
 
 /// Total stream payload for each write-size case.
 const WRITE_BYTES: usize = 64 << 10;
@@ -135,7 +135,7 @@ fn send(pair: &mut Pair, streams: usize, priorities: usize, writes: usize, size:
 	let target = pair.server.received.finished + streams as u64;
 	let conn = pair.client();
 	for index in 0..streams {
-		let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+		let id = conn.streams().open_now(Dir::Uni, Default::default());
 		let mut stream = conn.send_stream(id);
 		// `as _` follows the priority type, which a scheduler rewrite widens.
 		stream.set_priority((index % priorities) as _).unwrap();
@@ -180,7 +180,7 @@ fn bench_reprioritize(c: &mut Criterion<ThreadCpu>) {
 		let conn = pair.client();
 		let ids: Vec<_> = (0..queued)
 			.map(|_| {
-				let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+				let id = conn.streams().open_now(Dir::Uni, Default::default());
 				assert_eq!(conn.send_stream(id).write_now(&mut &b"x"[..]), 1);
 				id
 			})
@@ -232,7 +232,7 @@ fn bench_group_churn(c: &mut Criterion<ThreadCpu>) {
 								group: Some(group),
 								priority: 0,
 							};
-							let id = conn.streams().open(Dir::Uni, options).expect("stream limit");
+							let id = conn.streams().open_now(Dir::Uni, options);
 							let mut stream = conn.send_stream(id);
 							assert_eq!(stream.write_now(&mut data.clone()), BYTES);
 							stream.finish().unwrap();
@@ -269,11 +269,7 @@ fn bench_group_churn(c: &mut Criterion<ThreadCpu>) {
 fn send_windowed(pair: &mut Pair, total: usize, size: usize) {
 	let data = payload(size);
 	let target = pair.server.received.finished + 1;
-	let id = pair
-		.client()
-		.streams()
-		.open(Dir::Uni, Default::default())
-		.expect("stream limit");
+	let id = pair.client().streams().open_now(Dir::Uni, Default::default());
 	let mut written = 0;
 	while written < total {
 		// A write the window cuts short resumes mid-chunk, so every chunk boundary stays put.
@@ -388,14 +384,14 @@ fn bench_connection_blocked(c: &mut Criterion<ThreadCpu>) {
 								..Setup::default()
 							});
 							// A window can't be zero, so one stream spends its only byte.
-							let id = pair.client().streams().open(Dir::Uni, Default::default()).unwrap();
+							let id = pair.client().streams().open_now(Dir::Uni, Default::default());
 							let noop = kio::Waiter::noop();
 							assert_eq!(
 								pair.client().send_stream(id).poll_write(&noop, &mut &b"x"[..]),
 								Poll::Ready(Ok(1))
 							);
 							for _ in 0..live {
-								let id = pair.client().streams().open(Dir::Uni, Default::default()).unwrap();
+								let id = pair.client().streams().open_now(Dir::Uni, Default::default());
 								assert_eq!(
 									pair.client().send_stream(id).poll_write(&noop, &mut &b"x"[..]),
 									Poll::Pending
@@ -405,7 +401,7 @@ fn bench_connection_blocked(c: &mut Criterion<ThreadCpu>) {
 						},
 						|mut pair| {
 							for _ in 0..churn {
-								let id = pair.client().streams().open(Dir::Uni, Default::default()).unwrap();
+								let id = pair.client().streams().open_now(Dir::Uni, Default::default());
 								let mut stream = pair.client().send_stream(id);
 								assert_eq!(stream.poll_write(&kio::Waiter::noop(), &mut &b"x"[..]), Poll::Pending);
 								stream.reset(0u32.into()).unwrap();

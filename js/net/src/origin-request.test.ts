@@ -4,7 +4,8 @@ import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error";
 import { toHop, WireRoute } from "./hop";
 import * as Identity from "./identity.ts";
-import { type Following, Producer, type Requesting } from "./origin";
+import { frameText } from "./mock.ts";
+import { type Claim, type Following, Producer, type Requesting, type Route } from "./origin";
 import * as Path from "./path";
 import { readsFrom } from "./resume.test-util";
 import { Timestamp } from "./time.ts";
@@ -344,19 +345,19 @@ test("a visible job route answers its waiting requesters at once", async () => {
 	const pending = (await requests.next()).value;
 	if (!pending) throw new Error("expected a request");
 	const shared = origin.request(path);
-	const minted = claim.identity;
+	const routing = claim.identity;
 	const job = pending.route();
 	expect(job.announced).toBe(true);
-	expect(job.identity).toBe(minted);
+	expect(job.identity).not.toBe(routing);
 	await settle();
 	for (const request of [first, shared]) expect(request.active.peek()?.identity).toBe(job.identity);
 	// The request is answered: routing it again is refused.
 	expect(() => pending.route()).toThrow("request is closed");
 
-	// Ending the job withdraws only its path: the claim keeps answering later requests, under a
-	// fresh identity.
+	// Ending the job withdraws only its path: the claim keeps answering later requests, under its
+	// own identity.
 	job.close();
-	expect(claim.identity).not.toBe(minted);
+	expect(claim.identity).toBe(routing);
 	await settle();
 	const later = origin.request(path);
 	const next = (await requests.next()).value;
@@ -408,7 +409,7 @@ test("an application serves held content without an exact route", async () => {
 	pending.serve(source.consume());
 	await settle();
 	const reader = request.active.peek()?.track("data").subscribe().ordered();
-	expect(await reader?.readString()).toBe("held");
+	expect(await reader?.readFrame().then(frameText)).toBe("held");
 	expect(wireOf(origin.consume()).advertised.peek()?.has(Path.from("room/alice"))).toBe(false);
 	reader?.close();
 	request.close();
@@ -461,6 +462,74 @@ test("closing a hidden job route refuses the request and closes its broadcast", 
 	expect(request.closed.peek()).toBeInstanceOf(Error);
 	expect(job.broadcast.closed.peek()).toBeDefined();
 	claim.close();
+	origin.close();
+});
+
+// A job at its claim's own prefix ranks in the claim's tier, where cost comes first, so it may
+// never cost more than the claim: the claim would keep winning the path and ask for another job.
+// Creating a pricier one refuses its requesters, and neither may be re-priced past the other. A
+// job beneath a broader claim is more specific and costs what it likes. Mirrors the Rust
+// `a_job_never_costs_more_than_its_claim_at_the_claims_path`.
+test("a job never costs more than its claim at the claim's prefix", async () => {
+	const origin = new Producer();
+	const path = Path.from("room/alice");
+	const claim = origin.claim(path, { cost: 5n });
+	const requests = claim.requested();
+	const next = async () => {
+		const request = (await requests.next()).value;
+		if (!request) throw new Error("expected a request");
+		return request;
+	};
+
+	for (const hidden of [false, true]) {
+		const refused = origin.request(path);
+		const request = await next();
+		expect(() => request.route({ cost: 6n, hidden })).toThrow("unroutable");
+		await settle();
+		expect(refused.closed.peek()).toBeInstanceOf(StreamError);
+		expect(() => request.reject(new Error("again"))).not.toThrow();
+		refused.close();
+	}
+
+	const reader = origin.request(path);
+	const job = (await next()).route({ cost: 5n });
+	await settle();
+	expect(reader.active.peek()?.identity).toBe(job.identity);
+	expect(() => job.setCost(6n)).toThrow("unroutable");
+	// Typed as either handle, so the overload for a route's advertisement applies.
+	const advertised: Route | Claim = job;
+	expect(wireOf(advertised).info?.cost).toBe(5n);
+	expect(() => claim.setCost(4n)).toThrow("unroutable");
+	expect(wireOf(claim).info?.cost).toBe(5n);
+
+	// Hidden, the job keeps a price for its next announce, which checks it again.
+	job.withdraw();
+	claim.setCost(4n);
+	expect(() => job.setCost(6n)).toThrow("unroutable");
+	job.setCost(4n);
+	job.announce();
+	// So does a hidden claim, and a job priced up meanwhile keeps it from announcing.
+	claim.withdraw();
+	expect(() => claim.setCost(3n)).toThrow("unroutable");
+	job.setCost(6n);
+	claim.setAuth(undefined);
+	expect(() => claim.announce()).toThrow("unroutable");
+	expect(claim.announced).toBe(false);
+	claim.setCost(6n);
+	claim.announce();
+
+	// Under a broader claim, the job is more specific and wins whatever it costs.
+	const broad = origin.claim(Path.from("room"));
+	const broadRequests = broad.requested();
+	const bobReader = origin.request(Path.from("room/bob"));
+	const bobRequest = (await broadRequests.next()).value;
+	if (!bobRequest) throw new Error("expected a request");
+	const bob = bobRequest.route({ cost: 9n });
+	await settle();
+	expect(bobReader.active.peek()?.identity).toBe(bob.identity);
+	bob.setCost(10n);
+
+	for (const handle of [reader, bobReader, job, bob, claim, broad]) handle.close();
 	origin.close();
 });
 
@@ -569,7 +638,7 @@ test("announcing a job route again keeps it answering under one identity", async
 	expect(job.broadcast.closed.peek()).toBeUndefined();
 	expect(request.active.peek()?.identity).toBe(job.identity);
 	const reader = request.active.peek()?.track("data").subscribe().ordered();
-	expect(await reader?.readString()).toBe("published");
+	expect(await reader?.readFrame().then(frameText)).toBe("published");
 	reader?.close();
 	request.close();
 	job.close();
@@ -606,7 +675,7 @@ for (const cleanup of ["close", "dispose", "broadcast", "announce"] as const) {
 		await settle();
 		expect(later.active.peek()?.identity).toBe(job.identity);
 		const reader = later.active.peek()?.track("data").subscribe().ordered();
-		expect(await reader?.readString()).toBe(cleanup);
+		expect(await reader?.readFrame().then(frameText)).toBe(cleanup);
 		reader?.close();
 		old.close();
 		later.close();
@@ -1064,13 +1133,14 @@ test("a peer's pin is served by a local broadcast that loses the path", async ()
 	origin.close();
 });
 
-// A peer pinned to the claim's identity is served by its job's route, even when a sibling job
-// ending moved the claim on before the peer's demand looked again.
-test("a peer's pin reaches its job after a sibling moved the claim on", async () => {
+// A peer pinned to the claim's identity, such as one on lite-07 that resolved the path through the
+// claim, is answered for a sibling path whatever other jobs beneath the claim have ended meanwhile:
+// their ends never move the claim off the identity it pinned.
+test("a peer's pin to the claim survives a sibling job's end", async () => {
 	const origin = new Producer();
 	const wire = wireOf(origin.consume());
 	const claim = origin.claim(Path.from("room"));
-	const minted = claim.identity;
+	const routing = claim.identity;
 	const requests = claim.requested();
 	const reader = origin.request(Path.from("room/alice"));
 	const asked = (await requests.next()).value;
@@ -1078,94 +1148,220 @@ test("a peer's pin reaches its job after a sibling moved the claim on", async ()
 	const alice = asked.route();
 	await settle();
 
-	const bob = Path.from("room/bob");
-	const demanded = wire.demand(bob, minted);
+	const demanded = wire.demand(Path.from("room/bob"), routing);
 	const next = (await requests.next()).value;
 	if (!next) throw new Error("expected a request");
-	// Bob answers under the claim's identity, then Alice ends before the demand resumes.
-	const job = next.route();
 	alice.close();
-	expect(claim.identity).not.toBe(minted);
-	expect(job.identity).toBe(minted);
+	expect(claim.identity).toBe(routing);
+	const held = new BroadcastProducer();
+	next.serve(held.consume());
 	expect(await demanded).toBeDefined();
 
 	reader.close();
-	job.close();
+	held.close();
 	claim.close();
 	origin.close();
 });
 
-// A job naming no identity continues its claim's minted one: a reader resolved through the claim
-// is handed the job's broadcast under the identity it resolved, once, and keeps reading it.
-test.each(["request", "follow"] as const)("a %s through a claim continues on its job's route", async (method) => {
-	const origin = new Producer();
-	const path = Path.from("room/alice");
-	const claim = origin.claim(Path.from("room"));
-	const minted = claim.identity;
-	const requests = claim.requested();
-	const reader = method === "request" ? origin.request(path) : origin.follow(path);
-	const handed: unknown[] = [];
-	const stop = reader.active.subscribe((active) => {
-		if (active) handed.push(active);
-	});
-	const pending = (await requests.next()).value;
-	if (!pending) throw new Error("expected a request");
-	const job = pending.route({ hidden: true });
-	const data = job.broadcast.createTrack("data");
-	data.writeFrame({ payload: new TextEncoder().encode("first"), timestamp: Timestamp.unscaled(0n) });
-	expect(job.identity).toBe(minted);
-	job.announce();
-	await settle();
-	expect(job.identity).toBe(minted);
-	expect(claim.identity).toBe(minted);
-	const active = reader.active.peek();
-	expect(active?.identity).toBe(minted);
-	const track = active?.track("data").subscribe().ordered();
-	expect(await track?.readString()).toBe("first");
-	data.writeFrame({ payload: new TextEncoder().encode("second"), timestamp: Timestamp.unscaled(1n) });
-	expect(await track?.readString()).toBe("second");
-	expect(handed).toEqual([active]);
-	expect(reader.closed.peek()).toBeUndefined();
-	stop();
-	track?.close();
-	reader.close();
-	job.close();
-	claim.close();
-	origin.close();
-});
+// A job's route carries its own identity: a reader resolved through the claim is handed the job's
+// broadcast under the job's identity, once, while the claim keeps its own.
+test.each(["request", "follow"] as const)(
+	"a %s through a claim reads its job under the job's identity",
+	async (method) => {
+		const origin = new Producer();
+		const path = Path.from("room/alice");
+		const claim = origin.claim(Path.from("room"));
+		const routing = claim.identity;
+		const requests = claim.requested();
+		const reader = method === "request" ? origin.request(path) : origin.follow(path);
+		const handed: unknown[] = [];
+		const stop = reader.active.subscribe((active) => {
+			if (active) handed.push(active);
+		});
+		const pending = (await requests.next()).value;
+		if (!pending) throw new Error("expected a request");
+		const job = pending.route({ hidden: true });
+		const identity = job.identity;
+		expect(identity).not.toBe(routing);
+		const data = job.broadcast.createTrack("data");
+		data.writeFrame({ payload: new TextEncoder().encode("first"), timestamp: Timestamp.unscaled(0n) });
+		job.announce();
+		await settle();
+		expect(job.identity).toBe(identity);
+		expect(claim.identity).toBe(routing);
+		const active = reader.active.peek();
+		expect(active?.identity).toBe(identity);
+		const track = active?.track("data").subscribe().ordered();
+		expect(await track?.readFrame().then(frameText)).toBe("first");
+		expect(handed).toEqual([active]);
+		expect(reader.closed.peek()).toBeUndefined();
+		stop();
+		track?.close();
+		reader.close();
+		job.close();
+		claim.close();
+		origin.close();
+	},
+);
 
-// Ending a job moves its claim to a fresh identity at once: nothing answers the ended stream's
-// identity again, and the restarted job is a new stream.
-test("a restarted job gets a fresh identity and its old one is refused", async () => {
+// A job announcing releases the requesters waiting on its path through the claim rather than
+// answering them under the claim's identity: an unpinned one resolves the job's own identity,
+// while one pinned to the claim's is refused, and a later one pinned to it is refused without
+// asking the claim's handler for a second job, here or from a peer.
+test("a request pinned to the claim is refused once its job announces", async () => {
 	const origin = new Producer();
 	const wire = wireOf(origin.consume());
 	const path = Path.from("room/alice");
 	const claim = origin.claim(Path.from("room"));
-	const minted = claim.identity;
+	const routing = claim.identity;
+	const requests = claim.requested();
+	const pinned = origin.request(path, { identity: routing });
+	const unpinned = origin.request(path);
+	const pending = (await requests.next()).value;
+	if (!pending) throw new Error("expected a request");
+	const job = pending.route({ hidden: true });
+	const identity = job.identity;
+	job.announce();
+	expect(job.identity).toBe(identity);
+	await settle();
+	expect((pinned.closed.peek() as StreamError).code).toBe(StreamCode.Unroutable);
+	expect(unpinned.active.peek()?.identity).toBe(identity);
+
+	const again = origin.request(path, { identity: routing });
+	await settle();
+	expect((again.closed.peek() as StreamError).code).toBe(StreamCode.Unroutable);
+	await expect(wire.demand(path, routing)).rejects.toMatchObject({ code: StreamCode.Unroutable });
+	let asked = false;
+	void requests.next().then(() => {
+		asked = true;
+	});
+	await settle();
+	expect(asked).toBe(false);
+
+	for (const request of [pinned, unpinned, again]) request.close();
+	job.close();
+	claim.close();
+	origin.close();
+});
+
+// A job may name its claim's identity: a peer pinned to that identity and waiting on the claim
+// reads the job once it announces, rather than being refused.
+test("a peer pinned to the claim reads a job carrying the claim's identity", async () => {
+	const origin = new Producer();
+	const wire = wireOf(origin.consume());
+	const path = Path.from("room/alice");
+	const claim = origin.claim(Path.from("room"));
+	const routing = claim.identity;
+	const requests = claim.requested();
+	const demanded = wire.demand(path, routing);
+	const pending = (await requests.next()).value;
+	if (!pending) throw new Error("expected a request");
+	const job = pending.route({ identity: { id: routing, epoch: 0n } });
+	expect(job.identity).toBe(routing);
+	expect(await demanded).toBeDefined();
+	job.close();
+	claim.close();
+	origin.close();
+});
+
+// A claim's held answer belongs to the claim's identity, but once this origin publishes the path
+// under another identity, the claim refuses a request pinned to it rather than hand that answer out
+// again, here or to a peer, as it refuses before ever answering.
+test("a claim's held answer is refused once this origin publishes its path", async () => {
+	const origin = new Producer();
+	const wire = wireOf(origin.consume());
+	const path = Path.from("room/alice");
+	const claim = origin.claim(Path.from("room"));
+	const routing = claim.identity;
+	const requests = claim.requested();
+	const first = origin.request(path);
+	const pending = (await requests.next()).value;
+	if (!pending) throw new Error("expected a request");
+	const source = new BroadcastProducer();
+	pending.serve(source.consume());
+	await settle();
+	expect(first.active.peek()?.identity).toBe(routing);
+
+	const route = origin.route(path);
+	await settle();
+	const pinned = origin.request(path, { identity: routing });
+	await settle();
+	expect((pinned.closed.peek() as StreamError).code).toBe(StreamCode.Unroutable);
+	await expect(wire.demand(path, routing)).rejects.toMatchObject({ code: StreamCode.Unroutable });
+
+	for (const request of [first, pinned]) request.close();
+	route.close();
+	source.close();
+	claim.close();
+	origin.close();
+});
+
+// The same for a fresh pin to a broader claim that a narrower one outranks: it must not join the
+// slot an earlier pin holds the broader claim's answer on.
+test("a fresh pin to a broader claim is refused once this origin publishes its path", async () => {
+	const origin = new Producer();
+	const path = Path.from("room/alice");
+	const broad = origin.claim(Path.from("room"));
+	const narrow = origin.claim(path);
+	const routing = broad.identity;
+	const requests = broad.requested();
+	const first = origin.request(path, { identity: routing });
+	const pending = (await requests.next()).value;
+	if (!pending) throw new Error("expected a request");
+	const source = new BroadcastProducer();
+	pending.serve(source.consume());
+	await settle();
+	expect(first.active.peek()?.identity).toBe(routing);
+
+	const route = origin.route(path);
+	await settle();
+	const pinned = origin.request(path, { identity: routing });
+	await settle();
+	expect((pinned.closed.peek() as StreamError).code).toBe(StreamCode.Unroutable);
+
+	for (const request of [first, pinned]) request.close();
+	route.close();
+	source.close();
+	narrow.close();
+	broad.close();
+	origin.close();
+});
+
+// A job that ends ends only its own stream: the claim keeps its identity, a request pinned to the
+// ended job's identity is refused rather than handed the next job, and the restarted job is a new
+// stream.
+test("a restarted job is a new stream and its old identity is refused", async () => {
+	const origin = new Producer();
+	const wire = wireOf(origin.consume());
+	const path = Path.from("room/alice");
+	const claim = origin.claim(Path.from("room"));
+	const routing = claim.identity;
 	const requests = claim.requested();
 	const first = origin.request(path);
 	const pending = (await requests.next()).value;
 	if (!pending) throw new Error("expected a request");
 	const job = pending.route();
 	await settle();
-	const pinned = origin.request(path, { identity: minted });
-	expect(pinned.active.peek()?.identity).toBe(minted);
+	const spent = job.identity;
+	const pinned = origin.request(path, { identity: spent });
+	expect(pinned.active.peek()?.identity).toBe(spent);
 
 	job.close();
-	expect(claim.identity).not.toBe(minted);
+	expect(claim.identity).toBe(routing);
 	for (const request of [first, pinned]) {
 		expect((request.closed.peek() as StreamError).code).toBe(StreamCode.Unroutable);
 	}
 	// A peer naming the ended identity is refused rather than handed the next job.
-	await expect(wire.demand(path, minted)).rejects.toMatchObject({ code: StreamCode.Unroutable });
+	await expect(wire.demand(path, spent)).rejects.toMatchObject({ code: StreamCode.Unroutable });
 
 	const later = origin.request(path);
 	const next = (await requests.next()).value;
 	if (!next) throw new Error("expected another request");
+	expect(next.path).toBe(path);
 	const restarted = next.route();
 	await settle();
-	expect(restarted.identity).toBe(claim.identity);
-	expect(restarted.identity).not.toBe(minted);
+	expect(restarted.identity).not.toBe(spent);
+	expect(restarted.identity).not.toBe(routing);
 	expect(later.active.peek()?.identity).toBe(restarted.identity);
 	later.close();
 	restarted.close();
@@ -1173,85 +1369,11 @@ test("a restarted job gets a fresh identity and its old one is refused", async (
 	origin.close();
 });
 
-// A job that never read its identity binds its claim's when it announces, so one still hidden
-// when an unrelated job ends keeps its request and answers it under the claim's new identity.
-test("a hidden job announces under the identity its claim moved to", async () => {
+// Each job carries its own identity, and one ending leaves the claim's and its siblings' alone.
+test("a job's end leaves the claim's identity and its siblings", async () => {
 	const origin = new Producer();
 	const claim = origin.claim(Path.from("room"));
-	const minted = claim.identity;
-	const requests = claim.requested();
-	const alice = origin.request(Path.from("room/alice"));
-	const first = (await requests.next()).value;
-	if (!first) throw new Error("expected a request");
-	const ended = first.route();
-	const bob = origin.request(Path.from("room/bob"));
-	const second = (await requests.next()).value;
-	if (!second) throw new Error("expected a request");
-	const hidden = second.route({ hidden: true });
-
-	ended.close();
-	await settle();
-	const moved = claim.identity;
-	expect(moved).not.toBe(minted);
-	expect(bob.closed.peek()).toBeUndefined();
-	hidden.announce();
-	await settle();
-	expect(hidden.identity).toBe(moved);
-	expect(bob.active.peek()?.identity).toBe(moved);
-	for (const request of [alice, bob]) request.close();
-	hidden.close();
-	claim.close();
-	origin.close();
-});
-
-// A hidden job that read its identity, as a signer does, announces under it or not at all: once an
-// unrelated job's end moves the claim past it, the announce is refused and its request goes back to
-// the worker, which prepares the job under the claim's new identity. Every requester waits on.
-test("a job that read its identity is refused once its claim moves", async () => {
-	const origin = new Producer();
-	const claim = origin.claim(Path.from("room"));
-	const minted = claim.identity;
-	const requests = claim.requested();
-	const alice = origin.request(Path.from("room/alice"));
-	const first = (await requests.next()).value;
-	if (!first) throw new Error("expected a request");
-	const ended = first.route();
-	const bob = origin.request(Path.from("room/bob"));
-	const second = (await requests.next()).value;
-	if (!second) throw new Error("expected a request");
-	const hidden = second.route({ hidden: true });
-	expect(hidden.identity).toBe(minted);
-
-	ended.close();
-	await settle();
-	const moved = claim.identity;
-	expect(moved).not.toBe(minted);
-	expect(hidden.identity).toBe(minted);
-	const late = origin.request(Path.from("room/bob"));
-	expect(() => hidden.announce()).toThrow(expect.objectContaining({ code: StreamCode.Unroutable }));
-	await settle();
-	for (const request of [bob, late]) expect(request.closed.peek()).toBeUndefined();
-
-	const third = (await requests.next()).value;
-	if (!third) throw new Error("expected the request again");
-	expect(third.path).toBe(Path.from("room/bob"));
-	const again = third.route({ hidden: true });
-	expect(again.identity).toBe(moved);
-	again.announce();
-	await settle();
-	for (const request of [bob, late]) expect(request.active.peek()?.identity).toBe(moved);
-	for (const request of [alice, bob, late]) request.close();
-	again.close();
-	claim.close();
-	origin.close();
-});
-
-// Each live job keeps the identity it bound; only one carrying the claim's current identity moves
-// the claim when it ends.
-test("one job ending leaves another job's identity alone", async () => {
-	const origin = new Producer();
-	const claim = origin.claim(Path.from("room"));
-	const minted = claim.identity;
+	const routing = claim.identity;
 	const requests = claim.requested();
 	const jobs = [];
 	for (const name of ["alice", "bob"]) {
@@ -1262,28 +1384,26 @@ test("one job ending leaves another job's identity alone", async () => {
 	}
 	const [alice, bob] = jobs;
 	await settle();
-	expect(bob.job.identity).toBe(minted);
+	expect(alice.job.identity).not.toBe(routing);
+	expect(bob.job.identity).not.toBe(alice.job.identity);
+	const identity = bob.job.identity;
 
 	alice.job.close();
-	const moved = claim.identity;
-	expect(moved).not.toBe(minted);
+	expect(claim.identity).toBe(routing);
 	await settle();
-	expect(bob.job.identity).toBe(minted);
+	expect(bob.job.identity).toBe(identity);
 	expect(bob.request.closed.peek()).toBeUndefined();
-	expect(bob.request.active.peek()?.identity).toBe(minted);
-	const again = origin.request(Path.from("room/bob"));
-	expect(again.active.peek()?.identity).toBe(minted);
+	expect(bob.request.active.peek()?.identity).toBe(identity);
 
 	bob.job.close();
-	expect(claim.identity).toBe(moved);
+	expect(claim.identity).toBe(routing);
 	for (const { request } of jobs) request.close();
-	again.close();
 	claim.close();
 	origin.close();
 });
 
-// A claim naming a stable identity keeps it for answers it serves; its jobs mint their own.
-test("a claim naming its identity gives each job a fresh one", async () => {
+// Named identities stay as named: a claim's, whatever its jobs do, and a job's.
+test("named identities stay named", async () => {
 	const origin = new Producer();
 	const stable = Identity.parse("stable");
 	const claim = origin.claim(Path.from("room"), { identity: { id: stable, epoch: 1n } });
@@ -1291,10 +1411,11 @@ test("a claim naming its identity gives each job a fresh one", async () => {
 	const request = origin.request(Path.from("room/alice"));
 	const pending = (await requests.next()).value;
 	if (!pending) throw new Error("expected a request");
-	const job = pending.route();
+	const named = Identity.parse("named");
+	const job = pending.route({ identity: { id: named, epoch: 0n } });
 	await settle();
-	expect(job.identity).not.toBe(stable);
-	expect(request.active.peek()?.identity).toBe(job.identity);
+	expect(job.identity).toBe(named);
+	expect(request.active.peek()?.identity).toBe(named);
 	job.close();
 	expect(claim.identity).toBe(stable);
 	request.close();
@@ -1302,12 +1423,12 @@ test("a claim naming its identity gives each job a fresh one", async () => {
 	origin.close();
 });
 
-// A claim moving on after a job ends keeps the answers it served from held broadcasts: a later
-// request for a held path is answered again without asking the handler, under the new identity.
-test("a claim moving on keeps its held answers", async () => {
+// A job's end leaves the answers its claim served from held broadcasts: a reader of one keeps it,
+// and a later request for its path is answered again without asking the handler.
+test("a job's end keeps the claim's held answers", async () => {
 	const origin = new Producer();
 	const claim = origin.claim(Path.from("room"));
-	const minted = claim.identity;
+	const routing = claim.identity;
 	const requests = claim.requested();
 	const held = new BroadcastProducer();
 	defined(held.createTrack("data")).writeFrame({
@@ -1323,19 +1444,17 @@ test("a claim moving on keeps its held answers", async () => {
 	if (!pending) throw new Error("expected a request");
 	const job = pending.route();
 	await settle();
-	expect(reader.active.peek()?.identity).toBe(minted);
+	expect(reader.active.peek()?.identity).toBe(routing);
 
 	job.close();
-	expect(claim.identity).not.toBe(minted);
 	await settle();
-	// The reader resolved under the old identity keeps its broadcast.
 	expect(reader.closed.peek()).toBeUndefined();
 	const track = reader.active.peek()?.track("data").subscribe().ordered();
-	expect(await track?.readString()).toBe("held");
+	expect(await track?.readFrame().then(frameText)).toBe("held");
 	const later = origin.request(Path.from("room/held"));
-	expect(later.active.peek()?.identity).toBe(claim.identity);
+	expect(later.active.peek()?.identity).toBe(routing);
 	const again = later.active.peek()?.track("data").subscribe().ordered();
-	expect(await again?.readString()).toBe("held");
+	expect(await again?.readFrame().then(frameText)).toBe("held");
 
 	track?.close();
 	again?.close();

@@ -13,7 +13,7 @@ function setup(maxDelay = 100) {
 	const installed = clock.install();
 	// Drain the in-memory readers and their continuations without moving time.
 	const flush = () => clock.advance(Duration.ZERO);
-	const track = new Track.Producer("video").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	const track = new Track.Producer("video", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe(within(Duration.millis(maxDelay))), {
 		format: new Format("video"),
 		delay: { min: null, max: Duration.millis(maxDelay) },
@@ -75,7 +75,7 @@ for (const emptySuccessor of [false, true]) {
 				empty.finish();
 				await flush();
 			}
-			stale.abort(new NetError.Stream(StreamCode.Old));
+			hooks.abortGroup(stale, new NetError.Stream(StreamCode.Old));
 			await flush();
 			expect(results).toEqual([]);
 

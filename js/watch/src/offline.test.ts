@@ -9,12 +9,13 @@ import { Effect, Signal } from "@moq/signals";
 import { key } from "../../json/src/key.test-util.ts";
 import { accept, connect } from "../../net/src/connection/index.ts";
 import * as Lite from "../../net/src/lite/index.ts";
-import { createMockTransportPair, waitFor } from "../../net/src/mock.ts";
-import { Broadcast } from "./broadcast";
+import { createMockTransportPair } from "../../net/src/mock.ts";
+import { Broadcast } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
-import type MoqWatch from "./element";
-import { offlineIndicator } from "./ui/components/offline-indicator";
-import { refusedIndicator } from "./ui/components/refused-indicator";
+import type MoqWatch from "./element.ts";
+import { offlineIndicator } from "./ui/components/offline-indicator.ts";
+import { refusedIndicator } from "./ui/components/refused-indicator.ts";
+import { waitFor } from "./wait-for.test-util.ts";
 
 const url = new URL("https://relay.example/room");
 
@@ -115,7 +116,7 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 	// `@moq/ui` defines a custom element at import, so give it a base class first.
 	const element = globalThis.HTMLElement;
 	globalThis.HTMLElement ??= class {} as unknown as typeof HTMLElement;
-	const { liveBadge } = await import("./ui/components/live-badge");
+	const { liveBadge } = await import("./ui/components/live-badge.ts");
 
 	const effect = new Effect();
 	type Made = (typeof made)[number];
@@ -123,13 +124,14 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 		const badge = liveBadge(effect, watch, state) as unknown as Made;
 		const offline = offlineIndicator(effect, watch) as unknown as Made;
 		const refused = refusedIndicator(effect, watch) as unknown as Made;
-		const flush = async () => {
-			for (let i = 0; i < 5; i++) await Promise.resolve();
-		};
-
 		for (const status of ["connecting", "disconnected"]) {
 			(watch.connection.status as Signal<string>).set(status);
-			await flush();
+			await waitFor(
+				() =>
+					badge.dataset.variant === (status === "connecting" ? "connecting" : "error") &&
+					offline.style.display === "none",
+				(value) => value,
+			);
 			expect(badge.dataset.variant).toBe(status === "connecting" ? "connecting" : "error");
 			expect(badge.style.display).toBe("");
 			expect(offline.style.display).toBe("none");
@@ -137,14 +139,21 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 
 		// Connected, with the relay's announcements still on their way.
 		(watch.connection.status as Signal<string>).set("connected");
-		await flush();
+		await waitFor(
+			() => badge.dataset.variant === "connecting" && offline.style.display === "none",
+			(value) => value,
+		);
 		expect(badge.dataset.variant).toBe("connecting");
 		expect(offline.style.display).toBe("none");
 
 		// The relay refused the token, so the loop stopped.
 		(watch.connection.status as Signal<string>).set("disconnected");
 		(watch.connection.error as Signal<Error | undefined>).set(new Error("unauthorized"));
-		await flush();
+		await waitFor(
+			() =>
+				refused.style.display === "" && made.some((el) => el.textContent === "Could not connect: unauthorized"),
+			(value) => value,
+		);
 		expect(refused.style.display).toBe("");
 		expect(made.some((el) => el.textContent === "Could not connect: unauthorized")).toBe(true);
 		expect(offline.style.display).toBe("none");

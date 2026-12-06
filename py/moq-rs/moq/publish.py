@@ -86,9 +86,22 @@ class GroupProducer:
         """
         self._inner.finish_at(end)
 
-    def abort(self, error_code: int) -> None:
-        """Abort this group with an application error code."""
-        self._inner.abort(error_code)
+    def abort(self) -> None:
+        """Give up this copy of the group for now.
+
+        Its readers end with a cancel, and a reader still owed it asks the track's requests for it
+        again. A finished group only releases this handle. Use :meth:`skip` for a group that will
+        never exist.
+        """
+        self._inner.abort()
+
+    def skip(self) -> None:
+        """Give up this group for good: it will never be produced.
+
+        Its readers end with a skip, and creating it again fails. Raises ``moq.Error.Closed`` once
+        the group finished, since it was produced after all.
+        """
+        self._inner.skip()
 
 
 class TrackDemand:
@@ -116,8 +129,9 @@ class TrackDemand:
         """Wait for ``wanted`` to change and return it. The first call returns at once.
 
         End a track nobody wants by dropping every reference to its producer (``del producer``)
-        once this returns ``False``: a reader that joined since is served by the next request
-        for the track while a request handler is live.
+        once this returns ``False``: a reader that joined since reads ``Dropped``, unless the
+        producer served a track request and a request handler is live, which the next request
+        for the track then serves.
         """
         return await self._inner.wanted_changed()
 
@@ -130,6 +144,10 @@ class TrackDemand:
         that starts with a keyframe or a snapshot.
         """
         await self._inner.refresh()
+
+    def cancel(self) -> None:
+        """Cancel all current and future :meth:`wanted_changed` and :meth:`refresh` calls. Terminal."""
+        self._inner.cancel()
 
 
 class TrackProducer:
@@ -158,27 +176,6 @@ class TrackProducer:
         """
         return GroupProducer(self._inner.append_group(Frame(payload, timestamp)._ffi()))
 
-    def skip_to(self, end: int) -> None:
-        """Declare that no group below ``end`` the track has not already produced ever will be.
-
-        A gap appended at the head, as :meth:`append_group` at ``end`` would leave: readers move
-        past it, and creating a group there then fails. An ``end`` at or below an earlier append
-        or skip skips nothing. To skip groups below the newest one, use
-        :meth:`TrackRequests.skip_groups`.
-        """
-        self._inner.skip_to(end)
-
-    def drop_to(self, end: int) -> None:
-        """Declare that this track has no group below ``end`` it has not already produced.
-
-        Each drops as not found at the head, the counterpart of :meth:`skip_to`: readers move past
-        it. Unlike a skip it says nothing of whether a group ever existed, so a relay still caching
-        one keeps serving it, and a drop is not final: :meth:`TrackRequests.create_group` may
-        create one again. Appends then skip only from ``end``. A group already skipped or dropped
-        keeps its verdict, and an ``end`` at or below an earlier append, skip, or drop drops nothing.
-        """
-        self._inner.drop_to(end)
-
     def write_frame(self, payload: bytes, timestamp: Timestamp) -> None:
         """Write a single-frame group with its presentation timestamp.
 
@@ -200,19 +197,29 @@ class TrackProducer:
 
         return TrackConsumer(self._inner.consume(_subscription(subscription)))
 
-    def abort(self, error_code: int) -> None:
-        """Abort this track with an application error code."""
-        self._inner.abort(error_code)
+    def close(self) -> None:
+        """Release the track without finishing it, without waiting for garbage collection.
+
+        A track nobody wants ends cleanly, and a reader that still does reads ``Dropped`` unless
+        this track served a request, which the broadcast's next request for it then serves while a
+        request handler is live. A finished track lives on in its broadcast. Later calls raise
+        ``moq.Error.Closed``; closing again is a no-op.
+        """
+        self._inner.close()
 
     def finish(self) -> None:
         """Finish publishing and flush a clean end to subscribers.
 
-        The handle remains so :meth:`abort` can still run.
+        The end lands past the highest group ``requests().drop_groups`` gave up above the
+        newest one. The handle remains for groups below the end until :meth:`close`.
         """
         self._inner.finish()
 
     def finish_at(self, final_start: int) -> None:
-        """Declare the exclusive final group start ahead of the live edge."""
+        """Declare the exclusive final group start ahead of the live edge.
+
+        Fails at or below a group ``requests().drop_groups`` gave up.
+        """
         self._inner.finish_at(final_start)
 
 
@@ -259,7 +266,7 @@ class Fill:
 
     Call :meth:`accept` for each group you have and :meth:`drop_groups` for the rest, one
     group at a time as :meth:`wanted_changed` yields them; :meth:`wanted` names what is still
-    owed, in the fill's order. Dropping the fill names
+    owed, in the fill's order. Dropping or cancelling the fill names
     whatever is left as dropped while a reader still wants it; once nobody does, it is
     withdrawn, so stop serving it once :meth:`wanted` is ``None``. Stop serving a single group
     when :meth:`unwanted` returns for it, and move on to :meth:`wanted`. Serve the fills you
@@ -281,19 +288,22 @@ class Fill:
 
     @property
     def priority(self) -> int:
-        """The most urgent delivery priority among the readers waiting on it."""
+        """The most urgent delivery priority among the readers waiting on it.
+
+        Raises ``moq.Error.Cancelled`` after :meth:`cancel`.
+        """
         return self._inner.priority()
 
     @property
     def order(self) -> MoqOrder:
-        """Which end to fill first."""
+        """Which end to fill first now; raises ``Error.Cancelled`` after :meth:`cancel`."""
         return self._inner.order()
 
     def wanted(self) -> int | None:
         """The next group still owed in the fill's order.
 
-        ``None`` once every group is answered or no reader waits on the fill. It does not wait
-        for the readers; :meth:`wanted_changed` does.
+        ``None`` once every group is answered, no reader waits on the fill, or it was cancelled.
+        It does not wait for the readers; :meth:`wanted_changed` does.
         """
         return self._inner.wanted()
 
@@ -322,13 +332,22 @@ class Fill:
     def is_wanted(self, start: int) -> bool:
         """Whether a reader still waits for group ``start`` from this fill.
 
-        False once every reader took it or narrowed past it, or nobody waits on the fill.
+        False once every reader took it or narrowed past it, nobody waits on the fill, or it
+        was cancelled.
         """
         return self._inner.is_wanted(start)
 
     async def unwanted(self, start: int) -> None:
         """Wait until no reader waits for group ``start`` from this fill, so stop serving it."""
         await self._inner.unwanted(start)
+
+    def cancel(self) -> None:
+        """Release the fill now rather than when this handle is collected. Terminal.
+
+        Whatever is left is named dropped while a reader still wants it. Current and future
+        waits raise ``moq.Error.Cancelled``; groups already accepted keep filling.
+        """
+        self._inner.cancel()
 
 
 class TrackRequests(_Stream[Fill]):
@@ -346,10 +365,10 @@ class TrackRequests(_Stream[Fill]):
     async def requested_fill(self) -> Fill | None:
         """Wait for the next fill.
 
-        Raises the abort's error once the track is aborted. ``None`` is for a track no reader
-        can ask a fill of again, which this handler never sees yet: it holds the track open, so
-        a finished or released track keeps asking while readers do. Call :meth:`cancel` to stop
-        serving it.
+        Raises the abort's error once the track is aborted. ``None`` once the track ends: when
+        its producer closes unfinished, or for a finished track, which its broadcast keeps for
+        late readers, when the broadcast closes. This handler doesn't keep the track open, so a
+        fill loop ends with it. Call :meth:`cancel` to stop serving it sooner.
         """
         fill = await self._inner.requested_fill()
         return None if fill is None else Fill(fill)
@@ -367,7 +386,8 @@ class TrackRequests(_Stream[Fill]):
         """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
 
         Below the newest group or not: readers move past them. A skip is final: creating a group
-        there then fails, while a group already written keeps what it is.
+        there then fails, while a group already finished keeps what it is and one still being
+        written ends skipped.
         """
         self._inner.skip_groups(start, end)
 
@@ -376,7 +396,9 @@ class TrackRequests(_Stream[Fill]):
 
         Below the newest group or not: each drops as not found, so readers move past it. Unlike a
         skip it says nothing of whether a group ever existed, and a drop is not final:
-        :meth:`create_group` may create one again. A group already written keeps what it is.
+        :meth:`create_group` may create one again, though a reader the drop already moved past
+        never sees it. A group already written keeps what it is. Once the track's end is
+        declared, naming a group at or past it raises and records nothing.
         """
         self._inner.drop_groups(start, end)
 

@@ -60,7 +60,7 @@ impl Target for Fixed {
 }
 
 fn version() -> crate::Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 /// Run an in-memory MoQ handshake, returning the client and server sessions.
@@ -497,7 +497,7 @@ async fn an_early_goaway_establishes_the_session_it_drains() {
 	drop(server);
 }
 
-/// On a version that answers the connection credential (moq-lite-07-wip), uptime is no
+/// On a version that answers the connection credential (moq-lite-07), uptime is no
 /// answer: a session up well past the healthy bar without its AUTH_OK is never established,
 /// and its close ends the policy as a refusal.
 #[kio::test]
@@ -820,11 +820,14 @@ async fn an_ended_auth_handle_ends_the_policy() {
 		!run.accepts.is_empty()
 	})
 	.await;
-	tokens.handle().abort(Error::App(9));
+	tokens.handle().abort(Error::Stream(crate::StreamError::App(9)));
 	run.servers.clear();
 	let ended = drive(&mut machine, &[(peer, Peer::Serve)], &mut run, |_| false).await;
 	assert!(
-		matches!(ended, Some(Err(TestError::Net(Error::App(9))))),
+		matches!(
+			ended,
+			Some(Err(TestError::Net(Error::Stream(crate::StreamError::App(9)))))
+		),
 		"the policy kept redialing on an ended auth handle"
 	);
 	assert_eq!(run.accepts.len(), 1);
@@ -1159,7 +1162,9 @@ async fn a_handoff_restart_redials_once_until_the_session_closes() {
 	assert_eq!(settle(&mut machine).await, ["retired"], "the policy left the session");
 	assert_eq!(run.dials.len(), 2, "redialed the draining process again");
 
-	run.servers.remove(1).abort(Error::GoawayTimeout);
+	run.servers
+		.remove(1)
+		.abort(Error::Session(crate::SessionError::GoawayTimeout));
 	run.events.clear();
 	drive(&mut machine, &[(peer, Peer::Serve)], &mut run, |run| {
 		run.accepts.len() == 3

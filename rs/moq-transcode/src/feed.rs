@@ -382,7 +382,7 @@ mod tests {
 	/// A feed of a 320x240 avc3 source track named `video`, decoded in software.
 	fn feed(source: &moq_net::broadcast::Producer) -> Feed {
 		let mut config = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -488,8 +488,7 @@ mod tests {
 		let lost = media_group(&track, Open::Append, frames(60, 2));
 		assert_eq!(next_seen(&mut listener).await, Seen::Skip(1..60 * FRAME));
 		assert_eq!(next_seen(&mut listener).await, Seen::Group(60 * FRAME));
-		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		lost.abort();
 		assert_eq!(next_seen(&mut listener).await, Seen::Lost);
 
 		let last = media_group(&track, Open::Append, frames(150, 2));

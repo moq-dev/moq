@@ -195,7 +195,7 @@ async fn settle() {
 /// the reader gets every header, and neither hop carries a payload.
 #[kio::test]
 async fn metadata_crosses_lite07_hops_without_payload() {
-	let chain = chain("moq-lite-07-wip", "moq-lite-07-wip").await;
+	let chain = chain("moq-lite-07", "moq-lite-07").await;
 	write_group(&chain.track, 0);
 	let mut sub = meta(&chain.remote, None).await;
 	assert_eq!(read_headers(&mut sub).await, (0, vec![(BIG as u64, 0), (0, 1)]));
@@ -210,7 +210,7 @@ async fn metadata_crosses_lite07_hops_without_payload() {
 /// hop alone and serves its lite-07 reader the headers.
 #[kio::test]
 async fn metadata_pulls_payload_only_across_an_older_hop() {
-	let chain = chain("moq-lite-06", "moq-lite-07-wip").await;
+	let chain = chain("moq-lite-06", "moq-lite-07").await;
 	write_group(&chain.track, 0);
 	let mut sub = meta(&chain.remote, None).await;
 	// A lite-06 hop drops timestamps: each frame takes its group's key.
@@ -227,7 +227,7 @@ async fn metadata_pulls_payload_only_across_an_older_hop() {
 /// one track share the one payload subscription and copy: the payload crosses that hop once.
 #[kio::test]
 async fn metadata_shares_the_payload_subscription_across_an_older_hop() {
-	let chain = chain("moq-lite-06", "moq-lite-07-wip").await;
+	let chain = chain("moq-lite-06", "moq-lite-07").await;
 	let mut payload = kio::clock::timeout(TIMEOUT, chain.remote.track("video").unwrap().subscribe(None))
 		.await
 		.expect("subscribe timeout")
@@ -265,7 +265,7 @@ async fn metadata_shares_the_payload_subscription_across_an_older_hop() {
 /// while no payload crosses any hop.
 #[kio::test]
 async fn metadata_outlives_the_payload_reader_without_payload() {
-	let chain = chain("moq-lite-07-wip", "moq-lite-07-wip").await;
+	let chain = chain("moq-lite-07", "moq-lite-07").await;
 	write_group(&chain.track, 0);
 	let mut payload = kio::clock::timeout(TIMEOUT, chain.remote.track("video").unwrap().subscribe(None))
 		.await
@@ -305,7 +305,7 @@ async fn metadata_outlives_the_payload_reader_without_payload() {
 /// the payload over the hop above it.
 #[kio::test]
 async fn metadata_over_an_older_session_reads_headers() {
-	let chain = chain("moq-lite-07-wip", "moq-lite-06").await;
+	let chain = chain("moq-lite-07", "moq-lite-06").await;
 	write_group(&chain.track, 0);
 	let mut sub = meta(&chain.remote, None).await;
 	assert_eq!(read_headers(&mut sub).await, (0, vec![(BIG as u64, 0), (0, 0)]));
@@ -322,7 +322,7 @@ async fn metadata_over_an_older_session_reads_headers() {
 /// it reached and skips to its first missing frame, while the metadata subscription reads on.
 #[kio::test]
 async fn payload_subscription_continues_from_a_metadata_position() {
-	let chain = chain("moq-lite-07-wip", "moq-lite-07-wip").await;
+	let chain = chain("moq-lite-07", "moq-lite-07").await;
 	let mut sub = meta(&chain.remote, None).await;
 	let mut group = chain
 		.track
@@ -397,7 +397,7 @@ async fn payload_subscription_continues_from_a_metadata_position() {
 #[kio::test]
 async fn metadata_history_fill_carries_no_payload() {
 	let info = timed().with_max_age(Duration::from_secs(60));
-	let chain = chain_with("moq-lite-07-wip", "moq-lite-07-wip", info).await;
+	let chain = chain_with("moq-lite-07", "moq-lite-07", info).await;
 	for at in [0, 10, 20] {
 		write_group(&chain.track, at);
 	}
@@ -415,32 +415,50 @@ async fn metadata_history_fill_carries_no_payload() {
 	assert_eq!(sent(&chain.downstream), (0, 0), "the relay sent payload");
 }
 
-/// A compressed track's headers name each frame's plain size, read from a local payload copy
-/// and from a lite-07 metadata copy alike.
+/// A compressed track exposes each frame's declared plain size before its payload finishes.
 #[kio::test]
 async fn metadata_names_a_compressed_frame_by_its_plain_size() {
 	let info = timed().with_compression(crate::track::Compression::Deflate);
-	let chain = chain_with("moq-lite-07-wip", "moq-lite-07-wip", info.clone()).await;
+	let chain = chain_with("moq-lite-07", "moq-lite-07", info.clone()).await;
 	let local = crate::broadcast::Info::new().produce();
 	let track = local.create_track("video", info).unwrap();
 	let mut remote = meta(&chain.remote, None).await;
 	let mut near = meta(&local.consume(), None).await;
-	for producer in [&chain.track, &track] {
-		let mut group = producer.append_next().unwrap();
-		group
-			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'z'; BIG]))
+	for (producer, subscriber) in [(&chain.track, &mut remote), (&track, &mut near)] {
+		let timestamp = Timestamp::from_millis(0).unwrap();
+		let mut frame = producer
+			.append_frame(crate::frame::Info {
+				timestamp,
+				size: BIG as u64,
+			})
 			.unwrap();
-		group.finish().unwrap();
+		let mut read = recv(subscriber).await;
+		assert_eq!(read.end(), None);
+		let header = kio::clock::timeout(TIMEOUT, read.next_header())
+			.await
+			.expect("header should arrive before the payload")
+			.unwrap()
+			.unwrap();
+		assert_eq!((header.size, header.timestamp), (BIG as u64, timestamp));
+
+		frame.write(vec![b'z'; BIG]).unwrap();
+		let mut group = frame.finish().unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"end".as_slice()))
+			.unwrap();
+		group.finish_at(2).unwrap();
+		let header = read.next_header().await.unwrap().unwrap();
+		assert_eq!((header.size, header.timestamp.value()), (3, 1));
+		assert!(read.next_header().await.unwrap().is_none());
+		assert_eq!(read.end(), Some(2));
 	}
-	assert_eq!(read_headers(&mut remote).await, (0, vec![(BIG as u64, 0)]));
-	assert_eq!(read_headers(&mut near).await, (0, vec![(BIG as u64, 0)]));
 	drop(track.finish());
 }
 
 /// Dropping the last metadata reader ends its subscription on every hop.
 #[kio::test]
 async fn dropping_a_metadata_reader_closes_its_subscriptions() {
-	let chain = chain("moq-lite-07-wip", "moq-lite-07-wip").await;
+	let chain = chain("moq-lite-07", "moq-lite-07").await;
 	write_group(&chain.track, 0);
 	let mut sub = meta(&chain.remote, None).await;
 	read_headers(&mut sub).await;

@@ -44,7 +44,7 @@ fn paces_probe(controller: &dyn congestion::Controller) -> bool {
 /// its probes at
 pub(super) fn report_target(controller: &mut dyn congestion::Controller, bytes_per_second: u64) {
 	#[cfg(feature = "lab")]
-	controller.on_probe_target(bytes_per_second);
+	controller.on_probe_target(std::num::NonZeroU64::new(bytes_per_second));
 	#[cfg(not(feature = "lab"))]
 	let _ = (controller, bytes_per_second);
 }

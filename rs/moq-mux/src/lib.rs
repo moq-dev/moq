@@ -58,6 +58,7 @@ pub mod json;
 mod linger;
 mod pace;
 pub mod rate;
+pub mod report;
 pub mod select;
 mod source;
 mod start;
@@ -70,3 +71,8 @@ pub use ingest::Ingest;
 pub use linger::Linger;
 pub use pace::Pacer;
 pub use source::{Binding, Source};
+
+/// The track opener a [`Binding`] hands out, awaited through [`kio::Pending`].
+pub mod binding {
+	pub use crate::source::Open;
+}

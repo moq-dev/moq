@@ -52,9 +52,8 @@
 //!   [`configure_socket`] on it first: [`Server`] does, and its keepalive is what
 //!   reaps a play session whose viewer vanished without closing.
 //!
-//! Pure Rust: the RTMP handshake, chunk codec, and session state machine live in
-//! the vendored `rml` module (forks of `rml_rtmp` and `rml_amf0`), with no librtmp or ffmpeg
-//! dependency.
+//! Pure Rust: the RTMP handshake, chunk codec, and session state machines come from
+//! [`kodecs_rtmp`], with no librtmp or ffmpeg dependency.
 
 #![warn(missing_docs)]
 
@@ -63,18 +62,15 @@ use std::time::Duration;
 mod dial;
 mod error;
 mod flv;
-#[cfg(any(test, feature = "fuzz"))]
-pub mod fuzz;
 mod metadata;
+#[cfg_attr(not(test), expect(dead_code, reason = "no ingest path paces its reads with it yet"))]
 mod receive;
-// Vendored forks of rml_rtmp and rml_amf0; see the module docs.
-mod rml;
 mod server;
+mod session;
 
 /// Default FLV release delay and stalled-group budget.
 const DEFAULT_DELAY: Duration = Duration::from_millis(500);
 
 pub use dial::{Client, Connect, Pull, Push};
 pub use error::{Error, Result};
-pub use receive::Receive;
 pub use server::{Conn, Export, Import, Play, Publish, Request, Server, Stream, Tls, configure_socket};

@@ -6,7 +6,9 @@
 //! id, so a worker-per-core listener keeps each connection on the socket that
 //! owns it; [`cpu`] pins those workers; [`udp`] (forked from quinn-udp) sends
 //! and receives with GSO, GRO, and ECN; [`demux`] splits one socket's datagrams
-//! between QUIC and the WebRTC media path; [`fd`] passes open sockets to a
+//! between QUIC and the WebRTC media path. On Linux,
+#![cfg_attr(target_os = "linux", doc = "[`fd`] passes open sockets to a")]
+#![cfg_attr(not(target_os = "linux"), doc = "`fd` passes open sockets to a")]
 //! successor process, which serves a handed-off group beside its predecessor.
 //! Both `moq-tokio` and `moq-uring` build their worker groups on this crate, so
 //! the group-formation invariants live here once, in the group itself rather

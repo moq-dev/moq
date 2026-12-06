@@ -1,6 +1,6 @@
 import { expect, mock, test } from "bun:test";
 import { Signal } from "@moq/signals";
-import { Screen } from "./screen";
+import { Screen } from "./screen.ts";
 
 const settle = async () => {
 	for (let i = 0; i < 20; i++) await Promise.resolve();

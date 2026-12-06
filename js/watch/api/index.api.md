@@ -1,6 +1,8 @@
 # `@moq/watch`
 
 ```ts
+import { Catalog } from "@moq/msf";
+
 export namespace Audio {
 	export class Decoder {
 		constructor(props: Audio.DecoderProps);
@@ -83,6 +85,7 @@ export namespace Audio {
 		underruns: number;
 	}
 	export type Target = {
+		lang?: string;
 		name?: string;
 	};
 }
@@ -246,8 +249,8 @@ export namespace Text {
 }
 
 export namespace Video {
-	export { Backend } from "@moq/video";
-	export { Canvas } from "@moq/video";
+	export type Backend = "auto" | "webgpu" | "2d";
+	export type Canvas = HTMLCanvasElement | OffscreenCanvas;
 	export class Decoder {
 		constructor(props: Video.DecoderProps);
 		close(): void;
@@ -338,4 +341,6 @@ export namespace Video {
 }
 
 export function assets(url: string | URL): void;
+
+export function toHang(msf: Catalog, base?: Net.Path.Valid): Hang.Catalog.Root;
 ```

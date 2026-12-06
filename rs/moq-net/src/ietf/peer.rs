@@ -12,8 +12,7 @@ pub(crate) struct Peer {
 	pub cluster: cluster::Peer,
 
 	/// MoQ Solicit: whether the peer requires advertisements to be solicited, so an
-	/// unsolicited PUBLISH_NAMESPACE is unwanted. `None` when it declared nothing, which
-	/// is the one case where sending us one anyway is not a protocol violation.
+	/// unsolicited PUBLISH_NAMESPACE is unwanted. `None` when it declared nothing.
 	pub solicit: Option<bool>,
 
 	/// MoQ Hidden: whether the peer understands the HIDDEN parameter on

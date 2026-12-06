@@ -28,9 +28,10 @@ async function main() {
 
 		effect.spawn(async () => {
 			for (;;) {
-				const group = await effect.race(track.recvGroup());
+				const group = await effect.race([track.recvGroup()]);
 				if (!group) break;
-				console.log("received:", await group.readString());
+				const frame = await group.readFrame();
+				if (frame) console.log("received:", new TextDecoder().decode(frame.payload));
 			}
 		});
 	});

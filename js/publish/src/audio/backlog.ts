@@ -1,5 +1,5 @@
 import type { Duration } from "@moq/clock";
-import type { AudioFrame } from "./capture";
+import type { AudioFrame } from "./capture.ts";
 
 type Entry = { frame: AudioFrame; end: Duration; cut: boolean };
 

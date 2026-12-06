@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import { DropSet, Runs } from "./drops.ts";
-import { NotFound } from "./error.ts";
 import type { Run } from "./internal.ts";
 
 type Tagged = Run & { tag: number };
@@ -37,7 +36,7 @@ test("drops: clearing ranges in one pass matches clearing each", () => {
 
 test("drops: what a change replaced or forgot is reported since its revision, until it is cleared", () => {
 	const drops = new DropSet();
-	const hole = { error: new NotFound("gone") };
+	const hole = { reason: "drop" as const };
 	drops.set(0n, 10n, hole);
 	const before = drops.revision;
 	drops.set(4n, 6n);
@@ -57,7 +56,6 @@ test("drops: what a change replaced or forgot is reported since its revision, un
 
 test("drops: the keys given up, and those gone for good, from a key on stop where a walk of the runs stops", () => {
 	const drops = new DropSet();
-	const errors = [new NotFound("a"), new NotFound("b")];
 	let seed = 7;
 	const random = (below: number) => {
 		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -70,11 +68,15 @@ test("drops: the keys given up, and those gone for good, from a key on stop wher
 		if (random(5) === 0) drops.clear([{ start, end }]);
 		else if (random(4) === 0) drops.set(start, end);
 		else
-			drops.set(start, end, {
-				error: errors[random(2)],
-				skip: random(3) === 0 || undefined,
-				stale: random(3) === 0 ? 100 : undefined,
-			});
+			drops.set(
+				start,
+				end,
+				random(3) === 0
+					? { reason: "skip" }
+					: random(3) === 0
+						? { reason: "old", maxAge: 100 }
+						: { reason: random(2) === 0 ? "drop" : "old" },
+			);
 		for (let from = 0n; from < 72n; from++) {
 			let at = from;
 			for (const run of drops.overlapping(from, 1000n)) {
@@ -88,7 +90,7 @@ test("drops: the keys given up, and those gone for good, from a key on stop wher
 			for (const budget of [50, 500]) {
 				let gone = from;
 				for (const run of drops.overlapping(from, 1000n)) {
-					if (run.start > gone || (run.stale !== undefined && budget > run.stale)) break;
+					if (run.start > gone || (run.maxAge !== undefined && budget > run.maxAge)) break;
 					gone = run.end;
 				}
 				expect(drops.givenUp(from, gone, budget)).toBe(true);

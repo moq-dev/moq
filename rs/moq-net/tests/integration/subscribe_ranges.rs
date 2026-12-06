@@ -17,7 +17,7 @@ use support::harness::{MockConnectOptions, connect_mock};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Lite-05/06 copies refuse a range naming a key, which their upstream numbers by sequence.
-const LITE: &[&str] = &["moq-lite-07-wip"];
+const LITE: &[&str] = &["moq-lite-07"];
 
 const TRANSPORT: &[&str] = &["moq-transport-18", "moq-transport-22", "moq-transport-23"];
 
@@ -175,7 +175,7 @@ async fn sparse_ranges_reach_the_publisher_on_lite07() {
 			.unwrap();
 		let asked = track.subscription().expect("the publisher holds the demand").ranges;
 		match *version {
-			"moq-lite-07-wip" => assert_eq!(asked, sparse, "{version}"),
+			"moq-lite-07" => assert_eq!(asked, sparse, "{version}"),
 			_ => assert_eq!(asked.len(), 1, "{version}: one span, got {asked:?}"),
 		}
 
@@ -195,7 +195,7 @@ async fn sparse_ranges_reach_the_publisher_on_lite07() {
 /// edge, not every group from the oldest, directly or through a relay.
 #[kio::test]
 async fn a_live_viewer_asks_lite07_upstream_for_the_live_edge() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	for relay in [false, true] {
 		let publisher = produce_origin(1);
 		let broadcast = publisher
@@ -463,11 +463,7 @@ async fn draft22_carries_time_ends_as_group_ids() {
 		seen.sort_unstable();
 		assert_eq!(seen, [2, 3, 5]);
 		reader
-			.update(initial.with_ranges([Range {
-				start: moq_net::track::Start::Time(0),
-				end: Some(2),
-				..Default::default()
-			}]))
+			.update(initial.with_ranges([Range::from(moq_net::track::Start::Time(0)).with_end(2)]))
 			.unwrap();
 		let mut got = vec![next(&mut reader).await.unwrap(), next(&mut reader).await.unwrap()];
 		got.sort_unstable();
@@ -488,11 +484,7 @@ async fn draft22_carries_time_ends_as_group_ids() {
 	// A cold copy holds none of the groups the end names.
 	let fixture = range_fixture(false).await;
 	let requested = Subscription::default()
-		.with_ranges([Range {
-			start: moq_net::track::Start::Time(0),
-			end: Some(2),
-			..Default::default()
-		}])
+		.with_ranges([Range::from(moq_net::track::Start::Time(0)).with_end(2)])
 		.with_max(None);
 	let mut reader = subscribe(&fixture.remote, requested).await;
 	let mut got = read_all(&mut reader).await;
@@ -567,11 +559,7 @@ async fn draft18_updates_narrow_then_widen() {
 			.unwrap();
 		// Group 5 is the newest, so until a later one starts it holds time 6: the narrowed
 		// range still asks from it.
-		let narrowed = Range {
-			start: moq_net::track::Start::Time(5),
-			end: Some(6),
-			..Default::default()
-		};
+		let narrowed = Range::from(moq_net::track::Start::Time(5)).with_end(6);
 		kio::clock::timeout(
 			TIMEOUT,
 			kio::wait(|waiter| {
@@ -856,7 +844,7 @@ async fn a_covered_bounded_subscription_stays_open() {
 async fn a_relay_with_holes_answers_a_wide_past_range_plus_live() {
 	// With no budget only SUBSCRIBE_DROP settles the holes, so that path is tested on its own.
 	for budget in [None, Some(BUDGET)] {
-		holes_through_a_relay("moq-lite-07-wip", budget).await;
+		holes_through_a_relay("moq-lite-07", budget).await;
 	}
 }
 
@@ -881,7 +869,7 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 				.unwrap();
 			if key == DROPPED {
-				group.abort(moq_net::Error::App(1)).unwrap();
+				group.abort();
 				continue;
 			}
 			group.finish().unwrap();
@@ -959,9 +947,5 @@ async fn holes_through_a_relay(version: &str, budget: Option<Duration>) {
 
 /// The groups keyed in `range`, as a time range: a time end is the last key it holds.
 fn keys(range: std::ops::Range<u64>) -> Range {
-	Range {
-		start: moq_net::track::Start::Time(range.start),
-		end: Some(range.end - 1),
-		..Default::default()
-	}
+	Range::from(moq_net::track::Start::Time(range.start)).with_end(range.end - 1)
 }

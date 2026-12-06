@@ -107,6 +107,8 @@ export const StreamCode = Object.freeze({
 	Evicted: 0x35 as StreamCode,
 	/** A frame declared a payload larger than the receiver accepts. */
 	FrameTooLarge: 0x38 as StreamCode,
+	/** A frame ended at a different size than declared. */
+	WrongSize: 0x37 as StreamCode,
 	/** The broadcast is neither announced nor served, so there is no route to it. */
 	Unroutable: 0x36 as StreamCode,
 	/** The grant does not cover this request, or no longer does. The session stays up. */
@@ -223,7 +225,7 @@ export class TooFarBehind extends Stream {
  * A frame is larger than a group can cache, so appending it would exceed the budget by itself.
  *
  * Raised locally by a frame write, and decoded from a moq-lite peer's `FRAME_TOO_LARGE` reset.
- * Mirrors the Rust `Error::FrameTooLarge`, which rejects the same frame before touching any state.
+ * Mirrors the Rust `StreamError::FrameTooLarge`, which rejects the same frame before touching any state.
  *
  * @public
  */
@@ -260,7 +262,7 @@ export class GroupTooLarge extends Stream {
  * on a track that has one, or a group's first frame starting before the group below it.
  *
  * Raised locally by a frame or datagram write, and decoded from a moq-lite peer's
- * `TIMESTAMP_MISMATCH` reset. Mirrors the Rust `Error::TimestampMismatch`.
+ * `TIMESTAMP_MISMATCH` reset. Mirrors the Rust `StreamError::TimestampMismatch`.
  *
  * @public
  */
@@ -461,8 +463,8 @@ export function retry(err: unknown): Retry {
 /**
  * A group was created at a start its track declared skipped.
  *
- * A skip says the start will never be produced, so it is final. See the track producer's
- * `skipTo` and its `Requests.skipGroups`. Mirrors the Rust `Error::Skipped`.
+ * A skip says the start will never be produced, so it is final. See the group producer's
+ * `skip`, the gaps an append leaves, and `Requests.skipGroups`. Mirrors the Rust `Error::Skipped`.
  *
  * @public
  */

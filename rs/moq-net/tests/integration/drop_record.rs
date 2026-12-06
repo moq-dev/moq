@@ -22,7 +22,8 @@ const GROUPS: u64 = 10;
 /// Reaches groups 6 and up: group 5 ends at 6s, a full 3s behind the 9s edge.
 const NARROW: Duration = Duration::from_millis(2500);
 
-const LITE07: &str = "moq-lite-07-wip";
+const LITE06: &str = "moq-lite-06";
+const LITE07: &str = "moq-lite-07";
 
 fn origin(hop: u64, pool: cache::Pool) -> origin::Producer {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -269,7 +270,7 @@ async fn a_huge_run_settles_in_one_step() {
 			let mut wide = chain.subscribe(everything()).await;
 			write(&chain.source, 0);
 			if let Huge::Skipped = huge {
-				chain.source.skip_to(FAR);
+				chain.source.requests().skip_groups(1..FAR);
 			}
 			// Presented at its key, as a lite-07 group starts at its first frame.
 			write(&chain.source, FAR);
@@ -354,9 +355,8 @@ async fn reported_drop_through(versions: [&str; 2]) {
 		// The widened reader still wants the stale group, which a request of its own fills
 		// from upstream.
 		let want: BTreeSet<u64> = (0..GROUPS).collect();
-		// Widening a live join keeps where it started, past the groups B1 expired, so it takes
-		// back only the stale group above its start.
-		let widened: BTreeSet<u64> = [7].into();
+		// The join started at the oldest group, so widening takes back every group B1 expired.
+		let widened: BTreeSet<u64> = (0..5).chain([7]).collect();
 		first.update(reading(B2, [Range::ALL])).unwrap();
 		assert_eq!(received(&mut first).await, widened, "{name}: the widened reader");
 		let mut second = chain.subscribe(reading(B2, [Range::ALL])).await;
@@ -484,10 +484,11 @@ async fn an_ordered_reader_is_told_of_every_group_the_origin_evicted() {
 	const EXPIRY: Duration = Duration::from_secs(10);
 	const PAYLOAD: usize = 16 * 1024;
 	const WRITTEN: u64 = 4;
-	for versions in [[LITE07, LITE07]] {
+	for versions in [[LITE07, LITE07], [LITE06, LITE06]] {
 		kio::clock::timeout(TIMEOUT * 10, async {
-			// One stream of credit past the Announce Stream that lite-07 holds: group 0's, held from the relay,
-			// so the rest queue.
+			// One stream of credit past the Announce Stream that lite-07 holds, taken by whichever
+			// group the origin serves first and held from the relay, so the rest queue. On
+			// lite-06 the relay reads the evicted groups as superseded, under no budget.
 			let credit = 2;
 			let chain = Chain::with_credit(versions, [expiring(EXPIRY), forever(), forever()], Some(credit)).await;
 			// A budget bounds the wait on a group a hop judged stale; none would fill it instead.
@@ -505,12 +506,6 @@ async fn an_ordered_reader_is_told_of_every_group_the_origin_evicted() {
 					))
 					.unwrap();
 				group.finish().unwrap();
-				// Newest first, the origin would serve the last written: let group 0 take the
-				// credit before the rest queue behind it. Time is simulated, so this only lets
-				// every task settle.
-				if key == 0 {
-					kio::clock::sleep(Duration::from_millis(1)).await;
-				}
 			}
 			// Nobody reads the queued groups, so the origin reclaims all but the newest.
 			kio::clock::sleep(EXPIRY * 3).await;
@@ -560,7 +555,7 @@ async fn a_run_dropped_before_the_first_group_settles_a_later_range() {
 	let mut reader = chain.subscribe(reading(None, [support::keys(0..)])).await;
 	for key in 0..2 {
 		let group = chain.source.append_group(Frame::new(at(key), &b"x"[..])).unwrap();
-		group.abort(moq_net::Error::App(1)).unwrap();
+		group.abort();
 	}
 	write(&chain.source, 2);
 	assert_eq!(received(&mut reader).await, [2].into());
@@ -664,7 +659,7 @@ async fn settle_even(writer: &track::Requests, runs: u64, stale: Option<Duration
 		None => {
 			for run in 0..runs {
 				let group = writer.create_group(Frame::new(at(2 * run), &b"x"[..])).unwrap();
-				group.abort(moq_net::Error::App(1)).unwrap();
+				group.abort();
 			}
 		}
 	}

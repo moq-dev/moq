@@ -6,6 +6,7 @@ import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { ProtocolViolation, StreamCode, StreamError } from "./error.ts";
 import type { Producer as GroupProducer } from "./group.ts";
+import { hooks } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
@@ -46,11 +47,11 @@ async function forward(
 				out?.finish();
 			} catch (err: unknown) {
 				failed(err);
-				out?.abort(asError(err));
+				if (out) hooks.abortGroup(out, asError(err));
 			}
 		}
 	})()
-		.catch((err: unknown) => video.abort(asError(err)))
+		.catch((err: unknown) => hooks.abortTrack(video, asError(err)))
 		.finally(() => writer.close());
 	return { copy, video };
 }
@@ -145,7 +146,7 @@ test("a violation on a forwarded track ends only that track downstream", async (
 		(await c.badReader.recvGroup())?.close();
 
 		// Another session's verdict on the track, as a group past its declared end gives.
-		defined(c.copies.get("bad")).abort(new ProtocolViolation("upstream broke the track"));
+		hooks.abortTrack(defined(c.copies.get("bad")), new ProtocolViolation("upstream broke the track"));
 		malformedTrack(await c.badReader.recvGroup().catch((err: unknown) => err));
 		await c.goodFlows(0n);
 	} finally {

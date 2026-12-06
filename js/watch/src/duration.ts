@@ -19,7 +19,7 @@ export function parseDuration(value: string): Duration | undefined {
 	if (!Number.isFinite(amount)) return undefined;
 	if (match[2] === undefined) return amount === 0 ? Duration.ZERO : undefined;
 
-	return Duration.millis(match[2] === "s" ? amount * 1000 : amount);
+	return match[2] === "s" ? Duration.secs(amount) : Duration.millis(amount);
 }
 
 /**
@@ -32,5 +32,9 @@ export function parseDuration(value: string): Duration | undefined {
  * @internal
  */
 export function formatDuration(value: Duration): string {
-	return `${value.asMillis()}ms`;
+	const millis = value.asMillis();
+	// Large millisecond counts stringify in scientific notation or overflow. At this
+	// magnitude every representable second is whole, so emit the full count with a unit.
+	if (millis >= 1e21) return `${BigInt(value.asSecs())}s`;
+	return `${millis}ms`;
 }

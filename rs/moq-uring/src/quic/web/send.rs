@@ -461,8 +461,6 @@ impl From<crate::quic::send::Error> for Error {
 				None => Error::InvalidStopped(code),
 			},
 			crate::quic::send::Error::Connection(e) => Error::Session(e.into()),
-			// Only datagrams fail otherwise, and they report a session error.
-			e => Error::Session(e.into()),
 		}
 	}
 }

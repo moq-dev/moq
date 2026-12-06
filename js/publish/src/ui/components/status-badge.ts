@@ -1,6 +1,6 @@
 import type { Effect } from "@moq/signals";
-import type MoqPublish from "../../element";
-import { Camera, Microphone } from "../../source";
+import type MoqPublish from "../../element.ts";
+import { Camera, type End, Microphone, type State } from "../../source/index.ts";
 
 type Variant = "live" | "audio-only" | "video-only" | "warning" | "connecting" | "error";
 
@@ -9,12 +9,12 @@ function deriveStatus(
 	status: "connecting" | "connected" | "disconnected",
 	hasAudio: boolean,
 	hasVideo: boolean,
-	videoError: Error | undefined,
-	audioError: Error | undefined,
+	videoEnd: End["reason"] | undefined,
+	audioEnd: End["reason"] | undefined,
 ): { variant: Variant; text: string } {
-	if (videoError || audioError) {
-		const input = videoError && audioError ? "Camera and microphone" : videoError ? "Camera" : "Microphone";
-		const denied = [videoError, audioError].filter(Boolean).every((error) => error?.name === "NotAllowedError");
+	if (videoEnd || audioEnd) {
+		const input = videoEnd && audioEnd ? "Camera and microphone" : videoEnd ? "Camera" : "Microphone";
+		const denied = [videoEnd, audioEnd].filter(Boolean).every((reason) => reason === "dismissed");
 		return { variant: "error", text: `${input} ${denied ? "denied" : "failed"}` };
 	}
 	if (!url) return { variant: "error", text: "No URL" };
@@ -24,6 +24,11 @@ function deriveStatus(
 	if (!hasAudio && hasVideo) return { variant: "video-only", text: "Video only" };
 	if (hasAudio && !hasVideo) return { variant: "audio-only", text: "Audio only" };
 	return { variant: "live", text: "Live" };
+}
+
+// Why a device gave up, or undefined while it hasn't.
+function reason(state: State): End["reason"] | undefined {
+	return state.kind === "ended" ? state.reason : undefined;
 }
 
 /** Publishing status pill: Live / Audio only / Video only / Connecting / etc. */
@@ -44,20 +49,20 @@ export function statusBadge(parent: Effect, publish: MoqPublish): HTMLElement {
 		const audioSource = audioCapture ? effect.get(audioCapture.in.source) : undefined;
 		const videoCapture = effect.get(publish.video.in.capture);
 		const videoSource = videoCapture ? effect.get(videoCapture.in.source) : undefined;
-		const muted = effect.get(publish.controls.muted);
-		const invisible = effect.get(publish.controls.invisible);
+		const muted = effect.get(publish.controls.audio.muted);
+		const hidden = effect.get(publish.controls.video.visible) === "never";
 		const video = effect.get(publish.sources.video);
 		const audio = effect.get(publish.sources.audio);
-		const videoError = video instanceof Camera ? effect.get(video.out.error) : undefined;
-		const audioError = audio instanceof Microphone ? effect.get(audio.out.error) : undefined;
+		const videoEnd = video instanceof Camera ? reason(effect.get(video.out.state)) : undefined;
+		const audioEnd = audio instanceof Microphone ? reason(effect.get(audio.out.state)) : undefined;
 
 		const { variant, text: label } = deriveStatus(
 			url,
 			status,
 			!!audioSource && !muted,
-			!!videoSource && !invisible,
-			videoError,
-			audioError,
+			!!videoSource && !hidden,
+			videoEnd,
+			audioEnd,
 		);
 		wrapper.dataset.variant = variant;
 		text.textContent = label.toUpperCase();

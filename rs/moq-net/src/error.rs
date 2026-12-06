@@ -208,7 +208,8 @@ pub enum StreamError {
 
 	/// The publisher declared that no group will ever exist at these starts.
 	///
-	/// Sent in `SUBSCRIBE_DROP` on lite-07: final, cacheable emptiness that ends no reader.
+	/// A Group Stream reset code. On lite-07 `SUBSCRIBE_SKIP`, which carries no code, declares the
+	/// same verdict: final, cacheable emptiness that ends no reader.
 	#[error("skipped")]
 	Skip,
 
@@ -320,13 +321,6 @@ pub enum Error {
 	#[error(transparent)]
 	Decode(#[from] coding::DecodeError),
 
-	/// Version negotiation failed, or the negotiated version lacks a requested feature
-	/// (e.g. a FETCH against a version without fetch support). Mostly a connect-time
-	/// error, but the feature-gap case can surface mid-session, so it can't simply move
-	/// to a connect-only error type.
-	#[error("unsupported versions")]
-	Version,
-
 	/// A known stream type arrived where this version or state does not allow it. Closes
 	/// the session as a protocol violation, or resets just the stream when it can be
 	/// refused on its own.
@@ -336,15 +330,6 @@ pub enum Error {
 	/// An integer was too large for the QUIC varint range.
 	#[error(transparent)]
 	BoundsExceeded(#[from] coding::BoundsExceeded),
-
-	/// A path holds a `*`, which no [`Prefix`](crate::Prefix) can name, so it could never be
-	/// listed or granted on its own.
-	#[error("path contains a `*`")]
-	InvalidPath,
-
-	/// A published broadcast or route contains a literal `.` or `..` segment.
-	#[error("broadcast path contains a navigation segment")]
-	NavigationSegment,
 
 	/// A string is not a valid path, such as one with an empty segment.
 	#[error(transparent)]
@@ -356,7 +341,7 @@ pub enum Error {
 	Duplicate,
 
 	/// A group was created at a key its track declared skipped: a skip says the
-	/// key will never be produced, so it is final. See `track::Producer::skip_to`.
+	/// key will never be produced, so it is final. See `group::Producer::skip`.
 	#[error("key was skipped")]
 	Skipped,
 
@@ -364,57 +349,53 @@ pub enum Error {
 	#[error("timeout")]
 	Timeout,
 
-	/// An application-chosen close code. Bounded to `u16` and offset past the library's
-	/// reserved range (`+ 64`) on the wire by [`SessionError::to_code`] /
-	/// [`StreamError::to_code`], so app codes never collide with protocol ones.
-	///
-	/// The width asymmetry with [`Self::Remote`] is deliberate: `App` is a code *this*
-	/// side chooses to send, while `Remote` carries a raw code *received* off the wire
-	/// that didn't map to a known variant, which can be any `u32`.
-	#[error("app code={0}")]
-	App(u16),
-
-	/// A joining FETCH named a request that is not an active subscription.
-	#[error("invalid joining request ID")]
-	InvalidJoiningRequestId,
-
 	/// A range is empty, lies beyond the published objects, or ends at the oldest group.
 	#[error("invalid fetch range")]
 	InvalidRange,
-
-	/// A broadcast was requested that is neither announced nor served by a dynamic
-	/// router, so there is no route to it.
-	#[error("unroutable")]
-	Unroutable,
-
-	/// A frame's payload length disagreed with its declared size.
-	#[error("wrong frame size")]
-	WrongSize,
-
-	/// The peer broke a protocol rule; the session is unusable.
-	#[error("protocol violation")]
-	ProtocolViolation,
 
 	/// The authorization token has expired and can be refreshed.
 	#[error("authorization token expired")]
 	Expired,
 
+	/// This side found the peer breaking a protocol rule. Distinct from a session closed with
+	/// [`SessionError::ProtocolViolation`]: the session may serve on, so it is never retried.
+	#[error("protocol violation")]
+	ProtocolViolation,
+
+	/// This side found the peer past its `crate::session::Limits`, such as too many
+	/// announcements. Distinct from a session closed with [`SessionError::TooManyRequests`].
+	#[error("too many requests")]
+	TooManyRequests,
+
+	/// Version negotiation failed, or the negotiated version lacks a requested feature
+	/// (e.g. a FETCH against a version without fetch support). Distinct from a session closed
+	/// with [`SessionError::Version`].
+	#[error("unsupported versions")]
+	Version,
+
+	/// This side found a frame's payload length disagreeing with its declared size. Distinct
+	/// from a stream the peer reset with [`StreamError::WrongSize`].
+	#[error("wrong frame size")]
+	WrongSize,
+
+	/// This side could not parse the track's content. Distinct from a stream the peer reset
+	/// with [`StreamError::MalformedTrack`], which costs only that stream.
+	#[error("malformed track")]
+	MalformedTrack,
+
+	/// This session is going away (a GOAWAY was received or sent); new subscribe and
+	/// announce-interest requests are rejected while existing subscriptions keep flowing.
+	/// Distinct from a request the peer refused with [`StreamError::GoingAway`].
+	#[error("going away")]
+	GoingAway,
+
 	/// A valid message arrived in a state where it is not allowed.
 	#[error("unexpected message")]
 	UnexpectedMessage,
 
-	/// A feature was asked for that this endpoint, or the wire to the peer, does not implement.
-	#[error("unsupported")]
-	Unsupported,
-
 	/// A message could not be serialized for the negotiated version.
 	#[error(transparent)]
 	Encode(#[from] coding::EncodeError),
-
-	/// The peer went past this session's `crate::session::Limits`, such as too many
-	/// announcements.
-	#[error("too many requests")]
-	TooManyRequests,
 
 	/// The peer offered an ALPN this endpoint doesn't recognize, so no version could be
 	/// negotiated. A connect-time error.
@@ -440,44 +421,6 @@ pub enum Error {
 	#[error("lagged")]
 	Lagged,
 
-	/// A frame declared a payload size larger than the receiver accepts.
-	#[error("frame too large")]
-	FrameTooLarge,
-
-	/// A write could not make room in the group even by shedding its front: what is left,
-	/// such as the frame in flight, already fills the live tail
-	/// (32 MiB). The write is refused and the
-	/// group is aborted.
-	#[error("group too large")]
-	GroupTooLarge,
-
-	/// A frame's timestamp doesn't fit its track: it's missing on a timed track, present
-	/// on an untimed track, out of range for the track's timescale, or starts a group
-	/// earlier than the group before it.
-	#[error("frame timestamp doesn't fit its track")]
-	TimestampMismatch,
-
-	/// The session is going away (a GOAWAY was received); new subscribe and
-	/// announce-interest requests are rejected while existing subscriptions
-	/// keep flowing.
-	#[error("going away")]
-	GoingAway,
-
-	/// The peer did not close the session within the GOAWAY drain deadline.
-	///
-	/// Sent as the session termination code when the draining side force-closes
-	/// after the advertised drain deadline expires.
-	#[error("goaway timeout")]
-	GoawayTimeout,
-
-	/// The peer could not parse the track's content.
-	#[error("malformed track")]
-	MalformedTrack,
-
-	/// The track requires a moq-transport property this endpoint does not understand.
-	#[error("unsupported extension")]
-	UnsupportedExtension,
-
 	/// A session-scoped protocol error, with its registry and verbatim code.
 	///
 	/// Produced by [`from_transport`](Self::from_transport) for a session close, and by
@@ -498,15 +441,9 @@ pub enum Error {
 	/// Session and stream unknowns are [`Self::Session`] / [`Self::Stream`], not this.
 	#[error("remote error: code={0}")]
 	Remote(u32),
-	/// The underlying connection reached its transport idle deadline, or a
-	/// [`KeepAlive`](crate::transport::KeepAlive)'s hard limit.
+	/// The underlying connection reached its transport idle deadline.
 	#[error("transport idle timeout")]
 	IdleTimeout,
-
-	/// The transport refused the session's [`KeepAlive`](crate::transport::KeepAlive), so the
-	/// session never opened.
-	#[error("keep-alive: {0}")]
-	KeepAlive(crate::transport::KeepAliveError),
 }
 
 impl Error {
@@ -563,12 +500,11 @@ impl Error {
 	/// session comes back is the connection's call, not the request's.
 	pub fn retry(&self) -> Retry {
 		match self {
-			Self::Unroutable | Self::Stream(StreamError::Unroutable) => Retry::Reroute,
+			Self::Stream(StreamError::Unroutable) => Retry::Reroute,
 			Self::Transport(_)
 			| Self::IdleTimeout
 			| Self::Session(_)
 			| Self::GoingAway
-			| Self::GoawayTimeout
 			| Self::Dropped
 			| Self::Closed
 			| Self::Stream(
@@ -597,7 +533,6 @@ impl Error {
 				| Self::IdleTimeout
 				| Self::Session(_)
 				| Self::GoingAway
-				| Self::GoawayTimeout
 				| Self::Stream(StreamError::Session(_) | StreamError::GoingAway)
 		)
 	}
@@ -666,27 +601,23 @@ impl From<&Error> for SessionError {
 			// Ending a request and losing its grant mean the same to a session.
 			Error::Stream(StreamError::Cancel) | Error::Closed | Error::GoingAway => Self::Cancel,
 			Error::Stream(StreamError::Unauthorized) => Self::Unauthorized,
+			Error::Stream(StreamError::NotSupported) => Self::Unsupported,
 			// Any other stream-scoped code has no meaning in this registry; don't forward the number.
 			Error::Stream(_) => Self::Internal,
 			Error::Expired => Self::Expired,
-			Error::Unsupported | Error::KeepAlive(_) => Self::Unsupported,
 			Error::Version | Error::UnknownAlpn(_) => Self::Version,
 			Error::TooManyRequests => Self::TooManyRequests,
-			Error::GoawayTimeout => Self::GoawayTimeout,
 			Error::Timeout => Self::Timeout,
 			Error::ProtocolViolation
+			| Error::WrongSize
 			| Error::UnexpectedMessage
 			| Error::UnexpectedStream
 			| Error::Duplicate
 			| Error::Skipped
 			| Error::Decode(_)
 			| Error::Encode(_)
-			| Error::WrongSize
 			| Error::BoundsExceeded(_)
-			| Error::InvalidPath
-			| Error::NavigationSegment
 			| Error::Path(_) => Self::ProtocolViolation,
-			Error::App(app) => Self::App(*app),
 			// A code we did not recognize, so we cannot say which space it came from.
 			// Forwarding it into this one risks landing on a value that IS registered here
 			// (a session 0x4 would become the stream's GOING_AWAY), and the draft already
@@ -695,15 +626,7 @@ impl From<&Error> for SessionError {
 			// Our own transport failed: there is no code to say so.
 			Error::Transport(_) | Error::IdleTimeout => Self::Internal,
 			// Stream-scoped conditions have no session code.
-			Error::Lagged
-			| Error::InvalidRange
-			| Error::InvalidJoiningRequestId
-			| Error::Unroutable
-			| Error::FrameTooLarge
-			| Error::GroupTooLarge
-			| Error::TimestampMismatch
-			| Error::MalformedTrack
-			| Error::UnsupportedExtension => Self::Internal,
+			Error::Lagged | Error::InvalidRange | Error::MalformedTrack => Self::Internal,
 			// A producer dropped without an end is a bug here, so it is never given a meaning.
 			Error::Dropped => Self::Internal,
 		}
@@ -727,24 +650,16 @@ impl From<&Error> for StreamError {
 			Error::Closed => Self::Cancel,
 			Error::Decode(coding::DecodeError::Session(err)) => Self::Session(err.clone()),
 			Error::Lagged => Self::TooFarBehind,
-			Error::Unroutable => Self::Unroutable,
-			Error::WrongSize => Self::WrongSize,
-			Error::FrameTooLarge => Self::FrameTooLarge,
-			Error::GroupTooLarge => Self::GroupTooLarge,
-			Error::TimestampMismatch => Self::TimestampMismatch,
 			// Losing access ends this stream, not the session. A request can expire on its
 			// own (REQUEST_ERROR 0x5), and the stream registry has no expiry code.
 			Error::Expired => Self::Unauthorized,
 			Error::Timeout => Self::DeliveryTimeout,
+			Error::WrongSize => Self::WrongSize,
 			Error::GoingAway => Self::GoingAway,
 			// Our own parse failure is, from the peer's side, a malformed track.
-			Error::Decode(_)
-			| Error::BoundsExceeded(_)
-			| Error::InvalidPath
-			| Error::NavigationSegment
-			| Error::Path(_)
-			| Error::MalformedTrack => Self::MalformedTrack,
-			Error::App(app) => Self::App(*app),
+			Error::Decode(_) | Error::BoundsExceeded(_) | Error::Path(_) | Error::MalformedTrack => {
+				Self::MalformedTrack
+			}
 			// See the SessionError impl: an unregistered code carries no registry, so
 			// re-sending the number could mistranslate it.
 			Error::Remote(_) => Self::Internal,
@@ -757,18 +672,10 @@ impl From<&Error> for StreamError {
 			| Error::TooManyRequests
 			| Error::Duplicate
 			| Error::Skipped
-			| Error::GoawayTimeout
 			| Error::ProtocolViolation
 			| Error::UnexpectedMessage => Self::Session(SessionError::from(err)),
-			// A request this side can't serve, such as an unknown stream type or a by-time
-			// request of a live-only track.
-			Error::Unsupported => Self::NotSupported,
 			// No stream code says so: a fault on our own side.
-			Error::KeepAlive(_)
-			| Error::UnsupportedExtension
-			| Error::InvalidRange
-			| Error::InvalidJoiningRequestId
-			| Error::Encode(_) => Self::Internal,
+			Error::InvalidRange | Error::Encode(_) => Self::Internal,
 			// A producer dropped without an end is a bug here, so it is never given a meaning.
 			Error::Dropped => Self::Internal,
 		}
@@ -847,7 +754,10 @@ mod tests {
 	fn session_codes_round_trip() {
 		// Only the registered codes are a wire contract, so only they round trip, each on
 		// the value the drafts assign (moq-transport's, where we reuse its code).
-		assert_eq!(SessionError::from(&Error::Unsupported), SessionError::Unsupported);
+		assert_eq!(
+			SessionError::from(&Error::Stream(StreamError::NotSupported)),
+			SessionError::Unsupported
+		);
 		for (err, spec) in [
 			(SessionError::Unsupported, 0x30),
 			(SessionError::Cancel, 0x0),
@@ -1000,21 +910,25 @@ mod tests {
 			Error::Stream(StreamError::Cancel),
 			Error::Closed,
 			Error::GoingAway,
+			Error::Stream(StreamError::GoingAway),
 			Error::Session(SessionError::Unauthorized),
 			Error::Session(SessionError::Unknown(0x4)),
+			// A session the peer closed for a violation: the next one may pass.
+			Error::Session(SessionError::ProtocolViolation),
 			Error::Stream(StreamError::Session(SessionError::Cancel)),
 			Error::Stream(StreamError::ControlTimeout),
 		] {
 			assert_eq!(err.retry(), Retry::Same, "{err:?}");
 		}
-		for err in [Error::Unroutable, Error::Stream(StreamError::Unroutable)] {
-			assert_eq!(err.retry(), Retry::Reroute, "{err:?}");
-		}
+		assert_eq!(Error::Stream(StreamError::Unroutable).retry(), Retry::Reroute);
 		for err in [
 			Error::Lagged,
 			Error::Expired,
+			// A violation this side found is a verdict on the peer, not a closed session.
 			Error::ProtocolViolation,
 			Error::WrongSize,
+			Error::Stream(StreamError::WrongSize),
+			Error::MalformedTrack,
 			Error::Remote(0x7),
 			Error::Stream(StreamError::NotFound),
 			Error::Stream(StreamError::Unauthorized),

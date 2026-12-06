@@ -9,7 +9,7 @@ player without a copy. `rs/moq-cli/src/play/media.rs` keeps only CLI wiring.
 
 ## Plan
 
-Found 2026-11-14 by the [feature review](/quest/m3/release/feature-review.md).
+Found 2026-11-14 by the [feature review](https://github.com/moq-dev/moq/pull/8764).
 `play_audio` in `rs/moq-cli/src/play/media.rs` (a 2,865-line file with 70
 first-parent commits since the last release) carries everything a native
 player needs for the epic's rule: anchoring the sink to the shared clock,

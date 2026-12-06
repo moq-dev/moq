@@ -15,7 +15,7 @@ void main() {
     );
   });
 
-  test('stream abort preserves the structured protocol record', () async {
+  test('a group abort reaches a reader as a stream cancel', () async {
     final track = MoqBroadcastProducer().publishTrack(
       name: 'errors',
       info: null,
@@ -28,7 +28,7 @@ void main() {
       ),
     );
     final group = await consumer.nextGroup();
-    producer.abort(errorCode: 404);
+    producer.abort();
     await expectLater(
       group!.readFrame(),
       throwsA(
@@ -37,8 +37,12 @@ void main() {
           'protocol details',
           isA<MoqProtocolException>()
               .having((details) => details.scope, 'scope', MoqErrorScope.stream)
-              .having((details) => details.code, 'code', 64 + 404)
-              .having((details) => details.kind, 'kind', MoqProtocolKind.app),
+              .having((details) => details.code, 'code', 1)
+              .having(
+                (details) => details.kind,
+                'kind',
+                MoqProtocolKind.cancel,
+              ),
         ),
       ),
     );

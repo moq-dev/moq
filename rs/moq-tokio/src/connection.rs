@@ -17,7 +17,7 @@ use crate::{Addrs, Client, Error};
 
 pub use moq_net::reconnect::Restart;
 
-/// Tokens a [`Connection`] asks for at each dial; pass one to [`Client::with_dials`].
+/// Tokens a [`Connection`] asks for at each dial; pass one to [`Credentials::Dials`](crate::client::Credentials::Dials).
 pub type Dials = moq_net::reconnect::Dials<Error>;
 
 /// One dial of a [`Connection`], waiting for the tokens it presents.
@@ -38,7 +38,7 @@ async fn close_by(session: moq_net::Session, deadline: kio::clock::Instant) -> R
 	tokio::select! {
 		res = &mut close => res,
 		_ = kio::clock::sleep_until(deadline) => {
-			abort.abort(moq_net::Error::GoawayTimeout);
+			abort.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 			close.await
 		}
 	}
@@ -743,13 +743,16 @@ pub struct Monitor {
 
 /// Where a reconnecting connection is, with the data that phase carries.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Phase {
 	/// No session has connected yet.
+	#[non_exhaustive]
 	Connecting {
 		/// The latest failed dial, or none before the first one fails.
 		failure: Option<Error>,
 	},
 	/// A session is serving.
+	#[non_exhaustive]
 	Connected {
 		/// The live session's transport.
 		transport: crate::Transport,
@@ -757,11 +760,13 @@ pub enum Phase {
 		version: Version,
 	},
 	/// No session is serving while the connection redials.
+	#[non_exhaustive]
 	Disconnected {
 		/// Why nothing serves: the last session's close reason or the latest failed dial.
 		failure: Option<Error>,
 	},
 	/// The old session serves while its replacement dials.
+	#[non_exhaustive]
 	Migrating {
 		/// The serving session's transport.
 		transport: crate::Transport,
@@ -771,6 +776,7 @@ pub enum Phase {
 		failure: Option<Error>,
 	},
 	/// The reconnect loop has stopped for good.
+	#[non_exhaustive]
 	Closed {
 		/// The error it gave up with, or none when stopped locally.
 		failure: Option<Error>,
@@ -779,6 +785,7 @@ pub enum Phase {
 
 /// One coherent observation of a connection's lifecycle.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Observation {
 	/// An opaque revision to pass back to the next state wait.
 	pub revision: u64,
@@ -788,6 +795,29 @@ pub struct Observation {
 	pub last_connected: Option<kio::clock::Instant>,
 	/// The current lifecycle phase and its data, distinct from cumulative statistics presence.
 	pub phase: Phase,
+}
+
+#[cfg(feature = "test-support")]
+impl Observation {
+	/// A first session serving over `transport` at `version`, for tests standing in for a dial.
+	pub fn connected(transport: crate::Transport, version: Version) -> Self {
+		Self {
+			revision: 1,
+			connects: 1,
+			last_connected: Some(kio::clock::now()),
+			phase: Phase::Connected { transport, version },
+		}
+	}
+
+	/// Nothing serving once a first session dropped, for tests standing in for a dial.
+	pub fn disconnected() -> Self {
+		Self {
+			revision: 1,
+			connects: 1,
+			last_connected: Some(kio::clock::now()),
+			phase: Phase::Disconnected { failure: None },
+		}
+	}
 }
 
 impl State {
@@ -943,6 +973,8 @@ pub struct Connection {
 	recv_bandwidth: moq_net::bandwidth::Weak,
 	/// Divides `recv_bandwidth`, and every session the loop dials sends its viewers' target.
 	viewers: moq_net::bandwidth::Viewers,
+	/// The node id every session of the loop assigns the peer.
+	peer_node: moq_net::NodeId,
 }
 
 impl std::fmt::Debug for Connection {
@@ -961,7 +993,7 @@ impl std::fmt::Debug for Connection {
 /// on to the next one. It resolves to an error once the walk fails or the peer closes a session
 /// before establishing it (the peer accepts its credential or drains it with a GOAWAY, or, on
 /// moq-lite 03/04, which never answer it, it stays up 1s), and is never retried, even with
-/// [`Client::with_dials`]: call [`Client::connect`] again. Only an established session
+/// [`Credentials::Dials`](crate::client::Credentials::Dials): call [`Client::connect`] again. Only an established session
 /// reconnects.
 ///
 /// Clones share the dial: dropping the last, or [`abort`](Self::abort), cancels it. The handles it exposes are the
@@ -1009,6 +1041,12 @@ impl Connecting {
 	/// Observe the first dial's progress, and the connection's after it.
 	pub fn monitor(&self) -> Monitor {
 		self.connection.monitor()
+	}
+
+	/// Returns the node id every session of the connection assigns the peer; see
+	/// [`Connection::peer_node`].
+	pub fn peer_node(&self) -> moq_net::NodeId {
+		self.connection.peer_node()
 	}
 
 	/// See [`Connection::allocator`].
@@ -1129,10 +1167,18 @@ impl Connecting {
 }
 
 impl Connection {
-	fn new(client: Client, addrs: Addrs) -> Self {
+	fn new(mut client: Client, addrs: Addrs) -> Self {
 		let producer = kio::Producer::<State>::default();
 		let state = producer.consume();
-		let tokens = moq_net::auth::Tokens::new(client.tokens.clone());
+		let fixed = match &client.credentials {
+			crate::client::Credentials::Tokens(tokens) => tokens.clone(),
+			crate::client::Credentials::Setup(token) => {
+				client.moq = client.moq.clone().with_token(token.clone());
+				Vec::new()
+			}
+			crate::client::Credentials::Dials(_) => Vec::new(),
+		};
+		let tokens = moq_net::auth::Tokens::new(fixed);
 		let auth = tokens.handle();
 		// Built before the task, so dials it takes close with it even if the task never runs.
 		let policy = Self::policy(&client, &addrs, &tokens);
@@ -1150,10 +1196,8 @@ impl Connection {
 		// Every session of one connection reaches the same peer, so they share one hop: a
 		// route one learned is then never another's to announce, such as a successor's
 		// grant check judging what its draining predecessor learned.
-		let client = match client.peer_node {
-			Some(_) => client,
-			None => client.with_peer_node(random_hop()),
-		};
+		let peer_node = client.peer_node.unwrap_or_else(moq_net::NodeId::random);
+		let client = client.with_peer_node(peer_node);
 
 		let closed: CloseGuard = Default::default();
 		let task_closed = closed.clone();
@@ -1202,6 +1246,7 @@ impl Connection {
 			recv_bandwidth,
 			bandwidth,
 			viewers,
+			peer_node,
 		}
 	}
 
@@ -1276,7 +1321,7 @@ impl Connection {
 	/// route of their claim that is not, and keeps serving it, so its readers can move to another
 	/// route and the session go idle; with no such route, they stay until `timeout`.
 	///
-	/// At `timeout` the session is closed with [`moq_net::Error::GoawayTimeout`] on
+	/// At `timeout` the session is closed with [`moq_net::SessionError::GoawayTimeout`] on
 	/// this side's own timer, so a peer stalling the GOAWAY's write, or still reading
 	/// through the session, cannot hold it open. A predecessor still finishing a
 	/// handover closes as in [`close`](Self::close), aborted by `timeout` if its
@@ -1284,7 +1329,7 @@ impl Connection {
 	/// the session that serves. Tokens stay presented until both end. Returns `Ok`
 	/// when nothing was live or the peer left before `timeout`, whatever its close
 	/// code, the close's result when the session went idle first, and
-	/// [`moq_net::Error::GoawayTimeout`] when `timeout` closed the session.
+	/// [`moq_net::SessionError::GoawayTimeout`] when `timeout` closed the session.
 	pub async fn drain(self, timeout: Duration) -> crate::Result<()> {
 		let running = self.task.running.upgrade();
 		let deadline = kio::clock::now().saturating_add(timeout);
@@ -1309,9 +1354,9 @@ impl Connection {
 				biased;
 				_ = session.closed() => Ok(()),
 				() = kio::clock::sleep_until(deadline) => {
-					session.abort(moq_net::Error::GoawayTimeout);
+					session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 					session.closed().await;
-					Err(moq_net::Error::GoawayTimeout)
+					Err(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout))
 				}
 				() = kio::wait(|waiter| poll_released(&holds, waiter, |waiter| session.poll_idle(waiter))) => {
 					tracing::debug!("drained session carries nothing; closing");
@@ -1360,9 +1405,9 @@ impl Connection {
 		let policy = moq_net::Reconnect::new(client.policy, addrs.as_slice().to_vec(), kio::clock::now())
 			.map_err(|_| Error::BackoffHealthy)?
 			.with_tokens(tokens.clone());
-		Ok(match &client.dials {
-			Some(dials) => policy.with_dials(dials.clone()),
-			None => policy,
+		Ok(match &client.credentials {
+			crate::client::Credentials::Dials(dials) => policy.with_dials(dials.clone()),
+			_ => policy,
 		})
 	}
 
@@ -1545,6 +1590,17 @@ impl Connection {
 		self.state.read().connects
 	}
 
+	/// Returns the node id every session of this connection assigns the peer, the same
+	/// across reconnects; see [`moq_net::Session::peer_node`].
+	///
+	/// It is the node from [`Client::with_peer_node`], else one drawn at random for this
+	/// connection. Routes the peer announces report it from
+	/// [`moq_net::origin::RouteInfo::peer_node`] when the subscriber origin is a
+	/// [`moq_net::origin::Link::Peer`] or [`moq_net::origin::Link::Upstream`] handle.
+	pub fn peer_node(&self) -> moq_net::NodeId {
+		self.peer_node
+	}
+
 	/// The negotiated MoQ version of the live session, or `None` while disconnected.
 	///
 	/// The [`moq_net::Session::version`] counterpart; `Option` because a reconnecting handle can be
@@ -1644,9 +1700,9 @@ impl Connection {
 	}
 
 	/// The tokens every dial of this connection presents, seeded from
-	/// [`connect.tokens`](crate::connect::Config::tokens). Set new ones before the old
+	/// [`Credentials::Tokens`](crate::client::Credentials::Tokens) and empty otherwise. Set new ones before the old
 	/// ones expire, and read the peer's answer from them. With
-	/// [`Client::with_dials`], each dial's answer replaces them, so set none yourself.
+	/// [`Credentials::Dials`](crate::client::Credentials::Dials), each dial's answer replaces them, so set none yourself.
 	pub fn tokens(&self) -> moq_net::auth::Tokens {
 		self.tokens.clone()
 	}
@@ -1670,12 +1726,6 @@ type Probe = dyn Future<Output = crate::Result<std::pin::Pin<Box<Handshake>>>> +
 
 /// The address a probe dials, and the probe in flight.
 type Probing = (url::Url, std::pin::Pin<Box<Probe>>);
-
-/// A random non-zero hop id within 2^53, which older `@moq/lite` clients still decode.
-fn random_hop() -> std::num::NonZeroU64 {
-	use rand::RngExt as _;
-	std::num::NonZeroU64::MIN.saturating_add(kio::clock::rng().random_range(0..(1u64 << 53) - 1))
-}
 
 /// The live session left the WebSocket fallback: stop probing, and give QUIC its head start
 /// on the next race, since the outage that lost the last one may be over.
@@ -2271,7 +2321,7 @@ mod tests {
 	fn a_loop_ending_on_an_aborted_session_is_still_a_clean_stop() {
 		let shared = shared();
 		let state = shared.state.consume();
-		*shared.closed.lock().unwrap() = Some(moq_net::Error::App(9));
+		*shared.closed.lock().unwrap() = Some(moq_net::Error::Stream(moq_net::StreamError::App(9)));
 		shared.end(Some(Error::MoqNet(moq_net::Error::Stream(
 			moq_net::StreamError::Cancel,
 		))));
@@ -2577,7 +2627,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_token_is_presented_on_every_session() {
 		const WAIT: Duration = Duration::from_secs(10);
-		let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 
 		let mut config = crate::listen::Config::default();
 		config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -2664,13 +2714,18 @@ mod tests {
 
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
 		outlast_fast().await;
-		connection.auth().abort(moq_net::Error::App(9));
+		connection
+			.auth()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::App(9)));
 		session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		let closed = kio::clock::timeout(WAIT, connection.closed())
 			.await
 			.expect("the loop kept redialing on an ended auth handle");
 		assert!(
-			matches!(closed, Err(Error::MoqNet(moq_net::Error::App(9)))),
+			matches!(
+				closed,
+				Err(Error::MoqNet(moq_net::Error::Stream(moq_net::StreamError::App(9))))
+			),
 			"{closed:?}"
 		);
 	}
@@ -2691,7 +2746,7 @@ mod tests {
 
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
 		let (woken, _waiter) = Woken::watch(&monitor);
-		session.abort(moq_net::Error::App(7));
+		session.abort(moq_net::Error::Stream(moq_net::StreamError::App(7)));
 		let closed = kio::clock::timeout(WAIT, connection.closed())
 			.await
 			.expect("the connection did not close");
@@ -2725,7 +2780,7 @@ mod tests {
 		let connection = once().connect(url(&format!("tcp://{addr}/")));
 		let connection = kio::clock::timeout(WAIT, connection).await.unwrap().unwrap();
 		let session = kio::clock::timeout(WAIT, accepted.recv()).await.unwrap().unwrap();
-		session.abort(moq_net::Error::App(7));
+		session.abort(moq_net::Error::Stream(moq_net::StreamError::App(7)));
 		let closed = kio::clock::timeout(WAIT, connection.closed()).await.unwrap();
 		assert!(closed.is_err(), "{closed:?}");
 	}
@@ -3470,7 +3525,7 @@ mod tests {
 		assert!(accepted.try_recv().is_err(), "redialed while the session served");
 
 		outlast_fast().await;
-		session.abort(moq_net::Error::GoawayTimeout);
+		session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 		kio::clock::timeout(WAIT, reaches(&connection, disconnected))
 			.await
 			.unwrap()
@@ -3486,7 +3541,7 @@ mod tests {
 	}
 
 	fn fallback_version() -> moq_net::Version {
-		"moq-lite-07-wip".parse().unwrap()
+		"moq-lite-07".parse().unwrap()
 	}
 
 	/// A client offering only [`fallback_version`], dialing over in-memory qmux sessions to a
@@ -3762,17 +3817,19 @@ mod tests {
 	/// answer instead of closing the session against the connection credential's grant.
 	#[tokio::test(start_paused = true)]
 	async fn a_publication_waits_for_a_configured_token() {
-		let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let publish = crate::origin::spawn();
 		let _route = publish.route("room", moq_net::origin::RouteOptions::default()).unwrap();
 		let server_origin = crate::origin::spawn();
 
 		let config = crate::connect::Config {
-			tokens: vec!["connection".parse().unwrap(), "publish".parse().unwrap()],
 			version: vec![version],
 			..Default::default()
 		};
-		let mut client = config.init(Default::default()).expect("build client");
+		let mut client = config
+			.init(Default::default())
+			.expect("build client")
+			.with_credentials(vec!["connection".parse().unwrap(), "publish".parse().unwrap()]);
 		let server_dial = server_origin.clone();
 		client.dialer = Some(std::sync::Arc::new(
 			move |_addr: crate::connect::Addr, moq: moq_net::Client| {
@@ -3858,7 +3915,7 @@ mod tests {
 	/// the dials it took. Connecting again with fresh dials, as an app retries, reaches the peer.
 	#[tokio::test(start_paused = true)]
 	async fn dials_fail_fast_until_established() {
-		let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let config = crate::connect::Config {
 			version: vec![version],
 			..Default::default()
@@ -3942,7 +3999,7 @@ mod tests {
 		let failures = answer(&dials);
 		let err = client
 			.clone()
-			.with_dials(dials)
+			.with_credentials(dials)
 			.connect(url.clone())
 			.await
 			.expect_err("retried a peer unreachable at first");
@@ -3956,7 +4013,7 @@ mod tests {
 
 		let dials = Dials::new();
 		let failures = answer(&dials);
-		let client = client.with_dials(dials);
+		let client = client.with_credentials(dials);
 		let connection = client.connect(url.clone()).await.expect("the retry connected");
 		// The dials serve one connection: a clone's later one ends instead of sharing them.
 		let err = client

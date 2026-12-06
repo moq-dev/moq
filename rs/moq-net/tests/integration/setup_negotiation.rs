@@ -48,7 +48,7 @@ async fn dial(
 #[kio::test]
 async fn every_lite_version_negotiates_in_setup() {
 	for name in [
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-lite-06",
 		"moq-lite-05",
 		"moq-lite-04",
@@ -75,7 +75,7 @@ async fn disjoint_versions_are_refused() {
 	let (upstream, downstream) = (origin(), origin());
 	let (client, server) = dial(
 		"moq-lite-06".parse::<Version>().unwrap().into(),
-		"moq-lite-07-wip".parse::<Version>().unwrap().into(),
+		"moq-lite-07".parse::<Version>().unwrap().into(),
 		&upstream,
 		&downstream,
 	)
