@@ -515,7 +515,7 @@ let datagram = reader.recv().await?;
 ```
 
 `create_datagrams` returns `None` while a live datagram track holds the name. A `datagram::Consumer` is live from when it is created, has a priority (`set_priority`) and no ranges, and ends with `Ok(None)` on the producer's `finish`. A `broadcast::Requests` handler serves requested datagram tracks through `Requests::datagrams()`. Stats count a datagram in `datagrams` and `bytes` only, not as a group, and `stats::Content` has no `datagrams`.
-Over moq-transport a datagram's Group ID is its timestamp's value and its Object ID is zero; stream and datagram consumers of one name keep only their own kind.
+Over moq-transport a datagram's Group ID is its timestamp's value and its Object ID is zero; stream and datagram consumers of one name keep only their own kind. A broadcast holding both kinds of one name answers a moq-transport SUBSCRIBE with the stream track alone, so give the datagram track its own name when moq-transport readers need both.
 
 ### Priorities are signed, with 0 unset (#6142)
 
@@ -660,6 +660,8 @@ Only a `Live` range's groups go stale. `Oldest` and `Time` ranges are history, d
 | `.with_groups(a..=b)`, or `.with_start(Position::group(a)).with_end(Position::group(b + 1))` | `.with_ranges([Range::from(Start::Time(a)).with_end(b)])` |
 | `.with_priority(p)` | `.with_priority(p)` on each `Range`, an `i8` (see "Priorities are signed") |
 | `subscription.max_age` | the `max` of each `Start::Live` range |
+
+A `Start::Time` or `Start::Oldest` range is a history floor whose groups never go stale. To keep a live subscription's age budget above a floor, use a `Start::Live` range (with any `with_end`) and skip groups below the floor in your read loop.
 
 Here `a` and `b` are group starts. `Range::ALL` is every held group following the live edge; `Range::default()` is `Range::from(Start::LATEST)`.
 `Range::order` (`track::Order::Descending`, newest first, by default, or `Ascending`) picks which pending group goes out first and the order `recv_group` hands them out in (see "A backlog is read newest first").
