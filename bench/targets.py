@@ -7,7 +7,9 @@ moq-net's). Each target is named rather than selected with `--benches`, which al
 library's unit tests. With a base commit, the selection also covers the targets only the base
 has, so a paired run reports their removal; swole builds on each side only those it has.
 Cargo rejects a feature its package doesn't declare, and both sides take the same arguments,
-so a required feature only one side declares is left to that side's defaults.
+so a required feature only one side declares is left out: a target that needs it beyond its
+side's defaults fails that pair until swole resolves features per side
+(https://github.com/kixel-ai/swole/issues/258).
 
     bench/targets.py [BASE]
 """
