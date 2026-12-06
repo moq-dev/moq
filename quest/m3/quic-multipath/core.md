@@ -206,7 +206,9 @@ Recommended:
   one key, so the nonce includes the path ID. kuic calls rustls's standard
   per-path methods (per-path packet protection,
   [moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)), and
-  rind-rustls implements them since 0.23.5.
+  rind-rustls implements them since 0.23.5. Advertise multipath only when the
+  crypto config's `multipath()` answers true: sealing on another path panics
+  on a refusal, since only a provider whose probe passed is asked to.
 
 Verify it two ways:
 
@@ -251,7 +253,7 @@ moq-lite change.
 
 ## Required
 
-- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last piece split out of this PR; it waits on the others, including per-path packet protection ([moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)), which seals and opens each non-zero path through rind-rustls's per-path methods (on `main` since [moq-dev/moq#10725](https://github.com/moq-dev/moq/pull/10725)) and probes whether a provider can
+- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last piece split out of this PR; it waits on the others, including per-path packet protection ([moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)), which seals and opens each non-zero path through rind-rustls's per-path methods (on `main` since [moq-dev/moq#10725](https://github.com/moq-dev/moq/pull/10725)) and probes whether a provider can seal and open per path
 
 ## Related
 

@@ -282,8 +282,8 @@ impl HeaderKey for Box<dyn HeaderProtectionKey> {
 pub(crate) struct QuicClientConfig {
 	pub(crate) inner: Arc<rustls::ClientConfig>,
 	initial: Option<Suite>,
-	/// The provider's answer to `multipath`, worked out the first time it is asked, so building a
-	/// config or a handshake never derives the keys it probes
+	/// The provider's answer to `multipath`, probed once per config, the first time it is asked,
+	/// so building a config derives no keys
 	multipath: OnceLock<bool>,
 }
 
@@ -345,8 +345,8 @@ impl crypto::ClientConfig for QuicClientConfig {
 pub(crate) struct QuicServerConfig {
 	pub(crate) inner: Arc<rustls::ServerConfig>,
 	initial: Option<Suite>,
-	/// The provider's answer to `multipath`, worked out the first time it is asked, so building a
-	/// config or a handshake never derives the keys it probes
+	/// The provider's answer to `multipath`, probed once per config, the first time it is asked,
+	/// so building a config derives no keys
 	multipath: OnceLock<bool>,
 }
 
@@ -458,9 +458,11 @@ fn probed(answer: &OnceLock<bool>, provider: &rustls::crypto::CryptoProvider) ->
 /// RFC 10069 section 2.4's nonce needs.
 ///
 /// rustls refuses both by default and leaves them to each provider, which may implement either
-/// alone or answer only path 0, so this seals and opens on path 1. A per-path seal that matches
-/// path 0's ignores the path, and would reuse each nonce on every path. Suites without QUIC keys
-/// are skipped: rustls never negotiates them on a QUIC connection.
+/// alone or answer only path 0, so this seals and opens on path 1, and requires path 0's seal to be
+/// refused there. That refusal catches a per-path open that checks no tag or ignores the path,
+/// which would accept forged packets, and a per-path seal that ignores the path, which seals path
+/// 0's bytes and would reuse each nonce on every path. Suites without QUIC keys are skipped: rustls
+/// never negotiates them on a QUIC connection.
 #[cold]
 fn multipath(provider: &rustls::crypto::CryptoProvider) -> bool {
 	let mut suites = provider
@@ -471,8 +473,8 @@ fn multipath(provider: &rustls::crypto::CryptoProvider) -> bool {
 	suites.peek().is_some() && suites.all(|suite| seals_per_path(&suite))
 }
 
-/// Whether a key of `suite` seals on path 1 with another nonce than path 0's, and opens what it
-/// sealed: every key of a suite shares its algorithm, so one key answers for them all.
+/// Whether a key of `suite` seals on path 1, opens that on path 1, and refuses path 0's seal there:
+/// every key of a suite shares its algorithm, so one key answers for them all.
 fn seals_per_path(suite: &Suite) -> bool {
 	const PATH: u32 = 1;
 	const PACKET: u64 = 0;
@@ -485,10 +487,10 @@ fn seals_per_path(suite: &Suite) -> bool {
 	};
 	// An empty payload seals to its tag alone, and opens to nothing.
 	let mut sealed = tag.as_ref().to_vec();
-	sealed != zero.as_ref()
-		&& key
-			.decrypt_in_place_for_path(PATH, PACKET, &[], &mut sealed)
-			.is_ok_and(<[u8]>::is_empty)
+	let mut forged = zero.as_ref().to_vec();
+	key.decrypt_in_place_for_path(PATH, PACKET, &[], &mut sealed)
+		.is_ok_and(<[u8]>::is_empty)
+		&& key.decrypt_in_place_for_path(PATH, PACKET, &[], &mut forged).is_err()
 }
 
 fn no_initial_suite() -> rustls::Error {
@@ -602,7 +604,6 @@ mod tests {
 		crypto::{
 			CipherSuiteCommon, CryptoProvider,
 			cipher::{AeadKey, Iv, Nonce},
-			tls13::OkmBlock,
 		},
 		quic::Tag,
 	};
@@ -745,8 +746,11 @@ mod tests {
 		SealOnly,
 		/// Seals and opens every path with path 0's nonce, reusing each nonce on every path
 		Ignored,
-		/// Seals on every path, but opens per path without checking or stripping the tag
-		Unchecked,
+		/// Seals on every path, but opens per path by stripping the tag without checking it
+		Unverified,
+		/// Seals on every path, and opens per path after checking the tag, but keeps the tag in
+		/// what it returns
+		Unstripped,
 	}
 
 	/// A packet key on rind's AEAD, with rustls's nonces: on path 0 they are RFC 9001's, so it
@@ -789,7 +793,7 @@ mod tests {
 			payload: &mut [u8],
 		) -> Result<Tag, rustls::Error> {
 			match self.paths {
-				Paths::All | Paths::SealOnly | Paths::Unchecked => {
+				Paths::All | Paths::SealOnly | Paths::Unverified | Paths::Unstripped => {
 					self.seal(Nonce::for_path(path, &self.iv, packet), header, payload)
 				}
 				Paths::Ignored => self.encrypt_in_place(packet, header, payload),
@@ -816,7 +820,16 @@ mod tests {
 			match self.paths {
 				Paths::All => self.open(Nonce::for_path(path, &self.iv, packet), header, payload),
 				Paths::Ignored => self.decrypt_in_place(packet, header, payload),
-				Paths::Unchecked => Ok(payload),
+				Paths::Unverified => {
+					let plain = payload.len().checked_sub(16).ok_or(rustls::Error::DecryptError)?;
+					Ok(&payload[..plain])
+				}
+				Paths::Unstripped => {
+					let plain = self
+						.open(Nonce::for_path(path, &self.iv, packet), header, payload)?
+						.len();
+					Ok(&payload[..plain + 16])
+				}
 				Paths::SealOnly => Err(rustls::Error::DecryptError),
 				Paths::Default => unreachable!("a Default key is a Single, which keeps rustls's refusal"),
 			}
@@ -985,13 +998,19 @@ mod tests {
 	}
 
 	/// Only a provider whose every QUIC suite seals and opens per path, with a nonce of the path's
-	/// own, supports multipath: a provider may refuse both, seal without opening, ignore the path, or
-	/// open without checking the tag. A TLS 1.3 suite without QUIC keys never runs on QUIC, so the
-	/// probe skips it.
+	/// own, supports multipath: a provider may refuse both, seal without opening, ignore the path,
+	/// open without checking the tag, or open but return the tag with the payload. A TLS 1.3 suite
+	/// without QUIC keys never runs on QUIC, so the probe skips it.
 	#[test]
 	fn multipath_needs_every_suite_per_path() {
 		assert!(multipath(&provider(|_| Paths::All).0));
-		for paths in [Paths::Default, Paths::SealOnly, Paths::Ignored, Paths::Unchecked] {
+		for paths in [
+			Paths::Default,
+			Paths::SealOnly,
+			Paths::Ignored,
+			Paths::Unverified,
+			Paths::Unstripped,
+		] {
 			assert!(!multipath(&provider(|_| paths).0), "{paths:?}");
 			let one = |suite| match suite {
 				CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => paths,
@@ -1086,8 +1105,9 @@ mod tests {
 			assert_eq!(built.load(Ordering::Relaxed), 2 * once, "{paths:?}");
 			probed.push(once);
 		}
-		// Passing probes all three suites; the first refusal ends it after one.
-		assert_eq!(probed[0], 3 * probed[1]);
+		// Passing probes every suite; the first refusal ends it after one.
+		let (provider, _) = provider(|_| Paths::All);
+		assert_eq!(probed[0], suites(&provider).len() * probed[1]);
 	}
 
 	/// Path 0 seals the bytes kuic sealed before paths on every suite of rind-rustls's provider,
@@ -1160,58 +1180,6 @@ mod tests {
 		seal(&send, path::Id(3), 9);
 	}
 
-	/// kuic's seal on path 2 matches picoquic's `multipath_aead_test`, the vector rustls checks
-	/// its ring provider's `encrypt_in_place_for_path` against.
-	#[test]
-	fn matches_picoquic_on_path_2() {
-		const SECRET: [u8; 32] = [
-			0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 35, 26, 27, 28,
-			29, 30, 31,
-		];
-		const HEADER: &[u8] = b"This is a test";
-		const PAYLOAD: &[u8] = b"The quick brown fox jumps over the lazy dog";
-		const EXPECTED: [u8; 59] = [
-			123, 139, 232, 52, 136, 25, 201, 143, 250, 89, 87, 39, 37, 63, 0, 210, 220, 227, 186, 140, 183, 251, 13,
-			203, 6, 116, 204, 100, 166, 64, 43, 185, 174, 85, 212, 163, 242, 141, 24, 166, 62, 228, 187, 137, 248, 31,
-			152, 126, 240, 151, 79, 51, 253, 130, 43, 114, 173, 234, 254,
-		];
-
-		// TLS 1.3's HKDF-Expand-Label with no context (RFC 8446 section 7.1), as QUIC derives a
-		// packet key and IV from a secret (RFC 9001 section 5.1).
-		let suite = moq_crypto::provider::rind()
-			.cipher_suites
-			.iter()
-			.find_map(|suite| {
-				suite
-					.tls13()
-					.filter(|s| s.common.suite == CipherSuite::TLS13_AES_128_GCM_SHA256)
-			})
-			.unwrap();
-		let expander = suite.hkdf_provider.expander_for_okm(&OkmBlock::new(&SECRET));
-		let expand = |label: &[u8], out: &mut [u8]| {
-			let len = (out.len() as u16).to_be_bytes();
-			let label_len = [b"tls13 ".len() as u8 + label.len() as u8];
-			expander
-				.expand_slice(&[&len, &label_len, b"tls13 ", label, &[0]], out)
-				.unwrap();
-		};
-		let (mut key, mut iv) = ([0; 16], [0; 12]);
-		expand(b"quic key", &mut key);
-		expand(b"quic iv", &mut iv);
-		let key: Box<dyn PacketKey> = Box::new(TestKey {
-			key: rind::aead::Key::new(&rind::aead::AES_128_GCM, &key).unwrap(),
-			iv: Iv::from(iv),
-			paths: Paths::All,
-		});
-
-		let mut buf = [HEADER, PAYLOAD, &[0; 16]].concat();
-		crypto::PacketKey::encrypt(&key, path::Id(2), 12345, &mut buf, HEADER.len());
-		assert_eq!(buf[HEADER.len()..], EXPECTED);
-		let mut payload = BytesMut::from(&buf[HEADER.len()..]);
-		crypto::PacketKey::decrypt(&key, path::Id(2), 12345, HEADER, &mut payload).unwrap();
-		assert_eq!(payload, PAYLOAD);
-	}
-
 	/// A path ID, drawing 0, 1, and the largest as often as any other
 	fn path_id() -> impl Strategy<Value = u32> {
 		prop_oneof![Just(0), Just(1), Just(u32::MAX), any::<u32>()]
@@ -1220,8 +1188,8 @@ mod tests {
 	proptest! {
 		/// kuic seals on any path exactly as the key's method for it does: path 0 as the
 		/// single-path method, any other path as the per-path method, and opens only on that path.
-		/// rind-rustls's keys and the test key, anchored to picoquic's vector, seal the same bytes
-		/// and open each other's.
+		/// rind-rustls's keys, which rind-rustls checks against picoquic's vector, and the test key
+		/// seal the same bytes and open each other's.
 		#[test]
 		fn dispatches_by_path(
 			path in path_id(),
