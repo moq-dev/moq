@@ -512,6 +512,7 @@ mod group_last_timed_id {
 	/// A live group of `frames` frames, held open, and a consumer of it.
 	struct Live {
 		_broadcast: broadcast::Producer,
+		_track: track::Producer,
 		_group: group::Producer,
 		consumer: group::Consumer,
 		joins: u64,
@@ -532,6 +533,7 @@ mod group_last_timed_id {
 		let consumer = group.consume();
 		Live {
 			_broadcast: broadcast,
+			_track: track,
 			_group: group,
 			consumer,
 			joins: case.joins,
@@ -1463,6 +1465,8 @@ const FLIGHT_FRAMES: usize = 3_072;
 /// A live group of [`FLIGHT_FRAMES`] on a track with a handler, its live reader at the edge.
 struct Flights {
 	_broadcast: broadcast::Producer,
+	// Held so the handler keeps serving: the track's last producer leaving ends its fills.
+	_track: track::Producer,
 	pool: moq_net::cache::Pool,
 	requests: track::Requests,
 	live: group::Producer,
@@ -1488,6 +1492,7 @@ fn shed_live_group(payloads: &[Bytes]) -> Flights {
 	}
 	Flights {
 		_broadcast: broadcast,
+		_track: track,
 		pool,
 		requests,
 		live,
