@@ -19,7 +19,7 @@ commits. One cell out of 18 moving on unchanged source matches the
 layout and runner drift described in [Paired comparison](/bench/README.md#paired-comparison).
 First rerun the original pair: `BENCH_BASE=8d36b4c11a` with
 `just gh criterion -p moq-mux --bench decode_clock -- decode_clock_drain/flat`
-on a checkout of `a23ea8cc17`. Also compare `decode_clock`'s instruction counts
+on a checkout of `a23ea8cc17` (both commits predate [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854), which replaced that recipe with `just bench`). Also compare `decode_clock`'s instruction counts
 across the same pair (`nix develop --command just rs instructions compare
 8d36b4c11a` from `a23ea8cc17`; the target is counted). The command's exit
 status is not the verdict: read `decode_clock_drain/flat/4096B/10000`'s entry in

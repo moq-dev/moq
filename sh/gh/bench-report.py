@@ -150,7 +150,9 @@ def paired(directory, commit):
         if label in alone:
             # Its pair failed, so its head's times stand without a comparison.
             for name, benchmark in data["benchmarks"].items():
-                head = benchmark["head"]
+                head = benchmark.get("head")
+                if head is None:
+                    continue
                 cases.append(
                     {
                         "name": f"rust/{label}/{name}",
@@ -170,8 +172,12 @@ def paired(directory, commit):
             if "change" in benchmark:
                 change = {key: value(benchmark["change"][key]) for key in ("value", "lower", "upper")}
                 case.update(change=change, verdict=verdict(change))
+            elif base is None:
+                case["verdict"] = "new"
+            elif head is None:
+                case["verdict"] = "removed"
             else:
-                case["verdict"] = "removed" if head is None else "new"
+                raise ValueError(f"swole paired rust/{label}/{name} without a change")
             cases.append(case)
     return {"commit": commit, "base": bases.pop(), "threshold_pct": THRESHOLD_PCT, "cases": cases}
 

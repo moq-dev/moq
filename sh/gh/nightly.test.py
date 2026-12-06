@@ -319,7 +319,7 @@ class NightlyTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             [run[:5] for run in self.swole_cargo(calls)],
-            [["--locked", "-p", "moq-net", "--features", "fuzz"], ["--locked", "-p", "kio", "--benches"]],
+            [["--locked", "-p", "moq-net", "--features", "fuzz"], ["--locked", "-p", "kio", "--bench", "tasks"]],
         )
         (net, _) = self.swole_cargo(calls)
         self.assertNotIn("session", net)
@@ -409,7 +409,7 @@ class NightlyTest(unittest.TestCase):
             result, calls = self.run_group("rust-bench", build.removeprefix("nix "), BENCH_RESULTS=results)
         self.assertEqual(result.returncode, 1)
         # A failed group publishes no report, but every later target still runs.
-        self.assertIn("-p kio --benches", calls[-1])
+        self.assertIn("-p kio --bench tasks", calls[-1])
 
     def test_unknown_group_fails_before_running_anything(self):
         result, calls = self.run_group("unknown")

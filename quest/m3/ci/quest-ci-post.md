@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every moq job that uploads a `kixel-metrics*` artifact (`nightly.yml`, `codspeed.yml`, and moq's own `.github/workflows/platform.yml`) also posts its status, JUnit results, and benchmark points to the self-hosted visibility server with `quest ci post`, which replaces the legacy Kixel Quest Worker. The artifact uploads go once the Worker retires.
+Every moq job that uploads a `kixel-metrics*` artifact (`nightly.yml`, `instructions.yml`, and moq's own `.github/workflows/platform.yml`) also posts its status, JUnit results, and benchmark points to the self-hosted visibility server with `quest ci post`, which replaces the legacy Kixel Quest Worker. The artifact uploads go once the Worker retires.
 
 ## Plan
 

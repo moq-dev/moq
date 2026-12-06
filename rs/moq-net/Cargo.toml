@@ -55,7 +55,8 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-# Holds a read open so the pool tests see the group log defer its frees.
+# Holds a read open so the pool tests see the group log defer its frees, and runs the
+# deferred frees around the `backing` bench's `evicted` calls.
 crossbeam-epoch = "0.9.21"
 futures = { workspace = true }
 # The tests' executor, with simulated time, and the exhaustive model checker.

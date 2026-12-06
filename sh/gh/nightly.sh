@@ -144,7 +144,7 @@ case "$1" in
             --bench priority --bench schedule --bench stats --bench prefixes --bench refresh \
             --bench bandwidth --bench retirement --bench auth --bench memory --bench path --bench canonical \
             --bench edges
-        swole kio -p kio --benches
+        swole kio -p kio --bench tasks --bench task_capacity --bench waiter --bench channel --bench contended
         ;;
     rust-session)
         swole net-session -p moq-net --features fuzz --bench session

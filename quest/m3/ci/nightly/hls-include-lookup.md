@@ -24,8 +24,8 @@ which restored `Sync`).
 `just rs instructions` does not count this target (`sh/rs/instructions.sh`
 counts only single-threaded targets without I/O), so bisect with paired
 wall-clock runs, which alternate both builds round by round to cancel host
-drift: `BENCH_BASE=<commit> just gh criterion -p moq-hls --bench include -- hls/include/lookup`
-([Paired comparison](/bench/README.md#paired-comparison)). Then
+drift: `just bench <commit> -- -p moq-hls --bench include --benchmarks <file>`, the file naming the `hls_include::lookup` cases as `swole list` prints them
+([Paired comparison](/bench/README.md#paired-comparison)). A commit before [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) has Criterion benches, which swole cannot time, so pair those with that commit's own `just gh criterion` recipe. Then
 either fix the slowdown, or accept it if the culprit traded the time for
 correctness it needs, recording the culprit, the before/after numbers, and the
 reason in the PR. Confirm the fix with a paired run against the culprit's
