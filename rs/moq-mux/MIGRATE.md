@@ -97,7 +97,7 @@ existing public API or wire format changes.
 
 `json::Snapshot::update` and `json::Stream::append` take `(&value, timestamp)`, a required `moq_net::Timestamp` on the broadcast clock, instead of `impl Into<Timed<&T>>`. Every track in a broadcast shares that clock's epoch, so nothing stamps a write for you.
 Replace `update(&value)` and `update(Timed::from(&value).at(at))` with `update(&value, at)`, taking `at` from `catalog.clock().now()` or `catalog.clock().capture(instant)?`.
-`catalog::Producer::json_snapshot` and `json_stream` refuse a track without a timescale with `Error::Moq(moq_net::Error::TimestampMismatch)`: create it with `moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)`.
+`catalog::Producer::json_snapshot` and `json_stream` refuse a track without a timescale with `Error::Moq(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))`: create it with `moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)`.
 
 ### fMP4 decode errors are terminal
 
@@ -183,7 +183,7 @@ Host time and stalled PCR do not age SI, and existing readers can finish snapsho
 
 ### Passthrough fMP4 refuses a rewound group as `TimestampRewind` (#6426)
 
-A passthrough `container::fmp4::Import` refuses a group that starts below the previous one with `Error::TimestampRewind` before opening it, as an unwrapped track does, instead of `Error::Moq(moq_net::Error::TimestampMismatch)` from a group it already opened.
+A passthrough `container::fmp4::Import` refuses a group that starts below the previous one with `Error::TimestampRewind` before opening it, as an unwrapped track does, instead of `Error::Moq(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))` from a group it already opened.
 Match `TimestampRewind` where you matched `TimestampMismatch`.
 
 ### `Source` waits for a sibling's first announcement (#6254)

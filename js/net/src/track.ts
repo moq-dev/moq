@@ -1593,8 +1593,9 @@ export class Producer {
 
 	/**
 	 * An in-process track named `name`. `info` commits its immutable {@link Info}, an omitted
-	 * `maxAge` being zero; see {@link InfoInit.maxAge}. Without it the track stays pending, its
-	 * readers waiting on its info, as a broadcast's request does until served.
+	 * `maxAge` being zero; see {@link InfoInit.maxAge}. Without it the track has no info to commit:
+	 * its groups still flow, scale-less and keyed as written, but a reader's `info()` waits
+	 * while the track is open. Pass `info` for any track whose readers need its timescale or metadata.
 	 */
 	constructor(name: string, info?: InfoInit) {
 		checkName(name);

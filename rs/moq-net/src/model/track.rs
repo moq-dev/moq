@@ -15768,10 +15768,9 @@ impl Subscriber {
 		})
 	}
 
-	/// The lowest group this subscriber's ranges name, as resolved here when it last read,
-	/// raised to the start of `with_range`: `None` while one reaches back to the
-	/// oldest group still around, or a live join still waits on the first group from the
-	/// live feed.
+	/// The lowest group this subscriber's ranges name, as resolved here when it last read:
+	/// `None` while one reaches back to the oldest group still around, or a live join still
+	/// waits on the first group from the live feed.
 	///
 	/// Where a reader that waits on each group in key starts, rather than at whatever
 	/// arrives first, which newest-first delivery makes the latest.

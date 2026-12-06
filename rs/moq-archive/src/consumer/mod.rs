@@ -162,7 +162,7 @@ impl<S: ObjectStore> Consumer<S> {
 	///
 	/// Fails when the store does, or when it holds a key or object the layout does not name. The
 	/// broadcast then closes before every track still live drops, so their readers end with
-	/// [`moq_net::Error::Stream(moq_net::StreamError::Unroutable)`] and look for another route. Dropping the consumer instead
+	/// [`moq_net::StreamError::Unroutable`] and look for another route. Dropping the consumer instead
 	/// drops them with the broadcast left open.
 	pub async fn run(mut self) -> Result<()> {
 		let result = self.serve().await;

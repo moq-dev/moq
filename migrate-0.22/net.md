@@ -490,9 +490,9 @@ group.finish()?;
 ```
 
 To stream a large first frame, `track::Producer::{append_frame, create_frame}` take a `frame::Info` and return a `frame::Producer`, whose `finish` hands back the group.
-Starts strictly increase along `append_group`: one at or below a held group's start fails with `Error::TimestampMismatch`, and it skips every start below it the producer never created. `create_group` may create out of order, and replaces a group already at that start; `claim_group(frame)` creates it unless a live group holds the start, returning `None` then. Neither says anything about the gaps they leave: declare one with `skip_groups(range)` or `drop_groups(range)`, or serve it from a `requests()` handler. Creating a skipped start fails with `Error::Skipped`.
+Starts strictly increase along `append_group`: one at or below a held group's start fails with `Error::Stream(StreamError::TimestampMismatch)`, and it skips every start below it the producer never created. `create_group` may create out of order, and replaces a group already at that start; `claim_group(frame)` creates it unless a live group holds the start, returning `None` then. Neither says anything about the gaps they leave: declare one with `skip_groups(range)` or `drop_groups(range)`, or serve it from a `requests()` handler. Creating a skipped start fails with `Error::Skipped`.
 A scale-less track (no `timescale`) has no time: pass `Timestamp::unscaled(key)` as each frame's timestamp, every frame of a group carrying its group's key, with keys increasing as sequences did.
-`Error::Unsupported` now resets a moq-lite stream with the new `NOT_SUPPORTED` code (`0x30`, `StreamError::NotSupported`) instead of `INTERNAL`; an older peer reads it as an unknown code.
+`Error::Stream(StreamError::NotSupported)` now resets a moq-lite stream with the new `NOT_SUPPORTED` code (`0x30`, `StreamError::NotSupported`) instead of `INTERNAL`; an older peer reads it as an unknown code.
 
 `Timestamp` changes:
 
@@ -503,7 +503,7 @@ A scale-less track (no `timescale`) has no time: pass `Timestamp::unscaled(key)`
 
 #### A group's timestamps never decrease ([#9794](https://github.com/moq-dev/moq/pull/9794))
 
-Writing a timed frame below its group's previous frame fails with `Error::TimestampMismatch`. Stamp frames in decode order: a stream with B-frames stamps decode time and carries presentation time in its payload. `group::Producer::latest()` returns the highest timestamp written so far.
+Writing a timed frame below its group's previous frame fails with `Error::Stream(StreamError::TimestampMismatch)`. Stamp frames in decode order: a stream with B-frames stamps decode time and carries presentation time in its payload. `group::Producer::latest()` returns the highest timestamp written so far.
 
 #### `track::Position` is built with constructors ([#8638](https://github.com/moq-dev/moq/pull/8638), [#8931](https://github.com/moq-dev/moq/pull/8931))
 
@@ -551,7 +551,7 @@ group.finish()?;
 #### `track::Producer::abort_unused` is gone ([#9550](https://github.com/moq-dev/moq/pull/9550))
 
 `track::Producer::abort_unused(err)`, which aborted a track nobody used and handed the producer back otherwise, is removed, and nothing replaces its conditional abort: a reader may join between an idle notification and the drop. Where delivery must continue uninterrupted, keep the producer and pause work while `demand()` reports it unwanted. Otherwise drop the producer, and delete the `Err(producer)` retry loop.
-Dropping the last `track::Producer` without a finish now ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`. While a reader still wants a track a request served, the broadcast's live `requests()` handler is asked for it again and its open groups end with `Error::Old`; a track `create_track` made, or one with no handler, ends the reader with `Error::Dropped` (`Error::Unroutable` once its broadcast closed).
+Dropping the last `track::Producer` without a finish now ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`. While a reader still wants a track a request served, the broadcast's live `requests()` handler is asked for it again and its open groups end with `Error::Old`; a track `create_track` made, or one with no handler, ends the reader with `Error::Dropped` (`Error::Stream(StreamError::Unroutable)` once its broadcast closed).
 A re-requested track accepted with an `Info` other than the one it was first accepted with aborts with `Error::MalformedTrack`.
 
 #### A track's request handler serves runs of missed groups ([#6171](https://github.com/moq-dev/moq/pull/6171), [#8017](https://github.com/moq-dev/moq/pull/8017), [#9228](https://github.com/moq-dev/moq/pull/9228))
@@ -590,7 +590,7 @@ Scopes are path prefixes, not wildcard patterns. `moq_net::{Pattern, Patterns, I
 
 - `origin::{Producer, Consumer}::scope(root, &prefixes)` takes `&Prefixes`, and `allowed()` returns `Prefixes`. For a shape a prefix cannot express, such as `*/camera` or `**/*.chat`, a discovery scope can use the enclosing prefix and filter `announce.prefix` yourself; an authorization scope must list each authorized prefix instead, since the enclosing prefix grants requests and publishing on its whole subtree.
 - `announce::Announce` has no `captures`: derive what they held from `announce.prefix`.
-- `Error::InvalidPath` is a unit variant, for a path holding `*`, and no longer carries an `InvalidPattern`.
+- A path holding `*` fails with `Error::Path(path::Error::Wildcard)`, which carries no `InvalidPattern`.
 - `stats::Config::with_exclude` takes a `Prefix`, and `stats::Config::exclude` is `Prefixes`.
 - `request` and `follow` refuse a path whose rooted form exceeds 32 segments with `Error::BoundsExceeded`.
 
@@ -709,7 +709,7 @@ A reader of the old names reads `announces_started` / `announces_ended`, `broadc
 
 A group copy keeps its newest 32 MiB, less under cache pressure, and sheds whole frames from its front to stay there, instead of aborting the group with `GroupTooLarge` once it passes a size limit.
 A reader that reaches a shed frame gets `Error::Evicted`, unless the track's `track::Requests` handler serves it a flight; treat it as the loss of that group.
-`GroupTooLarge` remains only for a write that shedding cannot make room for, and a frame declaring more than 32 MiB is `Error::FrameTooLarge`.
+`GroupTooLarge` remains only for a write that shedding cannot make room for, and a frame declaring more than 32 MiB is `Error::Stream(StreamError::FrameTooLarge)`.
 `group::MAX_GROUP_FRAMES` and `group::MAX_CACHE_BYTES` are removed; keep your own limit if you used them.
 
 #### `time::Instant` is `kio::clock::Instant` ([#5681](https://github.com/moq-dev/moq/pull/5681), [#7027](https://github.com/moq-dev/moq/pull/7027), [#8220](https://github.com/moq-dev/moq/pull/8220))
