@@ -86,7 +86,7 @@ impl Clock {
 	pub(super) fn push(&mut self, frame: Frame, arrived: Instant, after_loss: bool) -> crate::Result<()> {
 		let packets = frame.payload.as_chunks::<{ TsPacket::SIZE }>().0;
 		if packets.iter().any(|packet| packet[0] != 0x47) {
-			return Err(crate::Error::InvalidTsObject);
+			return Err(crate::Error::from(crate::container::ts::Error::InvalidObject));
 		}
 		if self.last.is_none() && self.pid().is_none() {
 			for packet in packets {

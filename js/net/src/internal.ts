@@ -626,6 +626,8 @@ export interface ReadGroupFrame {
 export interface Within {
 	contains: (key: bigint) => boolean;
 	end: () => bigint | undefined;
+	/** Where the reader's window runs past every group from (see `Window.openFrom`). */
+	openFrom: () => bigint | undefined;
 	/** How long each group stays worth delivering, as the logical reader's own ranges set it. */
 	budget: () => Budget;
 	/** What can change either. */
@@ -892,6 +894,8 @@ export interface ResumeSource {
 	fork(options?: Subscription): Subscriber;
 	/** A fresh reader for a group still cached by one of this reader's copies. */
 	cachedGroup(key: bigint, from?: number): GroupConsumer | undefined;
+	/** As `hooks.cachedTimedId`, from the copies {@link cachedGroup} reads, without mirroring the group. */
+	cachedTimedId(key: bigint, index: number, timescale: Timescale): bigint | undefined;
 	/** As {@link cachedGroup} from its first frame, judged by the budget of the copy it comes from. */
 	judgedGroup(key: bigint): GroupConsumer | undefined;
 	/** When the latest group any copy caches in `[start, end)` landed; see `hooks.landed`. */
@@ -948,12 +952,17 @@ export function finalKey(end: Position): bigint {
 	return end.group + (end.frame === 0 ? 0n : 1n);
 }
 
-/** Hooks assigned in static blocks by the owning class. */
-export const hooks: {
+/** The package-internal hooks, each assigned in its owning class's `static {}` block. */
+interface Hooks {
 	/** Make a request for an unanswered datagram track. */
 	datagramRequest: (producer: datagram.Producer, pending: Set<datagram.Request>) => datagram.Request;
 	/** End a received datagram track if its last consumer left. */
 	closeUnusedDatagrams: (producer: datagram.Producer) => boolean;
+	/**
+	 * End a datagram track with `error` for its consumers: a refused request or a session's wire
+	 * reset. Not public, since an accepted track stops only by `close()`. Assigned by `datagram.ts`.
+	 */
+	abortDatagrams: (producer: datagram.Producer, error: Error) => void;
 	/** A datagram track's properties, once accepted. */
 	datagramInfo: (producer: datagram.Producer) => datagram.Info | undefined;
 	/**
@@ -971,6 +980,8 @@ export const hooks: {
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
 	observeDatagrams: (producer: datagram.Producer) => datagram.Consumer;
+	/** A track producer whose info waits on a request's acceptance or the wire, which only {@link Producer.accept} commits. */
+	pendingTrack: (name: string) => Producer;
 	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
 	pendingDatagrams: (name: string) => datagram.Producer;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */
@@ -1000,6 +1011,11 @@ export const hooks: {
 	 * as a dead route. Assigned by `track.ts`.
 	 */
 	releaseTrack: (producer: Producer) => void;
+	/**
+	 * Close a track with `error` for its subscribers: a refused request or a session's wire reset.
+	 * Not public, since an accepted track stops only by {@link Producer.close}. Assigned by `track.ts`.
+	 */
+	abortTrack: (producer: Producer, error: Error) => void;
 	/** Cache a new track's groups into its broadcast's `pool`, before it caches any. Assigned by `track.ts`. */
 	poolTrack: (producer: Producer, pool: Pool) => void;
 	/**
@@ -1051,6 +1067,11 @@ export const hooks: {
 	 * `track.ts`.
 	 */
 	loseTrackGroups: (producer: Producer, start: bigint, end: bigint) => void;
+	/**
+	 * The parts of `[start, end)` a fill out, queued or taken, still owes, in order. Mirrors the Rust
+	 * `Producer::fills_owe`; assigned by `track.ts`.
+	 */
+	fillsOwe: (producer: Producer, start: bigint, end: bigint) => Run[];
 	/** Whether the received feed left a scoped drop that its copy can still recover. */
 	hasScopedDrops: (producer: Producer) => boolean;
 	/**
@@ -1506,6 +1527,13 @@ export const hooks: {
 	/** A group the subscriber's track still caches, as a fresh read handle. */
 	cachedGroup: (subscriber: Subscriber, key: bigint, from?: number) => GroupConsumer | undefined;
 	/**
+	 * The moq-timestamp Object ID of frame `index` of the group cached at `key`, as
+	 * {@link groupTimedId} reads it from {@link cachedGroup}'s copy, without mirroring the group:
+	 * a join reads it, so its cost must not grow with the group. Undefined when that copy cannot
+	 * prove it.
+	 */
+	cachedTimedId: (subscriber: Subscriber, key: bigint, index: number, timescale: Timescale) => bigint | undefined;
+	/**
 	 * As {@link cachedGroup} from its first frame, the reader given up once the subscription's
 	 * budget gives up on it, judged by the route copy it is read from when routed.
 	 */
@@ -1677,6 +1705,8 @@ export const hooks: {
 	 * Assigned by `group.ts`.
 	 */
 	groupTimedFrame: (group: GroupProducer, id: bigint, timescale: Timescale) => number | undefined;
+	/** As {@link groupTimedId}, read from the group itself rather than a mirror. Assigned by `group.ts`. */
+	groupSourceTimedId: (group: GroupProducer, index: number, timescale: Timescale) => bigint | undefined;
 	/**
 	 * Cap a group at `frames` for a track end inside it, so later writes past it throw.
 	 * Throws `ProtocolViolation` if a frame at or past the cap already exists.
@@ -1817,635 +1847,10 @@ export const hooks: {
 	stampUnlisted: (target: BroadcastConsumer) => void;
 	/** Whether a broadcast handle was {@link stampUnlisted marked unlisted}. */
 	unlisted: (target: BroadcastConsumer) => boolean;
-} = {
-	datagramRequest: () => {
-		throw new Error("datagram module not loaded");
-	},
-	closeUnusedDatagrams: () => {
-		throw new Error("datagram module not loaded");
-	},
-	datagramInfo: () => {
-		throw new Error("datagram module not loaded");
-	},
-	onDatagramsEnd: () => {
-		throw new Error("datagram module not loaded");
-	},
-	pendingDatagrams: () => {
-		throw new Error("datagram module not loaded");
-	},
-	writeDatagramWire: () => {
-		throw new Error("datagram module not loaded");
-	},
-	recvDatagramWire: () => {
-		throw new Error("datagram module not loaded");
-	},
-	observeDatagrams: () => {
-		throw new Error("datagram module not loaded");
-	},
-	datagramPriority: () => {
-		throw new Error("datagram module not loaded");
-	},
-	datagramClosed: () => {
-		throw new Error("datagram module not loaded");
-	},
-	datagramSameTrack: () => {
-		throw new Error("datagram module not loaded");
-	},
-	observeDatagramConsumer: () => {
-		throw new Error("datagram module not loaded");
-	},
-	endTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	settleTail: () => {
-		throw new Error("track.ts not loaded");
-	},
-	releaseTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	poolTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	metaTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	trackReleased: () => {
-		throw new Error("track.ts not loaded");
-	},
-	demandReleased: () => {
-		throw new Error("track.ts not loaded");
-	},
-	demandAsked: () => {
-		throw new Error("track.ts not loaded");
-	},
-	demandSubscribed: () => {
-		throw new Error("track.ts not loaded");
-	},
-	trackFinished: () => {
-		throw new Error("track.ts not loaded");
-	},
-	onTrackRelease: () => {
-		throw new Error("track.ts not loaded");
-	},
-	loseTrackGroups: () => {
-		throw new Error("track.ts not loaded");
-	},
-	hasScopedDrops: () => {
-		throw new Error("track.ts not loaded");
-	},
-	dropTrackGroups: () => {
-		throw new Error("track.ts not loaded");
-	},
-	skipTrackGroups: () => {
-		throw new Error("track.ts not loaded");
-	},
-	appendNext: () => {
-		throw new Error("track.ts not loaded");
-	},
-	createEmpty: () => {
-		throw new Error("track.ts not loaded");
-	},
-	createGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	appendEmpty: () => {
-		throw new Error("track.ts not loaded");
-	},
-	producerLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	askProducer: () => {
-		throw new Error("track.ts not loaded");
-	},
-	requestProducer: () => {
-		throw new Error("track.ts not loaded");
-	},
-	askSubscriber: () => {
-		throw new Error("track.ts not loaded");
-	},
-	subscriberEnd: () => {
-		throw new Error("track.ts not loaded");
-	},
-	subscriberHoldings: () => {
-		throw new Error("track.ts not loaded");
-	},
-	skippedBelow: () => {
-		throw new Error("track.ts not loaded");
-	},
-	startTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	restateTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	dropAnchors: () => {
-		throw new Error("track.ts not loaded");
-	},
-	startsAtKeys: () => {
-		throw new Error("track.ts not loaded");
-	},
-	answersJoins: () => {
-		throw new Error("track.ts not loaded");
-	},
-	timeStarts: () => {
-		throw new Error("track.ts not loaded");
-	},
-	answerJoin: () => {
-		throw new Error("track.ts not loaded");
-	},
-	retainJoins: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingRuns: () => {
-		throw new Error("track.ts not loaded");
-	},
-	gapHeld: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingEnd: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingStarts: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingResolved: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingResolvedKeys: () => {
-		throw new Error("track.ts not loaded");
-	},
-	servingCovering: () => {
-		throw new Error("track.ts not loaded");
-	},
-	joinStart: () => {
-		throw new Error("track.ts not loaded");
-	},
-	freshStart: () => {
-		throw new Error("track.ts not loaded");
-	},
-	nextSettledDrop: () => {
-		throw new Error("track.ts not loaded");
-	},
-	editSubscriber: () => {
-		throw new Error("track.ts not loaded");
-	},
-	restateSubscriber: () => {
-		throw new Error("track.ts not loaded");
-	},
-	stampSubscriber: () => {
-		throw new Error("track.ts not loaded");
-	},
-	preferences: () => {
-		throw new Error("track.ts not loaded");
-	},
-	resolveRanges: () => {
-		throw new Error("track.ts not loaded");
-	},
-	makeRequest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	stageRequest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	cachedLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	finishedTimedFrame: () => {
-		throw new Error("track.ts not loaded");
-	},
-	acceptedInfo: () => {
-		throw new Error("track.ts not loaded");
-	},
-	holdTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	demandPriority: () => {
-		throw new Error("track.ts not loaded");
-	},
-	reportedLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	answerEdge: () => {
-		throw new Error("track.ts not loaded");
-	},
-	reportedGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	tailGrace: () => {
-		throw new Error("track.ts not loaded");
-	},
-	proveTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	provenTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	latestKey: () => {
-		throw new Error("track.ts not loaded");
-	},
-	arrived: () => {
-		throw new Error("track.ts not loaded");
-	},
-	sourceStart: () => {
-		throw new Error("track.ts not loaded");
-	},
-	placesAsUpstream: () => {
-		throw new Error("track.ts not loaded");
-	},
-	knowsEdge: () => {
-		throw new Error("track.ts not loaded");
-	},
-	bufferedLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	deliveryStart: () => {
-		throw new Error("track.ts not loaded");
-	},
-	lowestHeld: () => {
-		throw new Error("track.ts not loaded");
-	},
-	objectLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	groupProgress: () => {
-		throw new Error("group.ts not loaded");
-	},
-	tryRecvGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	tryDrop: () => {
-		throw new Error("track.ts not loaded");
-	},
-	fillRuns: () => {
-		throw new Error("track.ts not loaded");
-	},
-	fillFloorSteps: () => {
-		throw new Error("track.ts not loaded");
-	},
-	fillFloor: () => {
-		throw new Error("track.ts not loaded");
-	},
-	askUnproven: () => {
-		throw new Error("track.ts not loaded");
-	},
-	tryNextGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	peekGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	forgetPastBudget: () => {
-		throw new Error("track.ts not loaded");
-	},
-	lowestBuffered: () => {
-		throw new Error("track.ts not loaded");
-	},
-	keyAfter: () => {
-		throw new Error("track.ts not loaded");
-	},
-	refused: () => {
-		throw new Error("track.ts not loaded");
-	},
-	fold: () => {
-		throw new Error("track.ts not loaded");
-	},
-	untell: () => {
-		throw new Error("track.ts not loaded");
-	},
-	wire: () => {
-		throw new Error("track.ts not loaded");
-	},
-	supersedeStale: () => {
-		throw new Error("track.ts not loaded");
-	},
-	deliveredRuns: () => {
-		throw new Error("track.ts not loaded");
-	},
-	reportedRuns: () => {
-		throw new Error("track.ts not loaded");
-	},
-	settleIfDropping: () => {
-		throw new Error("track.ts not loaded");
-	},
-	handedOut: () => {
-		throw new Error("track.ts not loaded");
-	},
-	taking: () => {
-		throw new Error("track.ts not loaded");
-	},
-	hasUnreadGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	spent: () => {
-		throw new Error("track.ts not loaded");
-	},
-	awaitsFill: () => {
-		throw new Error("track.ts not loaded");
-	},
-	parked: () => {
-		throw new Error("track.ts not loaded");
-	},
-	fetches: () => {
-		throw new Error("track.ts not loaded");
-	},
-	wholeGroups: () => {
-		throw new Error("track.ts not loaded");
-	},
-	accountsFor: () => {
-		throw new Error("track.ts not loaded");
-	},
-	skippedIn: () => {
-		throw new Error("track.ts not loaded");
-	},
-	staleAt: () => {
-		throw new Error("track.ts not loaded");
-	},
-	cachedGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	judgedGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	holdsGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	landed: () => {
-		throw new Error("track.ts not loaded");
-	},
-	wholeEnd: () => {
-		throw new Error("track.ts not loaded");
-	},
-	wholeAround: () => {
-		throw new Error("track.ts not loaded");
-	},
-	holeEnd: () => {
-		throw new Error("track.ts not loaded");
-	},
-	staleHeld: () => {
-		throw new Error("track.ts not loaded");
-	},
-	trackAborted: () => {
-		throw new Error("track.ts not loaded");
-	},
-	givenUp: () => {
-		throw new Error("track.ts not loaded");
-	},
-	judgeUnder: () => {
-		throw new Error("track.ts not loaded");
-	},
-	judgedUnder: () => {
-		throw new Error("track.ts not loaded");
-	},
-	mayLand: () => {
-		throw new Error("track.ts not loaded");
-	},
-	owes: () => {
-		throw new Error("track.ts not loaded");
-	},
-	peekLargest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	largestFinished: () => {
-		throw new Error("track.ts not loaded");
-	},
-	largestChanged: () => {
-		throw new Error("track.ts not loaded");
-	},
-	resumeSubscriber: () => {
-		throw new Error("track.ts not loaded");
-	},
-	groupChanged: () => {
-		throw new Error("track.ts not loaded");
-	},
-	cacheTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	refuseLive: () => {
-		throw new Error("track.ts not loaded");
-	},
-	subscribing: () => {
-		throw new Error("track module not loaded");
-	},
-	requested: () => {
-		throw new Error("track.ts not loaded");
-	},
-	asFetch: () => {
-		throw new Error("track.ts not loaded");
-	},
-	askFetch: () => {
-		throw new Error("track.ts not loaded");
-	},
-	bindGroupCompression: () => {
-		throw new Error("group.ts not loaded");
-	},
-	receiveTrack: () => {
-		throw new Error("track.ts not loaded");
-	},
-	receiveGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	arrivingGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-	arrivingIn: () => {
-		throw new Error("track.ts not loaded");
-	},
-	succeedGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	holdGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupOffset: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupHeadless: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupWholeEnd: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupSpan: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupUnplacedFrom: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupWrites: () => {
-		throw new Error("group.ts not loaded");
-	},
-	skipGroupFrames: () => {
-		throw new Error("group.ts not loaded");
-	},
-	startGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	writeGroupFrame: () => {
-		throw new Error("group.ts not loaded");
-	},
-	metaGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupMeta: () => {
-		throw new Error("group.ts not loaded");
-	},
-	writeGroupHeader: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupCacheBytes: () => {
-		throw new Error("group.ts not loaded");
-	},
-	chargeGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupFrameCount: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupLastTimedId: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupTimedFrame: () => {
-		throw new Error("group.ts not loaded");
-	},
-	bindGroupTimed: () => {
-		throw new Error("group.ts not loaded");
-	},
-	keyGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	limitGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	admitGroupStart: () => {
-		throw new Error("group.ts not loaded");
-	},
-	onGroupAbort: () => {
-		throw new Error("group.ts not loaded");
-	},
-	abortGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	abortFrame: () => {
-		throw new Error("frame.ts not loaded");
-	},
-	overRefresh: () => {
-		throw new Error("group.ts not loaded");
-	},
-	unverifyGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	arriveGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	releaseGroupReader: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupReleased: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupDone: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupClosed: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupFinished: () => {
-		throw new Error("group.ts not loaded");
-	},
-	readsMirrored: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupReads: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupTimestamp: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupLatest: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupArrived: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupIndex: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupTimedId: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupSettledFrames: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupStarted: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupFirstFrame: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupFate: () => {
-		throw new Error("group.ts not loaded");
-	},
-	expireGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupExpiry: () => {
-		throw new Error("group.ts not loaded");
-	},
-	groupFailed: () => {
-		throw new Error("group.ts not loaded");
-	},
-	recoverGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	readFrameChunk: () => {
-		throw new Error("group.ts not loaded");
-	},
-	readGroupFrame: () => {
-		throw new Error("group.ts not loaded");
-	},
-	onShedRead: () => {
-		throw new Error("group.ts not loaded");
-	},
-	evictGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	refreshGroup: () => {
-		throw new Error("group.ts not loaded");
-	},
-	onClosed: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	reserveUnlistedTrack: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	resolveHeld: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	serveMeta: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	keepRequest: () => {
-		throw new Error("track.ts not loaded");
-	},
-	watchSubscriberError: () => {
-		throw new Error("track.ts not loaded");
-	},
-	stampPath: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	stampIdentity: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	stampUnlisted: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	unlisted: () => {
-		throw new Error("broadcast.ts not loaded");
-	},
-	producerHoldsGroup: () => {
-		throw new Error("track.ts not loaded");
-	},
-};
+}
+
+/** Filled in by each owning module as it loads. */
+export const hooks = {} as Hooks;
 
 /** The Spread Hash's offset basis, which lite-06 and earlier rank by. */
 const SPREAD_BASIS = 0x420c0decb00bn;

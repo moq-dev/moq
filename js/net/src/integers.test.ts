@@ -4,7 +4,7 @@ import { ObjectDatagram } from "./ietf/datagram.ts";
 import * as Filter from "./ietf/filter.ts";
 import { GoAway } from "./ietf/goaway.ts";
 import * as Message from "./ietf/message.ts";
-import { decodeFetchObject, decodeGroupGap, Frame, Group, type GroupFlags } from "./ietf/object.ts";
+import { decodeFetchObject, decodeObjectProperties, Frame, Group, type GroupFlags } from "./ietf/object.ts";
 import { Parameters } from "./ietf/parameters.ts";
 import { PublishDone } from "./ietf/publish.ts";
 import { RequestError } from "./ietf/request.ts";
@@ -139,7 +139,7 @@ for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Ver
 		// An End of Range's Object ID is any varint, since it can close out the rest of a group.
 		expect(decodeFetchObject(cursor(0x8c, 0, UNSAFE))).toMatchObject({ kind: "endOfRange", object: UNSAFE });
 		expect(() => decodeFetchObject(cursor(0, UNSAFE))).toThrow(RangeError);
-		expect(() => decodeGroupGap(cursor(0x0b, UNSAFE))).toThrow(RangeError);
+		expect(() => decodeObjectProperties(cursor(0x0b, UNSAFE))).toThrow(RangeError);
 	});
 }
 

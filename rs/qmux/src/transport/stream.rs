@@ -94,7 +94,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream<T> {
 	/// Report statistics for the connection underneath this stream.
 	///
 	/// `Stream` is generic over the byte stream, so it can't discover the socket on its own;
-	/// the builder that knows the concrete type attaches it. See `TcpStats` (Linux and macOS).
+	/// the builder that knows the concrete type attaches it. See [`tcp::stats`](crate::tcp::stats).
 	pub fn with_socket_stats(mut self, stats: crate::SharedSocketStats) -> Self {
 		self.socket_stats = Some(stats);
 		self

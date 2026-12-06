@@ -19,8 +19,9 @@ export let makeRendition: <Config>(
 /**
  * A registered rendition track on a {@link Broadcast}: the catalog slot plus its track.
  *
- * Constructed only by {@link Broadcast} via `broadcast.video(name)` / `broadcast.audio(name)`; the
- * producer (usually an encoder) writes {@link config} and encodes into {@link track} while it's set.
+ * Constructed by {@link Broadcast} via `broadcast.video(name)`, `broadcast.audio(name)`, or
+ * `broadcast.text(name)`. The producer sets {@link config} and writes media while {@link track}
+ * is available.
  */
 export class Rendition<Config> {
 	/** The stable catalog ID and initial track name, e.g. `"video/hd"`. */
@@ -31,11 +32,16 @@ export class Rendition<Config> {
 
 	/**
 	 * The catalog entry for this rendition, written by its producer (usually an encoder).
-	 * `undefined` omits it from the catalog (e.g. while disabled). Changing a field a decoder must
-	 * reinitialize for (codec, description, container, sample rate, channel count, or display aspect)
-	 * ends the current track and serves the rendition under a fresh catalog `track` name, so a name
-	 * always means the same content. Every other field updates the current track in place. The
-	 * broadcast owns `broadcast` and `track`, so a config setting either is refused.
+	 * `undefined` omits it from the catalog (e.g. while disabled). An identity change ends the
+	 * current track and serves the rendition under a fresh catalog `track` name.
+	 *
+	 * - Video identity uses `codec`, `description`, `container`, `displayAspectWidth`,
+	 *   `displayAspectHeight`, and `interlaced`.
+	 * - Audio identity uses `codec`, `description`, `container`, `sampleRate`, and `numberOfChannels`.
+	 * - Text identity uses `format` and `container`.
+	 *
+	 * Other fields update the current track in place. The broadcast owns `broadcast` and `track`,
+	 * so a config setting either is refused.
 	 */
 	readonly config = new Signal<Config | undefined>(undefined);
 

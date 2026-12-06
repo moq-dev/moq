@@ -868,6 +868,11 @@ int main()
 			auto inject = [&](moq::MediaRead read) {
 				moq_source_on_frame(ctx, conn, held, std::optional<moq::MediaRead>{std::move(read)});
 			};
+			// A read kind this build cannot name is read past, keeping the decoder's references.
+			inject(moq::MediaRead{moq::MediaRead::kUnknown{}});
+			CHECK(held->video_decoder->got_keyframe);
+			CHECK(state->held.size() == pending);
+			CHECK(g_output_frames == frames);
 			if (gap) {
 				inject(moq::MediaRead{
 					moq::MediaRead::kGap{Micros(123456), std::chrono::microseconds(78901)}});
@@ -1760,7 +1765,7 @@ int main()
 		CHECK(publisher.WriteUntil([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			const auto &pending = ctx->connection->pending_audio;
-			if (!pending || !pending->audio_consumer)
+			if (!pending)
 				return false;
 			candidate = pending;
 			std::lock_guard<std::mutex> failure_lock(g_candidate_mutex);
@@ -1810,7 +1815,7 @@ int main()
 		CHECK(WaitFor([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			pending = ctx->connection->pending_audio;
-			return pending && pending->audio_consumer;
+			return pending != nullptr;
 		}));
 		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(900'000'000)}), "malformed frame");
 		TestOk(publisher.audio->cut(), "malformed cut");

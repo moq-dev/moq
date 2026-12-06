@@ -446,23 +446,6 @@ impl Owned {
 			tracing::debug!(error = %err, "video track finish after capture ended");
 		}
 	}
-
-	/// End the tracks with `err`. A track that already ended has nobody left to tell.
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::Tracks(tracks) => {
-				for track in tracks {
-					let _ = track.abort(err.clone());
-				}
-			}
-			Self::Producers(producers) => {
-				for producer in producers {
-					producer.abort(err.clone());
-				}
-			}
-			Self::Done => {}
-		}
-	}
 }
 
 impl<E: CatalogExt> std::fmt::Debug for Driver<E> {
@@ -473,8 +456,8 @@ impl<E: CatalogExt> std::fmt::Debug for Driver<E> {
 
 impl<E: CatalogExt> Drop for Driver<E> {
 	fn drop(&mut self) {
-		// Dropped before `run` finished: say so rather than `Dropped`.
-		std::mem::replace(&mut self.owned, Owned::Done).abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		// Dropped before `run` finished: the tracks drop unfinished before the status says so.
+		drop(std::mem::replace(&mut self.owned, Owned::Done));
 		// A no-op once `run` closed the state on its own terminal status.
 		publish_status(&self.state, Status::Cancelled);
 	}
@@ -500,8 +483,8 @@ impl<E: CatalogExt> Driver<E> {
 		let owned = std::mem::replace(&mut self.owned, Owned::Done);
 		match &result {
 			Ok(()) => owned.finish().await,
-			// Abort with the real cause so subscribers see it.
-			Err(err) => owned.abort(moq_net::Error::Transport(err.to_string())),
+			// A failure drops the tracks unfinished.
+			Err(_) => drop(owned),
 		}
 		publish_status(
 			&self.state,
@@ -544,7 +527,7 @@ impl<E: CatalogExt> Driver<E> {
 		.await?;
 
 		// Each producer takes a clone, so a setup failure leaves the registered tracks for `run`
-		// to abort, and success drops ours so they never outlive the producers'.
+		// to drop, and success drops ours so they never outlive the producers'.
 		let Owned::Tracks(tracks) = &self.owned else {
 			unreachable!("a driver runs once")
 		};
@@ -599,16 +582,8 @@ fn capture_tracks<E: CatalogExt>(
 			Some(name) => broadcast.create_track(name, info).ok_or(moq_net::Error::Duplicate),
 			None => Ok(broadcast.unique_track(suffix(options.codec), info)),
 		};
-		match created {
-			Ok(track) => tracks.push(track),
-			Err(err) => {
-				// Nobody can have subscribed yet, but say why rather than drop them unfinished.
-				for track in tracks {
-					let _ = track.abort(err.clone());
-				}
-				return Err(err.into());
-			}
-		}
+		// Nobody can have subscribed yet, so a failure drops the tracks made so far unfinished.
+		tracks.push(created?);
 		priority = priority.saturating_sub(1);
 	}
 	Ok(tracks)
@@ -656,12 +631,12 @@ impl CaptureSource for DeviceSource {
 }
 
 /// An application dropping or closing its producer ends publishing normally;
-/// a specific abort (such as a transport reset) stays visible in diagnostics.
+/// any other failure (such as a transport reset) stays visible in diagnostics.
 fn log_track_ended(err: moq_net::Error) {
 	if matches!(err, moq_net::Error::Dropped | moq_net::Error::Closed) {
 		tracing::debug!("video track no longer announced; stopping capture");
 	} else {
-		tracing::warn!(error = %err, "video track aborted; stopping capture");
+		tracing::warn!(error = %err, "video track failed; stopping capture");
 	}
 }
 
@@ -2152,7 +2127,8 @@ mod tests {
 				let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
 				run.abort();
 				assert!(run.await.unwrap_err().is_cancelled());
-				// Dropping the driver's future cancels the publication and its track.
+				// Dropping the driver's future cancels the publication and drops its track unfinished,
+				// though the driver and its producer each held a clone.
 				let error = loop {
 					match subscriber.recv_group().await {
 						Ok(Some(_)) => {}
@@ -2160,13 +2136,57 @@ mod tests {
 						Err(error) => break error,
 					}
 				};
-				assert!(format!("{error:?}").contains("Cancel"), "{error:?}");
+				assert!(matches!(error, moq_net::Error::Dropped), "{error:?}");
 				let mut last = None;
 				while let Some(state) = publication.changed().await {
 					last = Some(state);
 				}
 				assert!(matches!(last.as_ref().map(State::status), Some(Status::Cancelled)));
 				assert!(publication.is_finished());
+			})
+			.await
+		}
+
+		/// A capture whose camera fails to reopen drops its track unfinished, though the driver and
+		/// its producer each held a clone, so a waiting viewer learns the publish is over.
+		#[tokio::test(start_paused = true)]
+		async fn a_failed_source_drops_the_track() {
+			struct Failing(Option<capture::Stream>);
+			impl CaptureSource for Failing {
+				async fn open(&mut self, _config: &capture::Config) -> Result<capture::Stream, Error> {
+					self.0
+						.take()
+						.ok_or_else(|| Error::SourceUnavailable("unplugged".into()))
+				}
+			}
+
+			local(async {
+				let mut broadcast = moq_net::broadcast::Info::new().produce();
+				let consumer = broadcast.consume();
+				let catalog =
+					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+				let options = Capture {
+					backend: encoder::Backend::Software,
+					on_demand: true,
+					..Capture::default()
+				};
+				let (_probed, probe) = camera();
+				let (publication, driver) = publish_capture(broadcast.clone(), catalog, options).unwrap();
+				let run = tokio::task::spawn_local(driver.run_from(Failing(Some(probe))));
+
+				let name = rendition_name(&consumer).await;
+				// The viewer asks for the camera again, which fails.
+				let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+				assert!(matches!(run.await.unwrap(), Err(Error::SourceUnavailable(_))));
+				let error = loop {
+					match subscriber.recv_group().await {
+						Ok(Some(_)) => {}
+						Ok(None) => panic!("the failed track ended cleanly"),
+						Err(error) => break error,
+					}
+				};
+				assert!(matches!(error, moq_net::Error::Dropped), "{error:?}");
+				drop(publication);
 			})
 			.await
 		}

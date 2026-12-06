@@ -57,7 +57,7 @@ twice (the issue's "safety stays on `kio::model`" predates the pick).
   public API untouched here (no `#[deprecated]` warning that would classify this
   as an additive public API change). Because `kio`'s public surface is unchanged,
   `just api-diff --deny` passes during `phase = "additive"`, `kio` stays on
-  `0.7.x` (avoiding a `no-cargo-patch` block), and this quest plus every
+  `0.7.x`, and this quest plus every
   `formal-invariants` child sorts cleanly into `m1` internal after the `0.22.0`
   cut.
 - Repoint the quests that still name `kio::model` (`rg -l 'kio::model'

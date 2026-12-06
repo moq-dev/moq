@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "hang"
-version = "0.21.11"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3736,13 +3736,12 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.1.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0c4db2e42bd2a834247403ca335e167a7332fd81ec06ee17cffd192cb7edfbd"
+checksum = "480fa34e86c15165c37f393a95bcfc295b31a31a9fae4205b72981f7bad05570"
 dependencies = [
  "byteorder",
  "bytes",
- "kio",
  "rand 0.10.4",
  "rind",
  "thiserror 2.0.21",
@@ -3901,9 +3900,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libcrux-hacl-rs"
-version = "0.0.6"
+version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27ce64ead37fc67c1039fdbcf1e8c97044e6a644cb3d1f79060b5c9ac8fdfe0a"
+checksum = "762189c1588b1b79ebd035cb7685d9c4eb5ecf4a8cd39806e33f3850ac25bc8c"
 dependencies = [
  "libcrux-macros",
 ]
@@ -3920,9 +3919,9 @@ dependencies = [
 
 [[package]]
 name = "libcrux-poly1305"
-version = "0.0.7"
+version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d727ee28ee0d5d2661daa5f2f47965cd3489a0ac9130f3410e95632a98b12e49"
+checksum = "095f778be28b50af4c32887b31c8cc1911c8cd3cb3d51529232f17434cb90c20"
 dependencies = [
  "libcrux-hacl-rs",
  "libcrux-macros",
@@ -3966,7 +3965,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libmoq"
-version = "0.7.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3975,7 +3974,6 @@ dependencies = [
  "kio",
  "moq-audio",
  "moq-json",
- "moq-loc",
  "moq-mux",
  "moq-net",
  "moq-tokio",
@@ -4239,7 +4237,7 @@ dependencies = [
 
 [[package]]
 name = "moq-archive"
-version = "0.0.11"
+version = "0.0.26"
 dependencies = [
  "async-trait",
  "axum",
@@ -4264,8 +4262,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moq-archive-fuzz"
+version = "0.0.0"
+dependencies = [
+ "libfuzzer-sys",
+ "moq-archive",
+]
+
+[[package]]
 name = "moq-audio"
-version = "0.1.10"
+version = "0.22.0"
 dependencies = [
  "bench-harness",
  "block2 0.6.2",
@@ -4301,7 +4307,7 @@ dependencies = [
 
 [[package]]
 name = "moq-auth"
-version = "0.2.1"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4390,7 +4396,7 @@ dependencies = [
 
 [[package]]
 name = "moq-cli"
-version = "0.14.2"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4448,7 +4454,7 @@ dependencies = [
 
 [[package]]
 name = "moq-crypto"
-version = "0.0.11"
+version = "0.22.0"
 dependencies = [
  "rind",
  "rind-rustls",
@@ -4458,7 +4464,7 @@ dependencies = [
 
 [[package]]
 name = "moq-e2ee"
-version = "0.0.26"
+version = "0.0.27"
 dependencies = [
  "base64 0.23.1",
  "bench-harness",
@@ -4477,7 +4483,7 @@ dependencies = [
 
 [[package]]
 name = "moq-ffi"
-version = "0.4.12"
+version = "0.22.0"
 dependencies = [
  "bytes",
  "hang",
@@ -4504,7 +4510,7 @@ dependencies = [
 
 [[package]]
 name = "moq-gst"
-version = "0.4.12"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "bench-harness",
@@ -4530,7 +4536,7 @@ dependencies = [
 
 [[package]]
 name = "moq-hls"
-version = "0.5.11"
+version = "0.22.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4589,7 +4595,7 @@ dependencies = [
 
 [[package]]
 name = "moq-json"
-version = "0.5.8"
+version = "0.22.0"
 dependencies = [
  "bench-harness",
  "bytes",
@@ -4608,18 +4614,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-loc"
-version = "0.2.19"
-dependencies = [
- "bytes",
- "moq-net",
- "thiserror 2.0.21",
- "workspace-hack",
-]
-
-[[package]]
 name = "moq-msf"
-version = "0.5.1"
+version = "0.22.0"
 dependencies = [
  "bench-harness",
  "serde",
@@ -4630,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "moq-mux"
-version = "0.10.11"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4648,7 +4644,6 @@ dependencies = [
  "libc",
  "memchr",
  "moq-json",
- "moq-loc",
  "moq-msf",
  "moq-mux",
  "moq-net",
@@ -4682,7 +4677,7 @@ dependencies = [
 
 [[package]]
 name = "moq-net"
-version = "0.3.10"
+version = "0.22.0"
 dependencies = [
  "arrayvec",
  "bench-harness",
@@ -4732,7 +4727,7 @@ dependencies = [
 
 [[package]]
 name = "moq-relay"
-version = "0.17.2"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4760,7 +4755,7 @@ dependencies = [
  "moq-uring",
  "pem",
  "prometheus-client",
- "qmux 0.7.0",
+ "qmux 0.8.0",
  "rand 0.10.4",
  "rcgen",
  "reqwest",
@@ -4792,7 +4787,7 @@ dependencies = [
 
 [[package]]
 name = "moq-rtmp"
-version = "0.3.11"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4856,7 +4851,7 @@ dependencies = [
 
 [[package]]
 name = "moq-srt"
-version = "0.3.11"
+version = "0.22.0"
 dependencies = [
  "bytes",
  "futures",
@@ -4875,7 +4870,7 @@ dependencies = [
 
 [[package]]
 name = "moq-stats"
-version = "0.2.12"
+version = "0.22.0"
 dependencies = [
  "bench-harness",
  "futures",
@@ -4895,7 +4890,7 @@ dependencies = [
 
 [[package]]
 name = "moq-tokio"
-version = "0.19.23"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "bench-harness",
@@ -4922,7 +4917,7 @@ dependencies = [
  "moq-tokio",
  "notify",
  "pem",
- "qmux 0.7.0",
+ "qmux 0.8.0",
  "rand 0.10.4",
  "rcgen",
  "reqwest",
@@ -4961,7 +4956,7 @@ dependencies = [
 
 [[package]]
 name = "moq-transcode"
-version = "0.1.10"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "bench-harness",
@@ -4985,7 +4980,7 @@ dependencies = [
 
 [[package]]
 name = "moq-uring"
-version = "0.0.12"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "bench-harness",
@@ -5032,7 +5027,7 @@ dependencies = [
 
 [[package]]
 name = "moq-video"
-version = "0.1.10"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "ash",
@@ -5090,7 +5085,7 @@ dependencies = [
 
 [[package]]
 name = "moq-webrtc"
-version = "0.3.12"
+version = "0.22.0"
 dependencies = [
  "axum",
  "bytes",
@@ -6625,7 +6620,7 @@ dependencies = [
 
 [[package]]
 name = "qmux"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "bench-harness",
@@ -6656,7 +6651,7 @@ name = "qmux-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "qmux 0.7.0",
+ "qmux 0.8.0",
 ]
 
 [[package]]
@@ -7049,9 +7044,9 @@ dependencies = [
 
 [[package]]
 name = "rind"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37c47315f463b429601c472ac6c72bcf2c08d28ac580c8c62d1ad01520cdc9e3"
+checksum = "dc8cb87a3726642d42df517cd0e805eff1a068457c088feefa26977a72d66c80"
 dependencies = [
  "cfg-if",
  "curve25519-dalek",
@@ -7065,9 +7060,9 @@ dependencies = [
 
 [[package]]
 name = "rind-dimpl"
-version = "0.9.4"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bca34ca941a4e90add34ef2406621d3186d5541739e836d1b11e413a9fda1165"
+checksum = "765c7afec49708d6a05f75236da3a7d6f86d93407f48638b0c8a57b7b722b3b4"
 dependencies = [
  "dimpl",
  "rind",
@@ -7077,9 +7072,9 @@ dependencies = [
 
 [[package]]
 name = "rind-jsonwebtoken"
-version = "12.0.0"
+version = "12.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa4ac196c985df853725ea645f312e67527f1f0dd1c1c778505f6285d16c87c2"
+checksum = "80cdf0a27afbb4de1ecaafa5c5b19de2fd6fa6d22435155e2707727cb038c0a4"
 dependencies = [
  "jsonwebtoken",
  "pkcs1",
@@ -7088,9 +7083,9 @@ dependencies = [
 
 [[package]]
 name = "rind-object-store"
-version = "0.14.4"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e279db0268fdfc367fbaf6b2461ea8f3297a6c3be5c787589f2ea449edde4d27"
+checksum = "7a82eee99235c3555af1a36a8b909283e31541acff3fe3c810cc9bd4edcb6e31"
 dependencies = [
  "object_store",
  "rind",
@@ -7099,9 +7094,9 @@ dependencies = [
 
 [[package]]
 name = "rind-rcgen"
-version = "0.14.4"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35e88d489b252c7edd6eba45ffa31cc84e339ef0a53ae5d3f70e3b3c3e6825f8"
+checksum = "c2712769762eae30d8479d0794ce0df630df045a76bf217cff650812bb40d432"
 dependencies = [
  "base64ct",
  "rcgen",
@@ -7112,9 +7107,9 @@ dependencies = [
 
 [[package]]
 name = "rind-rustls"
-version = "0.23.4"
+version = "0.23.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a78b5c3eb25a6779b4aa9c5cc80a93e50481a807d262f305c84d3b78ea1a107"
+checksum = "38b19d940aad4f3d9a11dd3180ead5956ece560c67347ab7cca7b23e85d95a66"
 dependencies = [
  "rind",
  "rustls",
@@ -7122,9 +7117,9 @@ dependencies = [
 
 [[package]]
 name = "rind-str0m"
-version = "0.25.3"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9daa2a89a616cba20b4d5007c25ef3e1328d5abc1c9c32c54c675f1e63d7ab77"
+checksum = "b91c678c359bd19bd46b662c19410aa3bafc1671107eccefb36b2752e6bbee93"
 dependencies = [
  "dimpl",
  "rcgen",
@@ -8282,9 +8277,9 @@ dependencies = [
 
 [[package]]
 name = "str0m"
-version = "0.25.0"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "357c7e453c033c8bb59e912312f9f9ff07c2a9ce7268bcb94f0c828a5b47e58f"
+checksum = "83d8ae460e1e5b327b60abc80ac8ef9c97f0ed8148d92df4c6e1294d9b8a58e0"
 dependencies = [
  "arrayvec",
  "base64ct",
@@ -10508,6 +10503,7 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "reqwest",
+ "rind",
  "rustix 1.1.6",
  "rustls",
  "semver",

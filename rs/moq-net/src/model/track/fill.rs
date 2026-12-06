@@ -26,8 +26,13 @@ use crate::{Error, Result, StreamError, group, util::SendCell};
 /// The fills a track's readers asked for, queued or taken by a handler, under one lock.
 #[derive(Default)]
 pub(in crate::model) struct FillState {
-	// Live `Requests` handles: a fill queues only while one can take it.
+	// Live `Requests` handles of the current generation: a fill queues only while one can take it.
 	handlers: usize,
+	// Bumped as a renewal retires the outgoing producer's handles, so one of them never takes a
+	// fill meant for the replacement's.
+	generation: u64,
+	// Set once the track's last producer left: a handler still held serves nothing more.
+	released: bool,
 	next: u64,
 	// Every fill not yet ended, queued or taken, by id.
 	pending: HashMap<u64, Pending>,
@@ -500,13 +505,42 @@ impl Join {
 }
 
 impl FillState {
-	pub(super) fn add_handler(&mut self) {
+	/// Count a handler in, returning the generation it serves.
+	pub(super) fn add_handler(&mut self) -> u64 {
 		self.handlers += 1;
+		self.generation
 	}
 
-	/// Count a handler out. The last one leaving drops what it never took, so every reader
-	/// waiting on those fills finds them gone; a fill already taken stays with its handler.
-	pub(super) fn remove_handler(&mut self) {
+	/// Count in a clone of a handler of `generation`, unless a renewal retired it.
+	pub(super) fn join_handler(&mut self, generation: u64) {
+		if generation == self.generation {
+			self.handlers += 1;
+		}
+	}
+
+	/// The generation of the handlers serving this track now.
+	pub(super) fn generation(&self) -> u64 {
+		self.generation
+	}
+
+	/// Retire every handler as a renewal hands the track to the next producer, counting in the
+	/// renewal request's own handle of the generation returned: a fetch never finds the track
+	/// without a handler in between, which would leave it unqueued. What the retired handlers
+	/// never took stays queued for the next producer's handles, and ends as at any last handler
+	/// leaving if those go too, or with the track if the renewal fails.
+	pub(super) fn retire(&mut self) -> u64 {
+		self.generation += 1;
+		self.handlers = 1;
+		self.generation
+	}
+
+	/// Count a handler of `generation` out. The last one leaving drops what it never took, so
+	/// every reader waiting on those fills finds them gone; a fill already taken stays with its
+	/// handler. One a renewal retired was already counted out.
+	pub(super) fn remove_handler(&mut self, generation: u64) {
+		if generation != self.generation {
+			return;
+		}
 		self.handlers -= 1;
 		if self.handlers > 0 {
 			return;
@@ -517,7 +551,17 @@ impl FillState {
 	}
 
 	pub(super) fn has_handlers(&self) -> bool {
-		self.handlers > 0
+		self.handlers > 0 && !self.released
+	}
+
+	/// Stop serving fills once the track's last producer left, as if its last handler did: a
+	/// handler still held keeps nothing open, and every reader waiting on a queued fill finds it
+	/// gone.
+	pub(super) fn release(&mut self) {
+		self.released = true;
+		for id in std::mem::take(&mut self.queue) {
+			self.end(id);
+		}
 	}
 
 	/// The keys a fill a handler already took still answers, but `except`'s: a time lookup
@@ -546,6 +590,30 @@ impl FillState {
 			}
 		}
 		runs
+	}
+
+	/// The parts of `groups` a fill of whole groups out, queued or taken, still owes: a
+	/// frame slice asks for part of a group, which a subscription cannot.
+	pub(super) fn owing(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		let mut owed = RangeSet::new();
+		// Every fill, not only those `covers` routes keys to: a whole-group fill split off a
+		// partial one covering the same group is routed nowhere, and stays so once that one
+		// ends, yet still owes it. A scan, as [`Self::asking_from`] makes for each miss.
+		for pending in self.pending.values() {
+			let whole = !pending.flight && pending.start.frame == 0 && pending.frame_end.is_none();
+			if !whole || pending.start.group >= groups.end || pending.end <= groups.start {
+				continue;
+			}
+			let result = pending.result.read();
+			for (run, _) in pending.wants.overlapping(&groups) {
+				owed.extend(
+					result
+						.resolved
+						.gaps(&(run.start.max(groups.start)..run.end.min(groups.end))),
+				);
+			}
+		}
+		owed
 	}
 
 	pub(super) fn has_queued(&self) -> bool {
@@ -734,7 +802,7 @@ impl FillState {
 		asking: Asking,
 	) -> Option<Join> {
 		let groups = key..key.checked_add(1)?;
-		if self.handlers == 0 {
+		if !self.has_handlers() {
 			return None;
 		}
 		let boarding = self.pending.iter_mut().find(|(_, pending)| {
@@ -803,7 +871,7 @@ impl FillState {
 		asking: Asking,
 	) -> Option<Join> {
 		let groups = time..time.checked_add(1)?;
-		if self.handlers == 0 {
+		if !self.has_handlers() {
 			return None;
 		}
 		let id = self.next;
@@ -973,17 +1041,26 @@ fn uncover(fills: &kio::Shared<FillState>, id: u64, groups: ops::Range<u64>) {
 	}
 }
 
-/// Pop the next queued fill, or surface the track's abort once none is queued.
+/// Pop the next queued fill, or surface the track's end once none is queued: `None` once its
+/// last producer left, finished or not, or its abort, so a handler loop exits rather than
+/// outliving the track.
 pub(super) fn poll_requested(
 	state: &kio::Producer<TrackState>,
 	fills: &kio::Shared<FillState>,
+	generation: u64,
 	waiter: &kio::Waiter,
-) -> Poll<Result<FillGroups>> {
-	// Prefer serving a queued fill, even if the track has since aborted.
-	if let Poll::Ready(mut guard) = fills.poll(waiter, |fills| match fills.has_queued() {
-		true => Poll::Ready(()),
-		false => Poll::Pending,
+) -> Poll<Result<Option<FillGroups>>> {
+	// Prefer serving a queued fill, even if the track has since aborted. A handler a renewal
+	// retired takes none: its producer is gone, and the next one's handles serve the track.
+	if let Poll::Ready(mut guard) = fills.poll(waiter, |fills| {
+		match fills.generation != generation || fills.has_queued() {
+			true => Poll::Ready(()),
+			false => Poll::Pending,
+		}
 	}) {
+		if guard.generation != generation {
+			return Poll::Ready(Ok(None));
+		}
 		let id = guard.pop().expect("predicate guaranteed a fill");
 		let pending = guard.pending.get(&id).expect("popped fill is pending");
 		let (start, end, frame_end, floor, flight) = (
@@ -1008,19 +1085,23 @@ pub(super) fn poll_requested(
 			asks,
 			result,
 		};
-		return Poll::Ready(Ok(FillGroups {
+		return Poll::Ready(Ok(Some(FillGroups {
 			inner: Arc::new(SendCell::new(inner)),
 			prev: None,
-		}));
+		})));
 	}
 
-	// No fill queued: surface a track abort so the handler loop can exit.
+	// No fill queued: an abort ends the handler loop with its error, and the channel closing,
+	// as the last producer leaving does, ends it cleanly.
 	match state.poll_ref(waiter, |state| match state.outcome.aborted() {
 		Some(err) => Poll::Ready(err.clone()),
 		None => Poll::Pending,
 	}) {
 		Poll::Ready(Ok(err)) => Poll::Ready(Err(err)),
-		Poll::Ready(Err(closed)) => Poll::Ready(Err(closed.outcome.aborted().cloned().unwrap_or(Error::Dropped))),
+		Poll::Ready(Err(closed)) => Poll::Ready(match closed.outcome.aborted() {
+			Some(err) => Err(err.clone()),
+			None => Ok(None),
+		}),
 		Poll::Pending => Poll::Pending,
 	}
 }
@@ -1154,7 +1235,7 @@ impl FillGroups {
 	/// [`Error::Skipped`] if the track skipped it, or the track's abort error.
 	///
 	/// A group is named by its frame 0's timestamp, so on a timed track writing frame 0 at any
-	/// other time is [`Error::TimestampMismatch`].
+	/// other time is [`StreamError::TimestampMismatch`].
 	pub fn accept(&self, key: u64, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
 		Ok(self.inner.accept(key, info.into())?.map(group::Producer::keyed))
 	}
@@ -2045,12 +2126,6 @@ impl GroupFill {
 	/// Accept the actual wire range, which an older or compressed upstream may have widened.
 	pub(crate) fn accept_from(&self, info: Info, frames: group::Bounds) -> Result<Option<group::Producer>> {
 		self.inner.accept_from(self.key, Some(info), frames)
-	}
-
-	/// Poll until no reader waits on this group, as [`FillGroups::poll_unwanted`].
-	#[cfg(test)]
-	pub(crate) fn poll_unwanted(&self, waiter: &kio::Waiter) -> Poll<()> {
-		self.inner.poll_unwanted(self.key, waiter)
 	}
 
 	/// Whether a reader still waits on the fill.

@@ -35,8 +35,7 @@ func startRelay(t *testing.T, ctx context.Context, addr string) *relay {
 	t.Helper()
 
 	origin := moq.NewOriginProducerWithConfig(moq.OriginConfig{Proxy: true})
-	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"),
-		moq.WithServerPublishOrigin(origin), moq.WithServerConsumeOrigin(origin))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: addr, TLS: moq.ServerTLS{Generate: []string{"localhost"}}, Publish: origin, Consume: origin})
 	if err != nil {
 		t.Fatalf("relay did not bind %s: %v", addr, err)
 	}
@@ -135,7 +134,7 @@ func TestServerCloseReleasesPort(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), reconnectTimeout)
 	defer cancel()
 
-	first, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"))
+	first, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:0", TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +144,7 @@ func TestServerCloseReleasesPort(t *testing.T) {
 	}
 
 	// No retry: the port is already free.
-	second, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"))
+	second, err := moq.Listen(ctx, moq.ServerConfig{Bind: addr, TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		t.Fatalf("rebind %s: %v", addr, err)
 	}
@@ -159,16 +158,16 @@ func TestListenQUICConfig(t *testing.T) {
 	defer cancel()
 	t.Setenv("SSLKEYLOGFILE", "")
 
-	server, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUIC(moq.QUICConfig{Keylog: false}))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:0", TLS: moq.ServerTLS{Generate: []string{"localhost"}}, QUIC: moq.QUICConfig{Keylog: false}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = server.Close()
 
-	if _, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUIC(moq.QUICConfig{Keylog: true})); !errors.Is(err, moq.ErrConfig) {
+	if _, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:0", TLS: moq.ServerTLS{Generate: []string{"localhost"}}, QUIC: moq.QUICConfig{Keylog: true}}); !errors.Is(err, moq.ErrConfig) {
 		t.Fatalf("keylog without SSLKEYLOGFILE: got %v, want ErrConfig", err)
 	}
-	if _, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithServerQUIC(moq.QUICConfig{IdleTimeout: ptr(-time.Millisecond)})); err == nil {
+	if _, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:0", QUIC: moq.QUICConfig{IdleTimeout: ptr(-time.Millisecond)}}); err == nil {
 		t.Fatal("a negative idle timeout was accepted")
 	}
 }

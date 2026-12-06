@@ -242,22 +242,10 @@ impl PublishDecoder {
 			Self::Flv(d) => FinishedDecoder::Flv(Box::new(d.finish()?)),
 		})
 	}
-
-	/// Abort the tracks with `err` instead of finishing, so subscribers see the
-	/// real cause rather than `Error::Dropped`. Consumes the decoder.
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::H264 { import, .. } => import.abort(err),
-			Self::Fmp4(d) => d.abort(err),
-			Self::Ts(d) => d.abort(err),
-			Self::TsPrograms(d) => d.abort(err),
-			Self::TsPassthrough(d) => d.abort(err),
-			Self::Flv(d) => d.abort(err),
-		}
-	}
 }
 
 /// A [`PublishDecoder`] whose tracks finished, holding them so they stay servable.
+#[expect(dead_code, reason = "some variants are only held so their tracks stay servable")]
 enum FinishedDecoder {
 	H264(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>),
 	Fmp4(Box<fmp4::Finished>),
@@ -293,17 +281,6 @@ impl FinishedDecoder {
 			Self::H264(_) | Self::Ts(_) | Self::TsPrograms(_) | Self::TsPassthrough(_) | Self::Flv(_) => &[],
 		}
 	}
-
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::H264(import) => import.abort(err),
-			Self::Fmp4(d) => d.abort(err),
-			Self::Ts(d) => d.abort(err),
-			Self::TsPrograms(d) => d.abort(err),
-			Self::TsPassthrough(d) => d.abort(err),
-			Self::Flv(d) => d.abort(err),
-		}
-	}
 }
 
 /// Point a multi-program refusal at the flag that resolves it.
@@ -327,14 +304,6 @@ enum PublishCatalog {
 }
 
 impl PublishCatalog {
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::Media(catalog) => catalog.abort(err),
-			Self::Passthrough(catalog) => catalog.abort(err),
-			Self::Ts => {}
-		}
-	}
-
 	/// End the catalog tracks cleanly, keeping the renditions they last listed.
 	fn finish(&mut self) -> anyhow::Result<()> {
 		match self {
@@ -645,23 +614,21 @@ impl Publish {
 	pub fn with_echo(mut self, echo: hang::catalog::Echo) -> anyhow::Result<Self> {
 		match &mut self.source {
 			Source::Stream { decoder, catalog } => match (decoder, catalog) {
-				(_, PublishCatalog::Media(catalog)) => {
-					catalog.mutate(|catalog| catalog.echo = Some(echo), catalog.next_timestamp())?
-				}
+				(_, PublishCatalog::Media(catalog)) => catalog.mutate(|catalog| catalog.echo = Some(echo), None)?,
 				(_, PublishCatalog::Passthrough(catalog)) => {
-					catalog.mutate(|catalog| catalog.echo = Some(echo), catalog.next_timestamp())?
+					catalog.mutate(|catalog| catalog.echo = Some(echo), None)?
 				}
 				(PublishDecoder::Ts(republish), _) => {
 					self.sections.echo = Some(echo.clone());
-					republish.catalog().clone().mutate(
-						|catalog| catalog.echo = Some(echo),
-						republish.catalog().next_timestamp(),
-					)?;
+					republish
+						.catalog()
+						.clone()
+						.mutate(|catalog| catalog.echo = Some(echo), None)?;
 				}
 				_ => anyhow::bail!("`import ts --program all` builds a catalog per program"),
 			},
 			#[cfg(feature = "capture")]
-			Source::Capture { catalog, .. } => catalog.mutate(|catalog| catalog.echo = Some(echo), catalog.next_timestamp())?,
+			Source::Capture { catalog, .. } => catalog.mutate(|catalog| catalog.echo = Some(echo), None)?,
 		}
 		Ok(self)
 	}
@@ -786,10 +753,9 @@ async fn capture(
 		},
 		None => capture.await,
 	};
-	match (&result, report) {
-		(Ok(()), Some(mut report)) => report.finish(),
-		(Err(err), Some(report)) => report.abort(moq_net::Error::Transport(err.to_string())),
-		(_, None) => {}
+	// A failed capture drops the report unfinished.
+	if let (Ok(()), Some(mut report)) = (&result, report) {
+		report.finish();
 	}
 	result
 }
@@ -798,7 +764,7 @@ async fn capture(
 /// mid-session, as a USB microphone re-enumerating or a sample-rate change does.
 ///
 /// moq-audio never reopens a failed device, so this loop does. Each reopen publishes a new track,
-/// since the failed one is aborted first. Returns once the track closes, or with the last
+/// since the failed one is dropped first. Returns once the track closes, or with the last
 /// failure once failures outlast [`Reopen::BUDGET`].
 ///
 /// A first open or publication that fails is a setup problem, such as a wrong device id or a
@@ -808,7 +774,7 @@ async fn capture(
 async fn publish_audio(
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer,
-	(config, encode, retain): (moq_audio::capture::Config, moq_audio::encode::Options, bool),
+	(config, encode, on_demand): (moq_audio::capture::Config, moq_audio::encode::Options, bool),
 ) -> anyhow::Result<anyhow::Result<()>> {
 	let mut reopen = Reopen::default();
 	let mut published = false;
@@ -819,14 +785,14 @@ async fn publish_audio(
 			live = Some(kio::clock::Instant::now());
 			let mut options = moq_audio::encode::Capture::new(capture.consume());
 			options.encode = encode.clone();
-			options.retain = retain;
+			options.on_demand = on_demand;
 			let (_publication, driver) =
 				moq_audio::encode::publish_capture(broadcast.clone(), catalog.clone(), options)?;
 			published = true;
 			let mut publish = crate::boxed(|| driver.run());
 			tokio::select! {
 				result = capture.run() => {
-					// The capture's failure reaches the driver, which aborts its track before the reopen.
+					// The capture's failure reaches the driver, which drops its track before the reopen.
 					let _ = publish.await;
 					result
 				}
@@ -928,10 +894,10 @@ impl Sections {
 	/// they ride its first catalog, returning its report.
 	fn apply(&self, republish: &ts::Republish) -> anyhow::Result<Option<crate::report::Stats>> {
 		if let Some(echo) = &self.echo {
-			republish.catalog().clone().mutate(
-				|catalog| catalog.echo = Some(echo.clone()),
-				republish.catalog().next_timestamp(),
-			)?;
+			republish
+				.catalog()
+				.clone()
+				.mutate(|catalog| catalog.echo = Some(echo.clone()), None)?;
 		}
 		self.report
 			.as_ref()
@@ -1101,8 +1067,8 @@ impl Identity {
 		}
 	}
 
-	/// Finish on a clean EOF and serve the finished broadcasts for the linger, or abort with
-	/// the real cause of `result`, so subscribers see it instead of a bare Error::Dropped.
+	/// Finish on a clean EOF and serve the finished broadcasts for the linger, or drop every track
+	/// unfinished on a failure.
 	async fn end(
 		self,
 		result: anyhow::Result<()>,
@@ -1117,8 +1083,8 @@ impl Identity {
 			mut pending,
 			mut report,
 		} = self;
-		// Flush on a clean EOF; on any error (read, decode, or the flush
-		// itself) abort with the real cause.
+		// Flush on a clean EOF; on any error (read, decode, or the flush itself) return, which
+		// drops the media tracks, then the catalog and report, unfinished.
 		let finished = match result {
 			Ok(()) => decoder.finish(),
 			Err(err) => {
@@ -1126,14 +1092,11 @@ impl Identity {
 					report_mpegts(&report, &stats);
 					log.finish(&stats);
 				}
-				decoder.abort(moq_net::Error::Transport(err.to_string()));
-				return Err(fail(catalog, report, err));
+				drop(decoder);
+				return Err(err);
 			}
 		};
-		let decoder = match finished {
-			Ok(decoder) => decoder,
-			Err(err) => return Err(fail(catalog, report, err)),
-		};
+		let decoder = finished?;
 		// The drain at end of input can publish a frame nothing vouched for, so the
 		// final snapshot is only complete after `finish`.
 		if let Some(stats) = decoder.stats() {
@@ -1148,8 +1111,8 @@ impl Identity {
 				Ok(())
 			});
 			if let Err(err) = declared {
-				decoder.abort(moq_net::Error::Transport(err.to_string()));
-				return Err(fail(catalog, report, err));
+				drop(decoder);
+				return Err(err);
 			}
 		}
 		drop(pending);
@@ -1178,16 +1141,6 @@ fn report_mpegts(report: &Option<crate::report::Stats>, snapshot: &ts::stats::Sn
 	if let Some(report) = report {
 		report.sections().set(|report| report.mpegts = Some(snapshot.clone()));
 	}
-}
-
-/// Abort the catalog and report with `err` so subscribers see the real cause, and return it.
-fn fail(catalog: PublishCatalog, report: Option<crate::report::Stats>, err: anyhow::Error) -> anyhow::Error {
-	let reason = moq_net::Error::Transport(err.to_string());
-	if let Some(report) = report {
-		report.abort(reason.clone());
-	}
-	catalog.abort(reason);
-	err
 }
 
 /// Decode `chunk` into `decoder`, announcing `pending` once its catalog goes out, or return the
@@ -1658,7 +1611,7 @@ pub(crate) mod tests {
 		let mut section_track = tscat::Track::new(SECTION_PID);
 		section_track.verbatim = Some(tscat::Verbatim::new(0x86, tscat::Framing::Section));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -1669,13 +1622,9 @@ pub(crate) mod tests {
 		// 1.446 s; stamp the ancillary streams just after it so they clear the keyframe
 		// alignment (anything before the first keyframe is dropped on tune-in).
 		section_producer
-			.write(Frame {
-				timestamp: Timestamp::from_millis(1450).unwrap(),
-				decode: None,
-				duration: None,
-				payload: bytes::Bytes::from_static(CUE),
-				keyframe: true,
-			})
+			.write(
+				Frame::new(Timestamp::from_millis(1450).unwrap(), bytes::Bytes::from_static(CUE)).with_keyframe(true),
+			)
 			.unwrap();
 		section_producer.cut(None).unwrap();
 		let _finished = section_producer.finish().unwrap();
@@ -1687,7 +1636,7 @@ pub(crate) mod tests {
 		let mut pes_track = tscat::Track::new(PES_PID);
 		pes_track.pes_packet = Some(tscat::PesPacket::new(0x06));
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.ext
 			.mpegts
@@ -1695,13 +1644,9 @@ pub(crate) mod tests {
 			.insert(pes.name().to_string(), pes_track);
 		let mut pes_producer = Producer::new(pes, Wire::legacy(moq_mux::container::Kind::Data));
 		pes_producer
-			.write(Frame {
-				timestamp: Timestamp::from_millis(1450).unwrap(),
-				decode: None,
-				duration: None,
-				payload: bytes::Bytes::from_static(PES),
-				keyframe: true,
-			})
+			.write(
+				Frame::new(Timestamp::from_millis(1450).unwrap(), bytes::Bytes::from_static(PES)).with_keyframe(true),
+			)
 			.unwrap();
 		pes_producer.cut(None).unwrap();
 		let _finished = pes_producer.finish().unwrap();
@@ -2008,7 +1953,7 @@ pub(crate) mod tests {
 					"x",
 				])
 				.unwrap();
-				net.client(cli.moq.client.clone()).unwrap().with_reconnect(false)
+				net.client(&cli.moq).unwrap().with_reconnect(false)
 			};
 
 			let origin = moq_tokio::origin::spawn();
@@ -2385,7 +2330,9 @@ pub(crate) mod tests {
 	async fn benchmark_stream_import() {
 		use std::io::Write;
 
-		const INPUT: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/bbb_cbr.ts");
+		const INPUT: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts")
+			.split_at(144_948)
+			.0;
 		let mut null = [0xff; 188];
 		null[..4].copy_from_slice(&[0x47, 0x1f, 0xff, 0x10]);
 		let padding = null.repeat(INPUT.len() / 188);
@@ -2674,8 +2621,9 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// A stdin failure fails the publish and ends the catalog in error rather than cleanly.
 	#[tokio::test(start_paused = true)]
-	async fn internal_stdin_failure_preserves_the_catalog_error() {
+	async fn a_stdin_failure_ends_the_catalog_unfinished() {
 		struct Broken;
 		impl tokio::io::AsyncRead for Broken {
 			fn poll_read(
@@ -2707,9 +2655,8 @@ pub(crate) mod tests {
 			.await
 			.unwrap_err();
 		assert_eq!(err.to_string(), "stdin failed");
-		assert!(
-			matches!(catalog_reader.recv_group().await, Err(moq_net::Error::Transport(ref reason)) if reason == "stdin failed")
-		);
+		let ended = catalog_reader.recv_group().await;
+		assert!(ended.is_err(), "{:?}", ended.map(|group| group.map(|_| ())));
 	}
 
 	/// A source whose clock steps back republishes the path under a new identity, announced once

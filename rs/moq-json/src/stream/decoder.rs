@@ -48,8 +48,7 @@ mod test {
 		for n in 0..20 {
 			let value = json!({ "group": n, "pts": n * 2_000 });
 			let record = encoder.encode(&value).unwrap();
-			assert_eq!(decoder.decode(record.payload()).unwrap(), value);
-			record.commit();
+			assert_eq!(decoder.decode(&record).unwrap(), value);
 		}
 	}
 
@@ -69,13 +68,12 @@ mod test {
 	/// A record carries no shared state, so a dropped one leaves a gap in the log rather than an
 	/// undecodable stream, and the encoder keeps going.
 	#[test]
-	fn an_uncommitted_record_does_not_stop_the_encoder() {
+	fn a_dropped_record_does_not_stop_the_encoder() {
 		let mut encoder = Encoder::<Value>::new(Config::default());
 		drop(encoder.encode(&json!({ "n": 0 })).unwrap());
 
 		let record = encoder.encode(&json!({ "n": 1 })).expect("records are independent");
 		let mut decoder = Decoder::<Value>::new(Config::default());
-		assert_eq!(decoder.decode(record.payload()).unwrap(), json!({ "n": 1 }));
-		record.commit();
+		assert_eq!(decoder.decode(&record).unwrap(), json!({ "n": 1 }));
 	}
 }

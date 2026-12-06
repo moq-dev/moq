@@ -1,10 +1,8 @@
 //! A mesh dial whose UDP flow is dropped recovers from a fresh source port.
 //!
-//! Live, a provider path dropped every packet of one flow to a peer for a day
-//! while fresh source ports to the same peer handshook, and the relay kept
-//! redialing from its one port. Here a proxy drops everything from the first
-//! source port it sees, so the link only comes up once a redial leaves from
-//! another.
+//! A path may drop every packet of one 5-tuple while fresh source ports to the
+//! same peer handshake. Here a proxy drops everything from the first source port
+//! it sees, so the link only comes up once a redial leaves from another.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;

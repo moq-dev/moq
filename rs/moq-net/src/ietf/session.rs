@@ -327,7 +327,6 @@ impl Launch {
 			crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 
 		let control = Control::new(client);
-		let solicit = setup.extensions.solicit;
 		// Send SETUP and retain its writer for the session's lifetime. Only a failure
 		// ends the session; the other halves report how it closed.
 		let send_setup = SendSetup::new(
@@ -374,8 +373,7 @@ impl Launch {
 			tasks,
 			goaway.going_away.clone(),
 		)
-		.with_auth(auth.clone())
-		.with_solicit(solicit);
+		.with_auth(auth.clone());
 
 		subscriber.announces = announces;
 
@@ -1422,16 +1420,10 @@ impl Dispatch {
 					// PUBLISH_NAMESPACE decodes differently once the MoQ Cluster extension is
 					// negotiated, so dispatch waits for SETUP, which `Unis` reads independently.
 					let peer = ready!(subscriber.poll_peer(waiter));
-
-					// From the same slot, so this costs nothing extra: it decides whether an
-					// unsolicited advertisement is the peer ignoring our own SETUP (MoQ Solicit).
-					let declared = ready!(subscriber.poll_solicit(waiter));
-
 					let bidi = Bidi {
 						publisher: publisher.clone(),
 						subscriber: subscriber.clone(),
 						peer,
-						declared,
 						version: self.version,
 					};
 					self.state = DispatchState::Accepting(bidi);
@@ -1480,7 +1472,6 @@ struct Bidi {
 	publisher: Publisher,
 	subscriber: Subscriber,
 	peer: cluster::Peer,
-	declared: Option<bool>,
 	version: Version,
 }
 
@@ -1558,7 +1549,6 @@ impl BidiServe {
 			publisher,
 			subscriber,
 			peer,
-			declared,
 			version,
 		} = &mut self.bidi;
 		let version = *version;
@@ -1593,7 +1583,7 @@ impl BidiServe {
 			| ietf::TrackStatus::ID => BidiStep::Serve(publisher.handle_stream(id, data, stream)?),
 			// Subscriber handles: Publish, PublishNamespace
 			ietf::Publish::ID | ietf::PublishNamespace::ID => {
-				BidiStep::Serve(subscriber.handle_stream(id, data, stream, *peer, *declared)?)
+				BidiStep::Serve(subscriber.handle_stream(id, data, stream, *peer)?)
 			}
 			_ => {
 				tracing::warn!(id, "unexpected bidi stream type");
@@ -1874,7 +1864,7 @@ mod tests {
 		);
 		let err = stop_on_error(&mut reader, Err(SessionError::ProtocolViolation.into())).unwrap_err();
 		assert_eq!(SessionError::from(&err), SessionError::ProtocolViolation);
-		assert!(stop_on_error(&mut reader, Err(Error::Unsupported)).is_ok());
+		assert!(stop_on_error(&mut reader, Err(Error::Stream(StreamError::NotSupported))).is_ok());
 		// A malformed property overflows too, but costs only its stream.
 		assert!(stop_on_error(&mut reader, Err(Error::Decode(DecodeError::BoundsExceeded))).is_ok());
 	}

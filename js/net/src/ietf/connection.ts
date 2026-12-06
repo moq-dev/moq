@@ -92,11 +92,6 @@ export class Connection implements Session {
 	// Module for distributing tracks.
 	#subscriber: Subscriber;
 
-	// What the peer declared about being solicited; see {@link Ietf.solicitFromSetup}.
-	#solicit: boolean | undefined;
-	// Whether our SETUP declared MoQ Solicit, which is what makes an unasked announce a fault.
-	#declaredSolicit: boolean;
-
 	// The Hop IDs this session declared; see {@link Cluster}.
 	#cluster?: Cluster.Hops;
 
@@ -129,7 +124,6 @@ export class Connection implements Session {
 		client,
 		publish,
 		solicit,
-		declaredSolicit = true,
 		hidden = false,
 		activeCount = false,
 		cluster,
@@ -148,13 +142,8 @@ export class Connection implements Session {
 		client: boolean;
 		/** The origin whose broadcasts are served to the peer. Omit to publish nothing. */
 		publish?: OriginConsumer;
-		/**
-		 * What the peer declared about being solicited. `undefined` means it declared
-		 * nothing, which is the one case where announcing at us unasked is not a bug.
-		 */
+		/** What the peer declared about being solicited. `undefined` means it declared nothing. */
 		solicit?: boolean;
-		/** Whether our own SETUP declared MoQ Solicit; `false` only in a test acting as a peer without it. */
-		declaredSolicit?: boolean;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */
 		hidden?: boolean;
 		/** Whether both SETUPs declared MoQ Active Count. */
@@ -226,8 +215,6 @@ export class Connection implements Session {
 			grant: this.#auth.scope,
 			auth: this.#auth,
 		});
-		this.#solicit = solicit;
-		this.#declaredSolicit = declaredSolicit;
 		this.#cluster = cluster;
 		this.#subscriber = new Subscriber({
 			session: this.#session,
@@ -425,20 +412,6 @@ export class Connection implements Session {
 				});
 				const msg = await this.#request(stream, "publish_namespace", decoded);
 				if (!msg) break;
-
-				// Unless a test declined it, we declare that advertisements to us must be
-				// solicited (MoQ Solicit), and writing the option at all proves the peer
-				// implements the extension, whichever value it chose. It also cannot have
-				// advertised before reading our SETUP, since our SETUP is what says whether
-				// advertising unasked is allowed. So this is a bug in the peer, and a
-				// silent one on both sides if we tolerate it. Without our declaration an
-				// unasked announce is what we invited.
-				if (this.#declaredSolicit && this.#solicit !== undefined) {
-					throw new ProtocolViolation(
-						`unsolicited publish_namespace from a peer that implements MoQ Solicit: broadcast=${msg.trackNamespace}`,
-					);
-				}
-
 				await handed(this.#subscriber.runPublishNamespace(msg, stream));
 				break;
 			}

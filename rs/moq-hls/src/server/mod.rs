@@ -482,9 +482,10 @@ impl Server {
 		// A request answers once the origin has synced with the relay, so a path with no route
 		// fails now rather than waiting out a publisher that has gone. The source resolves a
 		// rendition's sibling `broadcast` reference through the same origin.
-		let broadcast = match kio::clock::timeout(RESOLVE_TIMEOUT, self.inner.origin.request(name, None)).await {
+		let deadline = kio::clock::now().saturating_add(RESOLVE_TIMEOUT);
+		let mut broadcast = match kio::clock::timeout_at(deadline, self.inner.origin.request(name, None)).await {
 			Ok(Ok(broadcast)) => broadcast,
-			Ok(Err(moq_net::Error::Unroutable)) => return unserved(Unserved::NotLive),
+			Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))) => return unserved(Unserved::NotLive),
 			Ok(Err(err)) => {
 				tracing::warn!(%err, %name, "failed to resolve broadcast");
 				return unserved(Unserved::NotLive);
@@ -494,15 +495,36 @@ impl Server {
 				return unserved(Unserved::NotLive);
 			}
 		};
+		// A cold on-demand path resolves through a peer's claim, whose broadcast the job it starts
+		// supersedes: a catalog subscription failing on it asks the path again, and follows another
+		// identity that answers. Each identity is checked before anything is asked of it, and each
+		// turn needs a new one, all within the one deadline. A catalog that still fails is left to
+		// the broadcaster, which retries it; one that succeeds is handed straight to the watcher so
+		// it reads without a second round trip.
+		let catalog = loop {
+			// Refused before subscribing to anything (see `Config::named`).
+			if self.inner.config.named && !named(&broadcast) {
+				return Err(Unserved::Minted);
+			}
+			let mut subscribing =
+				moq_mux::catalog::Subscribing::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang);
+			let answer = kio::clock::timeout_at(deadline, kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
+			match answer {
+				Ok(Ok(catalog)) => break Some(crate::export::InitialCatalog::Ready(Box::new(catalog))),
+				Ok(Err(_)) => {}
+				// Keep the pending subscription alive so publisher demand is not withdrawn at the deadline.
+				Err(_) => break Some(crate::export::InitialCatalog::Subscribing(subscribing)),
+			}
+			match kio::clock::timeout_at(deadline, self.inner.origin.request(name, None)).await {
+				Ok(Ok(next)) if next.info().identity != broadcast.info().identity => broadcast = next,
+				_ => break None,
+			}
+		};
 		// A stream that ended as it resolved has nothing to serve but a tail.
 		if broadcast.is_closed() {
 			return unserved(Unserved::NotLive);
 		}
-		// Refused before subscribing to anything (see `Config::named`).
-		if self.inner.config.named && !named(&broadcast) {
-			return Err(Unserved::Minted);
-		}
-		let followed = Arc::new(Followed::new(self.inner.serve(broadcast.clone())));
+		let followed = Arc::new(Followed::new(self.inner.serve(broadcast.clone(), catalog)));
 
 		{
 			let mut broadcasts = self.inner.broadcasts.lock().unwrap();
@@ -541,13 +563,18 @@ impl Inner {
 	/// Its driver runs on its own task rather than the path's follower: a replaced identity
 	/// keeps serving after the follower that started it moves on, and the driver ends with the
 	/// broadcaster.
-	fn serve(&self, broadcast: moq_net::broadcast::Consumer) -> Broadcaster {
-		let source = moq_mux::Source::new(self.origin.consume(), broadcast);
+	fn serve(
+		&self,
+		broadcast: moq_net::broadcast::Consumer,
+		catalog: Option<crate::export::InitialCatalog>,
+	) -> Broadcaster {
+		// The path's follower hands out each identity, so the source never moves off this one.
+		let source = moq_mux::Source::pinned(self.origin.consume(), broadcast);
 		let includes = crate::export::include::Sources {
 			origin: self.origin.clone(),
 			named: self.config.named,
 		};
-		let (broadcaster, driver) = Broadcaster::start(source, self.config.export.clone(), Some(includes));
+		let (broadcaster, driver) = Broadcaster::start(source, self.config.export.clone(), Some(includes), catalog);
 		tokio::spawn(driver.run());
 		broadcaster
 	}
@@ -649,7 +676,7 @@ impl Follow {
 						followed.serve(Serving::Minted);
 						continue;
 					}
-					followed.start(inner.serve(broadcast));
+					followed.start(inner.serve(broadcast, None));
 				}
 				Ok(None) => {
 					self.failed = false;
@@ -914,6 +941,120 @@ mod tests {
 		assert!(
 			server.inner.broadcasts.lock().unwrap().is_empty(),
 			"the idle tail stayed"
+		);
+	}
+
+	/// A worker claiming `live` behind a lite-07 session into a proxying viewer origin, answering
+	/// each request with a job routed with `job`. Each job records the name of each track asked of
+	/// it, and answers its catalog.
+	struct Cold {
+		viewer: moq_net::origin::Producer,
+		jobs: Arc<Mutex<Vec<moq_net::origin::Route>>>,
+		asked: Arc<Mutex<Vec<String>>>,
+		_sessions: (moq_net::Session, moq_net::Session),
+	}
+
+	impl Cold {
+		async fn new(job: fn() -> moq_net::origin::RouteOptions) -> Self {
+			use moq_net::transport::memory;
+
+			let worker = produce_origin();
+			let claim = worker.claim("live", Default::default()).unwrap();
+			let jobs = Arc::new(Mutex::new(Vec::new()));
+			let asked = Arc::new(Mutex::new(Vec::new()));
+			let (served, asking) = (jobs.clone(), asked.clone());
+			tokio::spawn(async move {
+				while let Some(request) = claim.requested().await {
+					let route = request.route(job()).unwrap();
+					let mut requests = route.broadcast().requests();
+					let asking = asking.clone();
+					tokio::spawn(async move {
+						let mut answered = Vec::new();
+						while let Ok(track) = requests.requested_track().await {
+							asking.lock().unwrap().push(track.name().to_string());
+							if track.name() == hang::Catalog::DEFAULT_NAME {
+								answered.push(track.accept(None));
+							}
+						}
+					});
+					route.announce().unwrap();
+					served.lock().unwrap().push(route);
+				}
+			});
+			let mut config = moq_net::origin::Config::default();
+			config.proxy = true;
+			let (viewer, driver) = moq_net::origin::Producer::new(config);
+			tokio::spawn(moq_net::clock::run(driver));
+
+			let version: moq_net::Version = "moq-lite-07".parse().unwrap();
+			let mut config = memory::Config::default();
+			config.protocol = Some(version.alpn().to_string());
+			let (client, server) = memory::pair(config);
+			let publisher = moq_net::Client::new()
+				.with_versions(version.into())
+				.with_publisher(worker.consume());
+			let subscriber = moq_net::Server::new()
+				.with_versions(version.into())
+				.with_subscriber(viewer.clone());
+			// Each driver runs as soon as its handshake resolves: the accept waits on the client's SETUP.
+			let sessions = tokio::join!(
+				async {
+					let (session, driver) = publisher.connect(moq_net::clock::Instant::now(), client).await.unwrap();
+					tokio::spawn(moq_net::clock::run(driver));
+					session
+				},
+				async {
+					let (session, driver) = subscriber.accept(moq_net::clock::Instant::now(), server).await.unwrap();
+					tokio::spawn(moq_net::clock::run(driver));
+					session
+				}
+			);
+			Self {
+				viewer,
+				jobs,
+				asked,
+				_sessions: sessions,
+			}
+		}
+	}
+
+	/// The first request for a cold on-demand path, resolved through a peer's claim across a
+	/// lite-07 session, serves the job the claim starts, not the claim's broadcast the job's own
+	/// route supersedes.
+	#[tokio::test(start_paused = true)]
+	async fn a_cold_claims_first_request_serves_its_job() {
+		let cold = Cold::new(moq_net::origin::RouteOptions::hidden).await;
+		let server = Server::new(cold.viewer.consume(), Default::default());
+		let broadcaster = kio::clock::timeout(Duration::from_secs(5), server.broadcaster("live"))
+			.await
+			.expect("the path resolves")
+			.expect("the job serves");
+		let job = cold.jobs.lock().unwrap()[0].identity();
+		assert_eq!(broadcaster.token(), &crate::export::token(&job), "the job is served");
+		assert_eq!(cold.jobs.lock().unwrap().len(), 1, "one job serves the path");
+	}
+
+	/// A named server refuses a cold claim's job published under a session-minted identity before
+	/// asking it for anything, though the claim it resolved through is named.
+	#[tokio::test(start_paused = true)]
+	async fn a_named_server_refuses_a_cold_claims_minted_job_unasked() {
+		let cold =
+			Cold::new(|| moq_net::origin::RouteOptions::hidden().with_identity(moq_net::fuzz::minted_identity(), 0))
+				.await;
+		let config = Config {
+			named: true,
+			..Default::default()
+		};
+		let server = Server::new(cold.viewer.consume(), config);
+		let refused = kio::clock::timeout(Duration::from_secs(5), server.current("live", false))
+			.await
+			.expect("the path resolves");
+		assert_eq!(refused.err(), Some(Unserved::Minted));
+		assert_eq!(cold.jobs.lock().unwrap().len(), 1, "the claim started its job");
+		settle().await;
+		assert!(
+			cold.asked.lock().unwrap().is_empty(),
+			"the minted job was asked for a track"
 		);
 	}
 

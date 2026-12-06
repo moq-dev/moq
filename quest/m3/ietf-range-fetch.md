@@ -71,7 +71,7 @@ one-group refusal.
   `moq-transport` upstream), and `fill_range`/`RunFill` (draft 20+
   `SUBSCRIBE`/`REQUEST_UPDATE` fills).
 - Mixed-draft `moq-transport` upstream translation: because
-  [ietf-timestamp-ids-all-drafts](/quest/m2/ietf-timestamp-ids-all-drafts.md)
+  [ietf-timestamp-ids-all-drafts](https://github.com/moq-dev/moq/pull/10632)
   lands first in `m2`, every supported `moq-transport` draft (18, 20, 22, and
   23) uses identical `moq-timestamp-03` Group IDs and Object IDs on timed tracks
   (and identical dense ordinals on untimed tracks), so no cross-draft Object ID
@@ -163,7 +163,6 @@ Public API: none. Wire: none (existing messages only).
 
 ## Required
 
-- [Use moq-timestamp Object IDs across all moq-transport drafts](/quest/m2/ietf-timestamp-ids-all-drafts.md) - removes the legacy `0x08` / dense-ordinal shim in `m2` first so drafts 18, 20, 22, and 23 share one Object ID space during mixed-draft proxying
 - [Cap live-group moq-transport FETCH at Largest Object](/quest/m3/ietf-live-fetch-cap.md) - settles the single-group live-group capping and `poll_settle` refusal rule before range proxying lifts the `moq-transport`-upstream refusal
 
 ## Related

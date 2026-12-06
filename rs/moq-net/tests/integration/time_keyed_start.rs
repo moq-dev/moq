@@ -69,11 +69,7 @@ async fn first_item(links: u64, early: bool) -> String {
 		let remote = reader.consume().follow("agent", None).unwrap().available().await;
 		let remote = remote.unwrap().expect("the broadcast resolves");
 		let subscription = Subscription::default()
-			.with_ranges([Range {
-				start: Start::Oldest,
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(Start::Oldest)])
 			.ordered(Order::Ascending);
 		let mut ordered = remote
 			.track("text")

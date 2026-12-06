@@ -707,8 +707,8 @@ impl Surface {
 	///
 	/// Free for `Surface::PixelBuffer` (a retain, staying on the GPU);
 	/// a CPU frame is uploaded into a fresh buffer, so this always yields something
-	/// drawable rather than making you write the upload. Wrap it in a
-	/// `CVMetalTextureCache` to render it.
+	/// drawable rather than making you write the upload. Wrap its
+	/// [`buffer`](apple::PixelBuffer::buffer) in a `CVMetalTextureCache` to render it.
 	///
 	/// Check `CVPixelBufferGetPixelFormatType` before sampling: a hardware decode
 	/// gives NV12 (bi-planar), an uploaded CPU frame planar I420.
@@ -716,12 +716,14 @@ impl Surface {
 	/// A decoded buffer comes from the decoder's pool, so holding many frames holds
 	/// pool slots and eventually stalls decoding. Draw and drop.
 	#[cfg(apple)]
-	pub fn into_pixel_buffer(
-		self,
-	) -> Result<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>, Error> {
+	pub fn into_pixel_buffer(self) -> Result<apple::PixelBuffer, Error> {
 		match self {
-			Surface::PixelBuffer(pixels) => Ok(pixels.buffer),
-			Surface::I420(i420) => apple::upload_i420(&i420),
+			Surface::PixelBuffer(pixels) => Ok(pixels),
+			Surface::I420(i420) => {
+				let mut pixels = apple::PixelBuffer::new(apple::upload_i420(&i420)?, i420.width, i420.height);
+				pixels.color = i420.color;
+				Ok(pixels)
+			}
 		}
 	}
 
@@ -1348,9 +1350,10 @@ pub mod android {
 	//! Android graphics surfaces: the [`HardwareBuffer`] behind
 	//! `Surface::HardwareBuffer`, plus the read-back to CPU I420.
 
+	use std::ffi::c_void;
+	use std::ptr::NonNull;
 	use std::sync::Arc;
 
-	use ndk::hardware_buffer::HardwareBufferRef;
 	use ndk::media::image_reader::{Image, ImageReader};
 
 	use super::I420;
@@ -1407,6 +1410,8 @@ pub mod android {
 		/// decoder has to keep the reader alive too.
 		_reader: Arc<Reader>,
 		image: Image,
+		/// The image's own `AHardwareBuffer`, borrowed: valid while `image` is.
+		buffer: NonNull<c_void>,
 		pub(crate) left: u32,
 		pub(crate) top: u32,
 		pub(crate) width: u32,
@@ -1417,25 +1422,43 @@ pub mod android {
 
 	// SAFETY: an `AImage` is an owned handle to one buffer-queue slot, so it is not
 	// tied to the thread that acquired it. Every method here is a read
-	// (`AImage_getPlane*`, `AImage_getHardwareBuffer`) of an image nothing else can
-	// reach: the decoder acquires it and hands ownership straight out, and it is
-	// never re-acquired. The reader alongside it carries its own assertion. `Sync`
+	// (`AImage_getPlane*`) of an image nothing else can reach: the decoder acquires
+	// it and hands ownership straight out, and it is never re-acquired. The cached
+	// `AHardwareBuffer*` is the image's own, only ever handed out, and valid for as
+	// long as the image is. The reader alongside it carries its own assertion. `Sync`
 	// is load-bearing the same way it is for the CoreVideo pixel buffer, since
 	// moq-transcode fans decoded frames out as `Arc<Frame>`.
 	unsafe impl Send for HardwareBuffer {}
 	unsafe impl Sync for HardwareBuffer {}
 
 	impl HardwareBuffer {
-		pub(crate) fn new(reader: Arc<Reader>, image: Image, left: u32, top: u32, width: u32, height: u32) -> Self {
-			Self {
+		/// Fails when the image has no hardware buffer behind it, which is what a
+		/// reader created without hardware buffer usage reports.
+		pub(crate) fn new(
+			reader: Arc<Reader>,
+			image: Image,
+			left: u32,
+			top: u32,
+			width: u32,
+			height: u32,
+		) -> Result<Self, Error> {
+			// The getter borrows: the handle belongs to the image and lives as long as it.
+			let buffer = image
+				.hardware_buffer()
+				.map_err(|e| Error::codec(anyhow::anyhow!("AImage_getHardwareBuffer failed: {e}")))?;
+			let buffer = NonNull::new(buffer.as_ptr())
+				.expect("AImage_getHardwareBuffer never returns null")
+				.cast();
+			Ok(Self {
 				_reader: reader,
 				image,
+				buffer,
 				left,
 				top,
 				width,
 				height,
 				color: None,
-			}
+			})
 		}
 
 		/// The visible picture's horizontal offset within the hardware buffer.
@@ -1458,29 +1481,19 @@ pub mod android {
 			self.height
 		}
 
-		/// The `AHardwareBuffer` holding the pixels, with a reference acquired for
-		/// the caller, to import as a GL image (`EGL_ANDROID_image_native_buffer`) or
-		/// a Vulkan one (`VK_ANDROID_external_memory_android_hardware_buffer`).
+		/// The borrowed `AHardwareBuffer*` holding the pixels, valid while this is
+		/// held, to import as a GL image (`EGL_ANDROID_image_native_buffer`) or a
+		/// Vulkan one (`VK_ANDROID_external_memory_android_hardware_buffer`).
 		///
-		/// The reference keeps the allocation alive, but only this surface keeps the
-		/// *picture* in it: dropping the surface returns the slot to the decoder,
-		/// which writes the next picture over the same memory. Sample the visible
-		/// rectangle reported by [`left`](Self::left), [`top`](Self::top),
+		/// A raw pointer, so this crate's NDK bindings are not part of its API. Call
+		/// `AHardwareBuffer_acquire` to keep the allocation past this surface, but
+		/// only this surface keeps the *picture* in it: dropping it returns the slot
+		/// to the decoder, which writes the next picture over the same memory. Sample
+		/// the visible rectangle reported by [`left`](Self::left), [`top`](Self::top),
 		/// [`width`](Self::width), and [`height`](Self::height) while you still hold
 		/// the surface.
-		///
-		/// # Errors
-		///
-		/// Fails when the image has no hardware buffer behind it, which is what a
-		/// software `ImageReader` allocation reports.
-		pub fn buffer(&self) -> Result<HardwareBufferRef, Error> {
-			let buffer = self
-				.image
-				.hardware_buffer()
-				.map_err(|e| Error::codec(anyhow::anyhow!("AImage_getHardwareBuffer failed: {e}")))?;
-			// The getter borrows: it hands back the image's own handle without
-			// touching the refcount, so the caller needs a reference of its own.
-			Ok(buffer.acquire())
+		pub fn buffer(&self) -> NonNull<c_void> {
+			self.buffer
 		}
 
 		/// Read the picture back to packed I420 (the CPU path).
@@ -1663,10 +1676,12 @@ pub mod apple {
 	unsafe impl Sync for PixelBuffer {}
 
 	impl PixelBuffer {
-		/// The underlying CoreVideo buffer, to hand to Metal or another CoreVideo
-		/// consumer. Borrowing keeps it on the GPU.
-		pub fn buffer(&self) -> &CVPixelBuffer {
-			&self.buffer
+		/// The borrowed `CVPixelBufferRef`, to hand to Metal or another CoreVideo
+		/// consumer, valid while this is held. Borrowing keeps it on the GPU.
+		///
+		/// A raw pointer, so this crate's CoreVideo bindings are not part of its API.
+		pub fn buffer(&self) -> NonNull<c_void> {
+			NonNull::from(&*self.buffer).cast()
 		}
 
 		/// The buffer width in pixels.
@@ -2121,6 +2136,7 @@ pub mod d3d11 {
 
 	use std::ffi::c_void;
 	use std::ptr;
+	use std::ptr::NonNull;
 	use std::sync::{LazyLock, Mutex};
 
 	use windows::Win32::Foundation::{HMODULE, RECT};
@@ -2347,14 +2363,17 @@ pub mod d3d11 {
 		/// for the format: sampling in a shader, drawing into, and the hardware
 		/// encoder. This crate allocated it, so none of that is the producer's
 		/// choice leaking through.
-		pub fn texture(&self) -> &ID3D11Texture2D {
-			&self.texture
+		///
+		/// The borrowed `ID3D11Texture2D*`, valid while this is held: a raw pointer, so
+		/// this crate's Windows bindings are not part of its API.
+		pub fn texture(&self) -> NonNull<c_void> {
+			NonNull::new(self.texture.as_raw()).expect("a COM interface is never null")
 		}
 
-		/// The Direct3D11 device the texture belongs to. Anything reading the
-		/// texture has to run on this device.
-		pub fn device(&self) -> &ID3D11Device {
-			&self.device
+		/// The Direct3D11 device the texture belongs to, as a borrowed `ID3D11Device*`
+		/// valid while this is held. Anything reading the texture has to run on this device.
+		pub fn device(&self) -> NonNull<c_void> {
+			NonNull::new(self.device.as_raw()).expect("a COM interface is never null")
 		}
 
 		/// The frame width in pixels.
@@ -3452,8 +3471,8 @@ mod tests {
 		let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::I420(i420));
 
 		let buffer = frame.surface.into_pixel_buffer().expect("upload a CPU frame");
-		assert_eq!(CVPixelBufferGetWidth(&buffer), 64);
-		assert_eq!(CVPixelBufferGetHeight(&buffer), 32);
+		assert_eq!(CVPixelBufferGetWidth(&buffer.buffer), 64);
+		assert_eq!(CVPixelBufferGetHeight(&buffer.buffer), 32);
 	}
 
 	/// A gradient I420 frame with structure in every plane, so resize bugs

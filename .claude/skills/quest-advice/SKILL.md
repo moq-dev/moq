@@ -1,6 +1,6 @@
 ---
 name: quest-advice
-description: Use only when the user asks for a fresh approach to a stuck branch, such as review rounds that keep finding issues or fixes that do not converge; no skill or agent runs it on its own. Not for routine work or broken environments.
+description: Use only when the user asks for a fresh approach to a stuck branch, such as non-converging fixes or review rounds; no skill or agent runs it on its own. Not for routine work or broken environments.
 ---
 
 Run `quest skill advice` and follow its output.
