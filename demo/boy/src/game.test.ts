@@ -91,7 +91,7 @@ test.each(["fails the schema", "errors"] as const)("status ends when the value %
 		await settle(30);
 		expect(game.status.peek()).toEqual(valid);
 
-		if (ending === "errors") track.abort(new Error("boom"));
+		if (ending === "errors") track.close();
 		else publish({ buttons: "a" });
 		await settle(30);
 		expect(error.mock.calls.filter(([msg]) => msg === "spawn error")).toHaveLength(1);

@@ -11,9 +11,9 @@ import * as Path from "../path.ts";
 import { everyRange } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import { SubscribeUpdate } from "./subscribe.ts";
-import { ALPN_06, ALPN_07_WIP } from "./version.ts";
+import { ALPN_06, ALPN_07 } from "./version.ts";
 
-test.each([ALPN_06, ALPN_07_WIP])("refresh joins reach a browser publisher on %s", async (alpn) => {
+test.each([ALPN_06, ALPN_07])("refresh joins reach a browser publisher on %s", async (alpn) => {
 	const clock = new Manual();
 	const installed = clock.install();
 	const source = new Producer();
@@ -46,7 +46,7 @@ test.each([ALPN_06, ALPN_07_WIP])("refresh joins reach a browser publisher on %s
 		while ((await announcements.next())?.kind !== "start") {}
 		const request = b.request(Path.from("room"));
 		const remote = (await request.broadcast()).track("data");
-		expect((await remote.info()).refresh).toEqual({ ratio: alpn === ALPN_07_WIP ? 1 : null, interval: null });
+		expect((await remote.info()).refresh).toEqual({ ratio: alpn === ALPN_07 ? 1 : null, interval: null });
 		const baseline = remote.subscribe();
 		const group = hooks.appendNext(producer);
 		group.writeFrame({ payload: new Uint8Array(3), timestamp: Timestamp.unscaled(group.start) });
@@ -63,16 +63,16 @@ test.each([ALPN_06, ALPN_07_WIP])("refresh joins reach a browser publisher on %s
 		expect((await received.readFrame())?.payload.length).toBe(1);
 		for (let i = 0; i < 8; i++) joins.push(remote.subscribe());
 		await clock.advance(Duration.nanos(0));
-		if (alpn === ALPN_07_WIP) {
+		if (alpn === ALPN_07) {
 			while (asked.peek() !== 1n) await asked.changed();
 		}
-		expect(asked.peek()).toBe(alpn === ALPN_07_WIP ? 1n : undefined);
+		expect(asked.peek()).toBe(alpn === ALPN_07 ? 1n : undefined);
 		// Concurrent local joins coalesce into one upstream update.
-		expect(updates).toEqual(alpn === ALPN_07_WIP ? [1n] : []);
+		expect(updates).toEqual(alpn === ALPN_07 ? [1n] : []);
 		// A parameter change restates the wanted group rather than clearing it.
 		joins.push(remote.subscribe(everyRange({}, { priority: 9 })));
 		await clock.advance(Duration.nanos(0));
-		expect(updates).toEqual(alpn === ALPN_07_WIP ? [1n, 1n] : []);
+		expect(updates).toEqual(alpn === ALPN_07 ? [1n, 1n] : []);
 		for (const join of joins) join.close();
 		received.close();
 		baseline.close();
@@ -99,7 +99,7 @@ test("a refresh resolves once the session sends it upstream", async () => {
 		}),
 	);
 	const asked = hooks.demandAsked(producer.demand());
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const url = new URL("https://localhost/refresh");
 	const peers: { abort(): void }[] = [];
 	try {

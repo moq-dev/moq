@@ -7,6 +7,7 @@ use std::task::{Context, Poll};
 use hang::catalog::VideoConfig;
 use kio::clock::Instant;
 use moq_mux::container::Read as Encoded;
+use sync_wrapper::SyncWrapper;
 
 use super::decoder::Config;
 use super::sink::Sink;
@@ -65,7 +66,8 @@ pub enum Start {
 	/// the worse mistake.
 	#[default]
 	Oldest,
-	/// The newest group, skipping whatever is already cached.
+	/// The group covering the live edge less the playout delay, skipping the older cached
+	/// groups.
 	///
 	/// What a live player wants. Without it a rebuilt decoder walks the whole
 	/// backlog at decode speed before reaching live media, which a viewer sees
@@ -140,7 +142,9 @@ fn stated(options: &Options) -> Delay {
 /// [`Config::output`](super::Config::output) asked for. The direct mirror of
 /// `moq_audio::decode::Consumer`.
 pub struct Consumer {
-	slot: Slot,
+	/// Only ever reached through `&mut self`, which is what keeps the consumer `Sync` while the
+	/// reader and its in-flight read are not.
+	slot: SyncWrapper<Slot>,
 	/// The subscription's preferences, reachable while a read holds the reader, until the track
 	/// ends: holding them past that would keep the publisher's demand the container released.
 	control: Option<moq_net::track::Control>,
@@ -220,13 +224,24 @@ impl Consumer {
 		name: impl Into<String>,
 		options: Options,
 	) -> Result<Self, Error> {
-		let (reader, control, max_age) = Reader::open(broadcast, catalog, &name.into(), &options).await?;
+		Self::from_binding(&moq_mux::Binding::new(broadcast.clone()), catalog, name, options).await
+	}
+
+	/// [`new`](Self::new), subscribing through `binding`, which follows a cold on-demand claim
+	/// onto its job (see [`moq_mux::Binding::subscribe`]).
+	pub async fn from_binding(
+		binding: &moq_mux::Binding,
+		catalog: &VideoConfig,
+		name: impl Into<String>,
+		options: Options,
+	) -> Result<Self, Error> {
+		let (reader, control, max_age) = Reader::open(binding, catalog, &name.into(), &options).await?;
 		let retune = reader.retune.clone();
 		Ok(Self {
 			name: reader.decoder.name().to_owned(),
 			control: Some(control),
 			max_age,
-			slot: Slot::Idle(Box::new(reader)),
+			slot: SyncWrapper::new(Slot::Idle(Box::new(reader))),
 			arrival: None,
 			options,
 			retune,
@@ -265,7 +280,7 @@ impl Consumer {
 		}
 		self.options.delay = self.options.delay.with_max(max);
 		let delay = stated(&self.options);
-		match &mut self.slot {
+		match self.slot.get_mut() {
 			Slot::Idle(reader) => {
 				*self.retune.lock() = None;
 				reader.track.set_delay(delay);
@@ -318,19 +333,18 @@ impl Consumer {
 	}
 
 	fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Read>, Error>> {
-		if matches!(self.slot, Slot::Idle(_)) {
+		let slot = self.slot.get_mut();
+		if matches!(slot, Slot::Idle(_)) {
 			// A pending placeholder holds the slot only while the reader moves into its step.
-			let Slot::Idle(mut reader) =
-				std::mem::replace(&mut self.slot, Slot::Busy(Box::pin(std::future::pending())))
-			else {
+			let Slot::Idle(mut reader) = std::mem::replace(slot, Slot::Busy(Box::pin(std::future::pending()))) else {
 				unreachable!("matched above");
 			};
-			self.slot = Slot::Busy(Box::pin(async move {
+			*slot = Slot::Busy(Box::pin(async move {
 				let result = reader.read().await;
 				(reader, result)
 			}));
 		}
-		let Slot::Busy(step) = &mut self.slot else {
+		let Slot::Busy(step) = slot else {
 			unreachable!("started above");
 		};
 		let Poll::Ready((reader, result)) = step.as_mut().poll(cx) else {
@@ -345,7 +359,7 @@ impl Consumer {
 			reader.track.set_delay(delay);
 		}
 		// Left idle after an error, so the next read asks it again and gets the same answer.
-		self.slot = Slot::Idle(reader);
+		*self.slot.get_mut() = Slot::Idle(reader);
 		let Some((read, arrival)) = result? else {
 			return Poll::Ready(Ok(None));
 		};
@@ -372,7 +386,7 @@ impl Consumer {
 
 	/// The decoder between reads.
 	fn reader(&mut self) -> &mut Reader {
-		let Slot::Idle(reader) = &mut self.slot else {
+		let Slot::Idle(reader) = self.slot.get_mut() else {
 			panic!("the decoder is not idle");
 		};
 		reader
@@ -383,7 +397,7 @@ impl Reader {
 	/// Subscribe per `options`, starting at the live edge when the caller asked for
 	/// [`Start::Latest`].
 	async fn open(
-		broadcast: &moq_net::broadcast::Consumer,
+		binding: &moq_mux::Binding,
 		catalog: &VideoConfig,
 		name: &str,
 		options: &Options,
@@ -409,14 +423,16 @@ impl Reader {
 		// latest group. `Start::Oldest` states none, which reaches back as far as the max delay
 		// allows.
 		let playout = moq_mux::container::Playout::new(stated(options), std::time::Duration::ZERO);
-		let track = broadcast.track(hang::catalog::Reference::track(catalog, name))?;
 		// The whole delay from the first request, as the container keeps it, so the publisher
 		// never sees a stated zero min before the container's update.
 		let subscription = playout.subscription(
 			moq_net::track::Subscription::default()
 				.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)]),
 		);
-		let mut subscriber = track.subscribe(subscription).await?;
+		let (_, mut subscriber) = binding
+			.subscribe(hang::catalog::Reference::track(catalog, name), subscription)
+			.await
+			.map_err(Error::from_mux)?;
 		// The live edge is known only once the feed is live: a warm copy still waiting on its
 		// source reports nothing yet. Opening waits for it, or the track's end, as `Start::Latest`
 		// promises.
@@ -474,7 +490,9 @@ impl Reader {
 				// stays usable and restarts on the next group's keyframe.
 				// The marker is consumed, so a failed drain still queues it and arms recovery
 				// before reporting, or the next read would never see it.
-				Some(Encoded::Gap { timestamp, duration }) => {
+				Some(Encoded::Gap {
+					timestamp, duration, ..
+				}) => {
 					let drained = self.drain().await;
 					self.pending.push_back((Read::Gap { timestamp, duration }, None));
 					self.recover = true;
@@ -488,6 +506,8 @@ impl Reader {
 					drained?;
 					continue;
 				}
+				// A read kind added later carries nothing this decoder shows.
+				Some(_) => continue,
 				None => None,
 			};
 
@@ -597,7 +617,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -703,19 +723,19 @@ mod tests {
 		// A keyframe opens a group, so this is three groups a second apart.
 		for index in 0..3u64 {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(index * 1_000_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: Bytes::from_static(b"access unit"),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(index * 1_000_000).unwrap(),
+						Bytes::from_static(b"access unit"),
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
 
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -792,19 +812,19 @@ mod tests {
 		);
 		for index in 0..3u64 {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(index * 1_000_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: Bytes::from_static(b"access unit"),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(index * 1_000_000).unwrap(),
+						Bytes::from_static(b"access unit"),
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
 
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -863,7 +883,7 @@ mod tests {
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -894,13 +914,10 @@ mod tests {
 		assert_eq!(published.subscription().map(|sub| sub.ranges[0].priority), Some(-20));
 
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::from_micros(0).unwrap(),
-				decode: None,
-				duration: None,
-				payload: Bytes::from_static(b"access unit"),
-				keyframe: true,
-			})
+			.write(
+				moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit"))
+					.with_keyframe(true),
+			)
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 		let frame = consumer
@@ -929,7 +946,7 @@ mod tests {
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -990,13 +1007,10 @@ mod tests {
 		);
 
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::from_micros(0).unwrap(),
-				decode: None,
-				duration: None,
-				payload: Bytes::from_static(b"access unit"),
-				keyframe: true,
-			})
+			.write(
+				moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit"))
+					.with_keyframe(true),
+			)
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 		consumer
@@ -1015,7 +1029,7 @@ mod tests {
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1053,7 +1067,7 @@ mod tests {
 			.unwrap();
 		let subscriber = broadcast.consume();
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1070,7 +1084,7 @@ mod tests {
 
 		// A truncated varint where the legacy frame's timestamp belongs.
 		let group = track
-			.create_group(moq_net::frame::Frame::new(
+			.append_group(moq_net::frame::Frame::new(
 				Timestamp::from_micros(0).unwrap(),
 				Bytes::from_static(&[0xFF]),
 			))
@@ -1101,18 +1115,15 @@ mod tests {
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::from_micros(0).unwrap(),
-				decode: None,
-				duration: None,
-				payload: Bytes::from_static(b"access unit"),
-				keyframe: true,
-			})
+			.write(
+				moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), Bytes::from_static(b"access unit"))
+					.with_keyframe(true),
+			)
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1172,7 +1183,7 @@ mod tests {
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1201,12 +1212,12 @@ mod tests {
 			let frames: Vec<_> = stamps
 				.iter()
 				.enumerate()
-				.map(|(index, stamp)| moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(*stamp).unwrap(),
-					decode: None,
-					duration: None,
-					payload: Bytes::from_static(b"access unit"),
-					keyframe: index == 0,
+				.map(|(index, stamp)| {
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(*stamp).unwrap(),
+						Bytes::from_static(b"access unit"),
+					)
+					.with_keyframe(index == 0)
 				})
 				.collect();
 			wire.write(&mut moq_mux::container::Writer::new(&track, &mut group), &frames)
@@ -1267,20 +1278,20 @@ mod tests {
 		for index in 0..2u64 {
 			written.push(Instant::now());
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(index * 33_333).unwrap(),
-					decode: None,
-					duration: None,
-					payload: Bytes::from_static(b"access unit"),
-					keyframe: index == 0,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(index * 33_333).unwrap(),
+						Bytes::from_static(b"access unit"),
+					)
+					.with_keyframe(index == 0),
+				)
 				.unwrap();
 			tokio::time::advance(std::time::Duration::from_millis(10)).await;
 		}
 		let _finished = producer.finish().unwrap();
 
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1365,13 +1376,11 @@ mod tests {
 			landed.insert(frame, Instant::now());
 			wire.write(
 				&mut moq_mux::container::Writer::new(&track, &mut group),
-				&[moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(frame * 33_333).unwrap(),
-					decode: None,
-					duration: None,
-					payload: Bytes::from_static(b"access unit"),
-					keyframe: index == 0,
-				}],
+				&[moq_mux::container::Frame::new(
+					Timestamp::from_micros(frame * 33_333).unwrap(),
+					Bytes::from_static(b"access unit"),
+				)
+				.with_keyframe(index == 0)],
 			)
 			.unwrap();
 			tokio::time::advance(std::time::Duration::from_millis(10)).await;
@@ -1415,12 +1424,12 @@ mod tests {
 		let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut group = None;
 		let frames: Vec<_> = (0..FRAMES)
-			.map(|index| moq_mux::container::Frame {
-				timestamp: Timestamp::from_micros(index * 33_333).unwrap(),
-				decode: None,
-				duration: None,
-				payload: Bytes::from_static(b"access unit"),
-				keyframe: index == 0,
+			.map(|index| {
+				moq_mux::container::Frame::new(
+					Timestamp::from_micros(index * 33_333).unwrap(),
+					Bytes::from_static(b"access unit"),
+				)
+				.with_keyframe(index == 0)
 			})
 			.collect();
 		wire.write(&mut moq_mux::container::Writer::new(&track, &mut group), &frames)
@@ -1452,19 +1461,17 @@ mod tests {
 			track,
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
-		let picture = |micros: u64, payload: &'static [u8]| moq_mux::container::Frame {
-			timestamp: Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			duration: Some(Timestamp::from_micros(33_333).unwrap()),
-			payload: Bytes::from_static(payload),
-			keyframe: true,
+		let picture = |micros: u64, payload: &'static [u8]| {
+			moq_mux::container::Frame::new(Timestamp::from_micros(micros).unwrap(), Bytes::from_static(payload))
+				.with_keyframe(true)
+				.with_duration(Some(Timestamp::from_micros(33_333).unwrap()))
 		};
 		producer.write(picture(100_000, b"old access unit")).unwrap();
 		producer.cut(None).unwrap();
 		producer.discontinuity().unwrap();
 
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1538,12 +1545,13 @@ mod tests {
 			track,
 			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
-		let picture = |micros: u64| moq_mux::container::Frame {
-			timestamp: Timestamp::from_micros(micros).unwrap(),
-			decode: None,
-			duration: Some(Timestamp::from_micros(33_333).unwrap()),
-			payload: Bytes::from_static(b"access unit"),
-			keyframe: true,
+		let picture = |micros: u64| {
+			moq_mux::container::Frame::new(
+				Timestamp::from_micros(micros).unwrap(),
+				Bytes::from_static(b"access unit"),
+			)
+			.with_keyframe(true)
+			.with_duration(Some(Timestamp::from_micros(33_333).unwrap()))
 		};
 		producer.write(picture(100_000)).unwrap();
 		producer.cut(None).unwrap();
@@ -1552,7 +1560,7 @@ mod tests {
 		let _finished = producer.finish().unwrap();
 
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1591,7 +1599,7 @@ mod tests {
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1620,12 +1628,12 @@ mod tests {
 			let frames: Vec<_> = stamps
 				.iter()
 				.enumerate()
-				.map(|(index, stamp)| moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(*stamp).unwrap(),
-					decode: None,
-					duration: None,
-					payload: Bytes::from_static(b"access unit"),
-					keyframe: index == 0,
+				.map(|(index, stamp)| {
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(*stamp).unwrap(),
+						Bytes::from_static(b"access unit"),
+					)
+					.with_keyframe(index == 0)
 				})
 				.collect();
 			wire.write(&mut moq_mux::container::Writer::new(&track, &mut group), &frames)
@@ -1676,7 +1684,7 @@ mod tests {
 		let _finished = producer.finish().unwrap();
 
 		let catalog = VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1754,13 +1762,7 @@ mod tests {
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				let before = Instant::now();
 				producer
-					.write(moq_mux::container::Frame {
-						timestamp: encoded.timestamp,
-						decode: None,
-						duration: None,
-						payload: encoded.payload,
-						keyframe: index == 0,
-					})
+					.write(moq_mux::container::Frame::new(encoded.timestamp, encoded.payload).with_keyframe(index == 0))
 					.unwrap();
 				written.push((before, Instant::now()));
 			}
@@ -1805,7 +1807,7 @@ mod tests {
 
 	fn catalog() -> VideoConfig {
 		VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -1921,14 +1923,12 @@ mod tests {
 			let mut group = None;
 			wire.write(
 				&mut moq_mux::container::Writer::new(&track, &mut group),
-				&[moq_mux::container::Frame {
-					decode: None,
-					// Group starts strictly increase, so each access unit presents a second later.
-					timestamp: Timestamp::from_micros(sequence as u64 * SECOND).unwrap(),
-					duration: None,
-					payload: Bytes::from_static(payload),
-					keyframe: true,
-				}],
+				// Group starts strictly increase, so each access unit presents a second later.
+				&[moq_mux::container::Frame::new(
+					Timestamp::from_micros(sequence as u64 * SECOND).unwrap(),
+					Bytes::from_static(payload),
+				)
+				.with_keyframe(true)],
 			)
 			.unwrap();
 			group.unwrap().finish().unwrap();
@@ -1978,13 +1978,10 @@ mod tests {
 		for keyframe in [true, false] {
 			wire.write(
 				&mut moq_mux::container::Writer::new(&track, &mut group),
-				&[moq_mux::container::Frame {
-					timestamp: Timestamp::ZERO,
-					decode: None,
-					duration: None,
-					payload: Bytes::from_static(b"access unit"),
-					keyframe,
-				}],
+				&[
+					moq_mux::container::Frame::new(Timestamp::ZERO, Bytes::from_static(b"access unit"))
+						.with_keyframe(keyframe),
+				],
 			)
 			.unwrap();
 			tokio::time::advance(std::time::Duration::from_millis(10)).await;

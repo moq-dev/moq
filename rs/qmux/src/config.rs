@@ -47,12 +47,22 @@ pub struct Config {
 
 	/// Flow-control windows and stream counts. Each `None` takes its default: 100 streams of
 	/// each direction, a 1 MiB connection window, a 256 KiB stream window, and 8 MiB of
-	/// unacknowledged outgoing data.
+	/// unacknowledged outgoing data. A rate cap is refused: QMux never paces.
 	pub limits: Limits,
 
-	/// Close the session after this long without hearing from the peer, keeping it alive with
-	/// `QX_PING` meanwhile, or `None` to never time out. Zero is refused. The smaller of the two peers' values
-	/// applies. Only the record-framed drafts (QMux01+) negotiate it.
+	/// Close the session after this long without hearing from the peer, or `None` to never time
+	/// out. Zero is refused. On the record-framed drafts (QMux01+) the smaller of the two peers'
+	/// values applies, floored at one second so a peer can't drive the probe rate. QMux00
+	/// negotiates none: its WebSocket Ping uses this value as set, and other transports run no
+	/// idle timer on it.
+	///
+	/// A peer unheard for 3/10 of it, or for [`Limits::ping_interval`], gets a probe and counts as
+	/// stale after twice that. The record-framed drafts (QMux01+) negotiate it and probe with
+	/// `QX_PING`; QMux00 can't, so a WebSocket session there sends WebSocket Pings at that
+	/// interval and closes after this long without a frame. With neither side's timeout, no
+	/// configured interval, and [`rtt_interval`](Config::rtt_interval) off, nothing probes, so a server that sleeps between messages stays asleep;
+	/// behind a proxy with its own idle limit (Cloudflare's is about 100s), expect it to close a
+	/// quiet session instead.
 	pub idle_timeout: Option<Duration>,
 	/// Maximum QMux Record size in bytes (draft-01+), at least the default. Default: 16382.
 	pub max_record_size: u64,
@@ -206,11 +216,18 @@ impl Config {
 	}
 }
 
-/// Refuse limits a peer would refuse, and a receive window that cannot fit the largest unit a
-/// moq-net session assembles: incomplete messages hold leased credit, so a smaller one could
-/// stall the session.
+/// Refuse limits a peer would refuse, a rate cap (QMux never paces, so only
+/// [`Rate::Unlimited`](kuic::Rate::Unlimited) is accepted), and a receive window that cannot fit
+/// the largest unit a moq-net session assembles: incomplete messages hold leased credit, so a
+/// smaller one could stall the session.
 pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 	limits.validate()?;
+	let capped = |rate: Option<kuic::Rate>| matches!(rate, Some(kuic::Rate::BytesPerSecond(_)));
+	if capped(limits.receive_rate) || capped(limits.send_rate) {
+		return Err(crate::Error::InvalidConfig(
+			"qmux does not pace, so it takes no rate cap",
+		));
+	}
 	if let Some(window) = limits.receive_window
 		&& window.get() < moq_net::transport::MIN_RECEIVE_WINDOW
 	{
@@ -292,6 +309,22 @@ mod tests {
 			Err(crate::Error::ReceiveWindowTooSmall(got)) if got == min
 		));
 		config.limits.receive_window = std::num::NonZeroU64::new(min);
+		assert!(config.to_mux().is_ok());
+	}
+
+	/// QMux never paces, so a rate cap is refused at construction as `Session::set_limits` refuses
+	/// it later, while an explicit "no cap" is fine.
+	#[test]
+	fn a_rate_cap_is_refused() {
+		let cap = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
+		let mut config = Config::default();
+		config.limits.send_rate = cap;
+		assert!(matches!(config.to_mux(), Err(crate::Error::InvalidConfig(_))));
+		config.limits.send_rate = None;
+		config.limits.receive_rate = cap;
+		assert!(matches!(config.to_mux(), Err(crate::Error::InvalidConfig(_))));
+		config.limits.receive_rate = Some(kuic::Rate::Unlimited);
+		config.limits.send_rate = Some(kuic::Rate::Unlimited);
 		assert!(config.to_mux().is_ok());
 	}
 

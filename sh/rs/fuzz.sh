@@ -29,7 +29,8 @@ if [[ ${#shims[@]} -ne 1 ]]; then
     echo "rs: expected one fuzz target named $target, found ${#shims[@]}: ${shims[*]}" >&2
     exit 1
 fi
-# The crate directory is named after its crate.
+# The crate directory is named after its crate. Nightly's fuzz job finds the corpus
+# directory to cache the same way (.github/workflows/nightly.yml, Locate corpus).
 crate=$(basename "$(dirname "$(dirname "$(dirname "${shims[0]}")")")")
 dir=rs/$crate/fuzz
 

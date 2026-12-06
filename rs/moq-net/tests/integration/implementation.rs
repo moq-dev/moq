@@ -17,7 +17,7 @@ const VERSIONS: [(&str, bool); 9] = [
 	("moq-lite-04", false),
 	("moq-lite-05", false),
 	("moq-lite-06", false),
-	("moq-lite-07-wip", true),
+	("moq-lite-07", true),
 	("moq-transport-18", true),
 	("moq-transport-22", true),
 ];
@@ -55,7 +55,7 @@ async fn each_side_reads_the_others_implementation() {
 /// Unconfigured, each side names this crate; configured empty, it advertises nothing.
 #[kio::test]
 async fn the_default_names_the_crate_and_empty_omits_it() {
-	for name in ["moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+	for name in ["moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		let version: Version = name.parse().unwrap();
 		let (seen_by_server, seen_by_client) = exchange(version, None, Some("")).await;
 		assert_eq!(seen_by_server.as_deref(), Some(moq_net::IMPLEMENTATION), "{name}");
@@ -92,7 +92,7 @@ async fn the_wait_ends_with_the_session() {
 		.connect(support::harness::now(), client)
 		.await
 		.expect("the client dials without waiting for SETUP");
-	session.abort(moq_net::Error::Cancel);
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 
 	// The driver outlives its result, as one kept in a struct or a join handle would.
 	drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {

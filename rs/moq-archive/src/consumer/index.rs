@@ -111,13 +111,21 @@ impl Index {
 			.map(|(start, path)| (*start, path.clone()))
 	}
 
+	/// The object that may hold this frame or the end at this position.
+	pub fn at(&self, position: Start) -> Option<Listing> {
+		self.objects
+			.range(..=position)
+			.next_back()
+			.map(|(start, path)| (*start, path.clone()))
+	}
+
 	/// The objects holding group `sequence` from frame `frame` on, oldest first: the last one
 	/// starting at or before it, then each continuing the group. Also the start of the first
 	/// object after them, which bounds a gap.
 	pub fn holding(&self, sequence: u64, frame: u64) -> (Vec<(Start, Path)>, Option<Start>) {
 		let mut holding = Vec::new();
-		if let Some((start, path)) = self.objects.range(..=(sequence, frame)).next_back() {
-			holding.push((*start, path.clone()));
+		if let Some(listing) = self.at((sequence, frame)) {
+			holding.push(listing);
 		}
 		let mut after = None;
 		for (start, path) in self.objects.range((sequence, frame.saturating_add(1))..) {
@@ -228,9 +236,9 @@ pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, e
 		}
 	}
 	listed.objects.sort();
-	if end {
-		// The producer writes every track's `end` before the broadcast's `.end`.
-		let path = found.ok_or_else(|| Error::NotFound(format!("{dir}/{}", layout::TRACK_END)))?;
+	if end && let Some(path) = found {
+		// The producer writes every clean `end` before the broadcast's `.end`, so a track without
+		// one stopped without finishing.
 		listed.end = Some(End::decode(&store.get(&path).await?.bytes().await?)?);
 	}
 	Ok(listed)

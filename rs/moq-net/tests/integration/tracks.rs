@@ -24,7 +24,7 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 }
 
 fn lite07() -> Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 /// The next event as `+name`, `-name`, `~name` (finished), `synced`, `end`, or `error: ..`, a
@@ -292,7 +292,7 @@ async fn lite06_cannot_list() {
 	let mut tracks = resolve(&subscriber).await.tracks().unwrap();
 	assert_eq!(
 		next(&mut tracks).await,
-		format!("error: {}", moq_net::Error::Unsupported)
+		format!("error: {}", moq_net::Error::Stream(moq_net::StreamError::NotSupported))
 	);
 }
 
@@ -370,8 +370,12 @@ async fn a_listing_follows_its_broadcast_onto_another_route() {
 	assert_eq!(next(&mut listing).await, "+a");
 	assert_eq!(next(&mut listing).await, "synced");
 
-	p_to_a.server.abort(moq_net::Error::Cancel);
-	p_to_a.client.abort(moq_net::Error::Cancel);
+	p_to_a
+		.server
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	p_to_a
+		.client
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	settle().await;
 
 	let _b = broadcast.broadcast().create_track("b", None).unwrap();

@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { type Dispose, Signal, type Subscriber } from "@moq/signals";
 import { Producer } from "./group.ts";
+import { hooks } from "./internal.ts";
 import { sendPayload } from "./payload.ts";
 import { Timestamp } from "./time.ts";
 
@@ -42,7 +43,7 @@ test("stopping a payload releases its pending chunk wait", async () => {
 		expect(listeners).toBe(0);
 	} finally {
 		watch.mockRestore();
-		producer.abort(new Error("test ended"));
+		hooks.abortGroup(producer, new Error("test ended"));
 		group.close();
 	}
 });

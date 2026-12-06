@@ -6,7 +6,7 @@ use std::sync::Arc;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use moq_audio::capture::{Device, Source};
 use moq_audio::{Error, Layout, encode};
-use moq_net::time::Instant;
+use moq_net::clock::Instant;
 
 // Exercise the actual history implementation without opening hardware or
 // exporting a synthetic device API solely for the benchmark.
@@ -36,11 +36,14 @@ fn capture(c: &mut Criterion) {
 				group.bench_function(BenchmarkId::new(format!("sources_{sources}"), readers), |b| {
 					b.iter(|| {
 						for (producer, readers) in producers.iter().zip(&mut consumers) {
-							producer.write(fanout::Buffer {
-								data: data.clone(),
-								captured,
-								gap: false,
-							});
+							producer.write(
+								fanout::Buffer {
+									data: data.clone(),
+									captured,
+									gap: false,
+								},
+								0,
+							);
 							for reader in readers.iter_mut().filter(|_| drain) {
 								assert!(matches!(
 									black_box(reader.poll_read(&waiter)),

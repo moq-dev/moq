@@ -25,17 +25,24 @@ struct RouterState {
 	server: Server,
 	publisher: moq_net::origin::Producer,
 	ingest: moq_mux::Ingest,
+	rate: Option<moq_net::bandwidth::Limit>,
 }
 
 /// Build the WHIP axum router. Only with the `server` feature.
 #[cfg(feature = "server")]
-pub(crate) fn router(server: Server, publisher: moq_net::origin::Producer, ingest: moq_mux::Ingest) -> Router {
+pub(crate) fn router(
+	server: Server,
+	publisher: moq_net::origin::Producer,
+	ingest: moq_mux::Ingest,
+	rate: Option<moq_net::bandwidth::Limit>,
+) -> Router {
 	Router::new()
 		.route("/{*path}", post(handle).delete(delete))
 		.with_state(RouterState {
 			server,
 			publisher,
 			ingest,
+			rate,
 		})
 }
 
@@ -83,6 +90,7 @@ async fn accept_offer(state: &RouterState, path: &str, headers: &HeaderMap, body
 	let broadcast = moq_net::Path::new(path)?;
 	let mut request = Request::new(&state.publisher, broadcast, offer);
 	request.ingest = state.ingest.clone();
+	request.rate = state.rate.clone();
 	accept(&state.server, request).await
 }
 
@@ -101,9 +109,14 @@ pub struct Request<'a> {
 	pub broadcast: moq_net::Path,
 	/// The raw SDP offer.
 	pub offer: &'a str,
-	/// How the ingested broadcast is published, including the [cap](moq_mux::Ingest::rate)
-	/// on the session's media (see [`accept`]).
+	/// How the ingested broadcast is published.
 	pub ingest: moq_mux::Ingest,
+	/// A live cap on the media the publisher sends, or `None` (the default) to never cap it.
+	///
+	/// [`accept`] steers the encoder under it with TIAS and REMB and closes a session that runs
+	/// past the cap plus its burst. Clones share the cap, so every session handed a clone is
+	/// capped at it, each on its own.
+	pub rate: Option<moq_net::bandwidth::Limit>,
 }
 
 impl<'a> Request<'a> {
@@ -115,6 +128,7 @@ impl<'a> Request<'a> {
 			broadcast: broadcast.into(),
 			offer,
 			ingest: moq_mux::Ingest::default(),
+			rate: None,
 		}
 	}
 }
@@ -139,10 +153,10 @@ impl<'a> Request<'a> {
 /// The offer is the raw SDP body; the caller is responsible for checking the
 /// `Content-Type: application/sdp` request header. Fails with
 /// [`Error::InvalidSdp`] on a malformed offer and surfaces
-/// [`moq_net::Error::Unauthorized`] if the broadcast is
+/// `moq_net::Error::Stream(StreamError::Unauthorized)` if the broadcast is
 /// outside the producer's scope.
 ///
-/// The ingest's [rate](moq_mux::Ingest::rate) caps the session's media; it is uncapped by default. The answer
+/// The request's [rate](Request::rate) caps the session's media; it is uncapped by default. The answer
 /// carries a `b=TIAS` line at the cap it holds when the offer is accepted, and the session
 /// repeats a REMB on every video line that negotiated one, following
 /// [`Limit::set`](moq_net::bandwidth::Limit::set) at once. Both steer to nine tenths of the
@@ -159,7 +173,8 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		publisher,
 		broadcast,
 		offer,
-		mut ingest,
+		ingest,
+		rate,
 	} = request;
 	let (offer, refused) = sdp::parse_offer(offer, sdp::Lines::Every)?;
 
@@ -196,7 +211,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let socket = crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?;
 	let mut session = session::Session::ingest(rtc, socket, sink)?;
 	let mut cap = None;
-	if let Some(mut rate) = ingest.rate.take() {
+	if let Some(mut rate) = rate {
 		cap = rate.get();
 		session = session.with_rate(rate);
 	}
@@ -230,7 +245,7 @@ fn status_for(err: &Error) -> StatusCode {
 	match err {
 		Error::InvalidSdp(_) | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,
 		Error::UnsupportedCodec(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-		Error::Moq(moq_net::Error::Unauthorized) => StatusCode::UNAUTHORIZED,
+		Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => StatusCode::UNAUTHORIZED,
 		_ => StatusCode::INTERNAL_SERVER_ERROR,
 	}
 }
@@ -265,7 +280,7 @@ mod tests {
 		let offer = offer();
 		let path = moq_net::Path::from_static("live/capped");
 		let mut capped = Request::new(&origin, path, &offer);
-		capped.ingest.rate = Some(moq_net::bandwidth::Limit::new(cap));
+		capped.rate = Some(moq_net::bandwidth::Limit::new(cap));
 		let capped = accept(&server, capped).await.unwrap();
 		assert!(capped.answer.contains("\r\nb=TIAS:900000\r\n"), "{}", capped.answer);
 		str0m::change::SdpAnswer::from_sdp_string(&capped.answer).expect("str0m parses the capped answer");
@@ -298,11 +313,10 @@ mod tests {
 		assert_eq!(hosts, ["203.0.113.1 5000".to_string(), format!("2001:db8::1 {bound}")]);
 	}
 
-	/// A session that ends without a DELETE, here one that never connects, ends its tracks
-	/// with the transport cause, so a reader sees the publisher go rather than a producer
-	/// dropped unfinished.
+	/// A session that ends without a DELETE, here one that never connects, drops its tracks
+	/// unfinished rather than ending them cleanly.
 	#[tokio::test(start_paused = true)]
-	async fn a_session_ending_without_a_delete_ends_its_tracks() {
+	async fn a_session_ending_without_a_delete_drops_its_tracks() {
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
 			.await
 			.unwrap();
@@ -330,7 +344,7 @@ mod tests {
 				end => break end.map(|_| ()),
 			}
 		};
-		assert!(matches!(end, Err(moq_net::Error::Transport(_))), "{end:?}");
+		assert!(matches!(end, Err(moq_net::Error::Dropped)), "{end:?}");
 	}
 
 	/// An encoder reconnecting to the same broadcast while its stale session is still

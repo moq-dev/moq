@@ -50,7 +50,7 @@ if (input.mode === "serve") {
 	if (!msg.meta) throw new Error("not a metadata SUBSCRIBE");
 	void publisher.runSubscribe(msg, stream);
 	// Group 0, which starts at its first frame's time.
-	const group = track.createGroup(textFrame("a".repeat(300), Timestamp.fromMillis(0)));
+	const group = track.appendGroup(textFrame("a".repeat(300), Timestamp.fromMillis(0)));
 	group.writeFrame(textFrame("", Timestamp.fromMillis(1)));
 	group.writeFrame(textFrame("hello", Timestamp.fromMillis(2)));
 	group.finishAt(3n);
@@ -68,9 +68,8 @@ if (input.mode === "serve") {
 	await reader.u53(); // stream type
 	const header = await Group.decode(reader, version);
 	// Read through the JS ingest into a metadata copy of a millisecond track, as the Rust one is.
-	const track = new TrackProducer("test");
+	const track = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	hooks.metaTrack(track);
-	track.accept({ timescale: Timescale.MILLI, maxAge: null });
 	// A received group, as the ingest opens one before its first frame lands.
 	const group = hooks.createEmpty(track, header.key);
 	const end = await readFrames(reader, group, { scale: 1000, lengthFirst: true });

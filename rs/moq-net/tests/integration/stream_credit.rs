@@ -24,7 +24,7 @@ fn origin(hop: u64) -> origin::Producer {
 
 #[kio::test]
 async fn one_stream_credit_serves_every_backlogged_group() {
-	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -93,7 +93,7 @@ async fn one_stream_credit_serves_every_backlogged_group() {
 /// for it to finish, on each protocol.
 #[kio::test]
 async fn a_newer_group_resets_an_unfinished_older_one() {
-	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -153,7 +153,7 @@ async fn a_newer_group_resets_an_unfinished_older_one() {
 /// `ietf` extension changes nothing for a moq-lite track.
 #[kio::test]
 async fn a_reset_group_is_fetched_whole() {
-	for (version, ietf) in [("moq-lite-07-wip", false), ("moq-lite-07-wip", true)] {
+	for (version, ietf) in [("moq-lite-07", false), ("moq-lite-07", true)] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -252,7 +252,7 @@ async fn a_subscription_past_the_credit_is_served_once_credit_returns() {
 	// live join on an empty track leaves for its first group.
 	// moq-transport needs 2: SUBSCRIBE_NAMESPACE and the first SUBSCRIBE. The second
 	// subscription waits for the first's credit.
-	for (version, credit) in [("moq-lite-07-wip", 3), ("moq-transport-22", 2)] {
+	for (version, credit) in [("moq-lite-07", 3), ("moq-transport-22", 2)] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -316,7 +316,7 @@ async fn a_subscription_past_the_credit_is_served_once_credit_returns() {
 async fn an_abandoned_setup_returns_credit_with_the_publisher_still_live() {
 	// lite-07 needs 3: session-long AUTH plus TRACK held until SUBSCRIBE answers, which a
 	// live join on an empty track leaves for its first group.
-	for (version, credit) in [("moq-lite-07-wip", 3)] {
+	for (version, credit) in [("moq-lite-07", 3)] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -395,7 +395,7 @@ async fn an_abandoned_setup_returns_credit_with_the_publisher_still_live() {
 /// resets it, on each protocol.
 #[kio::test]
 async fn a_waiting_late_group_lets_a_newer_group_through() {
-	for version in ["moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-06", "moq-lite-07"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -406,6 +406,8 @@ async fn a_waiting_late_group_lets_a_newer_group_through() {
 			.with_timescale(moq_net::Timescale::MILLI)
 			.with_max_age(None);
 		let track = broadcast.broadcast().create_track("0", info).unwrap();
+		// Held, so a late group may still be created below the newest one.
+		let writer = track.requests();
 		broadcast.announce().unwrap();
 
 		let mut options = MockConnectOptions::new(version);
@@ -437,18 +439,18 @@ async fn a_waiting_late_group_lets_a_newer_group_through() {
 		}
 
 		// Unfinished, so its stream holds the only credit.
-		let held = track
+		let held = writer
 			.create_group(Frame::new(track.key_time(2), b"held".as_slice()))
 			.unwrap();
 		assert_eq!(next!("the held group arrives").start, 2, "{version}");
 
 		// Late and below the held stream: it waits for credit it cannot make room for.
-		let late = track
+		let late = writer
 			.create_group(Frame::new(track.key_time(0), b"late".as_slice()))
 			.unwrap();
 		late.finish().unwrap();
 
-		let newer = track
+		let newer = writer
 			.create_group(Frame::new(track.key_time(3), b"new".as_slice()))
 			.unwrap();
 		newer.finish().unwrap();
@@ -457,7 +459,7 @@ async fn a_waiting_late_group_lets_a_newer_group_through() {
 		// copy can land once the reset returns the credit, and the reader takes the lowest
 		// group across copies first.
 		let mut next = next!("the newer group waits behind the late one");
-		if next.start == 0 && version.to_string() == "moq-lite-07-wip" {
+		if next.start == 0 && version.to_string() == "moq-lite-07" {
 			next = next!("the newer group waits behind the late one");
 		}
 		assert_eq!(next.start, 3, "{version}");
@@ -470,7 +472,7 @@ async fn a_waiting_late_group_lets_a_newer_group_through() {
 /// protocol.
 #[kio::test]
 async fn a_shed_late_group_lets_a_newer_group_through() {
-	for version in ["moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-06", "moq-lite-07"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -481,6 +483,8 @@ async fn a_shed_late_group_lets_a_newer_group_through() {
 			.with_timescale(moq_net::Timescale::MILLI)
 			.with_max_age(None);
 		let track = broadcast.broadcast().create_track("0", info).unwrap();
+		// Held, so a late group may still be created below the newest one.
+		let writer = track.requests();
 		broadcast.announce().unwrap();
 
 		let mut options = MockConnectOptions::new(version);
@@ -512,20 +516,20 @@ async fn a_shed_late_group_lets_a_newer_group_through() {
 		}
 
 		// Unfinished, so its stream holds the only credit.
-		let held = track
+		let held = writer
 			.create_group(Frame::new(track.key_time(3), b"held".as_slice()))
 			.unwrap();
 		assert_eq!(next!("the held group arrives").start, 3, "{version}");
 
 		// Group 1 waits for credit it cannot make room for, and group 0 ranks below it.
 		for key in [1, 0] {
-			let late = track
+			let late = writer
 				.create_group(Frame::new(track.key_time(key), b"late".as_slice()))
 				.unwrap();
 			late.finish().unwrap();
 		}
 
-		let newer = track
+		let newer = writer
 			.create_group(Frame::new(track.key_time(4), b"new".as_slice()))
 			.unwrap();
 		newer.finish().unwrap();
@@ -543,7 +547,7 @@ async fn a_shed_late_group_lets_a_newer_group_through() {
 /// the stream holding the credit finishes, on each protocol.
 #[kio::test]
 async fn an_ascending_backlog_waits_behind_a_waiting_group() {
-	for version in ["moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-06", "moq-lite-07"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -613,7 +617,7 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 	const LATENCY: Duration = Duration::from_millis(100);
 	const SETTLE: Duration = Duration::from_millis(10);
 
-	for version in ["moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-06", "moq-lite-07"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let viewer = origin(2);
@@ -624,6 +628,8 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 			.with_timescale(moq_net::Timescale::MILLI)
 			.with_max_age(None);
 		let track = broadcast.broadcast().create_track("0", info).unwrap();
+		// Held, so a late group may still be created below the newest one.
+		let writer = track.requests();
 		broadcast.announce().unwrap();
 
 		let mut options = MockConnectOptions::new(version);
@@ -647,23 +653,23 @@ async fn a_closing_stream_does_not_rank_a_waiting_group() {
 		let mut subscriber = remote.track("0").unwrap().subscribe(prefs).await.unwrap();
 
 		// Group 7 finishes, so its stream waits for the acknowledgement; group 10 holds the other.
-		let closing = track
+		let closing = writer
 			.create_group(Frame::new(track.key_time(7), b"closing".as_slice()))
 			.unwrap();
 		closing.finish().unwrap();
-		let held = track
+		let held = writer
 			.create_group(Frame::new(track.key_time(10), b"held".as_slice()))
 			.unwrap();
 		kio::clock::sleep(SETTLE).await;
 
 		// Ranked above group 7 but below group 10: it can only wait for group 7's credit.
-		let late = track
+		let late = writer
 			.create_group(Frame::new(track.key_time(8), b"late".as_slice()))
 			.unwrap();
 		late.finish().unwrap();
 		kio::clock::sleep(SETTLE).await;
 
-		let newer = track
+		let newer = writer
 			.create_group(Frame::new(track.key_time(11), b"new".as_slice()))
 			.unwrap();
 		newer.finish().unwrap();

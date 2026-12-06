@@ -305,8 +305,8 @@ impl Drop for RelayHost {
 /// The WebSocket fallback is off on purpose: these drills are about the QUIC
 /// path, and a silent fallback would grade a different transport than the one
 /// under test.
-fn client(url: &url::Url) -> moq_tokio::Client {
-	client_over(url, quic())
+fn client() -> moq_tokio::Client {
+	client_over(quic())
 }
 
 /// The drills' QUIC tuning for a client.
@@ -323,16 +323,13 @@ fn quic() -> moq_tokio::quic::Config {
 }
 
 /// [`client`], with `quic` as its transport tuning.
-fn client_over(url: &url::Url, quic: moq_tokio::quic::Config) -> moq_tokio::Client {
-	let mut config = dial();
-	config.url = Some(url.clone());
-	config.init(quic).expect("client init")
+fn client_over(quic: moq_tokio::quic::Config) -> moq_tokio::Client {
+	dial().init(quic).expect("client init")
 }
 
 /// [`client_over`], speaking only `version`.
-fn client_on(url: &url::Url, quic: moq_tokio::quic::Config, version: moq_net::Version) -> moq_tokio::Client {
+fn client_on(quic: moq_tokio::quic::Config, version: moq_net::Version) -> moq_tokio::Client {
 	let mut config = dial();
-	config.url = Some(url.clone());
 	config.version = vec![version];
 	config.init(quic).expect("client init")
 }
@@ -471,7 +468,7 @@ async fn cancel_under_backpressure_releases_the_reader(lane: Lane) {
 		.expect("create track");
 	let publish_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_publisher(&publisher)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -484,7 +481,7 @@ async fn cancel_under_backpressure_releases_the_reader(lane: Lane) {
 	let subscribed = subscriber.consume();
 	let subscribe_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -553,7 +550,7 @@ async fn cancel_under_backpressure_releases_the_reader(lane: Lane) {
 	let rejoined = rejoin.consume();
 	let rejoin_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_subscriber(rejoin)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -604,7 +601,7 @@ async fn relay_killed_mid_group_aborts_then_resumes(lane: Lane) {
 		.expect("create track");
 	let publish_loop = kio::clock::timeout(
 		TIMEOUT,
-		client(&url).publish(publisher.consume()).expect("no connect url"),
+		client().with_publisher(publisher.consume()).connect(url.clone()),
 	)
 	.await
 	.expect("publisher connect timed out")
@@ -612,7 +609,7 @@ async fn relay_killed_mid_group_aborts_then_resumes(lane: Lane) {
 
 	let subscriber = moq_tokio::origin::spawn();
 	let subscribed = subscriber.consume();
-	let subscribe_loop = kio::clock::timeout(TIMEOUT, client(&url).consume(subscriber).expect("no connect url"))
+	let subscribe_loop = kio::clock::timeout(TIMEOUT, client().with_subscriber(subscriber).connect(url.clone()))
 		.await
 		.expect("subscriber connect timed out")
 		.expect("subscriber connect failed");
@@ -729,7 +726,7 @@ async fn interrupted_publisher_republishes_new_content(lane: Lane) {
 	let subscribed = subscriber.consume();
 	let subscribe_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -749,7 +746,7 @@ async fn interrupted_publisher_republishes_new_content(lane: Lane) {
 		.expect("create track");
 	let first_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_publisher(&first)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -790,7 +787,7 @@ async fn interrupted_publisher_republishes_new_content(lane: Lane) {
 		.expect("re-create track");
 	let second_session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_publisher(&second)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -1036,9 +1033,11 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 	// The gap FETCHes need history, which a moq-lite-05/06 copy never serves, so every
 	// session runs moq-lite-07, except that a moq-transport peer link carries the
 	// subscriber's session on moq-transport too.
-	// TODO: a moq-lite-07 subscriber behind a moq-transport peer link waits forever on
-	// groups its live subscription never accounts; run it on lite-07 once that is fixed.
-	let lite07: moq_net::Version = "moq-lite-07-wip".parse().expect("parse version");
+	// TODO: a moq-lite-07 subscriber recovers a gap as one range, which a moq-transport
+	// peer link refuses (it serves history one group per FETCH), so the gap fails rather
+	// than arriving. Run it on lite-07 once quest/m3/ietf-range-fetch.md serves ranges;
+	// tests/integration/transport_peer_history.rs guards that it never hangs meanwhile.
+	let lite07: moq_net::Version = "moq-lite-07".parse().expect("parse version");
 	let transport: moq_net::Version = "moq-transport-22".parse().expect("parse version");
 	let downstream = match link {
 		PeerLink::Transport => transport,
@@ -1094,7 +1093,7 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 	let url = publish_path.url.clone();
 	let publish_session = kio::clock::timeout(
 		TIMEOUT,
-		client_on(&url, credit(lane, quic()), lite07)
+		client_on(credit(lane, quic()), lite07)
 			.with_publisher(&publisher)
 			.with_reconnect(false)
 			.connect(url),
@@ -1109,7 +1108,7 @@ async fn cross_cluster(lane: Lane, link: PeerLink) {
 	let url = subscribe_path.url.clone();
 	let subscribe_session = kio::clock::timeout(
 		TIMEOUT,
-		client_on(&url, credit(lane, quic()), downstream)
+		client_on(credit(lane, quic()), downstream)
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
 			.connect(url),
@@ -1400,7 +1399,7 @@ async fn no_publisher_never_delivers(lane: Lane) {
 	let subscribed = subscriber.consume();
 	let session = kio::clock::timeout(
 		TIMEOUT,
-		client(&url)
+		client()
 			.with_subscriber(subscriber)
 			.with_reconnect(false)
 			.connect(url.clone()),
@@ -1604,4 +1603,112 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 	drop(subscribe_session);
 	drop(publish_session);
 	path.verify();
+}
+
+/// Drill: a peer link that goes quiet demotes its routes, and only while it is quiet.
+///
+/// An edge relay dials the origin as a cluster peer with `[limits.peer.quic] ping_interval`.
+/// Cutting the link leaves the edge's session up, still within its idle timeout, but once two
+/// probe intervals pass unheard the edge ranks the routes it learned there as draining, which a
+/// lite-07 subscriber of the edge sees on the route itself. Restoring the link brings the route
+/// back undrained, the session never having closed.
+#[tokio::test]
+async fn a_stale_peer_link_drains_its_routes_until_heard() {
+	kio::clock::host_time(); // real relays on real sockets
+	// Stale after twice the probe interval, well before the idle timeout closes the session.
+	const PING: Duration = Duration::from_millis(500);
+	const IDLE: Duration = Duration::from_secs(10);
+	let relay_quic = || {
+		let mut quic = quic();
+		quic.idle_timeout = Some(IDLE.into());
+		// `[quic]` derives 3s from `IDLE`, so only the peer key drains the route in time.
+		quic.ping_interval = None;
+		quic
+	};
+	let mut config = relay_config();
+	config.quic = relay_quic();
+	let origin = RelayHost::start(config).await;
+	// Cutting the link takes a shaper on it, which otherwise forwards untouched.
+	let peer = Path::through(&origin, Default::default(), seed(Lane::Loopback)).await;
+
+	let mut peer_url = peer.url.clone();
+	peer_url.set_path("/");
+	let mut config = relay_config();
+	config.quic = relay_quic();
+	config.connect = dial();
+	config.limits.peer.quic.ping_interval = Some(PING.into());
+	config.cluster.connect = vec![moq_relay::cluster::Peer::new(peer_url.to_string())];
+	let lite07: moq_net::Version = "moq-lite-07".parse().expect("parse version");
+	config.listen.version = vec![lite07, "moq-lite-06".parse().expect("parse version")];
+	let edge = RelayHost::start(config).await;
+
+	let publisher = moq_tokio::origin::spawn();
+	let broadcast = publisher
+		.route("live", moq_net::origin::RouteOptions::default())
+		.expect("create broadcast");
+	broadcast.announce().expect("announce");
+	let _publish = kio::clock::timeout(
+		TIMEOUT,
+		client()
+			.with_publisher(&publisher)
+			.with_reconnect(false)
+			.connect(origin.url()),
+	)
+	.await
+	.expect("publisher connect timed out")
+	.expect("publisher connect failed");
+
+	// lite-07 carries a route's drain to the subscriber; older versions keep it to the relay.
+	let subscriber = moq_tokio::origin::spawn();
+	let mut announced = subscriber.consume().routes();
+	let mut dialing = dial();
+	dialing.version = vec![lite07];
+	let _subscribe = kio::clock::timeout(
+		TIMEOUT,
+		dialing
+			.init(quic())
+			.expect("client init")
+			.with_subscriber(subscriber)
+			.with_reconnect(false)
+			.connect(edge.url()),
+	)
+	.await
+	.expect("subscriber connect timed out")
+	.expect("subscriber connect failed");
+
+	// The next route at `live`, which must stay announced throughout.
+	let mut next = async || loop {
+		let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announced))
+			.await
+			.expect("no route change in time")
+			.expect("the announcement stream closed");
+		if update.prefix.as_str() == "live" {
+			assert!(active, "the route ended rather than drained");
+			return update.route;
+		}
+	};
+	let mut route = next().await;
+	while route.draining() {
+		route = next().await;
+	}
+
+	let outage = peer.shaper.as_ref().expect("a shaper on the link").cut();
+	let cut = kio::clock::now();
+	// Well inside `IDLE`, so a route that never drains fails here rather than ending.
+	kio::clock::timeout(IDLE / 2, async {
+		while !route.draining() {
+			route = next().await;
+		}
+	})
+	.await
+	.expect("the route never drained");
+	println!("drained {:?} after the cut", kio::clock::now() - cut);
+
+	drop(outage);
+	let healed = kio::clock::now();
+	while route.draining() {
+		route = next().await;
+	}
+	println!("restored {:?} after healing", kio::clock::now() - healed);
+	peer.verify();
 }

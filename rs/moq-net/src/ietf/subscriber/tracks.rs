@@ -324,7 +324,7 @@ impl Listening {
 			None => Poll::Pending,
 		}) {
 			Poll::Ready(Ok(err)) => Poll::Ready(err),
-			Poll::Ready(Err(_)) => Poll::Ready(Error::Cancel),
+			Poll::Ready(Err(_)) => Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
 			Poll::Pending => Poll::Pending,
 		}
 	}
@@ -454,7 +454,11 @@ impl Subscriber {
 			// more, but the one we hold already lists the track and carries its data.
 			let duplicate = match self.version {
 				Version::Draft18 => request::DUPLICATE_SUBSCRIPTION,
-				_ => request::to_code(&Error::Unroutable, request::Kind::Publish, self.version),
+				_ => request::to_code(
+					&Error::Stream(crate::StreamError::Unroutable),
+					request::Kind::Publish,
+					self.version,
+				),
 			};
 			if listings.covering(&key.0).is_none() {
 				match listings
@@ -463,7 +467,11 @@ impl Subscriber {
 					.any(|request| key.0.has_prefix(&request.prefix))
 				{
 					true => Offer::Refuse(
-						request::to_code(&Error::Unroutable, request::Kind::Publish, self.version),
+						request::to_code(
+							&Error::Stream(crate::StreamError::Unroutable),
+							request::Kind::Publish,
+							self.version,
+						),
 						"listing cancelled",
 					),
 					false => Offer::Unsolicited,
@@ -474,16 +482,20 @@ impl Subscriber {
 				// From draft-22 the PUBLISH sets its own Forward State, and PUBLISH_OK has no
 				// FORWARD to pause it: its objects would be refused unseen behind a healthy
 				// listing.
-				listings.fail(&key.0, Error::Unsupported);
+				listings.fail(&key.0, Error::Stream(crate::StreamError::NotSupported));
 				Offer::Refuse(
-					request::to_code(&Error::Unsupported, request::Kind::Publish, self.version),
+					request::to_code(
+						&Error::Stream(crate::StreamError::NotSupported),
+						request::Kind::Publish,
+						self.version,
+					),
 					"PUBLISH forwards for a paused listing",
 				)
-			} else if let Some(err) = refused(&msg.properties, self.version, flate) {
+			} else if let Some(refusal) = refused(&msg.properties, self.version, flate) {
 				// The peer sends nothing else for the track, so a listing left standing would
 				// silently miss it, as with a refused paused SUBSCRIBE.
-				let code = request::to_code(&err, request::Kind::Publish, self.version);
-				listings.fail(&key.0, err);
+				let code = request::to_refused_code(refusal, request::Kind::Publish, self.version);
+				listings.fail(&key.0, refusal.into());
 				Offer::Refuse(code, "track properties not supported")
 			} else {
 				match self.announces.acquire() {
@@ -586,7 +598,7 @@ impl Subscriber {
 		// it, and a rejected request has no lifetime of ours to hang the cleanup on, so the
 		// entry would have to be swept asynchronously. Any data streams the publisher opened
 		// before reading this are dropped by the unknown-alias path instead.
-		let (kind, err) = (request::Kind::Publish, &Error::Unsupported);
+		let (kind, err) = (request::Kind::Publish, &Error::Stream(crate::StreamError::NotSupported));
 		let buffered =
 			request_stream::buffer_error(&mut stream.writer, kind, err, "PUBLISH is not supported", self.version);
 		request_stream::Reject::buffered(stream, buffered)
@@ -795,7 +807,7 @@ impl Subscriber {
 					let done = body.message::<ietf::PublishDone>(self.version)?;
 					let end = listing_end(&done, self.version);
 					held.ended = Some(end.clone());
-					return Poll::Ready(Err(end.err().unwrap_or(Error::NotFound)));
+					return Poll::Ready(Err(end.err().unwrap_or(Error::Stream(crate::StreamError::NotFound))));
 				}
 				_ => return Poll::Ready(Err(Error::UnexpectedMessage)),
 			}
@@ -949,7 +961,7 @@ impl SubscribeTracks {
 					tracing::debug!(prefix = %crate::path::Rooted(this.origin.root(), prefix), id = %request_id, "subscribe_tracks started");
 					self.state = SubscribeTracksState::Listing {
 						stream,
-						messages: Messages::new(this.session.clone(), this.control.client()),
+						messages: Messages::new(this.session.clone()),
 						established: false,
 						budget: kio::coop::Budget::new(32),
 					};
@@ -1020,8 +1032,8 @@ impl SubscribeTracks {
 					};
 					// The request never reached the peer whole, so it holds nothing to wait on.
 					if !writer.is_flushed() {
-						reader.abort(&Error::Cancel);
-						writer.abort(&Error::Cancel);
+						reader.abort(&Error::Stream(crate::StreamError::Cancel));
+						writer.abort(&Error::Stream(crate::StreamError::Cancel));
 						return Poll::Ready(Ok(()));
 					}
 					let writer = match request_stream::fin_cancels(this.version) {
@@ -1031,7 +1043,7 @@ impl SubscribeTracks {
 							Some(writer)
 						}
 						false => {
-							writer.abort(&Error::Cancel);
+							writer.abort(&Error::Stream(crate::StreamError::Cancel));
 							None
 						}
 					};
@@ -1204,7 +1216,7 @@ impl OpenPaused {
 							..TrackState::pending(key.1.to_string(), key.0.clone(), kio::Producer::new(Fill::Done))
 						},
 					);
-					let messages = Messages::new(this.session.clone(), this.control.client());
+					let messages = Messages::new(this.session.clone());
 					let buffered = stream.writer.buffer_message(
 						ietf::Subscribe::ID,
 						&ietf::Subscribe {
@@ -1284,8 +1296,8 @@ impl OpenPaused {
 					else {
 						unreachable!()
 					};
-					if let Some(err) = refused(&accepted.properties, this.version, flate) {
-						self.state = OpenPausedState::cancel(this, request_id, stream, Err(err));
+					if let Some(refusal) = refused(&accepted.properties, this.version, flate) {
+						self.state = OpenPausedState::cancel(this, request_id, stream, Err(refusal.into()));
 						continue;
 					}
 					if let Err(err) = this.bind_alias(request_id, accepted.alias) {
@@ -1500,7 +1512,7 @@ impl Watch {
 			true => {
 				let _ = upstream.stream.writer.finish();
 			}
-			false => upstream.stream.writer.abort(&Error::Cancel),
+			false => upstream.stream.writer.abort(&Error::Stream(crate::StreamError::Cancel)),
 		}
 		// A failed upstream fails the copy, as it would while forwarding. TRACK_ENDED leaves it
 		// idle: the end is past groups it never saw, so a returning reader's SUBSCRIBE learns
@@ -1757,7 +1769,7 @@ impl ServePublish {
 					let upstream = Upstream {
 						token_grant,
 						stream,
-						messages: Messages::new(this.session.clone(), this.control.client()),
+						messages: Messages::new(this.session.clone()),
 						request_id,
 						alias: msg.track_alias,
 						properties: msg.properties,
@@ -1835,11 +1847,11 @@ mod tests {
 		let (tasks, mut task_set) = TaskSet::new();
 		let driver = kio::clock::sim::spawn(async move { kio::wait(|waiter| task_set.poll(waiter)).await });
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer::PeerSetup::declared(peer::Peer::default()),
 			crate::Hop::new(1).unwrap(),
 			None,
@@ -2166,7 +2178,10 @@ mod tests {
 	async fn another_publish_done_fails_the_listing() {
 		let version = Version::Draft22;
 		for (status, expected) in [
-			(ietf::PublishDoneStatus::Unauthorized, Error::Unauthorized),
+			(
+				ietf::PublishDoneStatus::Unauthorized,
+				Error::Stream(crate::StreamError::Unauthorized),
+			),
 			(ietf::PublishDoneStatus::InternalError, Error::Remote(0)),
 		] {
 			let mut h = harness(version);
@@ -2283,7 +2298,7 @@ mod tests {
 		write(&mut stream, ietf::RequestError::ID, &refused).await;
 		assert!(matches!(
 			h.listening.poll_failed(&kio::Waiter::noop()),
-			Poll::Ready(Error::Unsupported)
+			Poll::Ready(Error::Stream(crate::StreamError::NotSupported))
 		));
 	}
 
@@ -2305,7 +2320,7 @@ mod tests {
 		assert_eq!(id, ietf::RequestError::ID, "accepted");
 		assert!(matches!(
 			h.listening.poll_failed(&kio::Waiter::noop()),
-			Poll::Ready(Error::UnsupportedExtension)
+			Poll::Ready(Error::Stream(crate::StreamError::NotSupported))
 		));
 	}
 
@@ -2331,7 +2346,7 @@ mod tests {
 				_ => {
 					assert_eq!(id, ietf::RequestError::ID, "{version}: accepted");
 					assert!(
-						matches!(failed, Poll::Ready(Error::Unsupported)),
+						matches!(failed, Poll::Ready(Error::Stream(crate::StreamError::NotSupported))),
 						"{version}: {failed:?}"
 					);
 				}
@@ -2562,7 +2577,7 @@ mod tests {
 				}
 				"reset" => {
 					let Stream { writer, reader } = listing;
-					writer.abort(&Error::Cancel);
+					writer.abort(&Error::Stream(crate::StreamError::Cancel));
 					settle().await;
 					Some(reader)
 				}
@@ -2573,7 +2588,10 @@ mod tests {
 			};
 			let failed = h.listening.poll_failed(&kio::Waiter::noop());
 			match case {
-				"refused" => assert!(matches!(failed, Poll::Ready(Error::Unsupported)), "{case}: {failed:?}"),
+				"refused" => assert!(
+					matches!(failed, Poll::Ready(Error::Stream(crate::StreamError::NotSupported))),
+					"{case}: {failed:?}"
+				),
 				"reset" => assert!(failed.is_ready(), "{case}: the listing stood"),
 				_ => assert!(failed.is_pending(), "{case}: the listing failed"),
 			}

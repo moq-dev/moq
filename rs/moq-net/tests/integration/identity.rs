@@ -81,7 +81,7 @@ async fn job_reannounced(version: &str) {
 	let second = started(&mut announced).await;
 
 	match version.to_string().as_str() {
-		"moq-lite-07-wip" => {
+		"moq-lite-07" => {
 			assert_eq!(first, identity, "{version}");
 			assert_eq!(second, identity, "{version}");
 		}
@@ -94,7 +94,7 @@ async fn job_reannounced(version: &str) {
 
 #[kio::test]
 async fn lite07_carries_the_identity() {
-	job_reannounced("moq-lite-07-wip").await;
+	job_reannounced("moq-lite-07").await;
 }
 
 #[kio::test]
@@ -120,7 +120,7 @@ async fn lite07_forwards_a_minted_identity() {
 	let viewer = produce_origin(3);
 	let _route = publisher.route("job", Default::default()).unwrap();
 	let _older = link("moq-lite-06".parse().unwrap(), &publisher, &relay).await;
-	let _newer = link("moq-lite-07-wip".parse().unwrap(), &relay, &viewer).await;
+	let _newer = link("moq-lite-07".parse().unwrap(), &relay, &viewer).await;
 	let minted = started(&mut relay.consume().routes()).await;
 	assert!(minted.is_minted());
 	assert_eq!(started(&mut viewer.consume().routes()).await, minted);
@@ -155,13 +155,17 @@ async fn next_hop_lost(version: &str) {
 		panic!("{version}: the standby route changed the preferred one: {event:?}");
 	}
 
-	first_hop.server.abort(moq_net::Error::Cancel);
-	first_hop.client.abort(moq_net::Error::Cancel);
+	first_hop
+		.server
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	first_hop
+		.client
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	let event = kio::clock::timeout(Duration::from_secs(10), announced.next()).await;
 	match version.to_string().as_str() {
 		// The relay already serves the claim through both neighbors, so the standby
 		// carries on: the route moves in place, under the same identity.
-		"moq-lite-07-wip" => {
+		"moq-lite-07" => {
 			let event = event.expect("announce hung").expect("announce ended");
 			assert_eq!(event.kind, origin::RouteKind::Update, "{version}: {event:?}");
 			assert_eq!(
@@ -193,7 +197,7 @@ async fn next_hop_lost(version: &str) {
 
 #[kio::test]
 async fn next_hop_lost_lite07() {
-	next_hop_lost("moq-lite-07-wip").await;
+	next_hop_lost("moq-lite-07").await;
 }
 
 #[kio::test]

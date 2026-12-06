@@ -414,14 +414,14 @@ impl Peer {
 			let len = peer[index].spec.len;
 			let before = receiving.read;
 			let mut stream = conn.recv_stream(id);
-			let mut chunks = stream.read().unwrap();
+			let mut chunks = stream.test_reader();
 			loop {
 				match chunks.try_next(usize::MAX) {
 					Poll::Ready(Ok(Some(chunk))) => {
-						let end = receiving.read + chunk.bytes.len();
+						let end = receiving.read + chunk.len();
 						prop_assert!(end <= len, "stream {index} ran past its {len} bytes");
 						prop_assert!(
-							is_payload(index, receiving.read, &chunk.bytes),
+							is_payload(index, receiving.read, &chunk),
 							"stream {index} corrupted at {}",
 							receiving.read
 						);
@@ -438,7 +438,6 @@ impl Peer {
 					Poll::Ready(Err(error)) => panic!("reading stream {index}: {error}"),
 				}
 			}
-			chunks.finalize();
 
 			let burst = receiving.read - before;
 			prop_assert!(
@@ -494,6 +493,17 @@ fn is_payload(index: usize, offset: usize, bytes: &[u8]) -> bool {
 	bytes.chunks(PAYLOAD_MAX).enumerate().all(|(i, piece)| {
 		let start = offset + i * PAYLOAD_MAX;
 		piece == payload(index, start..start + piece.len())
+	})
+}
+
+/// Whether both directions delivered every packet, in the order it was sent
+///
+/// Reordering alone can lose a packet: one held back past half its truncated packet number's
+/// range behind the receiver's largest decodes to the wrong number and fails authentication
+/// (RFC 9000, Appendix A.3). Streams retransmit what it carried; a DATAGRAM frame is gone.
+fn is_clean(pair: &Pair) -> bool {
+	[&pair.to_server, &pair.to_client].iter().all(|link| {
+		link.loss == 0.0 && link.reorder == 0.0 && link.bottleneck.as_ref().is_none_or(|b| b.stats.dropped == 0)
 	})
 }
 
@@ -599,11 +609,8 @@ fn run(case: &Case) -> Result<Outcome, TestCaseError> {
 		extra.finish(&mut pair)?;
 	}
 
-	// ...and the path delivered every datagram in order
-	let clean = |link: &Link| {
-		link.loss == 0.0 && link.reorder == 0.0 && link.bottleneck.as_ref().is_none_or(|b| b.stats.dropped == 0)
-	};
-	let clean = clean(&pair.to_server) && clean(&pair.to_client);
+	// ...and the path delivered every packet in order
+	let clean = is_clean(&pair);
 	let prioritized = written.map(|written| written && clean);
 	for (sender, receiver, prioritized) in [(&client, &server, prioritized[0]), (&server, &client, prioritized[1])] {
 		if prioritized {

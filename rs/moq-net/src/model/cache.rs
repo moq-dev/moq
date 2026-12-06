@@ -5,7 +5,7 @@
 //! a handful of atomic counters. While the pool is over capacity, each track accrues
 //! eviction debt as it writes (`accrue`),
 //! sized proportionally to what it wrote, and pays that debt by aborting its own oldest
-//! groups with [`Error::Evicted`](crate::Error::Evicted). Reclamation is therefore
+//! groups with `Error::Stream(StreamError::Evicted)`. Reclamation is therefore
 //! distributed across every writing track and converges on the capacity without any
 //! global eviction task. A capacity below what the pool pins (each live track's newest
 //! group) converges on the pins instead: nothing owes debt for bytes no eviction can free.
@@ -19,10 +19,11 @@
 //! old entries and inserting new ones both advance the mean, so the eviction
 //! frontier moves with cache turnover on its own.
 //!
-//! The pool also owns the wall-clock LRU window ([`Pool::expiry`]): a group that
-//! nobody has read or written for that long is reclaimed, no matter what retention
-//! its track advertises. Only a live track's latest group is exempt: once a track
-//! ends, a stale consumer can't pin any of it. Track retention
+//! The pool also owns the [wall-clock LRU window](Config::with_expiry): it reclaims
+//! idle groups independently of what retention their tracks advertise.
+//! The latest group of a live track and groups reserved for pending fills
+//! within the byte budget are exempt. Once a track ends, a stale consumer can't
+//! pin any of it. Track retention
 //! ([`max_age`](crate::track::Info::max_age)) decides which groups readers skip as
 //! stale; the pool's expiry is the orthogonal bound that frees the bytes of content
 //! nobody touches.
@@ -54,7 +55,7 @@ use std::task::{Poll, ready};
 use std::time::Duration;
 
 use super::track::{self, Position, TrackState};
-use super::{aborts, expiry, flate, group};
+use super::{expiry, flate, group};
 
 /// Fixed bookkeeping charged per cached group on top of its frame payload bytes.
 ///
@@ -112,15 +113,18 @@ impl Config {
 
 	/// Set the wall-clock LRU window. `None` disables idle reclamation.
 	///
-	/// A cached group (other than a live track's latest) that nobody reads or writes
-	/// for this long is reclaimed, surfacing to any remaining reader as
-	/// [`Error::Old`](crate::Error::Old). This is independent of track retention:
-	/// [`max_age`](crate::track::Info::max_age) decides what readers skip, while this
-	/// window keeps idle content from pinning memory. Reclaiming without a write behind
-	/// it needs [`Pool::poll`] called periodically (origins do this automatically).
-	/// The value is fixed when the
-	/// pool is created. Values are rounded up to the pool's 100 ms clock tick, with
-	/// 100 ms as the minimum effective window.
+	/// A cached group idle past this window is eligible for reclamation, which
+	/// surfaces to remaining readers as `Error::Stream(StreamError::Old)`. The
+	/// latest group of a live track and groups reserved for pending fills within
+	/// the byte budget are exempt. Track [`max_age`](crate::track::Info::max_age)
+	/// separately decides what readers skip.
+	///
+	/// The pool fixes the window at creation, rounding whole milliseconds up to
+	/// 100 ms ticks with a 100 ms minimum. When [`Pool::poll`] runs on schedule
+	/// (as driven by origins), a group can remain cached for up to twice the
+	/// effective window after its last read or write. At the 100 ms minimum,
+	/// it can stay for up to 250 ms because two passes can share a tick.
+	/// Delayed polls can extend retention.
 	pub fn with_expiry(mut self, expiry: impl Into<Option<Duration>>) -> Self {
 		self.expiry = expiry.into();
 		self
@@ -176,11 +180,11 @@ struct Inner {
 	// has stopped writing. Empty and never touched when expiry is disabled: the byte
 	// budget needs no registry, since a track that never writes never grows the pool.
 	// Weak, because a track owns its account and the account must not outlive it.
-	tracks: kio::Lock<slab::Slab<Weak<Track>>>,
+	tracks: kio::Lock<BTreeMap<Id, Weak<Track>>>,
 	// The first instant a driver supplied, and the latest as micros past it, so reading
 	// the wall clock never runs behind the time the drivers keep; see [`Pool::now_wall`].
 	// Unset until a driver collects, which is also what arms wall-clock deadlines.
-	wall_epoch: OnceLock<crate::time::Instant>,
+	wall_epoch: OnceLock<crate::clock::Instant>,
 	wall_micros: AtomicU64,
 	// Tracks with reads parked on a wall-clock deadline, by their earliest one.
 	wall: kio::Lock<WallDeadlines>,
@@ -197,8 +201,8 @@ struct Inner {
 /// earliest deadline forward in time, never per read.
 #[derive(Default)]
 struct WallDeadlines {
-	// Keyed by the track account's address too, so tracks sharing an instant coexist.
-	due: BTreeMap<(crate::time::Instant, usize), Weak<Track>>,
+	// Keyed by the track account's id too, so tracks sharing an instant coexist.
+	due: BTreeMap<(crate::clock::Instant, Id), Weak<Track>>,
 	// The drivers collecting this pool, woken when a deadline earlier than any they
 	// were told about is armed.
 	drivers: kio::WaiterList,
@@ -208,9 +212,9 @@ struct WallDeadlines {
 }
 
 struct Clock {
-	epoch: crate::time::Instant,
-	now: crate::time::Instant,
-	sweep: Option<crate::time::Instant>,
+	epoch: crate::clock::Instant,
+	now: crate::clock::Instant,
+	sweep: Option<crate::clock::Instant>,
 }
 
 impl Pool {
@@ -241,7 +245,7 @@ impl Pool {
 				tick: AtomicU64::new(0),
 				access_sum: AtomicU64::new(0),
 				access_count: AtomicU64::new(0),
-				tracks: kio::Lock::new(slab::Slab::new()),
+				tracks: kio::Lock::default(),
 				wall_epoch: OnceLock::new(),
 				wall_micros: AtomicU64::new(0),
 				wall: kio::Lock::default(),
@@ -268,9 +272,9 @@ impl Pool {
 		self.inner.used.load(Ordering::Relaxed)
 	}
 
-	/// Bytes no eviction can reclaim while their tracks live: every live track's newest group
-	/// and spare encoder.
-	pub(crate) fn pinned(&self) -> u64 {
+	/// The part of [`Self::used`] no eviction can reclaim while its tracks live: every live
+	/// track's newest group and spare encoder.
+	pub fn pinned(&self) -> u64 {
 		self.inner.pinned.load(Ordering::Relaxed).max(0).unsigned_abs()
 	}
 
@@ -371,8 +375,8 @@ impl Pool {
 
 	/// Sample recency periodically while either cache policy is enabled.
 	///
-	/// Expiry is approximate: activity is dated on the following cleanup pass,
-	/// and passes run at half the idle window.
+	/// Activity is dated on the following cleanup pass. See [`Config::with_expiry`]
+	/// for the retention bound when passes run every half window.
 	pub(super) fn sweep_interval(&self) -> Option<Duration> {
 		self.expiry()
 			.or_else(|| self.capacity().map(|_| DEFAULT_EXPIRY))
@@ -429,26 +433,19 @@ impl Pool {
 			held.shrink_to(len * 2);
 		}
 		// Upgrade outside each track's lock: dropping its last account unregisters it.
-		let tracks: Vec<_> = self
-			.inner
-			.tracks
-			.lock()
-			.iter()
-			.filter_map(|(_, track)| track.upgrade())
-			.collect();
+		let tracks: Vec<_> = self.inner.tracks.lock().values().filter_map(Weak::upgrade).collect();
 		for track in tracks {
 			track.sweep();
 		}
 	}
 
 	/// Collect idle cache entries and return the next cleanup time, like
-	/// [`Driver::poll`](crate::time::Driver::poll).
+	/// [`Driver::poll`](crate::clock::Driver::poll).
 	///
 	/// Call at the returned deadline, and again whenever `waiter` wakes, including when
 	/// idle. Calls before that deadline only advance the pool's sampled clock. A due
-	/// pass visits every cached group, dating accesses since the last pass and
-	/// reclaiming idle groups except each live track's latest. Delayed calls extend
-	/// retention. Shared pools use the latest supplied instant.
+	/// pass dates accesses since the last pass and reclaims eligible idle groups.
+	/// Delayed calls extend retention. Shared pools use the latest supplied instant.
 	///
 	/// `None` means both cache policies are disabled and no read waits on a wall-clock
 	/// deadline. After enabling a capacity
@@ -459,16 +456,16 @@ impl Pool {
 	/// of those, and `waiter` wakes when a read arms one earlier than it. Until a pool is
 	/// first collected, no deadline fires; that first collection wakes the reads waiting
 	/// on one so they arm it.
-	pub fn poll(&self, now: crate::time::Instant, waiter: &kio::Waiter) -> Option<crate::time::Instant> {
+	pub fn poll(&self, now: crate::clock::Instant, waiter: &kio::Waiter) -> Option<crate::clock::Instant> {
 		self.advance(now, true, Some(waiter))
 	}
 
 	fn advance(
 		&self,
-		now: crate::time::Instant,
+		now: crate::clock::Instant,
 		sweep: bool,
 		driver: Option<&kio::Waiter>,
-	) -> Option<crate::time::Instant> {
+	) -> Option<crate::clock::Instant> {
 		let first;
 		let next = {
 			// Shared origins must not run overlapping collection passes.
@@ -507,7 +504,7 @@ impl Pool {
 
 	/// Wake every read whose wall-clock deadline has passed, returning the
 	/// earliest left and registering `driver` to hear of an earlier one.
-	fn release_due(&self, driver: Option<&kio::Waiter>) -> Option<crate::time::Instant> {
+	fn release_due(&self, driver: Option<&kio::Waiter>) -> Option<crate::clock::Instant> {
 		let mut wall = self.inner.wall.lock();
 		if wall.due.is_empty() {
 			if let Some(driver) = driver {
@@ -549,7 +546,7 @@ impl Pool {
 	/// Both, because the clock alone runs behind a driver that is supplied time some other
 	/// way (a paused test runtime), which would leave a read woken at a deadline judging
 	/// it not yet reached and parking on it again.
-	pub(super) fn now_wall(&self) -> crate::time::Instant {
+	pub(super) fn now_wall(&self) -> crate::clock::Instant {
 		let wall = super::clock::wall();
 		match self.inner.wall_epoch.get() {
 			Some(epoch) => {
@@ -575,13 +572,12 @@ impl Pool {
 
 	/// Index `track`'s earliest wall-clock deadline `at` in place of `replaced`, waking the
 	/// drivers if it is now the pool's earliest.
-	fn schedule(&self, at: crate::time::Instant, replaced: Option<crate::time::Instant>, track: &Arc<Track>) {
+	fn schedule(&self, at: crate::clock::Instant, replaced: Option<crate::clock::Instant>, track: &Arc<Track>) {
 		let mut wall = self.inner.wall.lock();
-		let address = Arc::as_ptr(track) as usize;
 		if let Some(replaced) = replaced {
-			wall.due.remove(&(replaced, address));
+			wall.due.remove(&(replaced, track.id));
 		}
-		let key = (at, address);
+		let key = (at, track.id);
 		wall.due.insert(key, Arc::downgrade(track));
 		if wall.due.first_key_value().is_some_and(|(first, _)| *first == key) {
 			let mut drivers = std::mem::take(&mut wall.drivers);
@@ -607,15 +603,9 @@ impl Pool {
 	}
 
 	#[cfg(test)]
-	fn date(&self, now: crate::time::Instant) {
+	fn date(&self, now: crate::clock::Instant) {
 		self.advance(now, false, None);
-		let tracks: Vec<_> = self
-			.inner
-			.tracks
-			.lock()
-			.iter()
-			.filter_map(|(_, track)| track.upgrade())
-			.collect();
+		let tracks: Vec<_> = self.inner.tracks.lock().values().filter_map(Weak::upgrade).collect();
 		for track in tracks {
 			if let Some(state) = track.state.upgrade() {
 				state.read().date_cache_accesses(self.now());
@@ -623,16 +613,15 @@ impl Pool {
 		}
 	}
 
-	/// Enter a track account into the sweep registry, returning its key. `None` when
-	/// idle reclamation is off, which is what keeps a bare pool free of bookkeeping.
-	fn register(&self, track: &Arc<Track>) -> Option<usize> {
-		self.expiry()?;
-		Some(self.inner.tracks.lock().insert(Arc::downgrade(track)))
+	/// Enter a track account into the sweep registry, which only a pool with idle
+	/// reclamation keeps, so a bare pool stays free of bookkeeping.
+	fn register(&self, track: &Arc<Track>) {
+		self.inner.tracks.lock().insert(track.id, Arc::downgrade(track));
 	}
 
 	/// Drop a track account from the sweep registry.
-	fn unregister(&self, key: usize) {
-		self.inner.tracks.lock().remove(key);
+	fn unregister(&self, id: Id) {
+		self.inner.tracks.lock().remove(&id);
 	}
 
 	/// Returns true if both handles share the same underlying pool.
@@ -802,8 +791,8 @@ struct EdgesInner {
 }
 
 /// A track's place among its session's edges with taken frames: its [`EdgeKey`], then its
-/// account's address, which keeps two tracks at one key apart.
-type TakenKey = (EdgeKey, usize);
+/// account's id, which keeps two tracks at one key apart.
+type TakenKey = (EdgeKey, Id);
 
 impl Edges {
 	/// A budget of `limit` bytes, or unbounded for `None`.
@@ -956,7 +945,7 @@ impl Edges {
 		};
 		let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
 		let mut listed = track.listed.lock().unwrap_or_else(PoisonError::into_inner);
-		let at = Arc::as_ptr(track) as usize;
+		let at = track.id;
 		match (*listed, again) {
 			(Some(key), true) => {
 				taken.remove(&(key, at));
@@ -1042,7 +1031,7 @@ impl Edges {
 		}
 		let mut taken = inner.taken.lock().unwrap_or_else(PoisonError::into_inner);
 		if let Some(key) = track.listed.lock().unwrap_or_else(PoisonError::into_inner).take() {
-			taken.remove(&(key, Arc::as_ptr(track) as usize));
+			taken.remove(&(key, track.id));
 		}
 		track.taken.store(false, Ordering::SeqCst);
 	}
@@ -1100,6 +1089,18 @@ const WRITE_CHARGE_THRESHOLD: u64 = 256 * 1024;
 /// stale backlogs steadily.
 const EXPIRY_SCAN_TICKS: u64 = 1000 / TICK_MS;
 
+/// A track account's identity, unique within the process: each one made, the default
+/// included, takes the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Id(u64);
+
+impl Default for Id {
+	fn default() -> Self {
+		static NEXT: AtomicU64 = AtomicU64::new(0);
+		Self(NEXT.fetch_add(1, Ordering::Relaxed))
+	}
+}
+
 /// One track's account against the [`Pool`], shared with every group it creates.
 ///
 /// Groups charge their bytes here (through a [`Charge`]) rather than straight into the
@@ -1127,15 +1128,15 @@ pub(super) struct Track {
 	// The track that pays this account off, holding the groups being charged.
 	state: kio::Weak<TrackState>,
 
-	// This account's slot in the pool's sweep registry, absent when the pool has no
+	// What keys this account in the pool's deadlines, sweep registry, and edge lists.
+	id: Id,
+	// Whether this account is in the pool's sweep registry: not when the pool has no
 	// expiry window (nothing is registered) or for the detached default account.
-	sweep: OnceLock<usize>,
+	swept: bool,
 
 	// The track's reads parked on their drift budget. Here because this account is the
 	// link every group's frame writes already follow back to the track.
 	wakes: expiry::Wakes,
-	// Allocated only when a subscriber parks groups behind a serving cap.
-	aborts: OnceLock<Arc<aborts::Aborts>>,
 
 	// Here rather than on the track state so a frame write advances it without the track
 	// lock, and wakes only the readers following it.
@@ -1195,11 +1196,28 @@ struct Readers {
 #[derive(Default)]
 struct Largest {
 	position: Option<Position>,
-	// The largest group's content may still grow: no copy of the whole group finished. An
-	// aborted one stays open, since it can be recreated or fetched.
-	open: bool,
+	status: LargestGroup,
 	// The track ended, so no newer position can follow.
 	ended: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum LargestGroup {
+	// An aborted copy stays open, since the group can be recreated or fetched.
+	#[default]
+	Open,
+	Finished,
+	Skipped,
+}
+
+impl Largest {
+	fn advance(&mut self, position: Position) {
+		// A later report about a skipped group cannot reopen it.
+		if self.status != LargestGroup::Skipped || self.position.is_none_or(|current| current.group != position.group) {
+			self.status = LargestGroup::Open;
+		}
+		self.position = Some(position);
+	}
 }
 
 impl Track {
@@ -1207,8 +1225,7 @@ impl Track {
 	pub(super) fn advance_largest(&self, position: Position) {
 		let mut largest = self.largest.lock();
 		if largest.position.is_none_or(|current| position > current) {
-			largest.position = Some(position);
-			largest.open = true;
+			largest.advance(position);
 		}
 	}
 
@@ -1216,8 +1233,20 @@ impl Track {
 	/// fixes its content, so no legal write raises the largest past it.
 	pub(super) fn finish_largest(&self, key: u64) {
 		let mut largest = self.largest.lock();
-		if largest.position.is_some_and(|position| position.group == key) {
-			largest.open = false;
+		if largest.status == LargestGroup::Open && largest.position.is_some_and(|position| position.group == key) {
+			largest.status = LargestGroup::Finished;
+		}
+	}
+
+	/// Permanently settle a skipped largest group while keeping Largest Ended clear on the wire.
+	pub(super) fn skip_largest(&self, groups: &std::ops::Range<u64>) {
+		let mut largest = self.largest.lock();
+		if largest.status == LargestGroup::Open
+			&& largest
+				.position
+				.is_some_and(|position| groups.contains(&position.group))
+		{
+			largest.status = LargestGroup::Skipped;
 		}
 	}
 
@@ -1226,26 +1255,30 @@ impl Track {
 		self.largest.read().position
 	}
 
-	/// Whether the largest group's content may still grow; see [`Self::finish_largest`].
+	/// Whether the largest group's content may still grow.
 	pub(super) fn largest_open(&self) -> bool {
-		self.largest.read().open
+		let largest = self.largest.read();
+		largest.position.is_some() && largest.status == LargestGroup::Open
 	}
 
 	/// Whether `position` is the largest and its group ended there; see [`Self::finish_largest`].
 	pub(super) fn largest_finished(&self, position: Position) -> bool {
 		let largest = self.largest.read();
-		largest.position == Some(position) && !largest.open
+		largest.position == Some(position) && largest.status == LargestGroup::Finished
 	}
 
 	/// The source reported `position` as its largest, its group ended there when `finished`.
-	pub(super) fn report_largest(&self, position: Position, finished: bool) {
+	pub(super) fn report_largest(&self, position: Position, finished: bool, skipped: bool) {
 		let mut largest = self.largest.lock();
 		if largest.position.is_none_or(|current| position > current) {
-			largest.position = Some(position);
-			largest.open = true;
+			largest.advance(position);
 		}
-		if finished && largest.position == Some(position) {
-			largest.open = false;
+		if largest.position == Some(position) && largest.status == LargestGroup::Open {
+			if skipped {
+				largest.status = LargestGroup::Skipped;
+			} else if finished {
+				largest.status = LargestGroup::Finished;
+			}
 		}
 	}
 
@@ -1308,6 +1341,7 @@ impl Track {
 		if let Some(inner) = &edges.0 {
 			inner.tracks.fetch_add(1, Ordering::Relaxed);
 		}
+		let pool_expires = pool.expiry().is_some();
 		let track = Arc::new(Self {
 			pool,
 			frames,
@@ -1323,17 +1357,17 @@ impl Track {
 			next_expiry: AtomicU64::new(0),
 			expiry_cursor: AtomicUsize::new(0),
 			state,
-			sweep: OnceLock::new(),
+			id: Id::default(),
+			swept: pool_expires,
 			wakes: Default::default(),
-			aborts: OnceLock::new(),
 			largest: Default::default(),
 			declared: AtomicBool::new(false),
 			encoder: Mutex::default(),
 			readers: Readers::default(),
 			admits: track::Admits::default(),
 		});
-		if let Some(key) = track.pool.register(&track) {
-			let _ = track.sweep.set(key);
+		if track.swept {
+			track.pool.register(&track);
 		}
 		track
 	}
@@ -1473,21 +1507,9 @@ impl Track {
 		self.declared.load(Ordering::Acquire)
 	}
 
-	/// Watch every group the publisher cuts, rather than chosen keys.
-	pub(super) fn watch_cuts(&self) -> aborts::Watch {
-		self.aborts.get_or_init(Arc::default).watch_cuts()
-	}
-
-	/// Notify watchers that group `key` aborted, if the publisher cut it.
-	pub(super) fn aborted(&self, key: u64, cut: bool) {
-		if cut && let Some(aborts) = self.aborts.get() {
-			aborts.notify(key);
-		}
-	}
-
 	/// Park `waiter` until the pool's wall clock reaches `at`. While no driver collects the
 	/// pool, nothing would release it, so `waiter` parks on the first collection instead.
-	pub(super) fn watch_wall(self: &Arc<Self>, at: crate::time::Instant, waiter: &kio::Waiter) {
+	pub(super) fn watch_wall(self: &Arc<Self>, at: crate::clock::Instant, waiter: &kio::Waiter) {
 		if !self.pool.watch_driven(waiter) {
 			return;
 		}
@@ -1708,13 +1730,12 @@ impl Drop for Track {
 			self.pool.sub(flate::ENCODER_HEAP);
 			self.pool.count(Class::Pinned, flate::ENCODER_HEAP, false);
 		}
-		if let Some(key) = self.sweep.get() {
-			self.pool.unregister(*key);
+		if self.swept {
+			self.pool.unregister(self.id);
 		}
 		// Its deadline would otherwise linger in a shared pool until it came due.
 		if let Some(at) = self.wakes.wall_armed() {
-			let address = std::ptr::from_ref::<Self>(self) as usize;
-			self.pool.inner.wall.lock().due.remove(&(at, address));
+			self.pool.inner.wall.lock().due.remove(&(at, self.id));
 		}
 	}
 }
@@ -3045,6 +3066,44 @@ mod test {
 	}
 
 	#[test]
+	fn cache_gc_idle_bound_at_the_scheduled_cadence() {
+		// A read just after a sweep waits nearly an extra half-window to be dated.
+		// At the 100 ms minimum, 50 ms sweeps share a tick, which can delay expiry
+		// by one more sweep.
+		for (window_ms, read_ms, expires_ms) in [(30_000, 14_999, 60_000), (30_000, 15_001, 75_000), (100, 51, 300)] {
+			let pool = Pool::new(Config::default().with_expiry(Duration::from_millis(window_ms)));
+			let broadcast = Arc::new(crate::broadcast::Info {
+				pool: pool.clone(),
+				..Default::default()
+			});
+			let producer = track::Producer::new(broadcast, "test", track::Info::timed());
+			let mut group = producer.append_next().unwrap();
+			group
+				.write_frame(crate::frame::Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
+			let _live = producer.append_next().unwrap();
+			let mut reader = group.consume();
+			let waiter = kio::Waiter::noop();
+			let at = |ms| crate::clock::Instant::ZERO.saturating_add(Duration::from_millis(ms));
+			let interval_ms = window_ms / 2;
+			assert_eq!(pool.poll(at(0), &waiter), Some(at(interval_ms)));
+
+			for sweep_ms in (interval_ms..=expires_ms).step_by(interval_ms as usize) {
+				if (sweep_ms - interval_ms..sweep_ms).contains(&read_ms) {
+					pool.poll(at(read_ms), &waiter);
+					assert!(matches!(reader.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
+				}
+				assert_eq!(pool.poll(at(sweep_ms), &waiter), Some(at(sweep_ms + interval_ms)));
+				assert_eq!(
+					group.handle().is_released(),
+					sweep_ms == expires_ms,
+					"window {window_ms} ms, last read {read_ms} ms, sweep {sweep_ms} ms"
+				);
+			}
+		}
+	}
+
+	#[test]
 	fn the_sweep_registry_follows_account_lifetime() {
 		let pool = bounded(1000);
 		assert!(pool.inner.tracks.lock().is_empty());
@@ -3085,7 +3144,7 @@ mod test {
 	#[test]
 	fn collecting_before_the_deadline_does_not_postpone_it() {
 		let pool = Pool::new(Config::default().with_expiry(Duration::from_secs(2)));
-		let now = crate::time::Instant::now();
+		let now = crate::clock::Instant::now();
 		let deadline = pool.poll(now, &kio::Waiter::noop());
 		assert_eq!(
 			pool.poll(now.saturating_add(Duration::from_millis(500)), &kio::Waiter::noop()),
@@ -3096,7 +3155,7 @@ mod test {
 	#[test]
 	fn bounded_pools_sample_recency_without_expiration() {
 		let pool = Pool::unbounded();
-		let now = crate::time::Instant::now();
+		let now = crate::clock::Instant::now();
 		assert_eq!(pool.poll(now, &kio::Waiter::noop()), None);
 		pool.resize(1024);
 		assert_eq!(

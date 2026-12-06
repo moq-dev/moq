@@ -346,14 +346,15 @@ async fn subscribe_live(
 	rel: Option<&moq_net::path::Relative>,
 	name: &str,
 ) -> Result<moq_net::track::Subscriber> {
-	let broadcast = source.resolve(rel).await?;
 	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 		moq_net::track::Start::Live {
 			min: Some(MAX_DELAY),
 			max: Some(MAX_DELAY),
 		},
 	)]);
-	Ok(broadcast.track(name)?.subscribe(subscription).await?)
+	// Through the binding, which follows a cold claim onto its job.
+	let (_, subscriber) = source.bind(rel)?.subscribe(name, subscription).await?;
+	Ok(subscriber)
 }
 
 /// The best [enabled](hang::catalog::Audio::enabled) Opus rendition that `source` can reach.
@@ -644,7 +645,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -678,7 +679,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1e,
-			inline: false,
+			in_band: false,
 		});
 		escaped_video.broadcast = Some(Relative::new("../../source").unwrap());
 		catalog.video.renditions.insert("h264".to_string(), escaped_video);
@@ -717,7 +718,7 @@ mod tests {
 				profile: 0x42,
 				constraints: 0,
 				level: 0x1e,
-				inline: false,
+				in_band: false,
 			});
 			config.coded_width = Some(height * 16 / 9);
 			config.coded_height = Some(height);
@@ -769,7 +770,7 @@ mod tests {
 			profile: 0x42,
 			constraints: 0,
 			level: 0x1f,
-			inline: false,
+			in_band: false,
 		});
 		h264.coded_width = Some(1280);
 		h264.coded_height = Some(720);
@@ -866,7 +867,7 @@ mod tests {
 	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
 		config.container = hang::catalog::Container::Legacy;
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -879,13 +880,11 @@ mod tests {
 	}
 
 	fn frame(millis: u64, payload: &'static [u8], keyframe: bool) -> moq_mux::container::Frame {
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_millis(millis).unwrap(),
-			decode: None,
-			payload: Bytes::from_static(payload),
-			keyframe,
-			duration: None,
-		}
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_millis(millis).unwrap(),
+			Bytes::from_static(payload),
+		)
+		.with_keyframe(keyframe)
 	}
 
 	/// The payload of the next write, required without another frame arriving, counted as
@@ -923,7 +922,7 @@ mod tests {
 		let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
 		let set_enabled = |catalog: &mut moq_mux::catalog::Producer, name: &str, enabled: bool| {
 			catalog
-				.modify(catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -991,7 +990,7 @@ mod tests {
 			config.track = Some(track.to_string());
 			config.broadcast = broadcast.map(|rel| Relative::new(rel).unwrap());
 			catalog
-				.modify(catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -1070,7 +1069,7 @@ mod tests {
 		assert_eq!(next(&mut writes).await, (Bytes::from_static(b"vp9-0"), 98));
 
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -1094,7 +1093,7 @@ mod tests {
 		let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
 		let set_enabled = |catalog: &mut moq_mux::catalog::Producer, enabled: bool| {
 			catalog
-				.modify(catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -1158,7 +1157,7 @@ mod tests {
 		let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
 		let set_enabled = |catalog: &mut moq_mux::catalog::Producer, enabled: bool| {
 			catalog
-				.modify(catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -1216,7 +1215,7 @@ mod tests {
 		let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
 		let set_enabled = |catalog: &mut moq_mux::catalog::Producer, enabled: bool| {
 			catalog
-				.modify(catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -1269,7 +1268,7 @@ mod tests {
 		let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
 		let set_enabled = |catalog: &mut moq_mux::catalog::Producer, name: &str, enabled: bool| {
 			catalog
-				.modify(catalog.next_timestamp())
+				.modify(None)
 				.unwrap()
 				.video
 				.renditions
@@ -1296,7 +1295,7 @@ mod tests {
 		idle(&mut writes).await;
 
 		{
-			let mut modify = catalog.modify(catalog.next_timestamp()).unwrap();
+			let mut modify = catalog.modify(None).unwrap();
 			for config in modify.video.renditions.values_mut() {
 				config.enabled = false;
 			}
@@ -1337,7 +1336,7 @@ mod tests {
 		config.coded_height = Some(1080);
 		config.broadcast = Some(Relative::new("./missing").unwrap());
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -1347,7 +1346,7 @@ mod tests {
 		assert_eq!(written(&mut writes).await.as_ref(), b"low-1");
 
 		catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions

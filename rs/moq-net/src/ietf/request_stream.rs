@@ -13,7 +13,9 @@ use crate::{
 /// Draft 18 asks for a reset or STOP_SENDING (section 3.3.2) and names a FIN as a cancel only for
 /// SUBSCRIBE_NAMESPACE and SUBSCRIBE_TRACKS (section 6.1), but our own draft-18 requesters cancel
 /// by FIN, so we read one that way. TRACK_STATUS passes `false` instead: nothing can follow it, so
-/// a requester may FIN right after it (moxygen does).
+/// a requester may FIN right after it (moxygen does). FETCH passes `false` too: its cancel is a
+/// STOP_SENDING on the request stream (section 5.2), and a relay that proxies a FETCH may FIN
+/// right after sending it (cloudflare/moq-rs does).
 pub(super) fn fin_cancels(version: Version) -> bool {
 	matches!(version, Version::Draft18)
 }
@@ -74,14 +76,11 @@ impl<'a> Decode<'a, Version> for Framed {
 }
 
 /// A message following the request on a request stream: `T`, or a GOAWAY migrating this
-/// one request (draft-22 section 9.2).
+/// one request (draft-22 section 9.2), which asks nothing of it.
 #[derive(Debug)]
 pub(crate) enum Next<T> {
 	Message(T),
-	/// `redirect` is whether it names a new session, which only a server may do.
-	GoAway {
-		redirect: bool,
-	},
+	GoAway,
 }
 
 impl<'a, T: Decode<'a, Version>> Decode<'a, Version> for Next<T> {
@@ -92,68 +91,21 @@ impl<'a, T: Decode<'a, Version>> Decode<'a, Version> for Next<T> {
 		if peek.varint().is_ok_and(|id| id == super::GoAway::ID) {
 			*r = peek;
 			r.uncounted = r.position();
-			let msg = super::GoAway::decode(r, version)?;
-			// Draft-18's Request ID belongs on the control stream only.
-			if msg.request_id.is_some() {
-				return Err(DecodeError::InvalidValue);
-			}
-			return Ok(Self::GoAway {
-				redirect: !msg.new_session_uri.is_empty(),
-			});
+			super::GoAway::decode(r, version)?;
+			return Ok(Self::GoAway);
 		}
 		T::decode(r, version).map(Self::Message)
 	}
 }
 
-/// The GOAWAYs the peer sent on one request stream (draft-22 section 9.2).
-pub(super) struct GoAways {
-	/// Our own role: a client's peer is a server, which may name a new session.
-	client: bool,
-	seen: bool,
-}
-
-impl GoAways {
-	pub fn new(client: bool) -> Self {
-		Self { client, seen: false }
-	}
-
-	/// Note a GOAWAY: the first is legal, but a second one, or a client naming a new
-	/// session, closes the session.
-	pub fn receive(&mut self, redirect: bool) -> Result<(), Error> {
-		if std::mem::replace(&mut self.seen, true) || (redirect && !self.client) {
-			return Err(Error::ProtocolViolation);
-		}
-		Ok(())
-	}
-
-	/// Read the next `T`, consuming at most one GOAWAY before it.
-	pub fn poll_next<T: for<'a> Decode<'a, Version> + std::fmt::Debug, R: crate::transport::poll::RecvStream>(
-		&mut self,
-		reader: &mut crate::coding::Reader<R, Version>,
-		waiter: &kio::Waiter,
-	) -> Poll<Result<Option<T>, Error>> {
-		loop {
-			match ready!(reader.poll_decode_maybe::<Next<T>>(waiter))? {
-				Some(Next::GoAway { redirect }) => self.receive(redirect)?,
-				Some(Next::Message(message)) => return Poll::Ready(Ok(Some(message))),
-				None => return Poll::Ready(Ok(None)),
-			}
-		}
-	}
-}
-
-/// The messages on one request stream, keeping GOAWAY validation across response phases.
+/// The messages on one request stream, closing the session over one that breaks the protocol.
 pub(super) struct Messages {
 	session: Transport,
-	goaways: GoAways,
 }
 
 impl Messages {
-	pub fn new(session: Transport, client: bool) -> Self {
-		Self {
-			session,
-			goaways: GoAways::new(client),
-		}
+	pub fn new(session: Transport) -> Self {
+		Self { session }
 	}
 
 	pub fn failed(&mut self, err: Error) -> Error {
@@ -166,18 +118,22 @@ impl Messages {
 		err
 	}
 
-	pub fn receive(&mut self, redirect: bool) -> Result<(), Error> {
-		self.goaways.receive(redirect).map_err(|err| self.failed(err))
-	}
-
-	/// The next complete frame, consuming at most one GOAWAY without ending the request.
+	/// The next complete frame, skipping any GOAWAY without ending the request.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next<R: crate::transport::poll::RecvStream>(
 		&mut self,
 		reader: &mut crate::coding::Reader<R, Version>,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<Framed>, Error>> {
-		self.goaways.poll_next(reader, waiter).map_err(|err| self.failed(err))
+		// A peer may send any number of GOAWAYs, so skipping them must not hold the task.
+		let mut budget = kio::coop::Budget::new(32);
+		loop {
+			match ready!(reader.poll_decode_maybe::<Next<Framed>>(waiter)).map_err(|err| self.failed(err))? {
+				Some(Next::GoAway) => ready!(budget.poll_yield(waiter)),
+				Some(Next::Message(message)) => return Poll::Ready(Ok(Some(message))),
+				None => return Poll::Ready(Ok(None)),
+			}
+		}
 	}
 
 	/// The next complete frame, where the request stream ending first breaks the protocol.
@@ -257,7 +213,7 @@ impl Cancel {
 		let Stream { writer, mut reader } = stream;
 		// STOP_SENDING needs no acknowledgement, so it goes first and the wait covers only
 		// what we still have to deliver.
-		reader.abort(&Error::Cancel);
+		reader.abort(&Error::Stream(crate::StreamError::Cancel));
 		let closing = match writer.closing() {
 			Ok(closing) => Some(closing),
 			Err(err) => {
@@ -334,7 +290,7 @@ pub(crate) struct Update {
 	pub(super) request_id: super::RequestId,
 	pub(super) priority: Option<u8>,
 	/// Why the update is refused, which fails the subscription: [`Error::GoingAway`],
-	/// [`Error::Unsupported`], a
+	/// [`StreamError::NotSupported`], a
 	/// [`DecodeError::MalformedAuthToken`] for tokens that repeat, or a
 	/// [`DecodeError::MultipleAuthTokens`] for more than one token.
 	pub(super) refused: Option<Error>,
@@ -404,7 +360,10 @@ impl Update {
 	) -> (Option<Error>, Option<super::token::RequestToken>) {
 		match super::token::single(tokens) {
 			Err(err) => (Some(err.into()), None),
-			Ok(token) => (unsupported.then_some(Error::Unsupported), token),
+			Ok(token) => (
+				unsupported.then_some(Error::Stream(crate::StreamError::NotSupported)),
+				token,
+			),
 		}
 	}
 }
@@ -493,27 +452,6 @@ mod tests {
 		frame
 	}
 
-	#[kio::test]
-	async fn request_messages_keep_goaway_state_across_response_phases() {
-		use crate::lite::test_transport::ScriptedSession;
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-			// GOAWAY, REQUEST_OK, then another GOAWAY on the same stream.
-			let goaway = framed(version, 0x10, &[0, 0]);
-			let script = [goaway.clone(), framed(version, 0x07, &[]), goaway].concat();
-			let session = ScriptedSession::eof(script);
-			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
-				.await
-				.unwrap();
-			let mut messages = Messages::new(crate::driver::Transport::new(session.clone()), true);
-			assert_eq!(messages.message(&mut stream.reader).await.unwrap().0, 0x07);
-			assert!(matches!(
-				messages.message(&mut stream.reader).await,
-				Err(Error::ProtocolViolation)
-			));
-			assert_eq!(session.log.closes()[0].0, 0x03, "{version}");
-		}
-	}
-
 	/// A request-stream message counts as its sender counts it: the length and body, not the
 	/// type that selects it, including a GOAWAY read ahead of the response.
 	#[kio::test]
@@ -530,7 +468,7 @@ mod tests {
 			.await
 			.unwrap()
 			.with_stats(&stats);
-		let mut messages = Messages::new(crate::driver::Transport::new(session.clone()), true);
+		let mut messages = Messages::new(crate::driver::Transport::new(session.clone()));
 		assert_eq!(messages.message(&mut stream.reader).await.unwrap().0, 0x07);
 		let rx = |class| {
 			let rows = registry.snapshot().control();
@@ -548,7 +486,7 @@ mod tests {
 			let mut stream = Stream::open(&crate::driver::Transport::new(session.clone()), version)
 				.await
 				.unwrap();
-			let mut messages = Messages::new(crate::driver::Transport::new(session.clone()), false);
+			let mut messages = Messages::new(crate::driver::Transport::new(session.clone()));
 			let mut finished = false;
 			assert!(
 				futures::poll!(kio::wait(|waiter| poll_cancel(
@@ -562,19 +500,6 @@ mod tests {
 				"{version}"
 			);
 			assert!(session.log.closes().is_empty());
-			// A second GOAWAY is still session-fatal while the response is pending.
-			session.push(&framed(version, 0x10, &[0, 0]));
-			assert!(matches!(
-				futures::poll!(kio::wait(|waiter| poll_cancel(
-					&mut stream,
-					&mut finished,
-					&mut messages,
-					fin_cancels(version),
-					waiter,
-				))),
-				Poll::Ready(Err(Error::ProtocolViolation))
-			));
-			assert_eq!(session.log.closes()[0].0, 0x03);
 		}
 	}
 

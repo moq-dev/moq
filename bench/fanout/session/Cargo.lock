@@ -227,15 +227,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hashlink"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
-dependencies = [
- "hashbrown",
-]
-
-[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -351,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "kio"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -390,14 +381,13 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "moq-net"
-version = "0.3.10"
+version = "0.22.0"
 dependencies = [
  "arrayvec",
  "bytes",
  "flate2",
  "futures",
  "hashbrown",
- "hashlink",
  "kio",
  "num_enum",
  "rand",

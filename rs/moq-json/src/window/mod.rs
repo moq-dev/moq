@@ -107,7 +107,9 @@ mod test {
 		let (mut producer, mut track) = producer_on(Config::default(), timed());
 		assert!(matches!(
 			producer.push(&json!({ "n": 0 }), key()),
-			Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		assert_eq!(
 			track.largest().now_or_never().flatten().map(|position| position.group),
@@ -141,7 +143,9 @@ mod test {
 		let refused = |result: crate::Result<()>| {
 			assert!(matches!(
 				result,
-				Err(crate::Error::Net(moq_net::Error::TimestampMismatch))
+				Err(crate::Error::Net(moq_net::Error::Stream(
+					moq_net::StreamError::TimestampMismatch
+				)))
 			));
 		};
 
@@ -172,7 +176,6 @@ mod test {
 			.create_track("test", timed())
 			.unwrap();
 		let mut live = consumer(track.subscribe(None));
-		let late = track.subscribe(None);
 		let mut producer = Producer::new(track, Config::default());
 		let at = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
 
@@ -205,8 +208,8 @@ mod test {
 		// gets the header frame's time rather than the record's original push time.
 		producer.cut().unwrap();
 		producer.push(&rec(3), at(400)).unwrap();
-		let late = late.with_range(1..);
-		let mut late = consumer(late);
+		// Joining at the latest group, as the default subscription does.
+		let mut late = consumer(producer.consume());
 		let events: Vec<_> = drain_timed(&mut late).into_iter().map(|e| (e.value, e.at)).collect();
 		assert_eq!(
 			events,
@@ -276,10 +279,10 @@ mod test {
 		(Producer::new(track, config), consumer)
 	}
 
-	/// An abort after finish changes nothing a reader sees: every group finished, so one still
-	/// draining gets the rest of the window and the clean end, not the error.
+	/// Dropping a finished window changes nothing a reader sees: every group finished, so one
+	/// still draining gets the rest of the window and the clean end.
 	#[test]
-	fn aborting_a_finished_window_still_drains() {
+	fn dropping_a_finished_window_still_drains() {
 		let (mut producer, track) = producer(Config::default());
 		let mut consumer = consumer(track);
 		producer.push(&rec(0), key()).unwrap();
@@ -291,7 +294,7 @@ mod test {
 		};
 		assert!(matches!(next(), Some(Event::Push { index: 0, .. })));
 
-		producer.finish().unwrap().abort(moq_net::Error::Cancel).unwrap();
+		drop(producer.finish().unwrap());
 		assert!(matches!(next(), Some(Event::Push { index: 1, .. })));
 		assert!(next().is_none());
 	}
@@ -557,15 +560,8 @@ mod test {
 			producer.push(&rec(n), key()).unwrap();
 		}
 		producer.pop(3, key()).unwrap();
-		let mut subscriber = producer.consume();
-		let largest = subscriber
-			.largest()
-			.now_or_never()
-			.flatten()
-			.map(|position| position.group)
-			.unwrap();
-		subscriber = subscriber.with_range(largest..);
-		let mut fresh = consumer(subscriber);
+		// The default subscription joins at the latest group, where the window starts.
+		let mut fresh = consumer(producer.consume());
 		let _finished = producer.finish().unwrap();
 
 		// Joining at offset 3 must not report 3 skips for records that were never this reader's to
@@ -654,14 +650,8 @@ mod test {
 
 	#[test]
 	fn consumer_resumes_at_a_checkpoint_after_losing_a_group() {
-		// Any failure is that group's gap: a loss this side raises, one a publisher's reset carries,
-		// or the publisher's own abort.
-		for err in [
-			moq_net::Error::Lagged,
-			moq_net::Error::Stream(moq_net::StreamError::Old),
-			moq_net::Error::Stream(moq_net::StreamError::Internal),
-			moq_net::Error::App(7),
-		] {
+		// Any failure is that group's gap: its publisher gave it up for now, or skipped it for good.
+		for skip in [false, true] {
 			let track = moq_net::broadcast::Info::new()
 				.produce()
 				.create_track("test", timed())
@@ -682,7 +672,10 @@ mod test {
 					value: rec(0)
 				}]
 			);
-			lost.abort(err).unwrap();
+			match skip {
+				true => lost.skip(),
+				false => lost.abort(),
+			}
 
 			let second = encoder.push(&rec(1)).unwrap();
 			let payload = second.payload.clone();
@@ -892,24 +885,6 @@ mod test {
 		let _finished = clone.finish().unwrap();
 	}
 
-	/// A finish that fails is final: the track aborts, and a retry reports the failure rather than
-	/// claiming the track finished.
-	#[test]
-	fn a_failed_finish_is_final() {
-		let track = moq_net::broadcast::Info::new()
-			.produce()
-			.create_track("test", moq_net::track::Info::default())
-			.unwrap();
-		let mut producer = Producer::<Value>::new(track.clone(), Config::default());
-		producer.push(&rec(1), key()).unwrap();
-		// Another handle ends the track, so finishing it fails.
-		track.abort(moq_net::Error::Cancel).unwrap();
-
-		let err = producer.clone().finish().err().unwrap().to_string();
-		assert_eq!(producer.clone().finish().err().unwrap().to_string(), err);
-		assert_eq!(producer.push(&rec(2), key()).unwrap_err().to_string(), err);
-	}
-
 	/// A track another handle already ended still has its open group closed by this producer's
 	/// finish, which then refuses edits even though the end leaves room below it.
 	#[test]
@@ -936,23 +911,6 @@ mod test {
 		assert!(matches!(
 			producer.push(&rec(2), key()),
 			Err(crate::Error::Net(moq_net::Error::Closed))
-		));
-	}
-
-	/// Clones of an aborted producer report the abort's cause, not just a closed track.
-	#[test]
-	fn edits_after_an_abort_report_its_cause() {
-		let (mut producer, _track) = producer(Config::default());
-		producer.push(&rec(1), key()).unwrap();
-		producer.clone().abort(moq_net::Error::Cancel).unwrap();
-
-		assert!(matches!(
-			producer.push(&rec(2), key()),
-			Err(crate::Error::Net(moq_net::Error::Cancel))
-		));
-		assert!(matches!(
-			producer.finish(),
-			Err(crate::Error::Net(moq_net::Error::Cancel))
 		));
 	}
 

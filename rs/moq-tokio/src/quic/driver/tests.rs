@@ -19,7 +19,7 @@ use crate::quic::driver::runtime::{AsyncUdpSocket, wrap_udp_socket};
 use bytes::{Buf, Bytes};
 use kio::clock::{sleep, timeout};
 use kuic::RandomConnectionIdGenerator;
-use moq_sock::udp::RecvMeta;
+use kuic_sock::udp::RecvMeta;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rustls::{
 	RootCertStore,
@@ -40,11 +40,13 @@ use super::{
 	recv, send, server, transport,
 };
 
-/// Paused: nobody answers the dial, so only the handshake timer can end it.
-#[tokio::test(start_paused = true)]
+/// Nobody answers the dial, so only the handshake timer can end it.
+#[tokio::test]
 async fn handshake_timeout() {
 	let _guard = subscribe();
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let client = client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+	let peer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 
 	// Avoid NoRootAnchors error
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
@@ -59,29 +61,27 @@ async fn handshake_timeout() {
 	roots.add(cert.cert.into()).unwrap();
 
 	let mut client_config = client::Config::with_root_certificates(Arc::new(roots)).unwrap();
-	const IDLE_TIMEOUT: Duration = Duration::from_millis(500);
-	let mut transport_config = transport::Config::default();
-	transport_config.idle_timeout = Some(IDLE_TIMEOUT);
-	transport_config.handshake_timeout = IDLE_TIMEOUT;
-	transport_config.initial_rtt = Duration::from_millis(10);
-	client_config.transport = transport_config;
+	// Make the configured deadline longer than the three-probe minimum at the initial RTT.
+	const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+	client_config.transport.handshake_timeout = HANDSHAKE_TIMEOUT;
 
-	let start = kio::clock::now();
-	match client
-		.connect(
-			&client_config,
-			SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
-			"localhost",
-		)
-		.unwrap()
-		.await
-	{
+	let mut connecting = pin!(
+		client
+			.connect(&client_config, peer.local_addr().unwrap(), "localhost")
+			.unwrap()
+	);
+	// Keep time at zero until the first Initial arms the handshake timer.
+	handshake_watchdog(peer.recv_from(&mut [0; 2048])).await.unwrap();
+	let tick = Duration::from_millis(1);
+	clock.advance(HANDSHAKE_TIMEOUT - tick).unwrap();
+	tokio::task::yield_now().await;
+	assert!(futures::poll!(&mut connecting).is_pending());
+	clock.advance(tick).unwrap();
+	match handshake_watchdog(connecting).await {
 		Err(crate::quic::driver::connection::Error::HandshakeTimeout) => {}
 		Err(e) => panic!("unexpected error: {e:?}"),
 		Ok(_) => panic!("unexpected success"),
 	}
-	let dt = start.elapsed();
-	assert!(dt >= IDLE_TIMEOUT && dt < 2 * IDLE_TIMEOUT, "timed out after {dt:?}");
 }
 
 #[tokio::test]
@@ -159,6 +159,7 @@ async fn driver_panic_fails_connecting() {
 
 #[test]
 fn local_addr() {
+	kio::clock::host_time();
 	let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
 	let addr = socket.local_addr().unwrap();
 	let runtime = rt_basic();
@@ -263,7 +264,9 @@ fn server_endpoint(config: server::Config, addr: SocketAddr) -> Result<Endpoint,
 }
 
 fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
-	moq_sock::bind::udp(moq_sock::bind::Udp::new(addr))
+	// Real sockets run host timers.
+	kio::clock::host_time();
+	kuic_sock::bind::udp(kuic_sock::bind::Udp::new(addr))
 }
 
 fn endpoint_with_config(transport_config: transport::Config) -> Endpoint {
@@ -278,6 +281,8 @@ struct EndpointFactory {
 
 impl EndpointFactory {
 	fn new() -> Self {
+		// Real sockets run host timers.
+		kio::clock::host_time();
 		Self {
 			cert: (|| -> std::result::Result<_, rcgen::Error> {
 				let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
@@ -418,7 +423,7 @@ impl AsyncUdpSocket for FailingSocket {
 		self.inner.poll_recv(cx, bufs, meta)
 	}
 
-	fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 		self.inner.try_send(transmit)
 	}
 
@@ -440,6 +445,8 @@ impl AsyncUdpSocket for FailingSocket {
 }
 
 fn localhost_socket() -> Box<dyn AsyncUdpSocket> {
+	// Real sockets run host timers.
+	kio::clock::host_time();
 	wrap_udp_socket(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap()).unwrap()
 }
 
@@ -448,6 +455,7 @@ fn blocking_server_pair(
 	client_alpn: &[u8],
 	server_socket: Box<dyn AsyncUdpSocket>,
 ) -> (Endpoint, Endpoint, Arc<HandshakeBlocker>) {
+	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let factory = EndpointFactory::new();
 	let key = PrivateKeyDer::Pkcs8(factory.cert.signing_key.serialize_der().into());
 	let provider = Arc::new(default_provider());
@@ -462,12 +470,7 @@ fn blocking_server_pair(
 			blocker: blocker.clone(),
 		}));
 	server_crypto.alpn_protocols = vec![server_alpn.to_vec()];
-	let mut server_config = crate::quic::driver::server::Config::new(Arc::new(server_crypto));
-	// Loopback answers in microseconds. The default 333 ms initial RTT would hold every
-	// connection closed before its handshake in draining for three seconds.
-	let mut transport = transport::Config::default();
-	transport.initial_rtt = Duration::from_millis(10);
-	server_config.transport = transport.clone();
+	let server_config = crate::quic::driver::server::Config::new(Arc::new(server_crypto));
 
 	let server = Endpoint::new(
 		factory.endpoint_config.clone().with_server(server_config),
@@ -499,8 +502,7 @@ fn blocking_server_pair(
 		.with_root_certificates(roots)
 		.with_no_client_auth();
 	client_crypto.alpn_protocols = vec![client_alpn.to_vec()];
-	let mut client_config = client::Config::new(Arc::new(client_crypto));
-	client_config.transport = transport;
+	let client_config = client::Config::new(Arc::new(client_crypto));
 	client.set_default_client_config(client_config);
 
 	(client, server, blocker)
@@ -533,6 +535,14 @@ struct BlockedHandshake {
 	connect: tokio::task::JoinHandle<
 		Result<crate::quic::driver::connection::Connection, crate::quic::driver::connection::Error>,
 	>,
+}
+
+#[expect(
+	clippy::disallowed_methods,
+	reason = "the protocol clock is held while real socket I/O completes"
+)]
+async fn handshake_watchdog<F: Future>(future: F) -> F::Output {
+	tokio::time::timeout(Duration::from_secs(5), future).await.unwrap()
 }
 
 fn blocked_handshake(server_alpn: &[u8], client_alpn: &[u8]) -> BlockedHandshake {
@@ -571,7 +581,7 @@ async fn await_connection(
 		Result<crate::quic::driver::connection::Connection, crate::quic::driver::connection::Error>,
 	>,
 ) -> Result<crate::quic::driver::connection::Connection, crate::quic::driver::connection::Error> {
-	timeout(Duration::from_secs(5), task).await.unwrap().unwrap()
+	handshake_watchdog(task).await.unwrap()
 }
 
 /// Idleness is the endpoint's own state, so one poll reads it.
@@ -584,8 +594,17 @@ fn assert_wait_idle_pending(endpoint: &Endpoint) {
 	);
 }
 
+fn advance_close_timer() {
+	// The close timer can take three probe timeouts at the initial RTT during a handshake.
+	kio::clock::Installed::current()
+		.unwrap()
+		.advance(Duration::from_secs(5))
+		.unwrap();
+}
+
 async fn wait_idle(endpoint: &Endpoint) {
-	timeout(Duration::from_secs(5), endpoint.wait_idle()).await.unwrap();
+	advance_close_timer();
+	handshake_watchdog(endpoint.wait_idle()).await;
 }
 
 /// A parked `wait_idle` must not hang when the endpoint driver is dropped.
@@ -854,7 +873,7 @@ fn run_echo(args: EchoArgs) {
 			// Note for anyone modifying the platform support in this test:
 			// If `local_ip` gets available on additional platforms - which
 			// requires modifying this test - please update the list of supported
-			// platforms in the doc comment of `moq_sock::udp::RecvMeta::dst_ip`.
+			// platforms in the doc comment of `kuic_sock::udp::RecvMeta::dst_ip`.
 			if cfg!(target_os = "linux")
 				|| cfg!(target_os = "android")
 				|| cfg!(target_os = "freebsd")
@@ -1082,8 +1101,8 @@ async fn split_accept_wait_idle_and_open_connections() {
 	assert_eq!(server.open_connections(), 1);
 
 	client_conn.close(0u32.into(), "done");
-	let _ = wait_closed(&client_conn).await;
-	let _ = wait_closed(&server_conn).await;
+	let _ = handshake_watchdog(client_conn.closed()).await;
+	let _ = handshake_watchdog(server_conn.closed()).await;
 	wait_idle(&server).await;
 	wait_idle(&client).await;
 }
@@ -1119,7 +1138,7 @@ async fn split_accept_failure_wakes_idle_waiter() {
 	// Repolling wait_idle alone would hide a missing notification now that the endpoint is
 	// idle. Verify that the waiter registered before the failure was actually woken.
 	assert!(wake_counter.wakes() > 0);
-	timeout(Duration::from_secs(5), idle).await.unwrap();
+	handshake_watchdog(idle).await;
 	assert_eq!(server.open_connections(), 0);
 
 	assert!(await_connection(connect).await.is_err());
@@ -1149,7 +1168,7 @@ async fn split_accept_close_during_pending_accept() {
 
 	match await_connection(accept).await {
 		Ok(conn) => {
-			let err = wait_closed(&conn).await;
+			let err = handshake_watchdog(conn.closed()).await;
 			assert!(matches!(
 				err,
 				crate::quic::driver::connection::Error::LocallyClosed { .. }
@@ -1163,7 +1182,7 @@ async fn split_accept_close_during_pending_accept() {
 
 	match await_connection(connect).await {
 		Ok(conn) => {
-			let err = wait_closed(&conn).await;
+			let err = handshake_watchdog(conn.closed()).await;
 			assert!(matches!(
 				err,
 				crate::quic::driver::connection::Error::ConnectionClosed(_)
@@ -1204,11 +1223,12 @@ async fn split_accept_close_holds_off_all_draining() {
 	assert!(draining.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
 
 	blocker.release();
-	// The waiter parked above resolves only if the accept's close is accounted for and announced.
-	timeout(Duration::from_secs(5), draining).await.unwrap();
-	assert!(await_connection(connect).await.is_err());
-
 	let _ = await_connection(accept).await;
+	assert!(await_connection(connect).await.is_err());
+	// The waiter parked above resolves only if the accept's close is accounted for and announced.
+	advance_close_timer();
+	handshake_watchdog(draining).await;
+
 	wait_idle(&server).await;
 	wait_idle(&client).await;
 }
@@ -1328,12 +1348,7 @@ async fn split_accept_driver_lost_during_handshake() {
 	// Fail the server socket, which ends the endpoint driver while the handshake is blocked.
 	// `accept` yields `None` once the driver is gone.
 	failure.trigger();
-	assert!(
-		timeout(Duration::from_secs(5), server.accept())
-			.await
-			.unwrap()
-			.is_none()
-	);
+	assert!(handshake_watchdog(server.accept()).await.is_none());
 
 	// Register an idle waiter while the accept is still pending. Nothing but the accept's
 	// completion can wake it now that the driver is gone.
@@ -1346,7 +1361,7 @@ async fn split_accept_driver_lost_during_handshake() {
 	// Without the fix this waits for the handshake timeout, well past `await_connection`'s limit.
 	assert!(await_connection(accept).await.is_err());
 	assert!(wake_counter.wakes() > 0);
-	timeout(Duration::from_secs(5), idle).await.unwrap();
+	handshake_watchdog(idle).await;
 
 	drop(client.close(0u32.into(), "done"));
 	assert!(await_connection(connect).await.is_err());
@@ -1878,6 +1893,7 @@ async fn stream_stop_survives_freed_reset() {
 	let (conn, server) = connect_self(&endpoint).await;
 	let mut send = conn.open_uni(Default::default()).await.unwrap();
 	send.write_all(&b"hello"[..]).await.unwrap();
+	let id = send.id();
 	let stopped = send.closed();
 	let recv = server.accept_uni().await.unwrap();
 	recv.stop(5u32.into());
@@ -1885,7 +1901,7 @@ async fn stream_stop_survives_freed_reset() {
 
 	send.reset(7u32.into());
 	timeout(Duration::from_secs(10), async {
-		while conn.send_streams() > 0 {
+		while conn.has_send_stream(id) {
 			tokio::task::yield_now().await;
 		}
 	})
@@ -2400,8 +2416,8 @@ async fn held_lease_does_not_stall_the_connection() {
 	lease.release();
 }
 
-/// Once `received_reset` reports a reset, kuic has freed the stream, so later reads and
-/// leases fail with the same reset instead of finding no stream.
+/// Once a read reaches the reset, kuic has freed the stream, so later reads, leases and
+/// `received_reset` report the same reset instead of finding no stream.
 #[tokio::test]
 async fn reads_after_a_received_reset_fail_with_it() {
 	let _guard = subscribe();
@@ -2455,11 +2471,45 @@ async fn a_failed_lease_keeps_a_reset_streams_reliable_bytes() {
 		matches!(lease, Some(recv::Error::Reset(code)) if code == VarInt::from_u32(7)),
 		"{lease:?}"
 	);
+	assert_eq!(recv.received_reset().await.unwrap(), Some(VarInt::from_u32(7)));
+	assert!(recv.poll_closed(&kio::Waiter::noop()).is_pending());
 	let mut lease = recv.lease(8).await.unwrap();
 	assert_eq!(lease.copy_to_bytes(8), &b"reliable"[..]);
 	lease.release();
 	let reset = recv.received_reset().await;
 	assert_eq!(reset.unwrap(), Some(VarInt::from_u32(7)));
+}
+
+/// A close wait parked behind unread bytes still fails once the connection is lost, including
+/// after a reset that delivers those bytes.
+#[tokio::test]
+async fn closed_behind_unread_bytes_fails_on_loss() {
+	for reset in [false, true] {
+		let _guard = subscribe();
+		let endpoint = endpoint();
+		let (client, server) = connect_self(&endpoint).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		send.write_all(&b"abc"[..]).await.unwrap();
+		let mut recv = server.accept_uni().await.unwrap();
+		// Dropping the lease leaves its bytes unread.
+		drop(timeout(Duration::from_secs(10), recv.lease(3)).await.unwrap().unwrap());
+		if reset {
+			let offset = send.offset();
+			send.reset_at(offset, VarInt::from_u32(7));
+			let code = timeout(Duration::from_secs(10), recv.received_reset()).await.unwrap();
+			assert_eq!(code.unwrap(), Some(VarInt::from_u32(7)));
+		}
+
+		let mut closed = std::pin::pin!(kio::wait(|waiter| recv.poll_closed(waiter)));
+		std::future::poll_fn(|cx| {
+			assert!(closed.as_mut().poll(cx).is_pending(), "reset={reset}");
+			Poll::Ready(())
+		})
+		.await;
+		client.close(0u32.into(), "done");
+		let res = timeout(Duration::from_secs(10), closed).await.unwrap();
+		assert!(matches!(res, Err(recv::Error::Connection(_))), "reset={reset}: {res:?}");
+	}
 }
 
 /// A tiny datagram, and a tiny stream frame taken from a lease, each reach the application in
@@ -2707,7 +2757,7 @@ impl AsyncUdpSocket for UnreachableSocket {
 		self.inner.poll_recv(cx, bufs, meta)
 	}
 
-	fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 		if self.outage.active.load(Ordering::SeqCst) {
 			self.outage.dropped.notify_one();
 			return Err(io::ErrorKind::NetworkUnreachable.into());
@@ -2869,7 +2919,7 @@ impl AsyncUdpSocket for ControlledSocket {
 		self.inner.poll_recv(cx, bufs, meta)
 	}
 
-	fn try_send(&self, transmit: &moq_sock::udp::Transmit<'_>) -> io::Result<()> {
+	fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
 		{
 			let mut output = self.output.lock().unwrap();
 			if output.blocked {
@@ -3097,6 +3147,32 @@ async fn finished_waits_keep_the_terminal_outcome() {
 	}
 }
 
+/// A datagram sent once the connection is lost reports the loss, whether closed locally,
+/// still owing the peer its CONNECTION_CLOSE, or by the peer.
+#[tokio::test]
+async fn a_lost_connection_fails_datagrams_with_its_reason() {
+	use crate::quic::driver::{connection, datagram};
+
+	let endpoint = endpoint();
+	let (conn, peer) = connect_self(&endpoint).await;
+	conn.close(7u32.into(), "bye");
+	let sent = conn.send_datagram(Bytes::from_static(b"late"), Default::default());
+	assert!(
+		matches!(&sent, Err(datagram::Error::Connection(connection::Error::LocallyClosed { code, .. })) if *code == 7u32.into()),
+		"got {sent:?}"
+	);
+
+	wait_closed(&peer).await;
+	let sent = peer.send_datagram(Bytes::from_static(b"late"), Default::default());
+	assert!(
+		matches!(
+			&sent,
+			Err(datagram::Error::Connection(connection::Error::ApplicationClosed(_)))
+		),
+		"got {sent:?}"
+	);
+}
+
 /// A local close resolves `closed` once the driver has sent the CONNECTION_CLOSE, as on the
 /// other backends, so a caller that exits the moment it resolves still tells the peer.
 #[tokio::test]
@@ -3121,4 +3197,135 @@ async fn closed_waits_for_the_close_to_be_sent() {
 		wait_closed(&server).await,
 		crate::quic::driver::connection::Error::ApplicationClosed(_)
 	));
+}
+
+/// An endpoint's close is the first close of each of its connections, so a connection closed
+/// after it, before its driver ran to take the endpoint's, still sends the endpoint's reason.
+#[tokio::test]
+async fn an_endpoint_close_wins_over_a_later_connection_close() {
+	let _guard = subscribe();
+	let factory = EndpointFactory::new();
+	let client = factory.endpoint();
+	let server = factory.endpoint();
+	let (conn, peer) = tokio::try_join!(client.dial(server.local_addr(), "localhost").unwrap(), async {
+		server.accept().await.unwrap().accept().unwrap().await
+	})
+	.unwrap();
+
+	// Neither driver runs between these: the test's runtime has one thread.
+	let closing = client.close(3u32.into(), "endpoint");
+	conn.close(7u32.into(), "connection");
+	closing.await;
+
+	match wait_closed(&peer).await {
+		crate::quic::driver::connection::Error::ApplicationClosed(close) => {
+			assert_eq!((close.error_code, close.reason.as_str()), (3u32.into(), "endpoint"));
+		}
+		other => panic!("the peer saw {other:?}, not the endpoint's close"),
+	}
+}
+
+/// Observing a reset frees nothing: the bytes before it stay readable, and the stream keeps its
+/// slot until a read reaches the reset, or the reader stops or drops it.
+#[tokio::test]
+async fn observed_reset_holds_the_stream_slot_until_released() {
+	#[derive(Debug, Clone, Copy)]
+	enum Release {
+		Read,
+		Stop,
+		Drop,
+	}
+	for release in [Release::Read, Release::Stop, Release::Drop] {
+		let _guard = subscribe();
+		let mut config = transport::Config::default();
+		config.limits.max_streams = NonZeroU64::new(1);
+		let endpoint = endpoint_with_config(config);
+		let (client, server) = connect_self(&endpoint).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		send.write_all(&b"abc"[..]).await.unwrap();
+		let mut recv = server.accept_uni().await.unwrap();
+		let offset = send.offset();
+		send.reset_at(offset, VarInt::from_u32(7));
+
+		let reset = timeout(Duration::from_secs(10), recv.received_reset()).await.unwrap();
+		assert_eq!(reset.unwrap(), Some(VarInt::from_u32(7)), "{release:?}");
+		assert_eq!(recv.received_reset().await.unwrap(), Some(VarInt::from_u32(7)));
+		assert!(recv.poll_closed(&kio::Waiter::noop()).is_pending(), "{release:?}");
+		match release {
+			Release::Read => {
+				let read = recv.read_to_end(3).await;
+				assert!(matches!(read, Err(recv::Error::Reset(code)) if code == VarInt::from_u32(7)));
+				assert_eq!(recv.received_reset().await.unwrap(), Some(VarInt::from_u32(7)));
+				let mut lease = recv.lease(0).await.unwrap_err();
+				assert!(matches!(lease, recv::Error::Reset(code) if code == VarInt::from_u32(7)));
+				lease = recv.lease(1).await.unwrap_err();
+				assert_eq!(lease, recv::Error::Reset(VarInt::from_u32(7)));
+			}
+			Release::Stop => {
+				assert_eq!(recv.read_chunk(8).await.unwrap().unwrap(), &b"abc"[..]);
+				recv.stop(VarInt::from_u32(0));
+			}
+			Release::Drop => drop(recv),
+		}
+		let next = timeout(Duration::from_secs(10), client.open_uni(Default::default())).await;
+		assert!(next.unwrap().is_ok(), "{release:?}");
+	}
+}
+
+#[tokio::test]
+async fn consumed_fin_returns_the_stream_slot() {
+	for together in [true, false] {
+		let _guard = subscribe();
+		let mut config = transport::Config::default();
+		config.limits.max_streams = NonZeroU64::new(1);
+		let endpoint = endpoint_with_config(config);
+		let (client, server) = connect_self(&endpoint).await;
+		let mut send = client.open_uni(Default::default()).await.unwrap();
+		send.write_all(&b"abc"[..]).await.unwrap();
+		let mut recv = server.accept_uni().await.unwrap();
+		if together {
+			send.finish();
+			let mut lease = recv.lease(4).await.unwrap();
+			assert!(lease.is_fin());
+			assert_eq!(lease.copy_to_bytes(3), &b"abc"[..]);
+			lease.release();
+		} else {
+			assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), &b"abc"[..]);
+			send.finish();
+		}
+		assert!(recv.read_chunk(1).await.unwrap().is_none());
+		let eof = recv.lease(1).await.unwrap();
+		assert!(eof.is_fin() && !eof.has_remaining());
+		eof.release();
+		let next = client.open_uni(Default::default()).await.unwrap();
+		drop((recv, next));
+	}
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn fin_lease_survives_a_later_reset() {
+	kio::clock::sim::run(async {
+		let link = Controlled::connect().await;
+		// Hold the ACK so the sender can still reset its finished stream.
+		link.output.lock().unwrap().blocked = true;
+		let mut send = link.conn.open_uni(Default::default()).await.unwrap();
+		send.write_all(&b"abc"[..]).await.unwrap();
+		let fin = send.finish();
+		let mut recv = link.peer.accept_uni().await.unwrap();
+		let mut lease = recv.lease(4).await.unwrap();
+		assert!(lease.is_fin());
+		fin.reset(7u32.into());
+		ControlledOutput::parked(&link.output, 0).await;
+		ControlledOutput::release(&link.output, None);
+
+		let marker = link.conn.open_uni(Default::default()).await.unwrap().finish();
+		marker.await.unwrap();
+		assert!(link.peer.stats().frame_rx.reset_stream > 0);
+		assert_eq!(lease.copy_to_bytes(1), &b"a"[..]);
+		lease.release();
+		assert!(recv.poll_received_reset(&kio::Waiter::noop()).is_pending());
+		assert_eq!(recv.read_to_end(3).await.unwrap(), b"bc");
+		assert_eq!(recv.received_reset().await.unwrap(), None);
+	});
 }

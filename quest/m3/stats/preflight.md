@@ -38,7 +38,8 @@ Guidance, to be settled while building:
   failure.
 
 Prove, end to end, a clean report for a healthy publisher built on
-[Rust reporters](/quest/m3/stats/rust.md); a publisher outliving the window;
+the Rust reporters
+([moq-dev/moq#10436](https://github.com/moq-dev/moq/pull/10436)); a publisher outliving the window;
 an intra-refresh source (no IDR keyframes) passing the sync point checks; and
 deterministic failures for an invalid catalog, an unsupported codec, a
 missing first sync point, excessive A/V skew, and a media timestamp jump.
@@ -46,11 +47,6 @@ Docs: `doc/bin/inspect.md` is the home, with the sink's flags in
 `doc/bin/cli.md`.
 
 Public API: a preflight check and its report type, and a CLI sink. Wire: none.
-
-## Required
-
-- [Rust reporters](/quest/m3/stats/rust.md) - a publisher with a stats track for the end-to-end proof
-- [Client health in use](/quest/m1/health-consumers.md) - the per-connection media counter and re-measured limits the health verdict grades on
 
 ## Related
 

@@ -4,7 +4,7 @@ import { expect, mock, test } from "bun:test";
 // never creates an AudioContext or reaches the worklet implementation.
 mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:fake-render" }));
 
-const Watch = await import("./index");
+const Watch = await import("./index.ts");
 
 type Mode = "omitted" | boolean | undefined;
 

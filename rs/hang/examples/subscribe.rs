@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use moq_mux::catalog::Stream as _;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
 	// Optional: Use moq_tokio to configure a logger.
@@ -91,7 +93,7 @@ async fn follow(consumer: moq_net::origin::Consumer, path: moq_net::Path) -> any
 // Read the catalog and media frames of one publisher identity.
 async fn play(broadcast: moq_net::broadcast::Consumer) -> anyhow::Result<()> {
 	// Read the catalog to discover available tracks.
-	let mut catalog = moq_mux::catalog::hang::Consumer::<()>::new(broadcast.track(hang::Catalog::DEFAULT_NAME)?);
+	let mut catalog = moq_mux::catalog::Consumer::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang).await?;
 
 	let info = catalog
 		.next()
@@ -142,10 +144,13 @@ async fn play(broadcast: moq_net::broadcast::Consumer) -> anyhow::Result<()> {
 				bytes = frame.payload.len(),
 				"received frame"
 			),
-			moq_mux::container::Read::Gap { timestamp, duration } => {
+			moq_mux::container::Read::Gap {
+				timestamp, duration, ..
+			} => {
 				tracing::info!(?timestamp, ?duration, "media skipped")
 			}
 			moq_mux::container::Read::End { end, .. } => tracing::info!(?end, "media stopped"),
+			other => tracing::info!(?other, "other read"),
 		}
 	}
 

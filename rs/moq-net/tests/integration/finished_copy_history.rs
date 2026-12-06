@@ -17,7 +17,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[kio::test]
 async fn a_finished_copy_reads_back_what_it_evicted() {
-	for version in ["moq-lite-07-wip"] {
+	for version in ["moq-lite-07"] {
 		for during_tail in [true, false] {
 			read_back(version.parse().unwrap(), during_tail).await;
 		}
@@ -49,7 +49,7 @@ async fn read_back(version: Version, during_tail: bool) {
 	broadcast.announce().unwrap();
 	let write = |start: u64| {
 		let group = track
-			.create_group(Frame::new(
+			.append_group(Frame::new(
 				Timestamp::new(start, moq_net::Timescale::SECOND).unwrap(),
 				&b"x"[..],
 			))
@@ -98,7 +98,7 @@ async fn read_back(version: Version, during_tail: bool) {
 	kio::clock::sleep(moq_net::cache::DEFAULT_EXPIRY * 2 + Duration::from_secs(2)).await;
 	// Lite-05/06 carry the name's datagrams on the copy's subscription, so they end as the
 	// copy finishes.
-	let mut datagrams = match version.as_str() != "moq-lite-07-wip" {
+	let mut datagrams = match version.as_str() != "moq-lite-07" {
 		true => {
 			let datagrams = remote.datagrams("video").unwrap();
 			kio::clock::timeout(TIMEOUT, datagrams.info())
@@ -251,7 +251,7 @@ enum Ask {
 /// The copy receives groups 0 to 20 s, five seconds apart, and expires all but the newest.
 /// The publisher then finishes the track after one more, and a reader asks for time 18 s.
 async fn place_time(ask: Ask) {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(1).unwrap());
 	config.proxy = true;
 	config.pool = moq_net::cache::Pool::unbounded();

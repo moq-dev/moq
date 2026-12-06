@@ -51,13 +51,17 @@ async function read(request: Moq.Origin.Requesting | Moq.Origin.Following): Prom
 	}
 	const track = active.track("value").subscribe().ordered();
 	try {
-		assert.equal(await track.readString(), request.path, "wrong claim answer");
+		assert.equal(
+			await track.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload)),
+			request.path,
+			"wrong claim answer",
+		);
 	} finally {
 		track.close();
 	}
 }
 
-const options = { versions: ["moq-lite-07-wip"], websocket: { enabled: transport === "websocket" } };
+const options = { versions: ["moq-lite-07"], websocket: { enabled: transport === "websocket" } };
 const reader = await Moq.Connection.connect({ ...options, url: endpoint(subscribeUrl), consume: received });
 let publisher: Awaited<ReturnType<typeof Moq.Connection.connect>> | undefined;
 const late = Moq.Path.from(`${prefix}/late`);
@@ -68,7 +72,7 @@ try {
 	// The claim exists locally but has not reached the relay. Empty discovery is terminal
 	// for a request; only the follower waits for this publisher to connect.
 	const error = await absent.closed;
-	assert(error instanceof Moq.Error.Stream);
+	assert(error instanceof Moq.Errors.Stream);
 	assert.equal(error.code, Moq.StreamCode.Unroutable);
 	publisher = await Moq.Connection.connect({ ...options, url: endpoint(publishUrl), publish: published.consume() });
 	assert.equal(publisher.transport, transport);

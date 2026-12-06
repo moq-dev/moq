@@ -25,7 +25,7 @@ pub(super) const DEBOUNCE: Duration = Duration::from_millis(800);
 
 /// The wip version the path rule runs on.
 pub(super) fn lite07() -> Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 /// One change a node showed at a path: how long after the cut, its kind, and whether a
@@ -95,8 +95,8 @@ pub(super) fn withdrawn(seen: &Seen) -> bool {
 
 /// Close a session at both ends, as a dropped connection does.
 pub(super) fn cut(pair: &MockPair) {
-	pair.server.abort(Error::Cancel);
-	pair.client.abort(Error::Cancel);
+	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
 
 /// Publish `path` on `node`.

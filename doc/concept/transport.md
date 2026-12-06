@@ -58,15 +58,18 @@ Each side lets the other hold 10,000 streams open in each direction, as over
 QUIC, since MoQ holds one per subscription and per live group. Set it with
 `websocket.maxStreams` in `@moq/net` and `quic.max_streams` in `moq-tokio`.
 
-A dialed WebSocket session closes after 30 s without a frame and pings when
-quiet to stay open. Set `websocket.idleTimeout` in `@moq/net` or
-`connect.websocket.idle_timeout` in `moq-tokio` to change it, or to `null` and
-`none` to turn it off when the server's is off too: a quiet session then sends
-nothing, which lets a server that sleeps between messages stay asleep, and a
-dead link surfaces as the WebSocket closing. QMux negotiates the timeout only on
-drafts 01 and later, so `@moq/net` runs no idle timer on a `qmux-00` session;
-`moq-tokio` also pings at the WebSocket layer, which covers `qmux-00`, and
-probes RTT every second; both turn off with the rest.
+A WebSocket session closes after 30 s without a frame, longer than QUIC's 10 s
+because TCP's retransmit backoff can hold a probe back for seconds after an
+outage. Set `websocket.idleTimeout` in `@moq/net` or `quic.idle_timeout` in
+`moq-tokio` to change it. A quiet session probes its peer with a QMux PING, as
+QUIC does, every 3/10 of the timeout or at `quic.ping_interval` in `moq-tokio`,
+and reports it stale once it goes unheard for two probe intervals. Set it to `null` and
+`none` on both ends, with no `quic.ping_interval`, and a quiet session sends nothing at all, which lets a
+server that sleeps between messages stay asleep; behind a proxy with its own
+idle limit, such as Cloudflare's of about 100 s, expect the proxy to close it
+instead. QMux negotiates the timeout and carries the probe only on drafts 01
+and later: on a `qmux-00` session `@moq/net` runs no idle timer, `moq-tokio`
+pings at the WebSocket layer instead, and neither reports the peer stale.
 
 QUIC gets a head start in the race: 500 ms in `@moq/net` and 200 ms in
 `moq-tokio`. Once WebSocket wins against a server, identified by the host and
@@ -80,7 +83,7 @@ end of the WebSocket session that won, so a redial after an outage prefers QUIC.
 Native clients dial the relay directly with the MoQ ALPN, skipping the HTTP/3
 handshake. The URL path and any `?jwt=` token travel in the MoQ `SETUP` message
 instead of a `CONNECT` request, so the server sees the same thing either way.
-On every transport, a SETUP token (moq-lite-07-wip and moq-transport) can carry
+On every transport, a SETUP token (moq-lite-07 and moq-transport) can carry
 the credential in place of the query.
 `moq-tokio` dials WebTransport for `https://` URLs; use `moql://` or `moqt://`
 for raw QUIC. A browser cannot dial raw QUIC, so `@moq/net` reaches a `moqt://`

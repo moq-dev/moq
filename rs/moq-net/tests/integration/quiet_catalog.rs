@@ -20,10 +20,10 @@ fn timed() -> moq_net::track::Info {
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-const VERSIONS: &[&str] = &["moq-lite-07-wip", "moq-transport-22", "moq-transport-23"];
+const VERSIONS: &[&str] = &["moq-lite-07", "moq-transport-22", "moq-transport-23"];
 
 /// The versions that forward a resume's floor upstream; the IETF relay subscribes without one.
-const LITE: &[&str] = &["moq-lite-07-wip"];
+const LITE: &[&str] = &["moq-lite-07"];
 
 fn produce_origin(hop: u64) -> origin::Producer {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -41,8 +41,8 @@ async fn link(version: Version, from: &origin::Producer, to: &origin::Producer) 
 }
 
 fn abort(pair: MockPair) {
-	pair.server.abort(Error::Cancel);
-	pair.client.abort(Error::Cancel);
+	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
 
 async fn settle() {

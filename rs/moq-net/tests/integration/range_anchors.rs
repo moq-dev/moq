@@ -25,7 +25,7 @@ const FOREVER: Duration = Duration::from_millis((1 << 53) - 1);
 const VERSIONS: &[&str] = &[
 	"moq-lite-03",
 	"moq-lite-04",
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 ];
@@ -82,13 +82,17 @@ async fn read_as(version: Option<&str>, range: Range, how: Read) -> Result<Group
 		)
 		.unwrap();
 	broadcast.announce().unwrap();
+	// Held by a publisher that creates while it writes, so it may create a group below the
+	// newest one; dropped once it wrote every group, which skips the starts between.
+	let writer = track.requests();
 	for key in (0..5).map(|second| second * 1000) {
 		let group = match how.append {
 			true => track.append_group(Frame::new(millis(key), &b"x"[..])).unwrap(),
-			false => track.create_group(Frame::new(millis(key), &b"x"[..])).unwrap(),
+			false => writer.create_group(Frame::new(millis(key), &b"x"[..])).unwrap(),
 		};
 		group.finish().unwrap();
 	}
+	drop(writer);
 
 	let subscriber = produce_origin(2);
 	let _pair;
@@ -111,13 +115,14 @@ async fn read_as(version: Option<&str>, range: Range, how: Read) -> Result<Group
 
 	// A range with no start joins live, `how.min` behind the live edge, when one is given.
 	let range = match (range.start, how.min) {
-		(moq_net::track::Start::Oldest, Some(min)) => Range {
-			start: moq_net::track::Start::Live {
+		(moq_net::track::Start::Oldest, Some(min)) => {
+			let mut range = range;
+			range.start = moq_net::track::Start::Live {
 				min: Some(min),
 				max: Some(FOREVER),
-			},
-			..range
-		},
+			};
+			range
+		}
 		_ => range,
 	};
 	let subscription = Subscription::default().with_ranges([range]).ordered(Order::Ascending);
@@ -150,19 +155,11 @@ async fn read_as(version: Option<&str>, range: Range, how: Read) -> Result<Group
 			}
 		}
 	}
-	// A read that ended passed its range: a group the publisher creates there now is late.
+	// A read that ended passed its range, which the publisher's starts between say were
+	// skipped: creating one now is refused.
 	if read.ended && !how.append {
-		let late = track.create_group(Frame::new(millis(1500), &b"x"[..])).unwrap();
-		late.finish().unwrap();
-		let next = match (&mut ordered, &mut arrival) {
-			(Some(ordered), _) => kio::clock::timeout(TIMEOUT, ordered.next_group()).await,
-			(_, Some(arrival)) => kio::clock::timeout(TIMEOUT, arrival.recv_group()).await,
-			_ => unreachable!(),
-		};
-		// An error or a wait fails the test; a group handed out shows in the groups read.
-		if let Some(group) = next.expect("an ended read answers at once")? {
-			read.groups.push(group.start);
-		}
+		let late = track.requests().create_group(Frame::new(millis(1500), &b"x"[..]));
+		assert!(matches!(late, Err(Error::Skipped)), "a skipped start is created late");
 	}
 	let _track = track.finish().unwrap();
 	Ok(read)
@@ -173,11 +170,7 @@ fn range(start: Option<u64>, end: Option<u64>) -> Range {
 		Some(start) => moq_net::track::Start::Time(start),
 		None => moq_net::track::Start::Oldest,
 	};
-	Range {
-		start,
-		end,
-		..Default::default()
-	}
+	Range::from(start).with_end(end)
 }
 
 /// Time ranges, with what a reader of the held track reads.
@@ -196,7 +189,7 @@ async fn each_wire_carries_a_time_range() {
 	let mut failures = Vec::new();
 	for version in std::iter::once(None).chain(VERSIONS.iter().copied().map(Some)) {
 		// Lite-07 resolves a time start to the group containing it, as the held track does.
-		let resolves = matches!(version, None | Some("moq-lite-07-wip"));
+		let resolves = matches!(version, None | Some("moq-lite-07"));
 		// A moq-transport copy joins live, so the groups below arrive as fills, after the live one.
 		let transport = matches!(version, Some(version) if version.starts_with("moq-transport"));
 		for (range, mut held) in timed() {
@@ -256,7 +249,7 @@ async fn a_live_join_reaches_back_by_its_min_age_where_the_wire_carries_it() {
 	for version in std::iter::once(None).chain(VERSIONS.iter().copied().map(Some)) {
 		let read = read_as(version, Range::ALL, join).await.unwrap().groups;
 		match version {
-			None | Some("moq-lite-07-wip") => assert_eq!(read, [2000, 3000, 4000], "{version:?}"),
+			None | Some("moq-lite-07") => assert_eq!(read, [2000, 3000, 4000], "{version:?}"),
 			_ => assert_eq!(read.last(), Some(&4000), "{version:?}: joins at the live edge"),
 		}
 	}
@@ -280,26 +273,23 @@ async fn a_sparse_request_places_its_live_join_as_the_publisher_did() {
 		.unwrap();
 	broadcast.announce().unwrap();
 	for key in 0..10 {
-		let group = track.create_group(Frame::new(millis(key), &b"x"[..])).unwrap();
+		let group = track.append_group(Frame::new(millis(key), &b"x"[..])).unwrap();
 		group.finish().unwrap();
 	}
 
 	let subscriber = produce_origin(2);
-	let _pair = peer("moq-lite-07-wip".parse::<Version>().unwrap(), &publisher, &subscriber).await;
+	let _pair = peer("moq-lite-07".parse::<Version>().unwrap(), &publisher, &subscriber).await;
 	let remote = kio::clock::timeout(TIMEOUT, subscriber.consume().follow("room", None).unwrap().available())
 		.await
 		.expect("resolve timeout")
 		.expect("broadcast resolves")
 		.unwrap();
 	// The live edge is at 9 ms, so a 2 ms lag joins at group 7.
-	let join = Range {
-		start: moq_net::track::Start::Live {
-			min: Some(Duration::from_millis(2)),
-			max: Some(FOREVER),
-		},
-		end: Some(8),
-		..Default::default()
-	};
+	let join = Range::from(moq_net::track::Start::Live {
+		min: Some(Duration::from_millis(2)),
+		max: Some(FOREVER),
+	})
+	.with_end(8);
 	let subscription = Subscription::default()
 		.with_ranges([range(Some(1), Some(2)), join])
 		.ordered(Order::Ascending);
@@ -325,13 +315,10 @@ async fn a_sparse_request_places_its_live_join_as_the_publisher_did() {
 	let _track = track.finish().unwrap();
 }
 
-/// A time end between two groups ends an ordered read once the publisher created a group past
-/// it: handing that group out would have passed the starts between. Through the publisher's own
-/// origin that is its own state. A lite-07 copy ends there only on what its wire proves, the
-/// starts between skipped, which an appending publisher's SUBSCRIBE_SKIP and GROUP_END say. A
-/// publisher creating groups out of order says nothing, so the copy, and any arrival read of a
-/// track created that way, waits for a group that may still come. A group created below the
-/// end after an ordered read ended is late, as for any key the read passed.
+/// A time end between two groups ends a read once the starts between are accounted for, which
+/// an appending publisher's skips say, locally and on a lite-07 copy's wire (SUBSCRIBE_SKIP and
+/// GROUP_END). A publisher creating groups out of order skips them once it drops its last
+/// `Requests` handle, the only one that could still create them.
 #[kio::test]
 async fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
 	let between = range(Some(1500), Some(1999));
@@ -345,15 +332,15 @@ async fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
 		ordered: false,
 		min: None,
 	};
-	let lite07 = Some("moq-lite-07-wip");
+	let lite07 = Some("moq-lite-07");
 	for (version, how, ended) in [
 		(None, ordered(false), true),
 		(None, ordered(true), true),
-		(None, arrival(false), false),
+		(None, arrival(false), true),
 		(None, arrival(true), true),
 		(lite07, ordered(true), true),
 		(lite07, arrival(true), true),
-		(lite07, ordered(false), false),
+		(lite07, ordered(false), true),
 	] {
 		let read = read_as(version, between, how).await.unwrap();
 		let label = (version, how.append, how.ordered);

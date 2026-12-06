@@ -5,7 +5,7 @@ use std::task::{Poll, ready};
 use moq_net::{Path, broadcast};
 use serde::de::DeserializeOwned;
 
-use crate::{PrefixFrame, PresenceFrame, Result, TotalsFrame, prefix_track, presence_track, totals_track};
+use crate::{PrefixFrame, PresenceFrame, Result, TOTALS_TRACK, TotalsFrame, prefix_track, presence_track};
 
 /// Reads one published stats broadcast (a `<prefix>/node/<node>` announce),
 /// yielding typed frames per track.
@@ -28,7 +28,7 @@ impl Consumer {
 	/// handshake, failing with its error.
 	pub fn totals(&self) -> Result<TotalsConsumer> {
 		Ok(TotalsConsumer {
-			inner: self.subscribe(totals_track())?,
+			inner: self.subscribe(TOTALS_TRACK)?,
 		})
 	}
 
@@ -48,7 +48,7 @@ impl Consumer {
 	}
 
 	/// Subscribe to bucket `bucket`'s track; see [`Self::totals`]. The first read
-	/// fails with [`NotFound`](moq_net::Error::NotFound) unless the bucket is
+	/// fails with [`NotFound`](moq_net::StreamError::NotFound) unless the bucket is
 	/// listed.
 	#[cfg(test)]
 	pub(crate) async fn bucket(&self, bucket: impl Into<Path>) -> Result<BucketConsumer> {
@@ -112,7 +112,7 @@ pub struct PrefixConsumer {
 impl PrefixConsumer {
 	/// The next frame, or `None` once the track ends (the producer went away).
 	/// Fails with
-	/// [`FrameTooLarge`](moq_net::Error::FrameTooLarge) once the frame outgrows
+	/// [`FrameTooLarge`](moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)) once the frame outgrows
 	/// the cache.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<PrefixFrame>>> {
@@ -130,7 +130,7 @@ pub(crate) struct BucketConsumer {
 impl BucketConsumer {
 	/// The next frame, or `None` once the track ends (the producer went away
 	/// or the bucket lingered out of the listing). Fails with
-	/// [`FrameTooLarge`](moq_net::Error::FrameTooLarge) once the frame outgrows
+	/// [`FrameTooLarge`](moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)) once the frame outgrows
 	/// the cache.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub(crate) fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::BucketFrame>>> {
@@ -150,7 +150,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -192,9 +192,7 @@ mod tests {
 	fn test_producer() -> (Producer, origin::Producer) {
 		let origin = produce_origin();
 		let producer = crate::produce::spawned(Producer::new(
-			produce::Config::new()
-				.with_origin(origin.clone())
-				.with_node(Path::from_static("sjc")),
+			produce::Config::new(origin.clone()).with_node(Path::from_static("sjc")),
 		));
 		(producer, origin)
 	}

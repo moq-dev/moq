@@ -203,6 +203,31 @@ for (const version of VERSIONS) {
 		group?.close();
 	});
 
+	// FETCH_OK's End Location is the range covered on every draft, so a stream that FINs before the
+	// group it bounds inside leaves that group refused, not nonexistent: objects past the bound may
+	// still be written, so a later read asks for it again. Mirrors the Rust
+	// `a_range_fetch_refuses_an_unreached_bounded_group`.
+	test(`${version}: a FETCH that ends before its bounded group leaves it retryable`, async () => {
+		const fx = fixture(version);
+		const reader = fx.broadcast.track("video").subscribe(ranges(1n, 5n));
+		fx.readers.push(reader);
+		const read = reader.ordered().nextGroup();
+		await fx.status();
+		const { stream, request } = await fx.fetch();
+		await fx.answer(stream, 4n);
+		await fx.data(request.requestId, [1n]);
+		const first = await read;
+		expect(first?.start).toBe(1n);
+		first?.close();
+		reader.close();
+
+		const retry = fx.broadcast.track("video").fetchGroup(4n);
+		const again = await fx.fetch(true);
+		await fx.answer(again.stream, 4n);
+		await fx.data(again.request.requestId, [4n]);
+		expect(await payloads(await retry)).toEqual(["4a", "", "4c"]);
+	});
+
 	test(`${version}: a refusal fails its reader and a later reader can ask again`, async () => {
 		const fx = fixture(version);
 		const pending = fx.broadcast.track("video").fetchGroup(1n);
@@ -211,8 +236,7 @@ for (const version of VERSIONS) {
 		const { stream } = await fx.fetch();
 		await stream.writer.u53(RequestError.id);
 		await new RequestError({ errorCode: 0x10, reasonPhrase: "missing" }).encode(stream.writer, version);
-		expect(await failed).toBeInstanceOf(Error);
-		expect((await failed).message).toContain("missing");
+		expect(await failed).toEqual(new Error("does_not_exist (code=16) missing"));
 		const retry = fx.broadcast.track("video").fetchGroup(1n);
 		const second = await fx.fetch(true);
 		await fx.answer(second.stream, 1n);
@@ -413,6 +437,21 @@ for (const version of VERSIONS) {
 		group.close();
 	});
 
+	// End Location is the range covered, not the last object sent, on every draft: timestamp Object
+	// IDs skip ticks, so a stream that FINs after the last object below it ends the group cleanly.
+	// Mirrors the Rust `a_group_fetch_stays_within_its_end_location`.
+	test(`${version}: a FETCH that FINs before its End Location keeps what it sent`, async () => {
+		const fx = fixture(version);
+		const pending = fx.broadcast.track("video").fetchGroup(4n);
+		await fx.status();
+		const { stream, request } = await fx.fetch();
+		await fx.answer(stream, 4n, 5n);
+		await fx.data(request.requestId, [4n], ["a"]);
+		const group = await pending;
+		expect(await payloads(group)).toEqual(["4a"]);
+		group.close();
+	});
+
 	test(`${version}: an End of Range may name a 62-bit Object ID`, async () => {
 		const fx = fixture(version);
 		const reader = fx.broadcast.track("video").subscribe(ranges(1n, 3n));
@@ -453,7 +492,7 @@ for (const version of VERSIONS) {
 
 for (const ietf of [undefined, Version.DRAFT_18]) {
 	test(`live metadata alone does not turn its pending data into a cache miss (${ietf ?? "lite"})`, async () => {
-		const producer = new TrackProducer("video").accept({ ietf });
+		const producer = new TrackProducer("video", { ietf });
 		hooks.receiveTrack(producer);
 		hooks.reportedGroup(producer, 5n);
 		const requests = producer.requests();
@@ -524,61 +563,64 @@ test("draft-23: a stream failing after an End of Group keeps the finished group"
 	expect(await payloads(await pending)).toEqual(["a", "b"]);
 });
 
-test("draft-23: standalone FETCH decodes sparse moq-timestamp Object IDs and TIMESTAMP_TIE", async () => {
-	const version = Version.DRAFT_23;
-	const fx = fixture(version);
-	const pending = fx.broadcast.track("video").fetchGroup(1000n);
-	// Answer TRACK_STATUS with ID_TIMESCALE (MILLI).
-	const statusStream = await fx.next();
-	expect(await statusStream.reader.u53()).toBe(TrackStatusRequest.id);
-	await TrackStatusRequest.decode(statusStream.reader, version);
-	await statusStream.writer.u53(TrackStatusOk.id);
-	await new TrackStatusOk({
-		largest: { groupId: 1000n, objectId: 34n },
-		properties: { timescale: Timescale.MILLI },
-	}).encode(statusStream.writer, version);
-	statusStream.writer.close();
+test.each(VERSIONS)(
+	"%p: standalone FETCH decodes sparse moq-timestamp Object IDs and TIMESTAMP_TIE",
+	async (version) => {
+		const fx = fixture(version);
+		const pending = fx.broadcast.track("video").fetchGroup(1000n);
+		// Answer TRACK_STATUS with ID_TIMESCALE (MILLI).
+		const statusStream = await fx.next();
+		expect(await statusStream.reader.u53()).toBe(TrackStatusRequest.id);
+		await TrackStatusRequest.decode(statusStream.reader, version);
+		await statusStream.writer.u53(TrackStatusOk.id);
+		await new TrackStatusOk({
+			largest: { groupId: 1000n, objectId: 34n },
+			properties: { timescale: Timescale.MILLI },
+		}).encode(statusStream.writer, version);
+		statusStream.writer.close();
 
-	const { stream, request } = await fx.fetch();
-	await stream.writer.u53(FetchOk.idFor(version));
-	await new FetchOk({
-		endOfTrack: false,
-		endLocation: { group: 1000n, object: 34n },
-		largest: { group: 1000n, object: 34n },
-		properties: { timescale: Timescale.MILLI },
-	}).encode(stream.writer, version);
+		const { stream, request } = await fx.fetch();
+		await stream.writer.u53(FetchOk.idFor(version));
+		await new FetchOk({
+			endOfTrack: false,
+			// Draft-18's End Location is exclusive, later drafts' inclusive.
+			endLocation: { group: 1000n, object: version === Version.DRAFT_18 ? 35n : 34n },
+			largest: { group: 1000n, object: 34n },
+			properties: { timescale: Timescale.MILLI },
+		}).encode(stream.writer, version);
 
-	// Sparse Object IDs: 0 (dts 1000), 33 (dts 1033), 34 with tie=1 (dts 1033).
-	const bytes = await Writer.collect(version, async (writer) => {
-		await writer.u62(request.requestId);
-		await new FetchFrame({ payload: new TextEncoder().encode("f0"), priority: 0 }).encode(
-			writer,
-			{ group: 1000n, object: 0, first: true },
-			version,
-		);
-		await new FetchFrame({ payload: new TextEncoder().encode("f1"), priority: 0 }).encode(
-			writer,
-			{ group: 1000n, object: 33, first: false, previousObject: 0 },
-			version,
-		);
-		await new FetchFrame({ payload: new TextEncoder().encode("f2"), priority: 0, tie: 1n }).encode(
-			writer,
-			{ group: 1000n, object: 34, first: false, previousObject: 33 },
-			version,
-		);
-	});
-	await fx.subscriber.handleFetch(new Reader(undefined, bytes, version));
+		// Sparse Object IDs: 0 (dts 1000), 33 (dts 1033), 34 with tie=1 (dts 1033).
+		const bytes = await Writer.collect(version, async (writer) => {
+			await writer.u62(request.requestId);
+			await new FetchFrame({ payload: new TextEncoder().encode("f0"), priority: 0 }).encode(
+				writer,
+				{ group: 1000n, object: 0, first: true },
+				version,
+			);
+			await new FetchFrame({ payload: new TextEncoder().encode("f1"), priority: 0 }).encode(
+				writer,
+				{ group: 1000n, object: 33, first: false, previousObject: 0 },
+				version,
+			);
+			await new FetchFrame({ payload: new TextEncoder().encode("f2"), priority: 0, tie: 1n }).encode(
+				writer,
+				{ group: 1000n, object: 34, first: false, previousObject: 33 },
+				version,
+			);
+		});
+		await fx.subscriber.handleFetch(new Reader(undefined, bytes, version));
 
-	const group = await pending;
-	const got: { text: string; ms: number }[] = [];
-	for (;;) {
-		const frame = await group.readFrame();
-		if (!frame) break;
-		got.push({ text: new TextDecoder().decode(frame.payload), ms: frame.timestamp.as(Timescale.MILLI) });
-	}
-	expect(got).toEqual([
-		{ text: "f0", ms: 1000 },
-		{ text: "f1", ms: 1033 },
-		{ text: "f2", ms: 1033 },
-	]);
-});
+		const group = await pending;
+		const got: { text: string; ms: number }[] = [];
+		for (;;) {
+			const frame = await group.readFrame();
+			if (!frame) break;
+			got.push({ text: new TextDecoder().decode(frame.payload), ms: frame.timestamp.as(Timescale.MILLI) });
+		}
+		expect(got).toEqual([
+			{ text: "f0", ms: 1000 },
+			{ text: "f1", ms: 1033 },
+			{ text: "f2", ms: 1033 },
+		]);
+	},
+);

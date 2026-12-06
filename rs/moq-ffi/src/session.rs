@@ -108,7 +108,8 @@ pub struct MoqClientTls {
 	pub host_name: Option<String>,
 }
 
-/// QUIC transport tuning, mirroring moq-tokio's QUIC config. Ignored by the WebSocket fallback.
+/// QUIC transport tuning, mirroring moq-tokio's QUIC config. The WebSocket fallback takes only
+/// `max_streams`, `idle_timeout`, `idle_timeout_unlimited`, and `ping_interval`.
 ///
 /// Null fields use the library default, which [`moq_client_defaults`] reports where there is
 /// one; `gso` and `mtu_discovery` leave the choice to the backend.
@@ -120,14 +121,16 @@ pub struct MoqQuicConfig {
 	/// endpoint subscribing to many tracks wants this raised.
 	#[uniffi(default = None)]
 	pub max_streams: Option<u64>,
-	/// How long an idle connection survives before it is dropped; 0 is refused. Null uses 10s.
+	/// How long an idle connection survives before it is dropped; 0 is refused. Null keeps each
+	/// transport's own default, which [`moq_idle_timeout_defaults`] reports; set, it governs the
+	/// WebSocket fallback too.
 	#[uniffi(default = None)]
 	pub idle_timeout: Option<Duration>,
 	/// Never drop an idle connection locally; the peer's idle timeout still applies. Refused
 	/// with `idle_timeout` set.
 	#[uniffi(default = false)]
 	pub idle_timeout_unlimited: bool,
-	/// PING interval; 0 is refused. Null derives it from the idle timeout the peers settle on.
+	/// PING interval; 0 is refused. Null derives it from the effective idle timeout.
 	#[uniffi(default = None)]
 	pub ping_interval: Option<Duration>,
 	/// UDP generic segmentation offload: batches sends into one syscall.
@@ -189,7 +192,7 @@ impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
 		quic.ping_interval = config.ping_interval.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
-		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0);
+		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0.clone());
 		quic.qlog = config.qlog.map(Into::into);
 		quic.keylog = config
 			.keylog
@@ -293,7 +296,8 @@ pub(crate) fn implementation(prefix: Option<&str>) -> Result<String, MoqError> {
 ///
 /// Dialing with it behaves the same as the default. Knobs whose default depends on the backend
 /// (`tls.system_roots`, `quic.gso`, `quic.mtu_discovery`, `quic.congestion_control`) stay null,
-/// as do the ones that are off by default.
+/// as do the ones that are off by default. `quic.idle_timeout` stays null too, since its default
+/// differs per transport and a set value governs both: [`moq_idle_timeout_defaults`] reports each.
 #[uniffi::export]
 pub fn moq_client_defaults() -> MoqClientConfig {
 	let connect = moq_tokio::connect::Config::default();
@@ -309,8 +313,9 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 		resolution_delay: Some(resolved.resolution_delay),
 		quic: MoqQuicConfig {
 			max_streams: Some(quic.max_streams),
-			idle_timeout: quic.idle_timeout,
-			idle_timeout_unlimited: quic.idle_timeout.is_none(),
+			// Unset: QUIC and the WebSocket fallback each keep their own default.
+			idle_timeout: None,
+			idle_timeout_unlimited: false,
 			// Unset: derived from the idle timeout the peers negotiate.
 			ping_interval: quic.ping_interval,
 			..Default::default()
@@ -330,13 +335,32 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 	}
 }
 
+/// The idle timeout each transport uses while `MoqQuicConfig::idle_timeout` is null.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MoqIdleTimeouts {
+	/// Over QUIC.
+	pub quic: Duration,
+	/// Over QMux (WebSocket, TCP, TLS, and Unix sockets).
+	pub qmux: Duration,
+}
+
+/// The idle timeout each transport defaults to, for a settings UI to show without setting
+/// `MoqQuicConfig::idle_timeout`, which would apply one value to both.
+#[uniffi::export]
+pub fn moq_idle_timeout_defaults() -> MoqIdleTimeouts {
+	MoqIdleTimeouts {
+		quic: moq_tokio::quic::DEFAULT_IDLE_TIMEOUT,
+		qmux: moq_tokio::quic::DEFAULT_QMUX_IDLE_TIMEOUT,
+	}
+}
+
 /// The protocol versions offered by default, most preferred first, spelled the way
 /// `MoqClientConfig::versions` takes them.
 ///
 /// Work-in-progress versions are omitted, since they are only offered when pinned by name.
 #[uniffi::export]
 pub fn moq_versions() -> Vec<String> {
-	moq_net::Versions::all().iter().map(ToString::to_string).collect()
+	moq_net::Versions::default().iter().map(ToString::to_string).collect()
 }
 
 /// Parse protocol version names, as `MoqClientConfig::versions` and
@@ -381,7 +405,7 @@ impl Client {
 			connect.bind = Some(bind);
 		}
 		connect.version = parse_versions(&config.versions)?;
-		connect.tokens = parse_tokens(config.tokens)?;
+		let tokens = parse_tokens(config.tokens)?;
 		connect.timeout = bound(config.timeout, config.timeout_unlimited, "timeout")?;
 		connect.race = config.race.map(Into::into);
 		connect.resolution_delay = config.resolution_delay.map(Into::into);
@@ -411,7 +435,8 @@ impl Client {
 			.map_err(|err| MoqError::Config {
 				reason: format!("{err}"),
 			})?
-			.with_reconnect(!config.once);
+			.with_reconnect(!config.once)
+			.with_credentials(tokens);
 
 		Ok(Self {
 			client,
@@ -508,9 +533,14 @@ mod tests {
 			}
 			other => panic!("expected Protocol Unknown(7), got {other:?}"),
 		}
+		// A clean close is the session's own cancel, a shutdown; a stream's CANCELLED is a
+		// peer's code like any other.
+		let clean = map_closed_error(moq_net::Error::Session(moq_net::SessionError::Cancel).into());
+		assert!(matches!(clean, MoqError::Closed), "got {clean:?}");
+		assert!(clean.is_shutdown());
 		assert!(matches!(
-			map_closed_error(moq_net::Error::Cancel.into()),
-			MoqError::Cancelled
+			map_closed_error(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
+			MoqError::Protocol { .. }
 		));
 
 		// A local stop is an expected teardown, not a failed connection: the bindings'
@@ -812,6 +842,8 @@ pub enum MoqConnectionPhase {
 		/// The terminal error, or none after a local close.
 		failure: Option<MoqError>,
 	},
+	/// A phase this version of the bindings cannot name yet.
+	Unknown,
 }
 
 /// One coherent connection lifecycle observation.
@@ -833,18 +865,20 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 			revision: state.revision,
 			connects: state.connects,
 			phase: match state.phase {
-				Phase::Connecting { failure: err } => MoqConnectionPhase::Connecting { failure: failure(err) },
+				Phase::Connecting { failure: err, .. } => MoqConnectionPhase::Connecting { failure: failure(err) },
 				Phase::Connected { version, .. } => MoqConnectionPhase::Connected {
 					version: version.to_string(),
 				},
-				Phase::Disconnected { failure: err } => MoqConnectionPhase::Disconnected { failure: failure(err) },
+				Phase::Disconnected { failure: err, .. } => MoqConnectionPhase::Disconnected { failure: failure(err) },
 				Phase::Migrating {
 					version, failure: err, ..
 				} => MoqConnectionPhase::Migrating {
 					version: version.to_string(),
 					failure: failure(err),
 				},
-				Phase::Closed { failure: err } => MoqConnectionPhase::Closed { failure: failure(err) },
+				Phase::Closed { failure: err, .. } => MoqConnectionPhase::Closed { failure: failure(err) },
+				// A phase this binding doesn't know yet reads as nothing serving.
+				_ => MoqConnectionPhase::Disconnected { failure: None },
 			},
 		}
 	}
@@ -933,7 +967,12 @@ enum Ending {
 		err: MoqError,
 		drain: bool,
 	},
-	Draining(Shutdown),
+	/// [`MoqSession::shutdown`] started a drain; `cancelled` records a later
+	/// [`MoqSession::cancel`], which interrupts it once.
+	Draining {
+		shutdown: Shutdown,
+		cancelled: bool,
+	},
 }
 
 /// A connection that exchanges broadcasts with a peer.
@@ -1021,7 +1060,7 @@ impl Drop for MoqSession {
 		// live in the `closed` task and the connection state, released after
 		// this guard, off-runtime. Close-once dedup then makes those trailing drops no-ops.
 		if matches!(self.ending.get_mut().unwrap(), Ending::Open) {
-			self.teardown(moq_net::Error::Cancel);
+			self.teardown(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 }
@@ -1061,7 +1100,7 @@ impl MoqSession {
 					.and(self.consumer.driver.check())
 					.and(Err(err.clone()));
 			}
-			Ending::Draining(shutdown) => shutdown.clone(),
+			Ending::Draining { shutdown, .. } => shutdown.clone(),
 		};
 		shutdown.finished().await
 	}
@@ -1105,20 +1144,24 @@ impl MoqSession {
 		.await
 	}
 
-	/// Close the session with the given error code, stopping any reconnect loop.
+	/// Close the session with the given error code, stopping any reconnect loop. Only the first
+	/// cancel takes effect: a later one, whatever its code, does nothing.
 	pub fn cancel(&self, code: u32) {
 		let _guard = crate::ffi::enter();
-		// Code 0 is a clean close, which the session itself reports as `Cancel`.
-		let err = match moq_net::SessionError::from_code(code) {
-			moq_net::SessionError::Cancel => moq_net::Error::Cancel,
-			code => code.into(),
-		};
+		// Code 0 is a clean close, which the session itself reports as `Session(Cancel)`: `Closed`.
+		let err: moq_net::Error = moq_net::SessionError::from_code(code).into();
 		let mut ending = self.ending.lock().unwrap();
-		if matches!(*ending, Ending::Open) {
-			*ending = Ending::Cancelled {
-				err: err.clone().into(),
-				drain: false,
-			};
+		match &mut *ending {
+			Ending::Open => {
+				*ending = Ending::Cancelled {
+					err: err.clone().into(),
+					drain: false,
+				}
+			}
+			// The first cancel's code is the one the peer sees, so a later one sends nothing.
+			Ending::Cancelled { .. } | Ending::Draining { cancelled: true, .. } => return,
+			// A cancel still interrupts a drain.
+			Ending::Draining { cancelled, .. } => *cancelled = true,
 		}
 		drop(ending);
 		self.teardown(err);
@@ -1128,7 +1171,7 @@ impl MoqSession {
 
 	/// Request a draining close now; wait for its result with [`closed`](Self::closed).
 	///
-	/// Finish or abort live tracks first. The request survives disposal of this
+	/// Finish or close live tracks first. The request survives disposal of this
 	/// handle or a `closed()` waiter; repeated requests share the same drain.
 	/// `cancel` stays immediate; after it, this drains nothing and `closed()` reports the
 	/// cancel. The name avoids Kotlin's generated `AutoCloseable.close()`, which releases
@@ -1145,7 +1188,7 @@ impl MoqSession {
 				*drain = true;
 				return;
 			}
-			Ending::Draining(_) => return,
+			Ending::Draining { .. } => return,
 		}
 		let result = kio::Producer::new(None);
 		let receiver = result.consume();
@@ -1168,7 +1211,10 @@ impl MoqSession {
 				.write()
 				.unwrap_or_else(|_| unreachable!("the drain owns its completion")) = Some(completed);
 		});
-		*ending = Ending::Draining(Shutdown { result: receiver, task });
+		*ending = Ending::Draining {
+			shutdown: Shutdown { result: receiver, task },
+			cancelled: false,
+		};
 	}
 
 	/// The publish-side origin: where local broadcasts get advertised

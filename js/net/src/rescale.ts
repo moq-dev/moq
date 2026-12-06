@@ -31,7 +31,6 @@ export function rescale(info: { timescale?: Timescale | null }, timestamp: Times
  */
 export function rescaleIn(info: { timescale?: Timescale | null }, timestamp: Timestamp, key: bigint): Timestamp {
 	const rescaled = rescale(info, timestamp);
-	const unscaled = rescaled.key;
-	if (unscaled !== undefined && unscaled !== key) throw new TimestampMismatch();
+	if (rescaled.scale === undefined && BigInt(rescaled.value) !== key) throw new TimestampMismatch();
 	return rescaled;
 }

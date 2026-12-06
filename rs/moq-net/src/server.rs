@@ -5,83 +5,18 @@ use std::num::NonZeroU64;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
+use crate::clock::{Deadlines, Instant};
 use crate::driver::Transport;
 use crate::origin;
-use crate::time::{Deadlines, Instant};
 use crate::transport::poll::Session as _;
 use crate::{
 	ALPN_18, ALPN_20, ALPN_22, ALPN_23, ALPN_LITE, ALPN_LITE_03, ALPN_LITE_04, ALPN_LITE_05, ALPN_LITE_06,
-	ALPN_LITE_07_WIP, Consume, Error, NEGOTIATED, Session, SessionError, Version, Versions,
+	ALPN_LITE_07, Consume, Error, NEGOTIATED, Session, SessionError, Version, Versions,
 	coding::{Closing, Encode, Reader, Stream, Writer},
 	ietf, lite,
 	setup::{self, Role},
 	stats,
 };
-
-/// Tracks admitted connections until their handshake or session ends.
-#[derive(Clone, Debug, Default)]
-pub struct Admission {
-	state: std::sync::Arc<kio::Producer<AdmissionState>>,
-}
-
-#[derive(Debug, Default)]
-struct AdmissionState {
-	active: usize,
-	draining: bool,
-	closed: Option<Instant>,
-}
-
-impl Admission {
-	/// Hold the server active until the returned guard is dropped, or `None` once closed.
-	pub fn enter(&self) -> Option<Admitted> {
-		let mut state = self.state.write().ok()?;
-		state.active += 1;
-		Some(Admitted {
-			state: std::sync::Arc::downgrade(&self.state),
-		})
-	}
-
-	/// Refuse new admissions as soon as every active connection has left.
-	pub fn drain(&self) {
-		let Ok(mut state) = self.state.write() else { return };
-		if state.draining {
-			return;
-		}
-		state.draining = true;
-		if state.active == 0 {
-			state.closed = Some(kio::clock::now());
-			state.close();
-		}
-	}
-
-	/// Resolve with the instant admission closed after every active connection left.
-	#[kio::wrapper]
-	pub fn poll_close(&self, waiter: &kio::Waiter) -> std::task::Poll<Instant> {
-		self.drain();
-		std::task::ready!(self.state.poll_closed(waiter));
-		std::task::Poll::Ready(self.state.read().closed.expect("admission closed"))
-	}
-}
-
-/// Keeps an admitted connection in the server's active set.
-#[derive(Debug)]
-#[must_use]
-pub struct Admitted {
-	// A connection observes its source without keeping it open.
-	state: std::sync::Weak<kio::Producer<AdmissionState>>,
-}
-
-impl Drop for Admitted {
-	fn drop(&mut self) {
-		let Some(source) = self.state.upgrade() else { return };
-		let Ok(mut state) = source.write() else { return };
-		state.active -= 1;
-		if state.draining && state.active == 0 {
-			state.closed = Some(kio::clock::now());
-			state.close();
-		}
-	}
-}
 
 /// How long [`Server`] gives a connection to be accepted, from its arrival through admission,
 /// unless [`Server::with_timeout`] says otherwise. Matches a client's connect timeout, so a
@@ -101,7 +36,6 @@ pub struct Server {
 	timeout: Option<Duration>,
 	receive_window: Option<NonZeroU64>,
 	allocator: Option<crate::bandwidth::Allocator>,
-	keep_alive: Option<crate::transport::KeepAlive>,
 	cost: Option<u64>,
 }
 
@@ -118,7 +52,6 @@ impl Default for Server {
 			timeout: Some(DEFAULT_TIMEOUT),
 			receive_window: None,
 			allocator: None,
-			keep_alive: None,
 			cost: None,
 		}
 	}
@@ -188,8 +121,8 @@ impl Server {
 	/// Offer the `ietf` extension on moq-lite-07, so a hop between relays carries the
 	/// moq-transport state of a track a moq-transport publisher made. Off by default.
 	///
-	/// Behind the `relay` feature: moq-relay's door for its own links, not an API.
-	#[cfg(feature = "relay")]
+	/// The private `_relay` feature enables this for moq-relay's own links.
+	#[cfg(feature = "_relay")]
 	pub fn with_ietf(mut self, ietf: bool) -> Self {
 		self.extensions.ietf = ietf;
 		self
@@ -241,17 +174,6 @@ impl Server {
 		self
 	}
 
-	/// Probe a quiet client and report it [`Stale`](crate::transport::Liveness::Stale) through
-	/// [`Session::liveness`] before closing on it; see [`KeepAlive`](crate::transport::KeepAlive).
-	///
-	/// Started once the caller admits the session ([`Handshake::ok`]), which refuses the session
-	/// with [`Error::KeepAlive`] on a transport that cannot run it. A [`Handshake`] can set its
-	/// own with [`Handshake::with_keep_alive`].
-	pub fn with_keep_alive(mut self, keep_alive: crate::transport::KeepAlive) -> Self {
-		self.keep_alive = Some(keep_alive);
-		self
-	}
-
 	/// Price every session this server accepts, as [`Client::with_cost`](crate::Client::with_cost)
 	/// prices a dialed link: added to the route cost of every announcement the client sends,
 	/// and declared in our SETUP so the client adds it to every announcement we send.
@@ -290,7 +212,7 @@ impl Server {
 		session: Transport,
 		version: lite::Version,
 		client_setup: Option<lite::AcceptedSetup>,
-		peer_node: Option<crate::Hop>,
+		peer_node: crate::NodeId,
 		auth: crate::auth::Link,
 	) -> Result<(Session, crate::Driver), Error> {
 		let (publish, subscribe) = self.stat_tagged_origins();
@@ -341,6 +263,7 @@ impl Server {
 			start.recv_bandwidth,
 			crate::driver::Protocol::Lite(Box::new(start.driver)),
 			crate::session::Handles {
+				peer_node,
 				stats: self.stats.clone(),
 				goaway: start.goaway,
 				auth: start.auth,
@@ -396,7 +319,7 @@ impl Server {
 			origin,
 			token,
 			peer_implementation,
-			assigned_hop: crate::Hop::random(),
+			assigned_node: crate::NodeId::random(),
 			timer: Timer::new(None),
 			auth: crate::auth::Link::new(version.has_auth()),
 			inner: Some(RequestInner {
@@ -475,7 +398,7 @@ impl Server {
 			origin: None,
 			token: None,
 			peer_implementation: None,
-			assigned_hop: crate::Hop::random(),
+			assigned_node: crate::NodeId::random(),
 			timer: Timer::new(None),
 			// Lite 01/02 carry no AUTH.
 			auth: crate::auth::Link::new(false),
@@ -510,7 +433,7 @@ impl Server {
 			origin: options.declared.cluster.hop.filter(|h| *h != crate::Hop::UNKNOWN),
 			token: options.token.clone(),
 			peer_implementation: options.implementation.clone(),
-			assigned_hop: crate::Hop::random(),
+			assigned_node: crate::NodeId::random(),
 			timer: Timer::new(None),
 			// moq-transport carries no AUTH: a token rides the requests that name it.
 			auth: crate::auth::Link::ietf(),
@@ -718,9 +641,9 @@ impl Handshaking {
 								setup: ietf::SetupAccept::new(version),
 							}
 						}
-						Some(alpn @ (ALPN_LITE_07_WIP | ALPN_LITE_06 | ALPN_LITE_05 | ALPN_LITE_04 | ALPN_LITE_03)) => {
+						Some(alpn @ (ALPN_LITE_07 | ALPN_LITE_06 | ALPN_LITE_05 | ALPN_LITE_04 | ALPN_LITE_03)) => {
 							let version = match alpn {
-								ALPN_LITE_07_WIP => lite::Version::Lite07,
+								ALPN_LITE_07 => lite::Version::Lite07,
 								ALPN_LITE_06 => lite::Version::Lite06,
 								ALPN_LITE_05 => lite::Version::Lite05,
 								ALPN_LITE_04 => lite::Version::Lite04,
@@ -886,10 +809,11 @@ pub struct Handshake {
 	origin: Option<crate::Hop>,
 	token: Option<setup::Token>,
 	peer_implementation: Option<String>,
-	/// The identity this session's routes are attributed to for split horizon when the
-	/// peer declares none on the wire; it never enters a hop chain. Fresh per request unless the caller overrides it
+	/// The node id this end assigns the peer: what its routes are attributed to, and the
+	/// identity split horizon uses when the peer declares none on the wire; it never enters
+	/// a hop chain. Fresh per request unless the caller overrides it
 	/// ([`Handshake::with_peer_node`]).
-	assigned_hop: crate::Hop,
+	assigned_node: crate::NodeId,
 	/// The session's auth handle, available before [`Handshake::ok`] so the caller can
 	/// take the peer's token requests before any arrive.
 	auth: crate::auth::Link,
@@ -941,7 +865,7 @@ impl PausedIetf {
 		self,
 		server: Server,
 		runtime: Deadlines,
-		peer_node: Option<crate::Hop>,
+		peer_node: crate::NodeId,
 		auth: crate::auth::Link,
 	) -> Result<(Session, crate::Driver), Error> {
 		let Self {
@@ -986,6 +910,7 @@ impl PausedIetf {
 			None,
 			crate::driver::Protocol::Ietf(protocol),
 			crate::session::Handles {
+				peer_node,
 				stats: server.stats.clone(),
 				goaway,
 				auth,
@@ -1018,7 +943,7 @@ impl PausedNegotiated {
 		self,
 		server: Server,
 		runtime: Deadlines,
-		peer_node: Option<crate::Hop>,
+		peer_node: crate::NodeId,
 		auth: crate::auth::Link,
 	) -> Result<NegotiatedReply, Error> {
 		let Self {
@@ -1070,7 +995,7 @@ struct NegotiatedStart {
 	session: Transport,
 	stream: Stream<Transport, Version>,
 	version: lite::Version,
-	peer_node: Option<crate::Hop>,
+	peer_node: crate::NodeId,
 	auth: crate::auth::Link,
 	publish: Option<origin::Consumer>,
 	subscribe: Option<origin::Producer>,
@@ -1117,6 +1042,7 @@ impl NegotiatedStart {
 			start.recv_bandwidth,
 			crate::driver::Protocol::Lite(Box::new(start.driver)),
 			crate::session::Handles {
+				peer_node,
 				stats: server.stats.clone(),
 				goaway: start.goaway,
 				auth: start.auth,
@@ -1155,17 +1081,22 @@ impl Handshake {
 		self.role
 	}
 
-	/// The identity the peer declared for itself, when the negotiated protocol carries one.
+	/// Returns the Node ID the peer declared for itself, when the negotiated protocol
+	/// carries one.
 	///
 	/// A moq-lite-05+ endpoint declares this when it attaches a publish or subscribe
 	/// origin: its Hop ID, or from moq-lite-07 its Node ID. A moq-transport endpoint
 	/// declares its Hop ID via the MoQ Cluster extension. Older versions and endpoints
 	/// without one return `None`. [`origin::Producer::is_own`] tells whether it is ours.
 	///
-	/// Self-declared, so treat it as a correlation hint rather than an
-	/// authenticated identity: authorize on the token or client certificate.
-	pub fn peer_node(&self) -> Option<std::num::NonZeroU64> {
-		self.origin.and_then(|hop| std::num::NonZeroU64::new(hop.id()))
+	/// This is not the id the session assigns the peer, which
+	/// [`Session::peer_node`] and every route's [`origin::RouteInfo::peer_node`] report:
+	/// that one comes from [`Self::with_peer_node`], or is random, and the two differ
+	/// unless the caller pins the declared id. Self-declared, so treat it as a
+	/// correlation hint rather than an authenticated identity: authorize on the token or
+	/// client certificate.
+	pub fn declared_node(&self) -> Option<crate::NodeId> {
+		self.origin.and_then(|hop| crate::NodeId::new(hop.id()))
 	}
 
 	/// The implementation the client advertised in its SETUP, such as `moq-net-rs/0.3.10`.
@@ -1221,20 +1152,26 @@ impl Handshake {
 		self.configure(|server| server.subscribe = Some(subscribe))
 	}
 
-	/// Assign the hop id this peer's routes are attributed to, overriding the fresh
+	/// Assign the Node ID this peer's routes are attributed to, overriding the fresh
 	/// per-session default.
 	///
 	/// Only for a peer whose identity the server has actually established, such as one
 	/// authenticated by mTLS or a token ([`crate::Client::with_peer_node`] is the
-	/// dialing-side equivalent). An identity the peer declares on the wire still wins.
+	/// dialing-side equivalent). An identity the peer declares on the wire still wins
+	/// for split horizon. The session reports the assigned id from
+	/// [`Session::peer_node`], and so does [`origin::RouteInfo::peer_node`] on every
+	/// version for each route the session lands, when the subscriber origin is a
+	/// [`origin::Link::Peer`] or [`origin::Link::Upstream`] handle. On the default
+	/// [`origin::Link::Local`] origin the session's routes count as entering here and
+	/// report `None`.
 	///
 	/// Two sessions given the same origin are treated as one endpoint: routes learned
 	/// from either are kept off both, and content arriving on either is interchangeable
 	/// with the other's. That is the point when they really are one peer reconnecting or
 	/// running redundant links, and a bug otherwise. Derive it from the authenticated
 	/// identity, never from something coarser like the remote address.
-	pub fn with_peer_node(mut self, node: std::num::NonZeroU64) -> Self {
-		self.assigned_hop = crate::Hop::from(node);
+	pub fn with_peer_node(mut self, node: crate::NodeId) -> Self {
+		self.assigned_node = node;
 		self
 	}
 
@@ -1247,12 +1184,6 @@ impl Handshake {
 	/// Set the session's limits after authorizing the peer and before answering SETUP.
 	pub fn with_limits(self, limits: crate::session::Limits) -> Self {
 		self.configure(|server| server.limits = limits)
-	}
-
-	/// Run `keep_alive` on this session. Overrides any value from the [`Server`] builder; see
-	/// [`Server::with_keep_alive`].
-	pub fn with_keep_alive(self, keep_alive: crate::transport::KeepAlive) -> Self {
-		self.configure(|server| server.keep_alive = Some(keep_alive))
 	}
 
 	/// Price this session's link; see [`Server::with_cost`]. Overrides any value from the
@@ -1390,10 +1321,10 @@ impl Answer {
 			if self.timer.poll(waiter).is_ready() {
 				return Poll::Ready(None);
 			}
-			if let Err(err) = open_window(&server, &paused).and_then(|()| start_keep_alive(&server, &paused)) {
+			if let Err(err) = open_window(&server, &paused) {
 				return Poll::Ready(Some(Err(err)));
 			}
-			let peer_node = Some(self.handshake.assigned_hop);
+			let peer_node = self.handshake.assigned_node;
 			let auth = self.handshake.auth.clone();
 			let started = match paused {
 				PausedHandshake::LiteBare { session, version } => {
@@ -1444,19 +1375,6 @@ fn open_window(server: &Server, paused: &PausedHandshake) -> Result<(), Error> {
 		Ok(()) | Err(crate::transport::LimitsError::Unsupported) => Ok(()),
 		Err(err) => Err(Error::Transport(err.to_string())),
 	}
-}
-
-/// Start the keep-alive before anything answers SETUP, refusing the session on a transport that
-/// cannot run it.
-fn start_keep_alive(server: &Server, paused: &PausedHandshake) -> Result<(), Error> {
-	let Some(keep_alive) = server.keep_alive else {
-		return Ok(());
-	};
-	paused
-		.transport()
-		.0
-		.set_keep_alive(keep_alive)
-		.map_err(Error::KeepAlive)
 }
 
 /// A SETUP reply the peer has not taken yet. Dropped unanswered, it refuses the session with
@@ -1513,7 +1431,7 @@ impl Drop for Handshake {
 	fn drop(&mut self) {
 		if let Some(inner) = self.inner.take() {
 			tracing::warn!("Handshake dropped without ok() or close(); rejecting the session");
-			inner.close(Error::Cancel);
+			inner.close(Error::Stream(crate::StreamError::Cancel));
 		}
 	}
 }
@@ -1530,33 +1448,6 @@ mod tests {
 
 	use crate::ALPN_LITE_05;
 	use bytes::Bytes;
-
-	#[kio::test]
-	async fn admission_closes_at_its_last_drop() {
-		use futures::FutureExt;
-		use std::time::Duration;
-
-		let admission = Admission::default();
-		let first = admission.enter().unwrap();
-		admission.drain();
-		let last = admission.enter().expect("admission stays open while active");
-		kio::clock::sleep(Duration::from_secs(1)).await;
-		drop(first);
-		assert!(admission.close().now_or_never().is_none());
-		kio::clock::sleep(Duration::from_secs(1)).await;
-		let ended = kio::clock::now();
-		drop(last);
-		assert!(admission.enter().is_none(), "last drop did not close admission");
-		kio::clock::sleep(Duration::from_secs(100)).await;
-		assert_eq!(admission.close().await, ended, "the observer changed the close time");
-
-		let admission = Admission::default();
-		let active = admission.enter().unwrap();
-		let source = admission.state.passive();
-		drop(admission);
-		assert!(source.is_closed(), "an active connection kept its source open");
-		drop(active);
-	}
 
 	fn occurrences(log: &crate::lite::test_transport::Log, needle: &[u8]) -> usize {
 		let writes = log.writes.lock().unwrap();
@@ -2124,7 +2015,10 @@ mod tests {
 		for (err, failed) in [
 			(Error::GoingAway, None),
 			(Error::Session(SessionError::Cancel), None),
-			(Error::Unauthorized, Some(stats::Failure::Application)),
+			(
+				Error::Stream(crate::StreamError::Unauthorized),
+				Some(stats::Failure::Application),
+			),
 		] {
 			let registry = stats::Registry::new(Default::default());
 			let session = FakeSession::new(ALPN_22, [ietf_setup(ietf::Version::Draft22, None)]);
@@ -2188,29 +2082,26 @@ mod tests {
 		}
 	}
 
+	/// Every version gates on the SETUP stream before starting, so the path is known at
+	/// authorization time. An empty path is valid on the wire and means the same as omitting
+	/// it, so a client that wants the root doesn't have to special-case the parameter; a
+	/// client that omits the role is bidirectional.
 	#[kio::test]
-	async fn handshake_reads_ietf_path() {
-		// Every draft gates on the SETUP stream before starting, so the
-		// path is known at authorization time just like lite-05.
-		for (alpn, version) in [(ALPN_18, ietf::Version::Draft18), (ALPN_22, ietf::Version::Draft22)] {
-			let session = FakeSession::new(alpn, [ietf_setup(version, Some("/team/room"))]);
+	async fn handshake_reads_the_path() {
+		let room = Some("/team/room");
+		for (alpn, setup, want) in [
+			(ALPN_18, ietf_setup(ietf::Version::Draft18, room), "/team/room"),
+			(ALPN_22, ietf_setup(ietf::Version::Draft22, room), "/team/room"),
+			(ALPN_22, ietf_setup(ietf::Version::Draft22, None), ""),
+			(ALPN_22, ietf_setup(ietf::Version::Draft22, Some("")), ""),
+			(ALPN_LITE_05, lite05_setup(room, None, None), "/team/room"),
+			(ALPN_LITE_05, lite05_setup(None, None, None), ""),
+			(ALPN_LITE_05, lite05_setup(Some(""), None, None), ""),
+		] {
+			let session = FakeSession::new(alpn, [setup]);
 			let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-			assert_eq!(request.path(), "/team/room", "{alpn}");
+			assert_eq!((request.path(), request.role()), (want, None), "{alpn}");
 		}
-	}
-
-	#[kio::test]
-	async fn handshake_ietf_without_path_is_empty() {
-		let session = FakeSession::new(ALPN_22, [ietf_setup(ietf::Version::Draft22, None)]);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "");
-	}
-
-	#[kio::test]
-	async fn handshake_ietf_empty_path_is_accepted() {
-		let session = FakeSession::new(ALPN_22, [ietf_setup(ietf::Version::Draft22, Some(""))]);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "");
 	}
 
 	/// Encode a lite-05 GROUP uni stream header (just the `DataType::Group` tag).
@@ -2223,30 +2114,6 @@ mod tests {
 			)
 			.unwrap();
 		buf
-	}
-
-	#[kio::test]
-	async fn handshake_reads_lite05_path() {
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(Some("/team/room"), None, None)]);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "/team/room");
-		assert_eq!(request.role(), None, "a client that omits the role is bidirectional");
-	}
-
-	#[kio::test]
-	async fn handshake_lite05_without_path_is_empty() {
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "");
-	}
-
-	#[kio::test]
-	async fn handshake_lite05_empty_path_is_accepted() {
-		// An empty path is valid on the wire and means the same as omitting it, so a
-		// client that wants the root doesn't have to special-case the parameter.
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(Some(""), None, None)]);
-		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.path(), "");
 	}
 
 	#[kio::test]
@@ -2351,7 +2218,7 @@ mod tests {
 		let hop = Hop::new(42).unwrap();
 		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, Some(hop))]);
 		let request = Server::new().handshake(kio::clock::now(), session).await.unwrap();
-		assert_eq!(request.peer_node(), Some(std::num::NonZeroU64::new(42).unwrap()));
+		assert_eq!(request.declared_node(), crate::NodeId::new(42));
 	}
 
 	#[kio::test]
@@ -2369,7 +2236,7 @@ mod tests {
 			origin: None,
 			token: None,
 			peer_implementation: None,
-			assigned_hop: Hop::random(),
+			assigned_node: crate::NodeId::random(),
 			auth: crate::auth::Link::ietf(),
 			timer: Timer::new(None),
 			inner: Some(RequestInner {
@@ -2395,7 +2262,7 @@ mod tests {
 				}),
 			}),
 		};
-		let assigned = request.assigned_hop;
+		let assigned = Hop::from(request.assigned_node);
 
 		let mut echoed_hops = crate::Hops::new();
 		echoed_hops.push(crate::Hop::UNKNOWN).unwrap();
@@ -2415,7 +2282,7 @@ mod tests {
 			.unwrap();
 
 		let (session, driver) = request.ok().await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 
 		for _ in 0..100 {
 			if occurrences(&log, b"local-route") > 0 {

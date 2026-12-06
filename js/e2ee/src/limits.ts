@@ -1,17 +1,14 @@
-/** Profile string, also the HKDF salt. */
-export const PROFILE = "moq-e2ee-01-wip";
-
 /** HKDF info prefix for opaque broadcast paths. */
-export const PATH_LABEL = "moq-e2ee-01-wip path";
+export const PATH_LABEL = "moq-e2ee-01 path";
 
 /** HKDF info prefix for the HMAC-SHA-256 key that derives physical name nonces. */
-export const NAME_MAC_LABEL = "moq-e2ee-01-wip name-mac";
+export const NAME_MAC_LABEL = "moq-e2ee-01 name-mac";
 
 /** HKDF info prefix for the AES-128-GCM key that seals physical names. */
-export const NAME_KEY_LABEL = "moq-e2ee-01-wip name-key";
+export const NAME_KEY_LABEL = "moq-e2ee-01 name-key";
 
 /** HKDF info prefix for AEAD keys. */
-export const KEY_LABEL = "moq-e2ee-01-wip key";
+export const KEY_LABEL = "moq-e2ee-01 key";
 
 /** AES-GCM tag length in bytes. */
 export const TAG_LEN = 16;
@@ -34,17 +31,17 @@ export const NAME_BLOCK = 16;
 /** Broadcast secret length in bytes. */
 export const SECRET_LEN = 32;
 
-/** `Number.MAX_SAFE_INTEGER`: the group and kid bound. */
+/** `Number.MAX_SAFE_INTEGER`: the group, timestamp, and kid bound. */
 export const MAX_U53 = Number.MAX_SAFE_INTEGER;
 
 /** The frame bound: the nonce's 32-bit half. */
 export const MAX_U32 = 0xffff_ffff;
 
-/** Maximum AEAD invocations per key (`2^24`). */
-export const MAX_INVOCATIONS = 2 ** 24;
-
-/** Maximum plaintext bytes per key (`2^36`). */
-export const MAX_PLAINTEXT_BYTES = 2 ** 36;
+/**
+ * A datagram's key index is its timestamp shifted right by this many bits, so one key covers at
+ * most `2^16` datagrams.
+ */
+export const DATAGRAM_KEY_SHIFT = 16;
 
 /** Interoperable grouped-frame payload cap matching moq-net: 32 MiB. */
 export const MAX_GROUPED_PAYLOAD = 32 * 1024 * 1024;
@@ -67,5 +64,5 @@ export const MAX_DATAGRAM_PLAINTEXT = MAX_DATAGRAM_PAYLOAD - TAG_LEN;
 /** Datagram duplicate suppression window: how many of the greatest opened timestamps are held. */
 export const DATAGRAM_WINDOW = 1024;
 
-/** Maximum length of a `bytes` field: context, epoch, or semantic name. */
+/** Maximum length of a `bytes` field: context, broadcast, or semantic name. */
 export const MAX_BYTES = 0xffff;

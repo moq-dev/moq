@@ -255,8 +255,8 @@ impl Topology {
 		if let Some(pair) = self.routes[index].take() {
 			match self.routes.iter().any(Option::is_some) {
 				true => {
-					pair.server.abort(Error::Cancel);
-					pair.client.abort(Error::Cancel);
+					pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+					pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 				}
 				false => self.routes[index] = Some(pair),
 			}
@@ -456,7 +456,7 @@ async fn churn(version: &str) {
 /// Routes carry the publisher's identity, so subscriptions resume across them.
 #[kio::test]
 async fn catalog_churn_lite_07() {
-	churn("moq-lite-07-wip").await;
+	churn("moq-lite-07").await;
 }
 
 /// No identity on the wire: a route change ends subscriptions, which must fail loudly.

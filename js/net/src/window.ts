@@ -41,9 +41,9 @@ function checkStart(value: unknown): Start | undefined {
 		const live = (value as { live: unknown }).live;
 		if (typeof live !== "object" || live === null) throw new TypeError("a live range start must be { min, max }");
 		const { min, max } = live as { min: unknown; max?: unknown };
-		if (min !== null && !(min instanceof Duration))
+		if (min !== null && !Duration.is(min))
 			throw new TypeError("a live range start's min must be a Duration or null");
-		if (max !== undefined && max !== null && !(max instanceof Duration))
+		if (max !== undefined && max !== null && !Duration.is(max))
 			throw new TypeError("a live range start's max must be a Duration or null");
 		return {
 			live: {
@@ -619,11 +619,11 @@ export interface Holdings {
 	/**
 	 * Where a live join holding a nonzero `min` behind the live edge, ending at `end`, starts for a
 	 * range whose groups go stale past `budget` (see {@link containing}). Only an upstream's answer
-	 * recorded after tick `since`, under a budget at least as wide, counts: its publisher starts a
-	 * join past the groups its max expired, which a wider reader still wants. Undefined while it
-	 * can't tell yet: nothing held
-	 * measures the live edge, or a relay copy waits on upstream to answer for it. Absent where the
-	 * hop leaves its ranges to the copies it follows. Mirrors the Rust `Holdings::join`.
+	 * recorded after tick `since`, under a budget at least as wide, counts: a relay answering it
+	 * starts no lower than the groups its own copy's max age bound expired, which a wider reader still
+	 * wants. Undefined while it can't tell yet: nothing held measures the live edge, or a relay copy
+	 * waits on upstream to answer for it. Absent where the hop leaves its ranges to the copies it
+	 * follows. Mirrors the Rust `Holdings::join`.
 	 */
 	join?(min: Duration | null, end: bigint | undefined, budget: number, since: number): Join | undefined;
 	/**
@@ -1218,6 +1218,11 @@ export class Window {
 	start(): bigint | undefined {
 		if (this.pending || this.#reaching.size > 0 || this.#unnamed > 0) return undefined;
 		return this.#named.first();
+	}
+
+	/** Where the run in range reaching past every group starts, undefined when none does. A live join that waits runs from 0. */
+	openFrom(): bigint | undefined {
+		return this.pending ? 0n : this.#groups.openFrom();
 	}
 
 	/** The exclusive end past every group in range, undefined when one stays open or a start waits. Nothing in range ends at 0. */

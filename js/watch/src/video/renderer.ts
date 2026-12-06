@@ -1,7 +1,7 @@
 import { Duration } from "@moq/clock";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
 import * as Video from "@moq/video";
-import type { Decoder } from "./decoder";
+import type { Decoder } from "./decoder.ts";
 
 // Fraction of the canvas that must intersect the viewport before it counts as visible.
 const INTERSECTION_THRESHOLD = 0.01;
@@ -36,7 +36,13 @@ export type RendererOutput = {
 	timestamp: Getter<Duration | undefined>;
 	/** Whether the canvas should currently download per the configured distance and tab focus. */
 	visible: Getter<boolean>;
-	/** Why drawing stopped, or undefined while healthy. See {@link Video.RendererOutput.error}. */
+	/**
+	 * Why drawing stopped, or undefined while healthy. Branch on its `name`:
+	 *
+	 * - `"NotSupportedError"`: `"webgpu"` was requested where WebGPU cannot render a `VideoFrame`.
+	 * - `"InvalidStateError"`: the canvas cannot be drawn to anymore, because the GPU went away with
+	 *   no replacement or the canvas already holds another kind of context. Pass a fresh canvas to recover.
+	 */
 	error: Getter<Error | undefined>;
 };
 

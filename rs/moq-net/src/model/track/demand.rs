@@ -166,7 +166,7 @@ struct RefusedTime {
 /// A pending request for a group past every key written.
 struct Pending {
 	/// When it takes effect: at once, or once the track's refresh interval has passed.
-	at: crate::time::Instant,
+	at: crate::clock::Instant,
 	/// [`super::Refreshing`] callers waiting for it to be sent. The last to drop before then
 	/// withdraws it, unless it is `kept`.
 	callers: usize,
@@ -405,7 +405,7 @@ impl Subscriptions {
 
 	/// The lowest group start consumers want at `now`, whether or not anyone consumes: the
 	/// next free key while a due refresh is pending.
-	pub(super) fn wanted(&self, now: crate::time::Instant) -> u64 {
+	pub(super) fn wanted(&self, now: crate::clock::Instant) -> u64 {
 		match self.refresh.as_ref().is_some_and(|pending| pending.at <= now) {
 			true => self.next.max(self.wanted),
 			false => self.wanted,
@@ -414,18 +414,18 @@ impl Subscriptions {
 
 	/// Whether consumers want a group past every key written at `now`: the first group of
 	/// a track, or a due refresh.
-	pub(super) fn asking(&self, now: crate::time::Instant) -> bool {
+	pub(super) fn asking(&self, now: crate::clock::Instant) -> bool {
 		self.wanted(now) >= self.next
 	}
 
 	/// When a deferred refresh takes effect, if one is pending and not due at `now`.
-	pub(super) fn deferred(&self, now: crate::time::Instant) -> Option<crate::time::Instant> {
+	pub(super) fn deferred(&self, now: crate::clock::Instant) -> Option<crate::clock::Instant> {
 		self.refresh.as_ref().map(|pending| pending.at).filter(|at| *at > now)
 	}
 
 	/// What serves the track read the group asked for at `now`: a due refresh is sent,
 	/// waking its callers.
-	pub(super) fn sent(&mut self, now: crate::time::Instant) -> kio::WaiterList {
+	pub(super) fn sent(&mut self, now: crate::clock::Instant) -> kio::WaiterList {
 		match &mut self.refresh {
 			Some(pending) if pending.at <= now && !pending.sent => {
 				pending.sent = true;
@@ -443,13 +443,13 @@ impl Subscriptions {
 
 	/// Ask for a group past every key written, taking effect at `at`, as a request nobody
 	/// withdraws. Requests while one is pending coalesce into it, the earliest taking effect.
-	pub(super) fn refresh(&mut self, at: crate::time::Instant) -> kio::WaiterList {
+	pub(super) fn refresh(&mut self, at: crate::clock::Instant) -> kio::WaiterList {
 		self.pend(at, true)
 	}
 
 	/// [`Self::refresh`] for a caller that waits for it to be sent and may withdraw it,
 	/// returning where the caller stands. One joining a request already sent is done.
-	pub(super) fn request(&mut self, at: crate::time::Instant) -> (Requested, kio::WaiterList) {
+	pub(super) fn request(&mut self, at: crate::clock::Instant) -> (Requested, kio::WaiterList) {
 		if self.refresh.as_ref().is_some_and(|pending| pending.sent) {
 			return (Requested::Done, Default::default());
 		}
@@ -457,7 +457,7 @@ impl Subscriptions {
 		(Requested::Waiting(self.epoch), wakes)
 	}
 
-	fn pend(&mut self, at: crate::time::Instant, kept: bool) -> kio::WaiterList {
+	fn pend(&mut self, at: crate::clock::Instant, kept: bool) -> kio::WaiterList {
 		let fresh = self.refresh.is_none();
 		let pending = self.refresh.get_or_insert(Pending {
 			at,

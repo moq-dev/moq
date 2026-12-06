@@ -29,7 +29,7 @@ pub use group::{Group, Member, Spawner, Workers};
 #[non_exhaustive]
 pub struct Config {
 	/// How many workers to run, each with a thread and a socket of its own.
-	pub count: u16,
+	pub count: std::num::NonZeroU16,
 
 	/// Pin each worker to a CPU core, defaulting to off.
 	///
@@ -45,7 +45,7 @@ pub struct Config {
 
 impl Config {
 	/// `count` workers, unpinned.
-	pub fn new(count: u16) -> Self {
+	pub fn new(count: std::num::NonZeroU16) -> Self {
 		Self { count, pin: false }
 	}
 
@@ -53,7 +53,8 @@ impl Config {
 	/// the most a group can steer packets to.
 	pub fn auto() -> Self {
 		let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-		let max = moq_sock::shard::MAX_SHARDS;
-		Self::new(u16::try_from(cores).map_or(max, |cores| cores.min(max)))
+		let max = kuic_sock::shard::MAX_SHARDS;
+		let count = u16::try_from(cores).map_or(max, |cores| cores.min(max));
+		Self::new(std::num::NonZeroU16::new(count).expect("at least one core"))
 	}
 }

@@ -117,7 +117,7 @@ export function mount(root: ShadowRoot, connection: Moq.Connection): () => void 
 		effect.cleanup(() => announced.close());
 		effect.spawn(async () => {
 			for (;;) {
-				const entry = await effect.race(announced.next());
+				const entry = await effect.race([announced.next()]);
 				if (!entry) break;
 
 				// Other broadcasts under the prefix name no camera.

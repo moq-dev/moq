@@ -2,12 +2,15 @@
 //! demand.
 
 use kio::clock::Wall;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared, WeakShared};
 use hang::catalog::{AudioConfig, Clock, Reference, VideoConfig};
 use moq_mux::container::fmp4::Muxer;
 
@@ -139,19 +142,102 @@ struct Media {
 
 struct Handle {
 	binding: Arc<moq_mux::Binding>,
-	/// The query pinning the track instance. Even an info query creates publisher demand,
-	/// so a lazy rendition holds it only while serving media.
-	track: Option<moq_net::track::Resolving>,
+	/// The query pinning the track instance. Even an info query creates publisher demand, so a
+	/// lazy rendition holds it only while serving media.
+	capture: Capture,
+}
+
+/// A rendition's query on its track.
+#[allow(clippy::large_enum_variant, reason = "one per rendition, held in place")]
+enum Capture {
+	/// Nothing asked yet, a lazy rendition released it, or the lookup failed: the next read
+	/// looks the track up again.
+	Idle,
+	/// The query, through the binding, which follows a cold claim onto its job until it answers.
+	Capturing {
+		opening: moq_mux::binding::Open<Query>,
+		/// The last query that failed, kept since End refuses any later lookup so reads of the
+		/// track still see its failure.
+		failed: Arc<Mutex<Option<(moq_net::broadcast::Consumer, moq_net::track::Resolving)>>>,
+	},
+	/// The query and the broadcast it answered on, pinning that track instance.
+	Ready {
+		broadcast: moq_net::broadcast::Consumer,
+		resolving: moq_net::track::Resolving,
+	},
+}
+
+/// Queries a track's info, answering with the query itself, which pins the instance.
+struct Query {
+	broadcast: moq_net::broadcast::Consumer,
+	resolving: Option<moq_net::track::Resolving>,
+	failed: Arc<Mutex<Option<(moq_net::broadcast::Consumer, moq_net::track::Resolving)>>>,
+}
+
+impl kio::Task for Query {
+	type Output = moq_net::Result<moq_net::track::Resolving>;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		let resolving = self.resolving.as_ref().expect("answers once");
+		let answer = ready!(resolving.poll_ok(waiter));
+		let resolving = self.resolving.take().expect("answers once");
+		Poll::Ready(match answer {
+			Ok(_) => Ok(resolving),
+			Err(err) => {
+				*self.failed.lock().expect("failed lock poisoned") = Some((self.broadcast.clone(), resolving));
+				Err(err)
+			}
+		})
+	}
 }
 
 impl Handle {
-	fn capture(&mut self, broadcast: &moq_net::broadcast::Consumer, name: &str) {
-		if self.track.is_none()
-			&& let Ok(track) = broadcast.track(name)
-		{
-			// The lookup is lazy: the query installs the identity, and reads pin to it through
-			// the query, since End may refuse any lookup made after this one.
-			self.track = Some(track.info().into_inner());
+	/// Query track `name` through the binding, until it answers or fails. The lookup is made on
+	/// the first poll: the query installs the identity, and reads pin to it through the query,
+	/// since End may refuse any lookup made after this one.
+	fn poll_capture(&mut self, name: &str, waiter: &kio::Waiter) -> Poll<()> {
+		loop {
+			match &mut self.capture {
+				Capture::Idle => {
+					let failed = Arc::new(Mutex::new(None));
+					let slot = failed.clone();
+					let track = name.to_string();
+					let opening = self
+						.binding
+						.open(move |broadcast| {
+							// Clear any prior attempt's failure before looking up on a new pin, so
+							// a refused lookup on the replacement never reuses the old broadcast's
+							// failed query.
+							*slot.lock().expect("failed lock poisoned") = None;
+							let track = broadcast.track(&track)?;
+							Ok(Query {
+								broadcast: broadcast.clone(),
+								resolving: Some(track.info().into_inner()),
+								failed: slot.clone(),
+							})
+						})
+						.into_inner();
+					self.capture = Capture::Capturing { opening, failed };
+				}
+				Capture::Capturing { opening, failed } => {
+					let result = ready!(opening.poll_ok(waiter));
+					let failed = failed.lock().expect("failed lock poisoned").take();
+					self.capture = match result {
+						Ok((broadcast, resolving)) => Capture::Ready { broadcast, resolving },
+						// The binding settled on the broadcast the query failed on, so reads go
+						// through that query and see its failure, as any read of the track does.
+						Err(_) => match failed {
+							Some((broadcast, resolving)) => Capture::Ready { broadcast, resolving },
+							// The lookup itself was refused: the next read tries again.
+							None => {
+								self.capture = Capture::Idle;
+								return Poll::Ready(());
+							}
+						},
+					};
+				}
+				Capture::Ready { .. } => return Poll::Ready(()),
+			}
 		}
 	}
 }
@@ -166,10 +252,11 @@ impl Media {
 		let rel = reference.broadcast();
 		let mut handle = Handle {
 			binding: Arc::new(source.bind(rel)?),
-			track: None,
+			capture: Capture::Idle,
 		};
-		if !lazy && let Poll::Ready(Ok(broadcast)) = handle.binding.poll_broadcast(&kio::Waiter::noop()) {
-			handle.capture(&broadcast, track);
+		if !lazy {
+			// Ask for the track now: an eager rendition pins it as soon as it answers.
+			let _ = handle.poll_capture(track, &kio::Waiter::noop());
 		}
 		Ok(Self {
 			lazy,
@@ -195,15 +282,23 @@ impl Media {
 	/// Register the bound broadcast's close and retain its track before new lookups are refused.
 	fn poll_sync(&self, waiter: &kio::Waiter, window: &segments::Producer) -> Arc<moq_mux::Binding> {
 		let mut handle = self.handle.lock().expect("media lock poisoned");
-		if let Poll::Ready(Ok(broadcast)) = handle.binding.poll_broadcast(waiter) {
-			if !self.lazy {
-				handle.capture(&broadcast, &self.track);
+		if !self.lazy && handle.binding.poll_broadcast(waiter).is_ready() {
+			let _ = handle.poll_capture(&self.track, waiter);
+		}
+		// Closed for good: a cold claim's broadcast closing hands off to its job instead. Once
+		// `Capture::Ready` holds a broadcast, watch that captured broadcast directly so a failed
+		// query on a provisional binding still ends the rendition when its broadcast closes.
+		let closed = match &handle.capture {
+			Capture::Ready { broadcast, .. } => broadcast.poll_closed(waiter).is_ready(),
+			_ => {
+				matches!(handle.binding.poll_broadcast(waiter), Poll::Ready(Ok(_)))
+					&& handle.binding.poll_closed(waiter).is_ready()
 			}
-			if self.sibling && broadcast.poll_closed(waiter).is_ready() {
-				// End and Restart both drain only the pinned identity. Looking its path up again
-				// could serve a replacement under the old track's rows.
-				window.end();
-			}
+		};
+		if self.sibling && closed {
+			// End and Restart both drain only the pinned identity. Looking its path up again
+			// could serve a replacement under the old track's rows.
+			window.end();
 		}
 		handle.binding.clone()
 	}
@@ -212,7 +307,9 @@ impl Media {
 	fn refusal(&self) -> Option<crate::Error> {
 		let handle = self.handle.lock().expect("media lock poisoned");
 		match handle.binding.poll_broadcast(&kio::Waiter::noop()) {
-			Poll::Ready(Err(err @ moq_mux::Error::Moq(moq_net::Error::Unauthorized))) => Some(err.into()),
+			Poll::Ready(Err(err @ moq_mux::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)))) => {
+				Some(err.into())
+			}
 			_ => None,
 		}
 	}
@@ -233,8 +330,9 @@ impl Media {
 		// The bind can be refused while this read waits. Preserve that exact identity's
 		// authorization error; other failed or disconnected references stay missing.
 		if track.is_none()
-			&& let Poll::Ready(Err(err @ moq_mux::Error::Moq(moq_net::Error::Unauthorized))) =
-				binding.poll_broadcast(&kio::Waiter::noop())
+			&& let Poll::Ready(Err(
+				err @ moq_mux::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)),
+			)) = binding.poll_broadcast(&kio::Waiter::noop())
 		{
 			return Poll::Ready(Err(err.into()));
 		}
@@ -246,12 +344,15 @@ impl Media {
 		binding: &moq_mux::Binding,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<(moq_net::broadcast::Consumer, moq_net::track::Consumer)>> {
-		let Ok(broadcast) = std::task::ready!(binding.poll_broadcast(waiter)) else {
+		if std::task::ready!(binding.poll_broadcast(waiter)).is_err() {
 			return Poll::Ready(None);
-		};
+		}
 		let mut handle = self.handle.lock().expect("media lock poisoned");
-		handle.capture(&broadcast, &self.track);
-		Poll::Ready(handle.track.as_ref().map(|query| (broadcast, query.track())))
+		ready!(handle.poll_capture(&self.track, waiter));
+		Poll::Ready(match &handle.capture {
+			Capture::Ready { broadcast, resolving } => Some((broadcast.clone(), resolving.track())),
+			_ => None,
+		})
 	}
 
 	/// Resolve the pinned track's addressing before constructing a media read.
@@ -298,6 +399,7 @@ fn normalize_audio(config: &AudioConfig) -> AudioConfig {
 	config.jitter = None;
 	config.delay = None;
 	config.label = None;
+	config.lang = None;
 	config.enabled = true;
 	config
 }
@@ -470,7 +572,17 @@ pub struct Rendition {
 	building: Building,
 	/// The background init build; ends when the rendition drops.
 	build: Mutex<Option<Owner>>,
+	/// Each segment being fetched, by its run and row, so concurrent requests for one segment
+	/// share one group fetch and one transmux. Weak, so the fetch ends once nobody waits on it.
+	fetching: Mutex<HashMap<FetchKey, WeakShared<Fetched>>>,
 }
+
+/// A segment fetch any number of requests await, driven by whichever polls it.
+type Fetched = BoxFuture<'static, Result<Option<Bytes>>>;
+
+/// A segment's run, track tag, number, and first group: a restart or a reset window reuses tags
+/// and numbers for other groups, whose requests must never join this fetch.
+type FetchKey = (Option<Arc<str>>, Arc<str>, u64, Option<u64>);
 
 #[derive(Default)]
 struct Watcher {
@@ -580,7 +692,7 @@ impl kio::Task for Idle {
 		if watcher.requests != 0 || rendition.live.finished() {
 			return Poll::Ready(());
 		}
-		rendition.media.handle.lock().expect("media lock poisoned").track.take();
+		rendition.media.handle.lock().expect("media lock poisoned").capture = Capture::Idle;
 		watcher.media.take();
 		// A resumed watcher never rewrites already-addressed segments or lists a partial segment
 		// it had open when the last player left.
@@ -736,6 +848,7 @@ impl Rendition {
 			run: kio::Producer::default(),
 			building: Building::default(),
 			build: Mutex::new(None),
+			fetching: Mutex::default(),
 		})
 	}
 
@@ -780,6 +893,7 @@ impl Rendition {
 			run: kio::Producer::default(),
 			building: Building::default(),
 			build: Mutex::new(None),
+			fetching: Mutex::default(),
 		})
 	}
 
@@ -1271,7 +1385,10 @@ impl Rendition {
 	/// Whether a track query pins this rendition's media identity.
 	#[cfg(all(test, feature = "server"))]
 	pub(crate) fn pinned(&self) -> bool {
-		self.media.handle.lock().expect("media lock poisoned").track.is_some()
+		matches!(
+			self.media.handle.lock().expect("media lock poisoned").capture,
+			Capture::Capturing { .. } | Capture::Ready { .. }
+		)
 	}
 
 	/// Poll until the broadcast serving this rendition's media settles: `true` once it resolved,
@@ -1581,20 +1698,72 @@ impl Rendition {
 	/// Only the current run's URLs are served: `None` when `id` names another
 	/// [generation](super::Broadcaster::set_generation), since a restart reuses segment numbers
 	/// and another run's URL would name different bytes.
-	pub async fn segment(&self, id: &segments::Id) -> Result<Option<Bytes>> {
+	///
+	/// Concurrent requests for one segment, under either of its names, share one group fetch and
+	/// one transmux.
+	pub async fn segment(self: &Arc<Self>, id: &segments::Id) -> Result<Option<Bytes>> {
 		// A predecessor's segments still listed, its cut among them, are muxed under its config. A
 		// config that returns gets its tag back, but the identities' segment numbers never overlap.
 		let owner = self
 			.lineage()
 			.into_iter()
-			.find(|rendition| rendition.live.holds(&id.tag, id.at));
-		let owner = owner.as_deref().unwrap_or(self);
-		let Some(mut fetch) = owner.fetch_own(id)? else {
+			.find(|rendition| rendition.live.holds(&id.tag, id.at))
+			.unwrap_or_else(|| self.clone());
+		let Some(fetch) = owner.fetch_own(id)? else {
 			return Ok(None);
 		};
-		let segment = kio::wait(|waiter| fetch.poll(owner, waiter)).await?;
+		// Each request authorized and matched the run above, and matches it again below.
+		let segment = owner.coalesce(id, fetch).await?;
 		// A generation change while fetching may have swapped the rows under the lookup.
 		Ok(segment.filter(|_| owner.generation().as_deref() == id.generation.as_deref()))
+	}
+
+	/// The fetch of `fetch`'s row already under way, else `fetch` itself, shared with every later
+	/// request for the row until the last one waiting on it drops.
+	fn coalesce(self: &Arc<Self>, id: &segments::Id, fetch: Fetch) -> Shared<Fetched> {
+		let row = fetch.row();
+		let key = (
+			id.generation.as_deref().map(Arc::from),
+			Arc::from(id.tag.as_str()),
+			row.segment,
+			row.groups.first(),
+		);
+		let mut fetching = self.fetching.lock().expect("fetching lock poisoned");
+		if let Some(shared) = fetching.get(&key).and_then(WeakShared::upgrade) {
+			return shared;
+		}
+		// Forget the fetches nobody awaits any more, so the map holds only those under way.
+		fetching.retain(|_, fetch| fetch.upgrade().is_some());
+		let rendition = self.clone();
+		let mut fetch = fetch;
+		let shared = async move { kio::wait(|waiter| fetch.poll(&rendition, waiter)).await }
+			.boxed()
+			.shared();
+		if let Some(weak) = shared.downgrade() {
+			fetching.insert(key, weak);
+		}
+		shared
+	}
+
+	/// Ready once the window lists the segment `id` names, or never will: it lists a later
+	/// segment of that track, stops listing, or `id` names another generation. A server that just
+	/// started following a broadcast indexes its renditions one by one, so a URL another server
+	/// listed may name a segment this one has yet to index. Bounding the wait is the caller's
+	/// policy.
+	#[cfg(feature = "server")]
+	#[kio::wrapper]
+	pub(crate) fn poll_indexed(&self, waiter: &kio::Waiter, id: &segments::Id) -> Poll<()> {
+		if self.generation().as_deref() != id.generation.as_deref() {
+			return Poll::Ready(());
+		}
+		// A predecessor's segment this playlist lists is indexed, as `segment` finds it, and one
+		// still listing may index it yet.
+		for rendition in self.lineage() {
+			if rendition.live.poll_holds(waiter, &id.tag, id.at).is_ready() {
+				return Poll::Ready(());
+			}
+		}
+		self.live.poll_indexed(waiter, &id.tag, id.at)
 	}
 
 	/// The fetch of the segment `id` names among this identity's own rows; see
@@ -1644,8 +1813,7 @@ enum Fetching {
 	Groups {
 		_binding: Arc<moq_mux::Binding>,
 		epoch: u64,
-		broadcast: moq_net::broadcast::Consumer,
-		_track: moq_net::track::Consumer,
+		source: GroupTrack,
 		muxer: Muxer,
 		/// Every group's frames, accumulated into ONE fragment, so duration inference sees each
 		/// frame's true successor. A per-group fragment would mis-time the trailing sample of
@@ -1783,8 +1951,7 @@ impl Fetch {
 					self.state = Fetching::Groups {
 						_binding: binding.clone(),
 						epoch: *epoch,
-						broadcast: source.broadcast,
-						_track: source.track,
+						source,
 						muxer: rendition.muxer()?,
 						frames: Vec::new(),
 						span,
@@ -1794,7 +1961,7 @@ impl Fetch {
 					};
 				}
 				Fetching::Groups {
-					broadcast,
+					source,
 					muxer,
 					frames,
 					span,
@@ -1803,6 +1970,7 @@ impl Fetch {
 					declared,
 					..
 				} => {
+					let broadcast = &source.broadcast;
 					let read = match group {
 						Some(read) => read,
 						None => {
@@ -1812,7 +1980,7 @@ impl Fetch {
 							match ready!(span.poll_group(waiter, sequence, broadcast))? {
 								Ok(next) => {
 									groups.next();
-									group.insert(GroupRead::read(next))
+									group.insert(GroupRead::read(source, next))
 								}
 								Err(miss) => {
 									tracing::warn!(
@@ -1826,7 +1994,7 @@ impl Fetch {
 							}
 						}
 					};
-					let sequence = read.group.start;
+					let sequence = read.sequence;
 					let read = match &mut self.sizing {
 						Some(size) => ready!(read.poll_size(waiter, broadcast, size))?,
 						None => ready!(read.poll(waiter, muxer, broadcast))?.map(|mut read| frames.append(&mut read)),
@@ -2091,6 +2259,15 @@ impl Rendition {
 		kio::wait(|waiter| fetch.poll(self, waiter)).await
 	}
 
+	/// Start fetching the segment `id` names without awaiting it, as a request still under way
+	/// does, or `None` when nothing would be fetched.
+	pub(crate) fn start_segment(self: &Arc<Self>, id: &segments::Id) -> Result<Option<Shared<Fetched>>> {
+		let Some(fetch) = self.fetch_own(id)? else {
+			return Ok(None);
+		};
+		Ok(Some(self.coalesce(id, fetch)))
+	}
+
 	/// Fetch the listed segment numbered `segment`.
 	pub(crate) async fn listed_segment(&self, segment: u64) -> Result<Option<Bytes>> {
 		self.numbered(&self.tag.clone(), segment).await
@@ -2135,7 +2312,8 @@ fn poll_retired(claim: &kio::Consumer<Claim>, waiter: &kio::Waiter) -> Poll<()> 
 /// A segment is listed once a later one starts, which bounds its groups and its `EXTINF`, once its
 /// newest group's GROUP_END reaches the next line, or once the track ends. A later one starts with
 /// the group after it, as soon as a frame of that group passes the next line, so the newest group's
-/// frames are read as they arrive. A watcher joining mid-segment can't know the groups before its
+/// frames are read as they arrive. That group is taken only once the one before it ended or was
+/// given up, so a segment it completes has the content end its fragment reads. A watcher joining mid-segment can't know the groups before its
 /// first, so it lists nothing before the first segment it knows whole (see [`grid::Slot::Media`]):
 /// another edge lists that segment whole, and the same URL must name the same bytes everywhere.
 struct WatchMedia {
@@ -2284,12 +2462,14 @@ impl Follow {
 
 	/// Wait for the newest group to end, so its GROUP_END may complete its segment before its
 	/// successor starts; the segments that completes. A group that failed or declared no end leaves
-	/// its segment to its successor. The fragment's bytes take its end from the group itself when
-	/// fetched (see [`Fetch`]), so they never depend on which arrived first.
+	/// its segment to its successor. Its successor is placed only after this, so the content end
+	/// listed is the one the fragment reads from the group when fetched (see [`Fetch`]): its
+	/// GROUP_END, else the successor's start. An untimed group has no end to wait for, so it is
+	/// left to its successor at once.
 	///
-	/// So does a segment holding an in-band resize: the catalog update declaring it may still
-	/// follow, and a retire hands over only groups no listed segment holds (see
-	/// [`Rendition::handover`]).
+	/// A segment holding an in-band resize is not completed early: the catalog update declaring
+	/// it may still follow, and a retire hands over only groups no listed segment holds (see
+	/// [`Rendition::handover`]). Its content still stops at the declared end.
 	fn poll_end(&mut self, waiter: &kio::Waiter) -> Poll<Vec<grid::Slot>> {
 		let Some((group, scale)) = &mut self.ending else {
 			return Poll::Ready(Vec::new());
@@ -2305,7 +2485,11 @@ impl Follow {
 			.is_some_and(|(resized, first)| resized >= first);
 		let slots = match (end, resizing) {
 			(Some(end), false) => self.grid.end(end),
-			_ => Vec::new(),
+			(Some(end), true) => {
+				self.grid.declare(end);
+				Vec::new()
+			}
+			(None, _) => Vec::new(),
 		};
 		Poll::Ready(slots)
 	}
@@ -2559,9 +2743,13 @@ impl WatchMedia {
 							return Poll::Ready(done);
 						}
 					}
-					// Its end may complete its segment before any later group starts.
-					if let Poll::Ready(slots) = follow.poll_end(waiter)
-						&& !slots.is_empty()
+					// It ends before its successor is taken, so a segment that successor completes
+					// knows whether a GROUP_END stops its content, as the fragment's last sample
+					// reads it. A fetch of that group waits for its end too, so listing waits no
+					// longer than serving would. Its end may complete its segment on its own. The
+					// successor waits in the subscription meanwhile, which skips it if given up on.
+					let slots = ready!(follow.poll_end(waiter));
+					if !slots.is_empty()
 						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
 					{
 						return Poll::Ready(done);
@@ -2585,14 +2773,6 @@ impl WatchMedia {
 						return Poll::Ready(Ok(()));
 					}
 					let first = ready!(group.poll_read_frame(waiter))?;
-					// The group before it is placed by this group's start whether or not its own end
-					// arrived: one left open may never end. Its end only completes a segment early.
-					if let Poll::Ready(slots) = follow.poll_end(waiter)
-						&& !slots.is_empty()
-						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
-					{
-						return Poll::Ready(done);
-					}
 					let Step::First(group) = std::mem::replace(&mut self.step, Step::Next) else {
 						unreachable!("reading the first frame");
 					};
@@ -2601,12 +2781,6 @@ impl WatchMedia {
 					}
 				}
 				Step::End(group, reach) => {
-					let slots = ready!(follow.poll_end(waiter));
-					if !slots.is_empty()
-						&& let Some(done) = follow.list(&self.rendition, slots, None, None, false)
-					{
-						return Poll::Ready(done);
-					}
 					// A declared end says where its content ends without decoding its frames, once
 					// the group is placed: one off the grid is placed by its last frame, as on an edge
 					// without GROUP_END, and its content still stops at the declared end.
@@ -2876,6 +3050,7 @@ fn row(rendition: &Rendition, slot: grid::Slot, broken: bool) -> segments::Row {
 }
 
 /// A bound track, with the addressing its group keys support.
+#[derive(Clone)]
 struct GroupTrack {
 	broadcast: moq_net::broadcast::Consumer,
 	track: moq_net::track::Consumer,
@@ -2884,24 +3059,50 @@ struct GroupTrack {
 
 impl GroupTrack {
 	fn span(&self, first: u64, last: u64) -> Span {
-		let (range, keys) = if self.timed {
-			let range = moq_net::track::Range {
-				start: moq_net::track::Start::Time(first),
-				end: Some(last),
-				order: moq_net::track::Order::Ascending,
-				..Default::default()
-			};
-			(range, None)
-		} else {
-			// A legacy upstream may replay extra retained groups through the shared feed.
-			// The local reader takes only the requested sequence span.
-			// A live budget here would expire a group while the indexer waits out a gap after it.
-			(moq_net::track::Range::ALL, Some(first..=last))
-		};
+		// A scale-less track reads `Start::Time` as a bare group key, so one bounded range serves
+		// both kinds; it also filters what a legacy upstream replays through the shared feed. No
+		// live budget: it would expire a group while the indexer waits out a gap after it.
+		let range = moq_net::track::Range::from(moq_net::track::Start::Time(first))
+			.with_end(last)
+			.with_order(moq_net::track::Order::Ascending);
 		let subscription = moq_net::track::Subscription::default().with_ranges([range]);
 		Span::Subscribing {
 			pending: self.track.subscribe(subscription).into_inner(),
-			keys,
+		}
+	}
+
+	/// Look up the one group starting at `sequence`: by key on a timed track, else through a span
+	/// of just that group.
+	fn lookup(&self, sequence: u64) -> GroupLookup {
+		match self.timed {
+			true => GroupLookup::Fetch(self.track.fetch_group(sequence, None).into_inner()),
+			false => GroupLookup::Subscribe(Box::new(self.span(sequence, sequence))),
+		}
+	}
+}
+
+/// A lookup of one group, by [`GroupTrack::lookup`].
+enum GroupLookup {
+	Fetch(moq_net::track::Fetching),
+	Subscribe(Box<Span>),
+}
+
+impl GroupLookup {
+	/// The group starting at `sequence`, or the error saying it is unservable, as
+	/// [`Span::poll_group`] does.
+	fn poll_group(
+		&mut self,
+		waiter: &kio::Waiter,
+		sequence: u64,
+		broadcast: &moq_net::broadcast::Consumer,
+	) -> Poll<Result<std::result::Result<moq_net::group::Consumer, moq_net::Error>>> {
+		match self {
+			Self::Fetch(fetching) => Poll::Ready(match ready!(kio::Task::poll(fetching, waiter)) {
+				Ok(group) => Ok(Ok(group)),
+				Err(err) if is_unservable(&err, broadcast) => Ok(Err(err)),
+				Err(err) => Err(err.into()),
+			}),
+			Self::Subscribe(span) => span.poll_group(waiter, sequence, broadcast),
 		}
 	}
 }
@@ -2914,37 +3115,8 @@ struct InitRead {
 	/// since reading an open one waits for the publisher to finish it.
 	groups: std::vec::IntoIter<u64>,
 	track: Option<GroupTrack>,
-	step: InitStep,
-}
-
-enum InitStep {
-	Next,
-	Open { sequence: u64, lookup: InitLookup },
-	Read { _lookup: InitLookup, group: GroupRead },
-}
-
-enum InitLookup {
-	Fetch(moq_net::track::Fetching),
-	Subscribe(Box<Span>),
-}
-
-impl InitLookup {
-	fn poll_group(
-		&mut self,
-		waiter: &kio::Waiter,
-		sequence: u64,
-		broadcast: &moq_net::broadcast::Consumer,
-	) -> Poll<Result<Option<moq_net::group::Consumer>>> {
-		let group = match self {
-			Self::Fetch(fetching) => match ready!(kio::Task::poll(fetching, waiter)) {
-				Ok(group) => Some(group),
-				Err(err) if is_unservable(&err, broadcast) => None,
-				Err(err) => return Poll::Ready(Err(err.into())),
-			},
-			Self::Subscribe(span) => ready!(span.poll_group(waiter, sequence, broadcast))?.ok(),
-		};
-		Poll::Ready(Ok(group))
-	}
+	/// The group being read.
+	group: Option<GroupRead>,
 }
 
 impl InitRead {
@@ -2953,7 +3125,7 @@ impl InitRead {
 			muxer,
 			groups: groups.into_iter(),
 			track: None,
-			step: InitStep::Next,
+			group: None,
 		}
 	}
 
@@ -2967,42 +3139,22 @@ impl InitRead {
 			},
 		};
 		loop {
-			self.step = match &mut self.step {
-				InitStep::Next => {
-					let Some(sequence) = self.groups.next() else {
-						return Poll::Ready(Ok(None));
-					};
-					let lookup = if track.timed {
-						InitLookup::Fetch(track.track.fetch_group(sequence, None).into_inner())
-					} else {
-						InitLookup::Subscribe(Box::new(track.span(sequence, sequence)))
-					};
-					InitStep::Open { sequence, lookup }
-				}
-				InitStep::Open { sequence, lookup } => {
-					let Some(group) = ready!(lookup.poll_group(waiter, *sequence, &track.broadcast))? else {
-						self.step = InitStep::Next;
-						continue;
-					};
-					let InitStep::Open { lookup, .. } = std::mem::replace(&mut self.step, InitStep::Next) else {
-						unreachable!("opening the group");
-					};
-					// Keep a subscription active while reading a group that may still be open.
-					InitStep::Read {
-						_lookup: lookup,
-						group: GroupRead::read(group),
-					}
-				}
-				InitStep::Read { group, .. } => {
-					let read = ready!(group.poll(waiter, &mut self.muxer, &track.broadcast))?;
-					if read.is_ok()
-						&& let Some(bytes) = self.muxer.init()?
-					{
-						return Poll::Ready(Ok(Some(bytes)));
-					}
-					InitStep::Next
-				}
+			let read = match &mut self.group {
+				Some(read) => read,
+				None => match self.groups.next() {
+					Some(sequence) => self.group.insert(GroupRead::lookup(track, sequence)),
+					None => return Poll::Ready(Ok(None)),
+				},
 			};
+			let read = ready!(read.poll(waiter, &mut self.muxer, &track.broadcast))?;
+			self.group = None;
+			// A group gone, before or mid-read, leaves the next candidate to try.
+			if read.is_err() {
+				continue;
+			}
+			if let Some(bytes) = self.muxer.init()? {
+				return Poll::Ready(Ok(Some(bytes)));
+			}
 		}
 	}
 }
@@ -3013,10 +3165,7 @@ impl InitRead {
 	reason = "one per segment request, and the reading variant is the working state"
 )]
 enum Span {
-	Subscribing {
-		pending: moq_net::track::Subscribing,
-		keys: Option<std::ops::RangeInclusive<u64>>,
-	},
+	Subscribing { pending: moq_net::track::Subscribing },
 	Reading(moq_net::track::Ordered),
 }
 
@@ -3033,13 +3182,9 @@ impl Span {
 			true => Ok(Err(err)),
 			false => Err(err.into()),
 		};
-		if let Self::Subscribing { pending, keys } = self {
+		if let Self::Subscribing { pending } = self {
 			match ready!(pending.poll_ok(waiter)) {
 				Ok(subscriber) => {
-					let subscriber = match keys.take() {
-						Some(keys) => subscriber.with_range(keys),
-						None => subscriber,
-					};
 					*self = Self::Reading(subscriber.ordered());
 				}
 				Err(err) => return Poll::Ready(unservable(err)),
@@ -3058,9 +3203,14 @@ impl Span {
 				Some(moq_net::track::Item::Group(group)) if group.start < sequence => continue,
 				Some(moq_net::track::Item::Group(group)) if group.start == sequence => Ok(Ok(group)),
 				Some(moq_net::track::Item::Gap { range, .. }) if range.end <= sequence => continue,
-				Some(moq_net::track::Item::Gap { range, error, .. }) if range.contains(&sequence) => unservable(error),
+				// The publisher dropped it, which is final: unavailable media is a missing row,
+				// while a drop that denies the group stays a denial.
+				Some(moq_net::track::Item::Gap { range, error, .. }) if range.contains(&sequence) => match error {
+					moq_net::Error::Stream(moq_net::StreamError::Unauthorized) => Err(error.into()),
+					error => Ok(Err(error)),
+				},
 				// Past it, or the span ended without it: it is gone.
-				_ => Ok(Err(moq_net::Error::NotFound)),
+				_ => Ok(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
 			});
 		}
 	}
@@ -3068,27 +3218,104 @@ impl Span {
 
 /// Reads one group's frames through a muxer.
 struct GroupRead {
-	group: moq_net::group::Consumer,
-	frames: Vec<moq_mux::container::Frame>,
+	sequence: u64,
+	/// Looks the group up again once a transient failure cuts its read short; taken by that one
+	/// retry.
+	retry: Option<GroupTrack>,
+	/// What a sizing read counted of the copy being read, added to the row's once it is whole.
+	counted: Size,
+	state: GroupReading,
+}
+
+enum GroupReading {
+	Looking(GroupLookup),
+	Reading {
+		/// The lookup that found the group, keeping its subscription active while the group may
+		/// still be open.
+		_lookup: Option<Box<GroupLookup>>,
+		group: moq_net::group::Consumer,
+		frames: Vec<moq_mux::container::Frame>,
+	},
 }
 
 impl GroupRead {
-	/// Read `group`, already delivered.
-	fn read(group: moq_net::group::Consumer) -> Self {
+	/// Look up the group starting at `sequence` in `track`, then read it.
+	fn lookup(track: &GroupTrack, sequence: u64) -> Self {
 		Self {
-			group,
-			frames: Vec::new(),
+			sequence,
+			retry: Some(track.clone()),
+			counted: Size::default(),
+			state: GroupReading::Looking(track.lookup(sequence)),
 		}
+	}
+
+	/// Read `group`, already delivered from `track`.
+	fn read(track: &GroupTrack, group: moq_net::group::Consumer) -> Self {
+		Self {
+			sequence: group.start,
+			retry: Some(track.clone()),
+			counted: Size::default(),
+			state: GroupReading::Reading {
+				_lookup: None,
+				group,
+				frames: Vec::new(),
+			},
+		}
+	}
+
+	/// Look the group up afresh, once, after `err` cut its read short and asking again may
+	/// succeed. A peer's CANCELLED reset ends only that delivery, so the lookup answers whether
+	/// the group is still servable: a whole copy, or a miss such as NotFound.
+	fn refetch(&mut self, err: &moq_net::Error) -> bool {
+		if err.retry() == moq_net::Retry::Never {
+			return false;
+		}
+		let Some(track) = self.retry.take() else {
+			return false;
+		};
+		self.counted = Size::default();
+		self.state = GroupReading::Looking(track.lookup(self.sequence));
+		true
 	}
 
 	/// Where the group ends, once read to its end, when its GROUP_END says.
 	fn declared(&self) -> Option<moq_net::Timestamp> {
-		let end = moq_net::Timestamp::new(self.group.end()?, self.group.timescale()?).ok()?;
+		let GroupReading::Reading { group, .. } = &self.state else {
+			return None;
+		};
+		let end = moq_net::Timestamp::new(group.end()?, group.timescale()?).ok()?;
 		moq_net::Timestamp::from_micros(end.as_micros().ok()? as u64).ok()
 	}
 
-	/// Count the group's frames and their bytes into `size` as they are read, keeping none; an
-	/// unservable group is an error as in [`poll`](Self::poll).
+	/// Finish any lookup, so the group is in hand, or return the error saying it is unservable.
+	fn poll_open(
+		&mut self,
+		waiter: &kio::Waiter,
+		broadcast: &moq_net::broadcast::Consumer,
+	) -> Poll<Result<std::result::Result<(), moq_net::Error>>> {
+		let GroupReading::Looking(lookup) = &mut self.state else {
+			return Poll::Ready(Ok(Ok(())));
+		};
+		let group = match ready!(lookup.poll_group(waiter, self.sequence, broadcast))? {
+			Ok(group) => group,
+			Err(miss) => return Poll::Ready(Ok(Err(miss))),
+		};
+		let reading = GroupReading::Reading {
+			_lookup: None,
+			group,
+			frames: Vec::new(),
+		};
+		let GroupReading::Looking(lookup) = std::mem::replace(&mut self.state, reading) else {
+			unreachable!("looking above");
+		};
+		if let GroupReading::Reading { _lookup, .. } = &mut self.state {
+			*_lookup = Some(Box::new(lookup));
+		}
+		Poll::Ready(Ok(Ok(())))
+	}
+
+	/// Count the group's frames and their bytes into `size` once it is read whole, keeping none;
+	/// an unservable group is an error as in [`poll`](Self::poll).
 	fn poll_size(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -3096,14 +3323,30 @@ impl GroupRead {
 		size: &mut Size,
 	) -> Poll<Result<std::result::Result<(), moq_net::Error>>> {
 		loop {
-			match ready!(self.group.poll_read_frame(waiter)) {
+			if let Err(miss) = ready!(self.poll_open(waiter, broadcast))? {
+				return Poll::Ready(Ok(Err(miss)));
+			}
+			let GroupReading::Reading { group, .. } = &mut self.state else {
+				unreachable!("opened above");
+			};
+			let err = match ready!(group.poll_read_frame(waiter)) {
 				Ok(Some(frame)) => {
-					size.frames += 1;
-					size.bytes += frame.payload.len();
+					self.counted.frames += 1;
+					self.counted.bytes += frame.payload.len();
+					continue;
 				}
-				Ok(None) => return Poll::Ready(Ok(Ok(()))),
-				Err(err) if is_unservable(&err, broadcast) => return Poll::Ready(Ok(Err(err))),
-				Err(err) => return Poll::Ready(Err(err.into())),
+				Ok(None) => {
+					size.frames += self.counted.frames;
+					size.bytes += self.counted.bytes;
+					return Poll::Ready(Ok(Ok(())));
+				}
+				Err(err) => err,
+			};
+			if is_unservable(&err, broadcast) {
+				return Poll::Ready(Ok(Err(err)));
+			}
+			if !self.refetch(&err) {
+				return Poll::Ready(Err(err.into()));
 			}
 		}
 	}
@@ -3113,25 +3356,33 @@ impl GroupRead {
 	///
 	/// A mid-read cache eviction (the group aged out of the relay while we were reading it) is
 	/// such a miss too. Without this the eviction would surface as a 500; it's really the same
-	/// "group gone" 404 as a fetch-time miss.
+	/// "group gone" 404 as a fetch-time miss. A transient failure mid-read looks the group up once
+	/// more (see [`refetch`](Self::refetch)) rather than failing the read or skipping the group.
 	fn poll(
 		&mut self,
 		waiter: &kio::Waiter,
 		muxer: &mut Muxer,
 		broadcast: &moq_net::broadcast::Consumer,
 	) -> Poll<Result<std::result::Result<Vec<moq_mux::container::Frame>, moq_net::Error>>> {
-		Poll::Ready(
-			match ready!(muxer.poll_read(waiter, &mut self.group, &mut self.frames)) {
-				Ok(frames) => Ok(Ok(frames)),
-				Err(err) => {
-					let miss = net_errors(&err).find(|err| is_unservable(err, broadcast)).cloned();
-					match miss {
-						Some(miss) => Ok(Err(miss)),
-						None => Err(err.into()),
-					}
-				}
-			},
-		)
+		loop {
+			if let Err(miss) = ready!(self.poll_open(waiter, broadcast))? {
+				return Poll::Ready(Ok(Err(miss)));
+			}
+			let GroupReading::Reading { group, frames, .. } = &mut self.state else {
+				unreachable!("opened above");
+			};
+			let err = match ready!(muxer.poll_read(waiter, group, frames)) {
+				Ok(frames) => return Poll::Ready(Ok(Ok(frames))),
+				Err(err) => err,
+			};
+			if let Some(miss) = net_errors(&err).find(|err| is_unservable(err, broadcast)) {
+				return Poll::Ready(Ok(Err(miss.clone())));
+			}
+			let cause = net_errors(&err).next().cloned();
+			if !cause.is_some_and(|cause| self.refetch(&cause)) {
+				return Poll::Ready(Err(err.into()));
+			}
+		}
 	}
 }
 
@@ -3143,8 +3394,8 @@ fn is_unservable(err: &moq_net::Error, broadcast: &moq_net::broadcast::Consumer)
 /// True if a moq-net error means the group left (or hasn't reached) the relay cache: a 404, not
 /// a 500.
 ///
-/// Matches the named local variants and the stream-scoped codes a moq-lite reset
-/// decodes to after [`StreamError::from_code`](moq_net::StreamError::from_code). IETF has
+/// Matches the stream-scoped codes, whether this side found the miss or a moq-lite reset
+/// decoded to it after [`StreamError::from_code`](moq_net::StreamError::from_code). IETF has
 /// no stream-reset value for a miss (`ietf::error::to_stream_code` sends INTERNAL_ERROR),
 /// so one arrives as `Error::Stream(StreamError::Internal)` and answers 500. Inspect the
 /// variant, not a collapsed integer: session unauthorized and stream delivery-timeout are
@@ -3152,22 +3403,20 @@ fn is_unservable(err: &moq_net::Error, broadcast: &moq_net::broadcast::Consumer)
 fn is_cache_miss(err: &moq_net::Error) -> bool {
 	matches!(
 		err,
-		moq_net::Error::NotFound
-			| moq_net::Error::Old
-			| moq_net::Error::Evicted
-			| moq_net::Error::Stream(
-				moq_net::StreamError::NotFound | moq_net::StreamError::Old | moq_net::StreamError::Evicted
-			)
+		moq_net::Error::Stream(
+			moq_net::StreamError::NotFound | moq_net::StreamError::Old | moq_net::StreamError::Evicted
+		)
 	)
 }
 
 /// True if the bound publisher is gone, so a listed segment can never be served.
 ///
-/// An application dropping its producer, or a local cancellation, leaves the track
-/// unservable. A session-scoped cancellation alone can leave its publisher live,
-/// so it only counts once the bound broadcast closed.
+/// An application dropping its producer leaves the track unservable. A CANCELLED stream reads
+/// the same whether this side or an upstream peer chose it, and a peer's ends only that
+/// delivery, so it is not a loss: a publisher giving a group up drops it or answers NotFound.
+/// A cancellation counts only once the bound broadcast closed.
 fn is_gone_publisher(err: &moq_net::Error, broadcast: &moq_net::broadcast::Consumer) -> bool {
-	broadcast.is_closed() || matches!(err, moq_net::Error::Dropped | moq_net::Error::Cancel)
+	broadcast.is_closed() || matches!(err, moq_net::Error::Dropped)
 }
 
 /// [`is_cache_miss`] for a group read, which reaches us wrapped in whichever container the track
@@ -3262,6 +3511,21 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn changing_audio_language_preserves_media_identity() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let source = moq_mux::Source::new(produce_origin().consume(), broadcast.consume());
+		let renditions = renditions::Producer::spawned(Duration::from_secs(30));
+		let build = |config: &AudioConfig| {
+			Rendition::audio("audio".into(), config, &source, interval(), None, renditions.fanout()).unwrap()
+		};
+		let mut config = AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+		let original = build(&config);
+		config.lang = Some("es-419".into());
+		assert!(original.matches_audio(&config));
+		assert_eq!(original.tag, build(&config).tag);
+	}
+
+	#[tokio::test]
 	async fn pending_reads_preserve_a_later_authorization_refusal() {
 		let origin = moq_tokio::origin::spawn();
 		let broadcast = origin
@@ -3304,11 +3568,13 @@ mod tests {
 			_ = &mut next => panic!("the reference request has not been answered"),
 			_ = std::future::ready(()) => {}
 		}
-		request.reject(moq_net::Error::Unauthorized);
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		for read in [segment.await, next.await.map(|_| None)] {
 			assert!(matches!(
 				read,
-				Err(crate::Error::Mux(moq_mux::Error::Moq(moq_net::Error::Unauthorized)))
+				Err(crate::Error::Mux(moq_mux::Error::Moq(moq_net::Error::Stream(
+					moq_net::StreamError::Unauthorized
+				))))
 			));
 		}
 	}
@@ -3366,13 +3632,15 @@ mod tests {
 		let consumer = serve.broadcast.consume();
 		let mut handle = Handle {
 			binding: Arc::new(moq_mux::Binding::new(consumer.clone())),
-			track: None,
+			capture: Capture::Idle,
 		};
-		handle.capture(&consumer, "video");
+		assert!(handle.poll_capture("video", &kio::Waiter::noop()).is_ready());
 		assert!(serve.track.lock().unwrap().is_some(), "the query was served");
 		assert!(consumer.track("video").is_err(), "End refuses new lookups");
 
-		let query = handle.track.as_ref().expect("the queried track is kept");
+		let Capture::Ready { resolving: query, .. } = &handle.capture else {
+			panic!("the queried track is kept");
+		};
 		let mut fetch = query.track().fetch_group(0, None).into_inner();
 		let Poll::Ready(group) = kio::Task::poll(&mut fetch, &kio::Waiter::noop()) else {
 			panic!("the retained group is cached");
@@ -3382,7 +3650,11 @@ mod tests {
 
 	#[test]
 	fn a_cache_miss_that_crossed_a_session_is_still_a_cache_miss() {
-		for local in [moq_net::Error::NotFound, moq_net::Error::Old, moq_net::Error::Evicted] {
+		for local in [
+			moq_net::Error::Stream(moq_net::StreamError::NotFound),
+			moq_net::Error::Stream(moq_net::StreamError::Old),
+			moq_net::Error::Stream(moq_net::StreamError::Evicted),
+		] {
 			assert!(is_cache_miss(&local), "{local:?} locally");
 			let lite = over_lite(&local);
 			assert!(is_cache_miss(&lite), "{local:?} over lite ({lite:?})");
@@ -3394,7 +3666,7 @@ mod tests {
 	#[test]
 	fn a_real_failure_is_not_a_cache_miss() {
 		for err in [
-			moq_net::Error::Unauthorized,
+			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::ProtocolViolation,
 			moq_net::Error::Timeout,
 			moq_net::Error::from(moq_net::SessionError::Unauthorized),
@@ -3407,15 +3679,99 @@ mod tests {
 
 	#[test]
 	fn a_cache_miss_is_recognised_through_the_mux_error_layers() {
-		let lite = over_lite(&moq_net::Error::NotFound);
+		let lite = over_lite(&moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		assert!(net_errors(&moq_mux::Error::Moq(lite.clone())).any(is_cache_miss));
 		assert!(net_errors(&moq_mux::Error::Hang(hang::Error::Moq(lite.clone()))).any(is_cache_miss));
 		assert!(net_errors(&moq_mux::Error::Cmaf(moq_mux::container::fmp4::Error::Moq(lite))).any(is_cache_miss));
 
-		let denied = moq_net::Error::Unauthorized;
+		let denied = moq_net::Error::Stream(moq_net::StreamError::Unauthorized);
 		assert!(!net_errors(&moq_mux::Error::Moq(denied.clone())).any(is_cache_miss));
 		assert!(!net_errors(&moq_mux::Error::Hang(hang::Error::Moq(denied))).any(is_cache_miss));
 		assert!(!net_errors(&moq_mux::Error::UnknownFormat("nope".to_string())).any(is_cache_miss));
+	}
+
+	// A group the row's subscription reports dropped, as a peer's SUBSCRIBE_DROP does, is a
+	// missing row: the media is unavailable.
+	#[tokio::test]
+	async fn a_dropped_gap_is_a_missing_row() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast.create_track("video", None).expect("a new track");
+		track.requests().drop_groups(0..1).unwrap();
+		let source = GroupTrack {
+			broadcast: broadcast.consume(),
+			track: track.consume(),
+			timed: false,
+		};
+		let mut span = source.span(0, 0);
+		let got =
+			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
+				.await;
+		assert!(matches!(got, Ok(Err(_))), "a dropped group is a missing row");
+	}
+
+	// On a live timeline, a segment's span refuses a cached group once it is past the track's
+	// max age, as a `fetch_group` of it does, rather than serving media no live reader may get:
+	// whether it declared its end or only its successor past the span bounds it.
+	#[tokio::test(start_paused = true)]
+	async fn a_span_refuses_a_group_past_max_age_as_a_fetch_does() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let info = moq_net::track::Info::default()
+			.with_timescale(moq_net::Timescale::MILLI)
+			.with_max_age(Duration::from_secs(1));
+		let track = broadcast.create_track("video", info).expect("a new track");
+		let at = |ms: u64| Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), Bytes::from_static(b"x"));
+		track.append_group(at(0)).unwrap().finish_at(1_000).unwrap();
+		kio::clock::sleep(Duration::from_secs(5)).await;
+		track.append_group(at(5_000)).unwrap().finish_at(6_000).unwrap();
+		let source = GroupTrack {
+			broadcast: broadcast.consume(),
+			track: track.consume(),
+			timed: true,
+		};
+		let mut fetch = source.lookup(0);
+		let fetched =
+			std::future::poll_fn(|cx| fetch.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
+				.await;
+		let mut span = source.span(0, 0);
+		let spanned =
+			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
+				.await;
+		assert!(
+			matches!(fetched, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			fetched.map(|got| got.map(|_| ()))
+		);
+		assert!(
+			matches!(spanned, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			spanned.map(|got| got.map(|_| ()))
+		);
+		// The fresh group is still served either way.
+		let mut fresh = source.span(5_000, 5_000);
+		let fresh = std::future::poll_fn(|cx| {
+			fresh.poll_group(&kio::Waiter::new(cx.waker().clone()), 5_000, &source.broadcast)
+		})
+		.await;
+		assert!(matches!(fresh, Ok(Ok(_))), "{:?}", fresh.map(|got| got.map(|_| ())));
+
+		// A segment's last group without a GROUP_END, as a lite-06 publisher's, ages by its
+		// successor past the span's end: served within the max age, refused once past it.
+		track.append_group(at(7_000)).unwrap().finish().unwrap();
+		track.append_group(at(8_000)).unwrap().finish().unwrap();
+		let spanned = async || {
+			let mut span = source.span(7_000, 7_000);
+			std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 7_000, &source.broadcast))
+				.await
+		};
+		let got = spanned().await;
+		assert!(matches!(got, Ok(Ok(_))), "{:?}", got.map(|got| got.map(|_| ())));
+		kio::clock::sleep(Duration::from_secs(2)).await;
+		let got = spanned().await;
+		assert!(
+			matches!(got, Ok(Err(moq_net::Error::Stream(moq_net::StreamError::Old)))),
+			"{:?}",
+			got.map(|got| got.map(|_| ()))
+		);
 	}
 
 	#[test]
@@ -3430,6 +3786,11 @@ mod tests {
 			!is_gone_publisher(&ietf_miss, &live),
 			"an IETF stream-reset miss on a live publisher must stay 500"
 		);
+		let cancelled = moq_net::Error::Stream(moq_net::StreamError::Cancel);
+		assert!(
+			!is_unservable(&cancelled, &live),
+			"a CANCELLED stream on a live publisher stays retryable"
+		);
 		assert!(!is_unservable(&ietf_miss, &live));
 
 		drop(producer);
@@ -3437,7 +3798,7 @@ mod tests {
 		assert!(is_gone_publisher(&ietf_miss, &gone));
 		assert!(is_unservable(&ietf_miss, &gone));
 		assert!(is_gone_publisher(&moq_net::Error::Dropped, &gone));
-		assert!(is_gone_publisher(&moq_net::Error::Cancel, &gone));
+		assert!(is_gone_publisher(&cancelled, &gone));
 		assert!(!is_cache_miss(&moq_net::Error::Dropped));
 		assert!(!is_cache_miss(&moq_net::Error::Remote(0)));
 	}
@@ -3469,13 +3830,12 @@ mod tests {
 	}
 
 	fn sample(ms: u64, duration_ms: Option<u64>, payload: &'static [u8]) -> moq_mux::container::Frame {
-		moq_mux::container::Frame {
-			timestamp: moq_net::Timestamp::from_millis(ms).unwrap(),
-			decode: None,
-			payload: Bytes::from_static(payload),
-			keyframe: ms == 0,
-			duration: duration_ms.map(|ms| moq_net::Timestamp::from_millis(ms).unwrap()),
-		}
+		moq_mux::container::Frame::new(
+			moq_net::Timestamp::from_millis(ms).unwrap(),
+			Bytes::from_static(payload),
+		)
+		.with_keyframe(ms == 0)
+		.with_duration(duration_ms.map(|ms| moq_net::Timestamp::from_millis(ms).unwrap()))
 	}
 
 	fn millis(reach: (Option<moq_net::Timestamp>, Option<moq_net::Timestamp>)) -> (Option<u128>, Option<u128>) {

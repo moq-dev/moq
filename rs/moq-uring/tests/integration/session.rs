@@ -10,24 +10,13 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, worker};
 use moq_net::frame::Frame;
 
 use std::net::UdpSocket;
 
 use moq_net::origin;
-use moq_uring::{Config, Error, Worker, quic, udp};
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring session test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-lite-05";
 const PAYLOAD: &[u8] = b"hello over io_uring";
@@ -39,7 +28,7 @@ fn timed() -> moq_net::track::Info {
 
 #[test]
 fn lite_session_over_the_worker() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("session") else { return };
 	let handle = worker.handle();
 
 	// The model and its origins, driven on a tokio thread (see module docs).
@@ -51,7 +40,7 @@ fn lite_session_over_the_worker() {
 			.build()
 			.expect("tokio runtime");
 		rt.block_on(async move {
-			tokio::join!(moq_net::time::run(pub_driver), moq_net::time::run(sub_driver));
+			tokio::join!(moq_net::clock::run(pub_driver), moq_net::clock::run(sub_driver));
 		});
 	});
 
@@ -94,7 +83,7 @@ fn lite_session_over_the_worker() {
 		let (session, driver) = moq_net::Server::new()
 			.with_publisher(&pub_origin)
 			.accept(
-				moq_net::time::Instant::now(),
+				moq_net::clock::Instant::now(),
 				moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 			)
 			.await
@@ -115,7 +104,7 @@ fn lite_session_over_the_worker() {
 			let (session, driver) = moq_net::Client::new()
 				.with_subscriber(sub.clone())
 				.connect(
-					moq_net::time::Instant::now(),
+					moq_net::clock::Instant::now(),
 					moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 				)
 				.await
@@ -148,7 +137,7 @@ fn lite_session_over_the_worker() {
 				.expect("track closed prematurely");
 			let frame = group.read_frame().await.expect("read frame").expect("frame");
 
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			frame.payload
 		})
 		.expect("worker");
@@ -169,7 +158,7 @@ fn lite_session_over_the_worker() {
 /// shape (one socket per worker, every session on it).
 #[test]
 fn two_lite_sessions_share_the_server_socket() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("session") else { return };
 	let handle = worker.handle();
 
 	let (pub_origin, pub_driver) = origin::Producer::new(origin::Config::default());
@@ -182,9 +171,9 @@ fn two_lite_sessions_share_the_server_socket() {
 			.expect("tokio runtime");
 		rt.block_on(async move {
 			tokio::join!(
-				moq_net::time::run(pub_driver),
-				moq_net::time::run(sub_a_driver),
-				moq_net::time::run(sub_b_driver),
+				moq_net::clock::run(pub_driver),
+				moq_net::clock::run(sub_a_driver),
+				moq_net::clock::run(sub_b_driver),
 			);
 		});
 	});
@@ -227,7 +216,7 @@ fn two_lite_sessions_share_the_server_socket() {
 				let (session, driver) = moq_net::Server::new()
 					.with_publisher(&pub_origin)
 					.accept(
-						moq_net::time::Instant::now(),
+						moq_net::clock::Instant::now(),
 						moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 					)
 					.await
@@ -253,7 +242,7 @@ fn two_lite_sessions_share_the_server_socket() {
 				let (session, driver) = moq_net::Client::new()
 					.with_subscriber(sub.clone())
 					.connect(
-						moq_net::time::Instant::now(),
+						moq_net::clock::Instant::now(),
 						moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 					)
 					.await
@@ -287,7 +276,7 @@ fn two_lite_sessions_share_the_server_socket() {
 				let frame = group.read_frame().await.expect("read frame").expect("frame");
 				assert_eq!(&frame.payload[..], PAYLOAD);
 
-				session.abort(moq_net::Error::Cancel);
+				session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			}
 		})
 		.expect("worker");

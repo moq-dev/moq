@@ -66,7 +66,7 @@ async fn largest_quic_sequence_reaches_the_subscriber() {
 				false => moq_net::Timestamp::from_micros(sequence.min((1 << 61) - 1)).unwrap(),
 			};
 			let key = timestamp.value();
-			let group = track.create_group(Frame::new(timestamp, b"ladder".as_ref())).unwrap();
+			let group = track.append_group(Frame::new(timestamp, b"ladder".as_ref())).unwrap();
 			group.finish().unwrap();
 			let mut got = kio::clock::timeout(TIMEOUT, sub.recv_group())
 				.await
@@ -155,11 +155,11 @@ async fn assert_refused(result: Result<moq_net::Session, moq_net::Error>) {
 /// the relay that dials itself as a peer.
 #[kio::test]
 async fn a_session_declaring_the_relays_own_hop_is_refused() {
-	for alpn in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for alpn in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let version: moq_net::Version = alpn.parse().unwrap();
 		let auth = memory::public(&[""], &[], &[]);
 		let cluster = memory::cluster();
-		if alpn != "moq-lite-07-wip" {
+		if alpn != "moq-lite-07" {
 			let client = moq_net::Client::new().with_publisher(cluster.origin.consume());
 			let err = match connect(client, version, &cluster, &auth).await {
 				Ok(session) => kio::clock::timeout(TIMEOUT, session.closed())
@@ -202,7 +202,7 @@ async fn a_relay_dialing_itself_on_lite07_is_refused_inner() {
 	let (_trigger, shutdown) = moq_relay::shutdown::Observer::new(TIMEOUT);
 	let mut accepts = net.relay("self", &cluster, &auth, &shutdown);
 	let mut connect = moq_tokio::connect::Config::default();
-	connect.version = vec!["moq-lite-07-wip".parse().unwrap()];
+	connect.version = vec!["moq-lite-07".parse().unwrap()];
 	memory::start(cluster, connect).await;
 
 	for attempt in ["dial", "redial after the refusal"] {

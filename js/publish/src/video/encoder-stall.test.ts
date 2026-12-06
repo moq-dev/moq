@@ -4,9 +4,9 @@ import { Manual } from "@moq/clock/test";
 import { u53 } from "@moq/hang/catalog";
 import * as Moq from "@moq/net";
 import { Signal } from "@moq/signals";
-import { Fanout } from "../fanout";
-import { Estimator, Order } from "../order";
-import { Encoder } from "./encoder";
+import { Fanout } from "../fanout.ts";
+import { Estimator, Order } from "../order.ts";
+import { Encoder } from "./encoder.ts";
 
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.
 const ANNEX_B = { byteLength: 4, copyTo: (dest: Uint8Array) => dest.set([0, 0, 0, 1]) };
@@ -109,7 +109,7 @@ test("a slower-than-realtime encoder drops input instead of ratcheting catalog l
 		}),
 		{ clone: (frame) => frame.clone(), release: (frame) => frame.close() },
 	);
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MICRO });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MICRO });
 	const order = new Order();
 	// An on-time audio rendition shares the broadcast, writing each capture as it happens.
 	const audio = new Estimator();

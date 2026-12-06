@@ -18,8 +18,8 @@ type Session struct {
 // close reports an error for which IsShutdown returns true. After Shutdown, it
 // waits for the drain and reports delivery failures. Cancelling ctx gives
 // up waiting and shuts the session down, so a caller that no longer cares about
-// the connection can tear it down by cancelling. That teardown is a Cancel(0), so a
-// later Shutdown or Client.Close reports ErrCancelled.
+// the connection can tear it down by cancelling. That teardown is a Cancel(0), a
+// clean close, so a later Closed (after Shutdown) or Client.Close reports ErrClosed.
 func (s *Session) Closed(ctx context.Context) error {
 	return bridge.CallErr(ctx, s.abort, s.inner.Closed)
 }
@@ -36,7 +36,7 @@ type ConnectionState struct {
 
 // ConnectionPhase is where a connection is in its lifecycle, carrying that phase's data:
 // ConnectionPhaseConnecting, ConnectionPhaseConnected, ConnectionPhaseDisconnected,
-// ConnectionPhaseMigrating, or ConnectionPhaseClosed.
+// ConnectionPhaseMigrating, ConnectionPhaseClosed, or ConnectionPhaseUnknown.
 type ConnectionPhase interface {
 	isConnectionPhase()
 }
@@ -75,7 +75,11 @@ type ConnectionPhaseClosed struct {
 	Failure error
 }
 
+// ConnectionPhaseUnknown is a phase this version of the package cannot name yet.
+type ConnectionPhaseUnknown struct{}
+
 func (ConnectionPhaseConnecting) isConnectionPhase()   {}
+func (ConnectionPhaseUnknown) isConnectionPhase()      {}
 func (ConnectionPhaseConnected) isConnectionPhase()    {}
 func (ConnectionPhaseDisconnected) isConnectionPhase() {}
 func (ConnectionPhaseMigrating) isConnectionPhase()    {}
@@ -102,6 +106,8 @@ func connectionStateFromFFI(state ffi.MoqConnectionState) ConnectionState {
 		phase = ConnectionPhaseMigrating{Version: p.Version, Failure: failure(p.Failure)}
 	case ffi.MoqConnectionPhaseClosed:
 		phase = ConnectionPhaseClosed{Failure: failure(p.Failure)}
+	case ffi.MoqConnectionPhaseUnknown:
+		phase = ConnectionPhaseUnknown{}
 	}
 	return ConnectionState{Revision: state.Revision, Connects: state.Connects, Phase: phase}
 }
@@ -141,7 +147,7 @@ func (s *Session) Grants() *GrantConsumer {
 // GrantConsumer follows the grant a session's peer gave it: the union of every
 // token the session presented.
 //
-// AUTH is only on moq-lite-07-wip; elsewhere the grant stays nil.
+// AUTH is only on moq-lite-07; elsewhere the grant stays nil.
 type GrantConsumer struct {
 	inner *ffi.MoqGrantConsumer
 }
@@ -277,6 +283,13 @@ func (r *Reservation) Update(maxBps uint64) {
 	r.inner.Update(maxBps)
 }
 
+// Cancel lets go of the claim now, from any goroutine: one from Allocator.Reserve
+// returns its slice to the other reservations, while a producer's own claim stays
+// the producer's and only this view of it ends. Rate is nil afterwards. Terminal.
+func (r *Reservation) Cancel() {
+	r.inner.Cancel()
+}
+
 // Viewers returns the session's viewers, dividing the connection's receive
 // estimate among the broadcasts watched over it. Every call returns a handle to
 // the same registry, and the session sends what its viewers' ceilings add up to
@@ -329,7 +342,8 @@ func (v *Viewer) Rate() *uint64 {
 
 // Update changes the ceiling, keeping the same claim, as when a catalog enables
 // or disables a rendition. Errors with ErrOutOfRange, keeping the previous
-// ceiling, when the ceilings would sum above 2^53 - 1.
+// ceiling, when the ceilings would sum above 2^53 - 1, and with ErrCancelled
+// after Cancel.
 func (v *Viewer) Update(maxBps uint64) error {
 	return v.inner.Update(maxBps)
 }
@@ -340,6 +354,13 @@ func (v *Viewer) Update(maxBps uint64) error {
 // the viewer is unusable afterwards.
 func (v *Viewer) Close() {
 	v.inner.Destroy()
+}
+
+// Cancel stops watching the broadcast now, from any goroutine, returning its
+// slice of the receive estimate to the other viewers; Close still releases the
+// handle. Terminal.
+func (v *Viewer) Cancel() {
+	v.inner.Cancel()
 }
 
 // RatePolicy maps a reservation's grant onto a sender's bitrate: MaxBps caps it,
@@ -392,10 +413,10 @@ func (s *Session) Consume() *OriginConsumer {
 
 // Shutdown requests a draining close now; wait for its result with Closed.
 // After Cancel there is nothing to drain, and Closed returns the cancel's error
-// (ErrCancelled for code 0).
+// (ErrClosed for code 0, a clean close).
 // moq-lite-05 and newer wait for the peer to receive finished tails; older Lite
 // versions and IETF wait only for transport ACKs.
-// Finish or abort live tracks first; the drain times out after one second.
+// Finish or close live tracks first; the drain times out after one second.
 func (s *Session) Shutdown() {
 	s.inner.Shutdown()
 }

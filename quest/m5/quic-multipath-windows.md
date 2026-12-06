@@ -13,7 +13,7 @@ Decided 2026-11-26 (`/quest-plan` via kixel-ai/kixel.ai): ✅ macOS and
 Windows come last, at lower priority than Android and iOS, since nothing
 with two links waits on them (rejected: every platform in the first work).
 
-Recommended: `moq_sock::udp`'s Windows send path already writes an
+Recommended: `kuic_sock::udp`'s Windows send path already writes an
 `IN_PKTINFO` with a zero interface index. Check whether Windows routes a
 send by that index; if it does not, bind a socket per path with
 `IP_UNICAST_IF`, which the

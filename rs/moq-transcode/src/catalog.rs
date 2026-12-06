@@ -149,7 +149,7 @@ impl Decoders {
 		config.description = None;
 		config.container = Container::Legacy;
 		match &mut config.codec {
-			VideoCodec::H264(h264) => h264.inline = true,
+			VideoCodec::H264(h264) => h264.in_band = true,
 			VideoCodec::H265(h265) => h265.in_band = true,
 			_ => {}
 		}
@@ -167,15 +167,8 @@ pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Res
 	// it can't be chosen yet, but it can still keep the transcoder waiting.
 	// A disabled rendition ranks last, so it is the source only when nothing enabled is,
 	// and the rungs inherit `enabled: false` rather than the ladder vanishing.
-	let candidates = video
-		.ranked()
-		// A rendition that itself lives in another broadcast can't be subscribed
-		// through this one; composing relative references is a follow-up.
-		.filter(|(_, config)| config.broadcast.is_none())
-		.filter_map(|(name, config)| Some((name, config, codec(config)?)));
-
 	let mut refused = None;
-	for (name, config, codec) in candidates {
+	for (name, config, codec) in candidates(video) {
 		match decoders.probe(codec, config).await {
 			true if dimensions(config).is_some() => return Ok((name.clone(), config.clone())),
 			// A publisher can advertise its codec before it knows its picture: a capture
@@ -202,6 +195,35 @@ pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Res
 		Ok(()) if dimensions(config).is_some() => Ok((name.clone(), config.clone())),
 		Ok(()) => Err(Error::NoSource),
 	}
+}
+
+/// The renditions [`choose_source`] considers, best first, with the decoder each needs.
+fn candidates(video: &Video) -> impl Iterator<Item = (&String, &VideoConfig, Codec)> {
+	video
+		.ranked()
+		// A rendition that itself lives in another broadcast can't be subscribed
+		// through this one; composing relative references is a follow-up.
+		.filter(|(_, config)| config.broadcast.is_none())
+		.filter_map(|(name, config)| Some((name, config, codec(config)?)))
+}
+
+/// The rungs `ladder` yields from `video`, decoding what [`choose_source`] picks
+/// on a host that decodes every supported codec. Empty until that rendition can be
+/// sized, and when it admits no rung.
+pub(crate) fn yields(ladder: &Ladder, video: &Video) -> Vec<crate::Rung> {
+	let Some((name, source, _)) = candidates(video).next() else {
+		return Vec::new();
+	};
+	// A rendition that can't be sized, or whose frame rate the encoder refuses,
+	// starts no rung.
+	resolve_rungs(ladder, name, source)
+		.map(|resolved| {
+			resolved
+				.into_iter()
+				.map(|rung| crate::Rung::new(rung.short_side, rung.bitrate))
+				.collect()
+		})
+		.unwrap_or_default()
 }
 
 /// Re-pick the source rendition for a new snapshot, preferring the one already
@@ -269,11 +291,12 @@ fn codec(config: &VideoConfig) -> Option<Codec> {
 }
 
 fn is_supported_av1(av1: &AV1) -> bool {
-	av1.bitdepth == 8 && !av1.mono_chrome && av1.chroma_subsampling_x && av1.chroma_subsampling_y
+	av1.bit_depth == 8 && !av1.mono_chrome && av1.chroma_subsampling_x && av1.chroma_subsampling_y
 }
 
 /// Resolve the configured rungs against the source: derive geometry from the
-/// source aspect ratio and drop any rung that isn't strictly below the source.
+/// source aspect ratio and drop any rung larger than the source, at or above its
+/// known bitrate, or at its resolution with its bitrate unknown.
 ///
 /// The names are placeholders: [`Names`] decides whether a rung keeps the name
 /// its predecessor was serving or takes a fresh one.
@@ -407,8 +430,13 @@ impl Derived {
 		let at = hang::Catalog::default_track_info().rescale(at)?;
 		match self.last {
 			Some(last) if at.value() <= last.value() => {
-				let scale = last.scale().ok_or(moq_net::Error::TimestampMismatch)?;
-				let next = last.value().checked_add(1).ok_or(moq_net::Error::TimestampMismatch)?;
+				let scale = last
+					.scale()
+					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+				let next = last
+					.value()
+					.checked_add(1)
+					.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 				Ok(moq_net::Timestamp::new(next, scale)?)
 			}
 			_ => Ok(at),
@@ -418,11 +446,6 @@ impl Derived {
 	/// End the derivative catalog cleanly, once the source ends.
 	pub(crate) fn finish(&mut self) -> Result<(), Error> {
 		Ok(self.producer.finish()?)
-	}
-
-	/// End the derivative catalog with `err`, keeping an earlier clean finish or error.
-	pub(crate) fn abort(&self, err: moq_net::Error) {
-		self.producer.clone().abort(err);
 	}
 }
 
@@ -544,7 +567,7 @@ mod tests {
 
 	fn source(width: u32, height: u32, bitrate: Option<u64>) -> VideoConfig {
 		let mut config = VideoConfig::new(H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x64,
 			constraints: 0,
 			level: 40,
@@ -761,7 +784,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 120,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
@@ -813,7 +836,7 @@ mod tests {
 		let VideoCodec::H264(h264) = &mut before.codec else {
 			unreachable!()
 		};
-		h264.inline = false;
+		h264.in_band = false;
 		before.description = Some(bytes::Bytes::from_static(b"old avcC"));
 
 		let mut after = before.clone();
@@ -856,7 +879,7 @@ mod tests {
 		let hang::catalog::VideoCodec::H264(h264) = &entry.codec else {
 			panic!("expected H.264, got {}", entry.codec)
 		};
-		assert!(h264.inline, "an avc3 rung carries its parameter sets in band");
+		assert!(h264.in_band, "an avc3 rung carries its parameter sets in band");
 		assert_eq!(entry.coded_width, Some(640));
 		assert_eq!(entry.coded_height, Some(360));
 		assert_eq!(entry.bitrate, Some(600_000));
@@ -893,6 +916,102 @@ mod tests {
 		assert_eq!(names.mint(120), "video/120p.2");
 	}
 
+	/// [`Ladder::yields`] names exactly the rungs a transcode resolves on a host that
+	/// decodes everything: the choice of source and every filter on it.
+	#[tokio::test]
+	async fn yields_what_a_transcode_resolves() {
+		let ladder = crate::Config::default().ladder;
+		let mut dimensionless = source(1920, 1080, None);
+		dimensionless.coded_width = None;
+		let mut remote = source(1920, 1080, None);
+		remote.broadcast = Some(Relative::new("../other.hang").unwrap());
+		let mut vp9 = source(1920, 1080, None);
+		vp9.codec = VideoCodec::Unknown("vp09.00.10.08".to_string());
+		let mut disabled = source(1920, 1080, None);
+		disabled.enabled = false;
+		let mut unrated = source(1920, 1080, None);
+		unrated.framerate = Some(f64::NAN);
+		let capped = ladder.rungs()[2].bitrate.as_bps();
+
+		/// A case's name, its renditions, and the short sides it yields.
+		type Case = (&'static str, Vec<(&'static str, VideoConfig)>, Vec<u32>);
+		let cases: Vec<Case> = vec![
+			(
+				"landscape",
+				vec![("video", source(1920, 1080, None))],
+				vec![240, 360, 480, 720],
+			),
+			(
+				"portrait",
+				vec![("video", source(1080, 1920, None))],
+				vec![240, 360, 480, 720],
+			),
+			("narrow portrait", vec![("video", source(320, 1080, None))], vec![240]),
+			(
+				"equal, unknown rate",
+				vec![("video", source(1280, 720, None))],
+				vec![240, 360, 480],
+			),
+			(
+				"equal, lower rate",
+				vec![("video", source(1280, 720, Some(9_000_000)))],
+				vec![240, 360, 480, 720],
+			),
+			// At the 480p rung's own maximum, which it must undercut.
+			(
+				"bitrate-capped",
+				vec![("video", source(1920, 1080, Some(capped)))],
+				vec![240, 360],
+			),
+			("too small", vec![("video", source(320, 180, None))], vec![]),
+			(
+				"best first",
+				vec![("low", source(640, 360, None)), ("high", source(1920, 1080, None))],
+				vec![240, 360, 480, 720],
+			),
+			("unsized waits", vec![("video", dimensionless.clone())], vec![]),
+			(
+				"unsized ranks last",
+				vec![("low", source(640, 360, None)), ("unsized", dimensionless)],
+				vec![240],
+			),
+			(
+				"remote skipped",
+				vec![("low", source(640, 360, None)), ("remote", remote)],
+				vec![240],
+			),
+			(
+				"unsupported skipped",
+				vec![("low", source(640, 360, None)), ("vp9", vp9)],
+				vec![240],
+			),
+			(
+				"enabled first",
+				vec![("low", source(640, 360, None)), ("off", disabled)],
+				vec![240],
+			),
+			("unusable rate", vec![("video", unrated)], vec![]),
+			("empty", vec![], vec![]),
+		];
+		for (case, renditions, expected) in cases {
+			let mut video = Video::default();
+			for (name, config) in renditions {
+				video.renditions.insert(name.to_string(), config);
+			}
+			let yielded = ladder.yields(&video);
+			let resolved = match choose_source(&video, &mut decodes_all()).await {
+				Ok((name, config)) => resolve_rungs(&ladder, &name, &config)
+					.map(|rungs| rungs.iter().map(|rung| (rung.short_side, rung.bitrate)).collect())
+					.unwrap_or_default(),
+				Err(_) => Vec::new(),
+			};
+			let pairs: Vec<_> = yielded.iter().map(|rung| (rung.short_side, rung.bitrate)).collect();
+			assert_eq!(pairs, resolved, "{case}");
+			let sides: Vec<_> = yielded.iter().map(|rung| rung.short_side).collect();
+			assert_eq!(sides, expected, "{case}");
+		}
+	}
+
 	#[tokio::test]
 	async fn chooses_highest_local_rendition() {
 		let mut video = Video::default();
@@ -924,7 +1043,7 @@ mod tests {
 	async fn skips_unsupported_av1_source() {
 		let mut video = Video::default();
 		let mut av1 = VideoConfig::new(hang::catalog::AV1 {
-			bitdepth: 10,
+			bit_depth: 10,
 			..hang::catalog::AV1::default()
 		});
 		av1.coded_width = Some(3840);
@@ -1249,10 +1368,10 @@ mod tests {
 
 		// A minute in, the source's mapping is far from the one a fresh clock would advertise.
 		let ago = Duration::from_secs(60);
-		let _ = moq_net::time::Instant::now();
+		let _ = moq_net::clock::Instant::now();
 		tokio::time::advance(ago).await;
 		let clock = moq_mux::Clock::at(
-			moq_net::time::Instant::now().saturating_sub(ago),
+			moq_net::clock::Instant::now().saturating_sub(ago),
 			kio::clock::wall() - ago,
 		)
 		.unwrap();
@@ -1265,7 +1384,7 @@ mod tests {
 
 		let mut output = moq_net::broadcast::Info::default().produce();
 		let mut derived = moq_mux::catalog::Producer::new(&mut output, moq_mux::catalog::Config::default()).unwrap();
-		let mut guard = derived.modify(derived.next_timestamp()).unwrap();
+		let mut guard = derived.modify(None).unwrap();
 		populate(&mut guard, &source.snapshot(), &[], None).unwrap();
 		guard.commit().unwrap();
 		let adopted = derived.clock();
@@ -1276,7 +1395,6 @@ mod tests {
 			.json_snapshot::<u32>(
 				output.create_track("status", info).unwrap(),
 				moq_mux::json::Config::default(),
-				moq_mux::json::Options::default(),
 			)
 			.unwrap();
 		let mut subscriber = status.consume();

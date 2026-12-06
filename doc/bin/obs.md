@@ -9,7 +9,7 @@ The plugin adds a **MoQ** streaming service and a **MoQ Source** to a stock
 OBS Studio install.
 
 - **Publish**: in the **MoQ** dock, enter the relay URL (with `?jwt=` if needed) and broadcast name, Go Live. OBS's own Start Streaming publishes over MoQ once obs-websocket sets the stream service, as [simulcast renditions](#simulcast-renditions) shows.
-- **Subscribe**: add a "MoQ Source", enter the relay URL and broadcast path, and the stream appears in the scene.
+- **Subscribe**: add a "MoQ Source", enter the relay URL and broadcast path, and the stream appears in the scene. An authenticated relay takes its token in the source's password-masked **Bearer token** field, which needs a secure URL without a `jwt` parameter.
 - **Dock**: a **MoQ** dock with Go Live, encoding that uses the OBS Output settings or custom settings for this stream only, and live stats (protocol, RTT, bandwidth, loss), and the reason while a stream connects or reconnects.
 
 Each Start Streaming publishes under a fresh identity, which the dock shows. The client's automatic
@@ -25,7 +25,7 @@ Enter a relay URL explicitly. On the shared anonymous relay, use a unique path
 such as `https://cdn.moq.dev/anon/your-stream`. A URL with `?jwt=` fills the
 token field. Editing the token while live presents the new one without
 reconnecting, on a session that carries in-band authorization, which only
-`moq-lite-07-wip` does. The default protocol does not yet, so there the dock reports the new token as refused and it applies on the
+`moq-lite-07`, the default, does. On an older protocol the dock reports the new token as refused and it applies on the
 next reconnect or Go Live.
 
 By default the dock tunes the encoder for low latency on this stream only:
@@ -187,7 +187,7 @@ local bind address and connect timing, trusting a self-signed relay or private
 CA, reconnect pacing, QUIC tuning (congestion control, idle timeout,
 PING interval, segmentation offload, MTU discovery, and qlog traces), and the
 WebSocket fallback race. A PING interval of 0
-uses the negotiated idle timeout to choose how often to ping. A rejected value stops the
+uses the effective idle timeout to choose how often to ping. A rejected value stops the
 stream with the reason in the log rather than silently using a default.
 To decrypt a packet capture, turn on **TLS key log** here or in a MoQ Source's
 properties and start OBS with `SSLKEYLOGFILE` naming the file; the variable
@@ -195,7 +195,7 @@ alone writes nothing, and the toggle without it fails the connection. Existing U
 
 The plugin is C++ over the [generated C++ bindings](/lib/cpp/) and ships with
 every moq-cpp release. Stopping finishes the tracks and drains for up to one
-second. The default lite-06 waits for the peer to receive the tails.
+second. Lite-05 and newer, including the default lite-07, wait for the peer to receive the tails.
 
 If the relay closes the session for too many requests, reduce the broadcasts
 or subscribed tracks, or have the operator adjust its

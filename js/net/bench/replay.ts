@@ -94,7 +94,7 @@ async function shape(
 	const total = kind === "join" ? groups : groups + APPENDS;
 	const sequences = arrivals(total, order);
 	// No publisher limit: joins and appends replay superseded groups.
-	const track = new Track.Producer(kind).accept({ maxAge: null });
+	const track = new Track.Producer(kind, { maxAge: null });
 	const readers: Track.Subscriber[] = [];
 	try {
 		if (kind === "append") for (let i = 0; i < subscribers; i++) readers.push(track.subscribe(SUBSCRIPTION));

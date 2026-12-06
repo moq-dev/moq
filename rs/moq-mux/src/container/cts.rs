@@ -31,7 +31,7 @@ impl Container for Wire {
 	// and a draft-18..22 hop stamps every object at its Group ID, losing the decode time the
 	// offset counts from.
 	fn writable(&self) -> Result<(), Self::Error> {
-		Err(moq_net::Error::Unsupported.into())
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported).into())
 	}
 
 	fn finish_group(
@@ -40,18 +40,18 @@ impl Container for Wire {
 		_end: Option<moq_net::Timestamp>,
 	) -> Result<(), Self::Error> {
 		// Refused for the reasons on `writable`.
-		Err(moq_net::Error::Unsupported.into())
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported).into())
 	}
 
 	fn write(&self, _group: &mut crate::container::Writer<'_>, _frames: &[Frame]) -> Result<(), Self::Error> {
 		// Refused for the reasons on `writable`.
-		Err(moq_net::Error::Unsupported.into())
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotSupported).into())
 	}
 
 	fn decode(&self, mut frame: moq_net::frame::Frame) -> Result<Vec<Frame>, Self::Error> {
 		// CTS is relative to the transport timestamp in the track's timescale, so an untimed track is malformed.
 		let Some(scale) = frame.timestamp.scale() else {
-			return Err(moq_net::Error::TimestampMismatch.into());
+			return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 		};
 
 		// On a data track an object with no bytes is its discontinuity marker, not a frame.
@@ -148,7 +148,12 @@ mod tests {
 			duration: None,
 		});
 		assert!(
-			matches!(err, Err(crate::Error::Moq(moq_net::Error::Unsupported))),
+			matches!(
+				err,
+				Err(crate::Error::Moq(moq_net::Error::Stream(
+					moq_net::StreamError::NotSupported
+				)))
+			),
 			"{err:?}"
 		);
 		assert!(producer.track().largest().is_none(), "opened a group");
@@ -163,7 +168,7 @@ mod tests {
 				moq_net::track::Info::default().with_timescale(Timescale::MILLI),
 			)
 			.unwrap();
-		let mut group = Lazy::appending(&track);
+		let mut group = Lazy::new(&track);
 		let frame = Frame {
 			timestamp: Timestamp::from_millis(33).unwrap(),
 			decode: None,

@@ -49,7 +49,7 @@ async fn routing(version: &str, cluster: bool) {
 	let mut links = vec![connect_mock(options).await];
 	let downstream = if cluster {
 		let second = origin(3);
-		let mut options = MockConnectOptions::new("moq-lite-07-wip".parse().unwrap());
+		let mut options = MockConnectOptions::new("moq-lite-07".parse().unwrap());
 		options.server_publish = Some(relay.consume());
 		options.client_subscribe = Some(second.clone());
 		options.client_extensions.ietf = true;

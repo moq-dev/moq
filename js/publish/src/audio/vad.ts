@@ -23,7 +23,7 @@
  * OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-import type { AudioFrame } from "./capture";
+import type { AudioFrame } from "./capture.ts";
 
 // The fixed-point arithmetic is SILK's, bit for bit, so the decisions match libopus's on the same
 // samples. Each helper is the silk macro of the same name on int32 values.

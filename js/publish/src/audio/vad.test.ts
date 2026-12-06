@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import type { AudioFrame } from "./capture";
-import { Vad } from "./vad";
+import type { AudioFrame } from "./capture.ts";
+import { Vad } from "./vad.ts";
 
 // Two seconds of room tone, a loud burst, a steady two-tone, and a quiet talker fading in near the
 // detector's threshold.

@@ -1,6 +1,7 @@
 //! HLS endpoints: pull a remote playlist into MoQ (import), or serve HLS and
 //! DASH over HTTP from MoQ broadcasts (export), fetching media groups on demand.
 
+use moq_mux::catalog::Stream as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -209,20 +210,20 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 		}
 		Err(err) => Err(err.into()),
 	};
-	if let Err(err) = ran {
-		// Subscribers see why the import failed rather than a dropped producer.
-		importer.abort(moq_net::Error::Transport(format!("{err:#}")));
-		return Err(err);
-	}
+	// A failure returns, dropping the import's tracks unfinished.
+	ran?;
 
 	// The playlist ended: serve the finished broadcast for the linger, so a subscriber that
 	// arrives after the end still gets the tail. An interrupt drops it at once.
 	let finished = importer.finish()?;
+	// The other tracks finished, so they still linger; the failed ones fail the import after.
+	let failed = finished.failed().to_vec();
 	let linger = ingest.linger;
 	tracing::info!(?linger, "playlist ended; serving the finished broadcast");
 	moq_mux::Linger::new([route.broadcast().clone()], finished, linger)
 		.wait()
 		.await;
+	anyhow::ensure!(failed.is_empty(), "tracks failed: {}", failed.join(", "));
 	Ok(())
 }
 
@@ -231,7 +232,7 @@ pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::I
 /// Fails when the playlist ends without the catalog ever naming a track.
 async fn run_announced(
 	importer: &mut moq_hls::import::Import,
-	listed: &mut moq_mux::catalog::hang::Consumer,
+	listed: &mut moq_mux::catalog::Consumer,
 	route: &moq_net::origin::Route,
 ) -> anyhow::Result<()> {
 	let run = importer.run();
@@ -285,7 +286,7 @@ pub async fn export(origin: moq_net::origin::Consumer, args: ExportArgs, name: S
 
 	// Serving and recording share one server, which follows the publisher identities: a recording
 	// ends at what its identity listed once another takes the broadcast over.
-	let server = moq_hls::Server::new(scoped.clone(), config);
+	let server = moq_hls::Server::new(scoped.clone(), config.into());
 
 	let tls = args.tls.into_config()?;
 	let listen = match (args.listen, &args.output) {
@@ -401,7 +402,7 @@ mod test {
 	) -> anyhow::Result<(
 		tempfile::TempDir,
 		moq_hls::import::Import,
-		moq_mux::catalog::hang::Consumer,
+		moq_mux::catalog::Consumer,
 		moq_net::origin::Route,
 	)> {
 		let dir = tempfile::tempdir()?;
@@ -409,7 +410,7 @@ mod test {
 		let playlist = Url::from_file_path(dir.path().join("media.m3u8")).unwrap();
 
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let producer = origin.route("hls", moq_net::origin::RouteOptions::hidden())?;
 		let catalog =
 			moq_mux::catalog::Producer::new(&mut producer.broadcast().clone(), moq_mux::catalog::Config::default())?;
@@ -486,10 +487,10 @@ mod test {
 		}
 	}
 
-	/// An announced import that fails, here on a timestamp reset, aborts its tracks and catalog
-	/// with the cause, so subscribers see the failure rather than a dropped producer.
+	/// An announced import that fails, here on a timestamp reset, drops its tracks and catalog
+	/// unfinished, so subscribers see an error rather than a clean end.
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_import_aborts_its_tracks() {
+	async fn a_failed_import_drops_its_tracks() {
 		use moq_mux::container::{Frame, fmp4::Muxer};
 
 		let dir = tempfile::tempdir().unwrap();
@@ -501,13 +502,12 @@ mod test {
 		.unwrap();
 		std::fs::write(dir.path().join("init.mp4"), muxer.init().unwrap().unwrap()).unwrap();
 		for (index, micros) in [5_000_000, 0].into_iter().enumerate() {
-			let frame = Frame {
-				timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-				decode: None,
-				duration: Some(moq_net::Timestamp::from_micros(20_000).unwrap()),
-				payload: bytes::Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
-				keyframe: true,
-			};
+			let frame = Frame::new(
+				moq_net::Timestamp::from_micros(micros).unwrap(),
+				bytes::Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
+			)
+			.with_keyframe(true)
+			.with_duration(Some(moq_net::Timestamp::from_micros(20_000).unwrap()));
 			let fragment = muxer.fragment(index as u32, &[frame], None).unwrap();
 			std::fs::write(dir.path().join(format!("{index}.m4s")), fragment).unwrap();
 		}
@@ -544,7 +544,7 @@ mod test {
 
 		for track in [&mut media, &mut listing] {
 			let ended = ended_with(track).await;
-			assert!(matches!(ended, moq_net::Error::Transport(_)), "{ended:?}");
+			assert!(matches!(ended, moq_net::Error::Dropped), "{ended:?}");
 		}
 	}
 }

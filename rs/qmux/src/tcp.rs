@@ -42,20 +42,27 @@ async fn finish(
 /// `tls::Server::accept_established`.
 pub fn adopt(stream: &TcpStream) -> std::io::Result<Option<crate::SharedSocketStats>> {
 	stream.set_nodelay(true)?;
+	Ok(stats(stream))
+}
 
-	// The kernel already tracks this socket's RTT (and, on Linux, its delivery
-	// rate) from the TCP handshake, so the session can report both immediately
-	// rather than waiting on its own QX_PING round trip. A socket we can't read
-	// stats from just leaves them unreported.
+/// The kernel's view of a TCP socket, read through a duplicate of its descriptor so it
+/// outlives whatever takes the socket, such as TLS or an HTTP server's upgrade. `None` where
+/// the platform exposes none (only Linux and macOS do) or the descriptor can't be duplicated.
+///
+/// The kernel already tracks the socket's RTT (and, on Linux, its delivery rate) from the TCP
+/// handshake, so a session handed this reports both at once rather than waiting on its own
+/// QX_PING round trip, and holds the kernel's unsent queue to about one congestion window.
+pub fn stats(stream: &TcpStream) -> Option<crate::SharedSocketStats> {
 	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	{
-		Ok(crate::TcpStats::new(stream)
+		crate::socket::TcpStats::new(stream)
 			.ok()
-			.map(|s| std::sync::Arc::new(s) as crate::SharedSocketStats))
+			.map(|s| std::sync::Arc::new(s) as crate::SharedSocketStats)
 	}
 	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 	{
-		Ok(None)
+		let _ = stream;
+		None
 	}
 }
 
@@ -114,8 +121,8 @@ mod tests {
 		server.read_exact(&mut [0; 1000]).unwrap();
 
 		let (sent, received) = (Wire::new(), Wire::new());
-		crate::TcpStats::new(&client).unwrap().refresh(&sent);
-		crate::TcpStats::new(&server).unwrap().refresh(&received);
+		crate::socket::TcpStats::new(&client).unwrap().refresh(&sent);
+		crate::socket::TcpStats::new(&server).unwrap().refresh(&received);
 		assert_eq!((sent.sent_bytes(), sent.received_bytes()), (1000, 0));
 		assert_eq!((received.sent_bytes(), received.received_bytes()), (0, 1000));
 	}

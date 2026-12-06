@@ -13,14 +13,17 @@
 	)
 )]
 
+#[cfg(all(test, feature = "async"))]
+mod accounting_model;
 mod announce;
 mod auth;
+#[cfg(test)]
+mod bounds_tests;
 mod compress;
 #[cfg(test)]
 mod corpus;
 mod datagram;
 pub(crate) mod error;
-mod fetch;
 mod goaway;
 mod group;
 mod identity;
@@ -55,7 +58,6 @@ pub use announce::*;
 pub use auth::*;
 pub(crate) use compress::*;
 pub use datagram::*;
-pub use fetch::*;
 pub use goaway::*;
 pub use group::*;
 pub use info::*;

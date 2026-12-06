@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::task::Poll;
 
-use moq_net::time::Instant;
+use moq_net::clock::Instant;
 
 use moq_mux::catalog::hang::CatalogExt;
 
@@ -16,9 +16,9 @@ use crate::{Error, Frame, Level};
 ///
 /// Samples are stamped on the catalog's [`clock`](moq_mux::catalog::Producer::clock), the one
 /// its consumers are told about, so a concurrent video capture on the same catalog stays aligned.
-/// A microphone buffer is placed at the capture instant of its first sample, mapped through the
-/// catalog clock's own correlation. A host that reports no usable capture time, and system audio,
-/// are stamped once by the capture producer before fanout.
+/// A microphone or Windows loopback buffer is placed at the capture instant of its first sample,
+/// mapped through the catalog clock's own correlation. A source with no usable capture time, such
+/// as macOS system audio, is stamped once by the capture producer before fanout.
 ///
 /// The device counts samples on its own clock, so the encode resamples by up to 2000 ppm to keep
 /// each buffer at its capture instant rather than drift from it by the sample count. Stamps that
@@ -35,12 +35,15 @@ pub struct Capture {
 	pub capture: capture::Consumer,
 	/// The track's stable codec and encode settings.
 	pub encode: Options,
-	/// Retain raw audio up to the track's `max_age` and encode only while subscribed.
+	/// Encode only while a subscriber wants the track, retaining raw audio up to its `max_age`
+	/// meanwhile.
 	///
-	/// On by default. Capture stays open, and a subscriber encodes the retained past before
-	/// continuing live. Tracks with an unlimited `max_age` keep 30 seconds, the default media max age.
-	/// Set false to encode continuously instead.
-	pub retain: bool,
+	/// Off by default: the track encodes for the whole publish. On, capture stays open (unlike
+	/// `moq_video`'s `on_demand`, which closes the camera between viewers), and a
+	/// subscriber encodes the retained past before continuing live, so it reaches the same history
+	/// for less work while nobody listens. Tracks with an unlimited `max_age` keep 30 seconds, the
+	/// default media max age.
+	pub on_demand: bool,
 }
 
 impl Capture {
@@ -49,7 +52,7 @@ impl Capture {
 		Self {
 			capture,
 			encode: Options::default(),
-			retain: true,
+			on_demand: false,
 		}
 	}
 }
@@ -65,15 +68,12 @@ pub enum Status {
 	/// Post-processing samples are being encoded and published.
 	Live,
 	/// The source failed, or the driver ended with a conversion, encoding, or
-	/// publishing error.
-	///
-	/// After a source failure the driver keeps serving retained history on demand
-	/// until it is served or expires, then returns the failure.
+	/// publishing error. Either drops the track unfinished, discarding any retained history.
 	Failed(Error),
 	/// The MoQ track ended, so the driver has stopped.
 	Ended,
 	/// The [`Driver`] or its [`run`](Driver::run) future was dropped before it
-	/// finished, cancelling the track.
+	/// finished, dropping the track unfinished.
 	Cancelled,
 }
 
@@ -102,7 +102,7 @@ impl State {
 
 	/// The concrete microphone in use, or the last one that failed while live.
 	///
-	/// This is `None` for system-audio capture.
+	/// This is `None` for system and application audio capture.
 	pub fn device(&self) -> Option<&capture::Device> {
 		self.device.as_ref()
 	}
@@ -119,13 +119,13 @@ struct Published {
 /// Registers the rendition before any samples are read, and returns a handle
 /// that observes the publication plus the [`Driver`] that encodes it.
 pub fn publish_capture<E: CatalogExt>(
-	mut broadcast: moq_net::broadcast::Producer,
+	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer<E>,
 	options: Capture,
 ) -> Result<(Publication, Driver), Error> {
 	let clock = catalog.clock();
 	let input = options.capture.input().clone();
-	let producer = Producer::capture(&mut broadcast, catalog, input, &options.encode)?;
+	let producer = Producer::capture(&broadcast, catalog, input, &options.encode)?;
 	let track_name: Arc<str> = producer.track_name().into();
 	let reservation = options.encode.bandwidth.reserve(&producer.demand(), producer.bitrate());
 	let state = kio::Producer::new(Published {
@@ -148,7 +148,7 @@ pub fn publish_capture<E: CatalogExt>(
 		_reservation: reservation,
 		producer: Some(producer),
 		capture: options.capture,
-		retain: options.retain,
+		on_demand: options.on_demand,
 		clock,
 		state,
 		level,
@@ -248,7 +248,7 @@ pub struct Driver {
 	_reservation: moq_net::bandwidth::Reservation,
 	producer: Option<Producer>,
 	capture: capture::Consumer,
-	retain: bool,
+	on_demand: bool,
 	clock: moq_mux::Clock,
 	state: kio::Producer<Published>,
 	level: kio::Producer<Level>,
@@ -262,10 +262,9 @@ impl fmt::Debug for Driver {
 
 impl Drop for Driver {
 	fn drop(&mut self) {
-		// Dropped before `run` finished, e.g. a sibling task failed: say so rather than `Dropped`.
-		if let Some(producer) = self.producer.take() {
-			producer.abort(moq_net::Error::Cancel);
-		}
+		// Dropped before `run` finished, e.g. a sibling task failed: the track drops unfinished
+		// before observers learn of the cancellation.
+		drop(self.producer.take());
 		// A no-op once `run` closed the state on its own terminal status.
 		publish_state(&self.state, Status::Cancelled);
 		publish_level(&self.level, Level::default());
@@ -276,16 +275,15 @@ impl Drop for Driver {
 enum End {
 	/// The track closed.
 	Closed,
-	/// The source failed, and every retained frame since was served or expired.
+	/// The source failed.
 	Failed(Error),
 }
 
 impl Driver {
 	/// Encode until the track closes or the source fails, then end the track.
 	///
-	/// A source failure is terminal, yet retained history stays reachable: subscribers
-	/// still encode it on demand until it is served or expires. The driver then ends the
-	/// track with the failure, keeping what it published, and returns it.
+	/// A source failure drops the track unfinished, discarding any retained history, and returns
+	/// the failure.
 	pub async fn run(mut self) -> Result<(), Error> {
 		let end = self.drive().await;
 		let mut producer = self.producer.take().unwrap();
@@ -294,22 +292,19 @@ impl Driver {
 		let mut finished = None;
 		let result = match end {
 			Ok(End::Failed(failure)) => {
-				// Retention already reports the failure. It stays the cause even when the track
-				// can no longer end cleanly, such as one aborted while it still retained audio.
-				let cause = moq_net::Error::Transport(failure.to_string());
-				match producer.set_active(false, now) {
-					Ok(()) => finished = producer.fail(cause).ok(),
-					Err(_) => producer.abort(cause),
-				}
+				drop(producer);
+				// The meter goes quiet before observers learn of the failure.
+				self.publish_level(Level::default());
+				self.update(Status::Failed(failure.clone()));
 				Err(failure)
 			}
 			// The track closed, or encoding or publishing failed.
 			end => {
 				let ended = match end.and_then(|_| producer.set_active(false, now)) {
-					// A finish that fails ends the track with an error itself.
+					// A finish that fails drops the track unfinished itself.
 					Ok(()) => producer.finish().map(|track| finished = Some(track)),
 					Err(err) => {
-						producer.abort(moq_net::Error::Transport(err.to_string()));
+						drop(producer);
 						Err(err)
 					}
 				};
@@ -333,27 +328,30 @@ impl Driver {
 
 	async fn drive(&mut self) -> Result<End, Error> {
 		let producer = self.producer.as_mut().unwrap();
-		let track = producer.track().clone();
+		let track = producer.track()?.clone();
 		let mut retention = Retention {
 			track: track.clone(),
-			retain: self.retain,
+			on_demand: self.on_demand,
 			clock: self.clock.clone(),
 			state: &self.state,
 			level: &self.level,
-			failed: false,
 		};
 		let reader = &mut self.capture;
+		let mut lost_remainder = 0;
 		retention.refresh(producer)?;
-		let failure = loop {
+		loop {
 			tokio::select! {
 				biased;
 				_ = track.closed() => return Ok(End::Closed),
 				samples = reader.read() => {
 					let samples = match samples {
 						Ok(samples) => samples,
-						Err(error) => break error,
+						Err(error) => return Ok(End::Failed(error)),
 					};
-					if samples.gap { producer.reanchor(); }
+					if samples.gap {
+						producer.report_capture_loss(reader.dropped_samples(), &mut lost_remainder);
+						producer.reanchor();
+					}
 					if samples.data.is_empty() { continue; }
 					let timestamp = stamp(&retention.clock, samples.captured)?;
 					retention.level(Level::measure(&samples.data));
@@ -362,20 +360,7 @@ impl Driver {
 				}
 				changed = retention.changed(producer) => changed?,
 			}
-		};
-
-		// The source failed, yet retained history stays reachable: subscribers still encode
-		// it on demand until none is left or nothing can want it any more.
-		retention.failed(&failure);
-		retention.refresh(producer)?;
-		while producer.retains() {
-			tokio::select! {
-				biased;
-				_ = track.closed() => break,
-				changed = retention.changed(producer) => changed?,
-			}
 		}
-		Ok(End::Failed(failure))
 	}
 
 	fn update(&self, status: Status) {
@@ -432,31 +417,24 @@ fn stamp(clock: &moq_mux::Clock, captured: Instant) -> Result<u64, Error> {
 }
 
 /// Encodes retained history while a subscriber wants it, and expires it otherwise.
-///
-/// Runs whether or not the source is still capturing, so history stays reachable
-/// after a source failure. Publishes whether the track is live or waiting, until
-/// the source fails.
+/// Publishes whether the track is live or waiting.
 struct Retention<'a> {
 	/// Watched for a live subscription: only one states how far back it reaches, which sizes
 	/// the replay. Other demand, such as a relay's TRACK ahead of its SUBSCRIBE or a fetch,
 	/// keeps the audio retained for the subscription that follows rather than replaying all of it.
 	track: moq_net::track::Producer,
-	retain: bool,
+	on_demand: bool,
 	clock: moq_mux::Clock,
 	state: &'a kio::Producer<Published>,
 	level: &'a kio::Producer<Level>,
-	/// The source failed, so the status stays failed.
-	failed: bool,
 }
 
 impl Retention<'_> {
 	/// Expire retained history, then encode one retained frame if wanted.
 	fn refresh(&self, producer: &mut Producer) -> Result<(), Error> {
-		let active = !self.retain || self.track.subscription().is_some();
+		let active = !self.on_demand || self.track.subscription().is_some();
 		producer.set_active(active, self.clock.now())?;
-		if !self.failed {
-			publish_state(self.state, if active { Status::Live } else { Status::Waiting });
-		}
+		publish_state(self.state, if active { Status::Live } else { Status::Waiting });
 		Ok(())
 	}
 
@@ -483,13 +461,6 @@ impl Retention<'_> {
 
 	fn level(&self, level: Level) {
 		publish_level(self.level, level);
-	}
-
-	/// The source failed: the level goes quiet and the status stays failed.
-	fn failed(&mut self, failure: &Error) {
-		publish_level(self.level, Level::default());
-		publish_state(self.state, Status::Failed(failure.clone()));
-		self.failed = true;
 	}
 }
 
@@ -522,11 +493,11 @@ mod tests {
 		epoch: Instant,
 	}
 
-	fn fixture(retain: bool) -> Fixture {
-		fixture_codec(retain, Codec::Pcm)
+	fn fixture(on_demand: bool) -> Fixture {
+		fixture_codec(on_demand, Codec::Pcm)
 	}
 
-	fn fixture_codec(retain: bool, codec: Codec) -> Fixture {
+	fn fixture_codec(on_demand: bool, codec: Codec) -> Fixture {
 		let (capture, samples) = capture::test_source();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
@@ -542,7 +513,7 @@ mod tests {
 		let mut options = Capture::new(capture.consume());
 		options.encode.track = Some("audio".into());
 		options.encode.config.codec = codec;
-		options.retain = retain;
+		options.on_demand = on_demand;
 		let (publication, driver) = publish_capture(broadcast, catalog.clone(), options).unwrap();
 		Fixture {
 			capture,
@@ -598,7 +569,7 @@ mod tests {
 			.run_until(async {
 				let (capture, samples) = capture::test_source();
 				let (origin, origin_driver) = moq_net::origin::Producer::new(Default::default());
-				tokio::spawn(moq_net::time::run(origin_driver));
+				tokio::spawn(moq_net::clock::run(origin_driver));
 				let publication = origin.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
 				publication.announce().unwrap();
 				let mut broadcast = publication.broadcast().clone();
@@ -623,10 +594,11 @@ mod tests {
 					.unwrap();
 				let wanted = video.demand();
 
-				// Audio retains its PCM until wanted, the capture default.
+				// On demand, audio retains its PCM until wanted.
 				let mut options = Capture::new(capture.consume());
 				options.encode.track = Some("audio".into());
-				assert!(options.retain, "retained by default");
+				assert!(!options.on_demand, "continuous by default");
+				options.on_demand = true;
 				let (_publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());
@@ -654,7 +626,9 @@ mod tests {
 				while !(listed(moq_hls::export::Kind::Video, "video") && listed(moq_hls::export::Kind::Audio, "audio"))
 				{
 					assert!(frame < 1_000, "the viewer never got both renditions listed");
-					samples.try_push(Ok(Samples::plain(vec![0.25; 1920], false))).unwrap();
+					samples
+						.try_push(Ok(Samples::plain(vec![0.25; 1920], false, 0)))
+						.unwrap();
 					if frame.is_multiple_of(5) && wanted.wanted() {
 						// A 2s GOP, opening with a keyframe once the capture starts.
 						let keyframe = video.needs_keyframe() || frame.is_multiple_of(100);
@@ -663,13 +637,13 @@ mod tests {
 							false => &[0x31, 0x00, 0x00],
 						};
 						video
-							.write(moq_mux::container::Frame {
-								timestamp: catalog.timestamp(None).unwrap(),
-								decode: None,
-								payload: bytes::Bytes::copy_from_slice(payload),
-								keyframe,
-								duration: None,
-							})
+							.write(
+								moq_mux::container::Frame::new(
+									catalog.timestamp(None).unwrap(),
+									bytes::Bytes::copy_from_slice(payload),
+								)
+								.with_keyframe(keyframe),
+							)
 							.unwrap();
 					}
 					kio::clock::sleep(Duration::from_millis(20)).await;
@@ -729,7 +703,7 @@ mod tests {
 				for (index, gap) in [false, true, false].into_iter().enumerate() {
 					let captured = epoch.saturating_add(Duration::from_millis([100, 200, 220][index]));
 					let value = (index + 1) as f32 / 8.0;
-					let mut block = Samples::plain(vec![value; 1920], gap);
+					let mut block = Samples::plain(vec![value; 1920], gap, 0);
 					block.captured = Some(captured);
 					samples.try_push(Ok(block)).unwrap();
 					let observed = observer.read().await.unwrap();
@@ -761,7 +735,7 @@ mod tests {
 				assert_eq!(&bus_pcm[4800..], expected);
 				drop(bus_run);
 				let captured = epoch.saturating_add(Duration::from_millis(240));
-				let mut block = Samples::plain(vec![0.625; 1920], false);
+				let mut block = Samples::plain(vec![0.625; 1920], false, 0);
 				block.captured = Some(captured);
 				samples.try_push(Ok(block)).unwrap();
 				observer.read().await.unwrap();
@@ -769,7 +743,9 @@ mod tests {
 				encode_task.abort();
 				assert!(encode_task.await.unwrap_err().is_cancelled());
 				// The capture and independent observer remain live after the encoder goes away too.
-				samples.try_push(Ok(Samples::plain(vec![0.75; 1920], false))).unwrap();
+				samples
+					.try_push(Ok(Samples::plain(vec![0.75; 1920], false, 0)))
+					.unwrap();
 				assert_eq!(observer.read().await.unwrap().data[0], 0.75);
 				capture_task.abort();
 				assert!(capture_task.await.unwrap_err().is_cancelled());
@@ -831,7 +807,7 @@ mod tests {
 					let capture_task = tokio::task::spawn_local(capture.run());
 					let encode_task = tokio::spawn(driver.run());
 					status(&mut publication, |status| matches!(status, Status::Waiting)).await;
-					let mut block = Samples::plain(vec![0.25; 1920], false);
+					let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 					block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
 					samples.try_push(Ok(block)).unwrap();
 					observer.read().await.unwrap();
@@ -843,7 +819,7 @@ mod tests {
 					let mut track = subscribe(&broadcast, Duration::from_secs(30)).await;
 					if expire {
 						// Only fresh capture, resuming after the discontinuity, reaches the subscriber.
-						samples.try_push(Ok(Samples::plain(vec![0.5; 1920], true))).unwrap();
+						samples.try_push(Ok(Samples::plain(vec![0.5; 1920], true, 0))).unwrap();
 						observer.read().await.unwrap();
 						assert!(packet(&mut track).await.timestamp.as_micros().unwrap() > 30_000_000);
 					} else {
@@ -879,7 +855,7 @@ mod tests {
 				let capture_task = tokio::task::spawn_local(capture.run());
 				let encode_task = tokio::spawn(driver.run());
 				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
-				let mut block = Samples::plain(vec![0.25; 1920], false);
+				let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 				block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
 				samples.try_push(Ok(block)).unwrap();
 				observer.read().await.unwrap();
@@ -904,66 +880,45 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn a_failed_source_serves_retained_history_then_ends_with_the_failure() {
+	async fn a_failed_source_drops_the_track_discarding_retained_history() {
 		tokio::task::LocalSet::new()
 			.run_until(async {
-				for subscribe_late in [true, false] {
-					let Fixture {
-						capture,
-						samples,
-						mut publication,
-						driver,
-						broadcast,
-						catalog: _catalog,
-						epoch,
-					} = fixture(true);
-					let mut observer = capture.consume();
-					let capture_task = tokio::task::spawn_local(capture.run());
-					let encode_task = tokio::spawn(driver.run());
-					status(&mut publication, |status| matches!(status, Status::Waiting)).await;
-					let mut block = Samples::plain(vec![0.25; 1920], false);
-					block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
-					samples.try_push(Ok(block)).unwrap();
-					observer.read().await.unwrap();
-					retained(&publication).await;
-					samples.try_push(Err(Error::Capture("device lost".into()))).unwrap();
-					status(&mut publication, |status| matches!(status, Status::Failed(_))).await;
-					assert!(
-						matches!(publication.state().status(), Status::Failed(error) if matches!(error, Error::Capture(message) if message == "device lost"))
-					);
-					// Failure is terminal, but the publication still serves what it retained.
-					assert!(!publication.is_finished());
-					let track = if subscribe_late {
-						let mut track = subscribe(&broadcast, Duration::from_secs(30)).await;
-						assert_eq!(packet(&mut track).await.timestamp.as_micros().unwrap(), 100_000);
-						Some(track)
-					} else {
-						None
-					};
-					// Once served, or expired unwanted, the history is gone and the driver reports the failure.
-					let result = encode_task.await.unwrap();
-					assert!(matches!(result, Err(Error::Capture(message)) if message == "device lost"));
-					assert!(publication.is_finished());
-					assert!(matches!(publication.state().status(), Status::Failed(_)));
-					if let Some(mut track) = track {
-						// The track keeps what it published, then ends with the failure rather than cleanly.
-						let error = loop {
-							match track.read().await {
-								Ok(Some(_)) => {}
-								Ok(None) => panic!("the failed track ended cleanly"),
-								Err(error) => break error,
-							}
-						};
-						assert!(error.to_string().contains("device lost"), "{error}");
-					}
-					assert!(capture_task.await.unwrap().is_err());
-				}
+				let Fixture {
+					capture,
+					samples,
+					mut publication,
+					driver,
+					broadcast,
+					catalog: _catalog,
+					epoch,
+				} = fixture(true);
+				let mut observer = capture.consume();
+				let capture_task = tokio::task::spawn_local(capture.run());
+				let encode_task = tokio::spawn(driver.run());
+				status(&mut publication, |status| matches!(status, Status::Waiting)).await;
+				let mut block = Samples::plain(vec![0.25; 1920], false, 0);
+				block.captured = Some(epoch.saturating_add(Duration::from_millis(100)));
+				samples.try_push(Ok(block)).unwrap();
+				observer.read().await.unwrap();
+				retained(&publication).await;
+				samples.try_push(Err(Error::Capture("device lost".into()))).unwrap();
+				// The driver stops at once rather than waiting for a subscriber to want the history.
+				let result = encode_task.await.unwrap();
+				assert!(matches!(result, Err(Error::Capture(message)) if message == "device lost"));
+				assert!(publication.is_finished());
+				assert!(
+					matches!(publication.state().status(), Status::Failed(error) if matches!(error, Error::Capture(message) if message == "device lost"))
+				);
+				// The dropped track leaves the broadcast, so a subscriber arriving after the failure
+				// finds no retained history to subscribe to.
+				assert!(broadcast.track("audio").is_err());
+				assert!(capture_task.await.unwrap().is_err());
 			})
 			.await;
 	}
 
 	#[tokio::test(start_paused = true)]
-	async fn dropping_an_unfinished_driver_cancels_its_track() {
+	async fn dropping_an_unfinished_driver_drops_its_track() {
 		let Fixture {
 			driver,
 			broadcast,
@@ -973,7 +928,7 @@ mod tests {
 		let mut track = subscribe(&broadcast, Duration::ZERO).await;
 		drop(driver);
 		let error = track.read().await.unwrap_err();
-		assert!(format!("{error:?}").contains("Cancel"), "{error:?}");
+		assert!(format!("{error:?}").contains("Dropped"), "{error:?}");
 		let state = publication.changed().await.expect("the cancellation is observed");
 		assert!(matches!(state.status(), Status::Cancelled));
 		assert!(publication.changed().await.is_none());
@@ -1008,13 +963,13 @@ mod tests {
 						2 => (Some(now.saturating_add(Duration::from_secs(1))), 1_000_000),
 						_ => (None, 1_000_000),
 					};
-					let mut block = Samples::plain(vec![0.25; 1920], false);
+					let mut block = Samples::plain(vec![0.25; 1920], false, 0);
 					block.captured = captured;
 					samples.try_push(Ok(block)).unwrap();
 					let observed = observer.read().await.unwrap();
 					assert_eq!(observed.captured, captured.unwrap_or(now));
 					assert_eq!(packet(&mut track).await.timestamp.as_micros().unwrap(), expected);
-					let mut block = Samples::plain(vec![0.5; 1920], true);
+					let mut block = Samples::plain(vec![0.5; 1920], true, 0);
 					block.captured = Some(now);
 					samples.try_push(Ok(block)).unwrap();
 					assert!(observer.read().await.unwrap().gap);

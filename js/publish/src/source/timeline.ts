@@ -1,6 +1,6 @@
 import { Duration, Instant } from "@moq/clock";
-import * as MediaClock from "../media-clock";
-import { follow } from "../media-timeline";
+import * as MediaClock from "../media-clock.ts";
+import { follow } from "../media-timeline.ts";
 
 /**
  * Maps a file's presentation timeline onto our clock, repeating it forever.
@@ -12,6 +12,8 @@ import { follow } from "../media-timeline";
  */
 export class Timeline {
 	readonly #zero: Instant;
+	// The file timestamp published at `zero`, in signed microseconds.
+	readonly #start: number;
 	readonly #duration: Duration;
 	// How far the file is placed past the installed clock on the media clock, in microseconds.
 	readonly #shift: number;
@@ -19,14 +21,17 @@ export class Timeline {
 	readonly #jumps: () => number;
 
 	/**
-	 * Anchor a file of `duration` seconds at clock time `zero`.
+	 * Anchor a file spanning `start` to `end` seconds at clock time `zero`, so its first sample goes
+	 * out at `zero` however far into the recording it is stamped, such as an MPEG-TS PTS.
 	 *
-	 * A file with no usable duration (unknown, zero, or infinite) can't be looped, only played once.
+	 * A file with no usable span (unknown, empty, or infinite) can't be looped, only played once.
 	 */
-	constructor(zero: Instant, duration: number) {
+	constructor(zero: Instant, span: { start: number; end: number }) {
 		this.#zero = zero;
+		this.#start = Number.isFinite(span.start) ? Math.round(span.start * 1_000_000) : 0;
 		this.#shift = MediaClock.capture(zero).asMicros() - zero.since(Instant.ZERO).asMicros();
 		this.#jumps = follow();
+		const duration = span.end - span.start;
 		this.#duration = Number.isFinite(duration) && duration > 0 ? Duration.secs(duration) : Duration.ZERO;
 	}
 
@@ -37,13 +42,15 @@ export class Timeline {
 
 	/**
 	 * When a file timestamp, in signed microseconds, on the given pass should be published, on our
-	 * clock. A source timestamp can be negative, such as audio priming an edit list shifts before
-	 * zero, so it stays signed until it lands on the clock, which saturates at the clock's origin.
+	 * clock. A timestamp before the span's start, such as an open-GOP frame presented before the
+	 * first packet's timestamp, stays signed until it lands on the clock, which saturates at the
+	 * clock's origin.
 	 */
 	at(micros: number, loop: number): Instant {
 		const start = this.#zero.saturatingAdd(this.#duration.mul(loop));
-		if (micros >= 0) return start.saturatingAdd(Duration.micros(micros));
-		return start.saturatingSub(Duration.micros(-micros));
+		const offset = micros - this.#start;
+		if (offset >= 0) return start.saturatingAdd(Duration.micros(offset));
+		return start.saturatingSub(Duration.micros(-offset));
 	}
 
 	/**
@@ -56,12 +63,15 @@ export class Timeline {
 		return Duration.micros(Math.max(at.since(Instant.ZERO).asMicros() + shift, 0));
 	}
 
-	/** The file timestamp and pass due at the given clock time, the inverse of {@link at}. */
-	position(at: Instant): { timestamp: Duration; loop: number } {
+	/**
+	 * The file timestamp, in signed microseconds, and pass due at the given clock time, the inverse
+	 * of {@link at}.
+	 */
+	position(at: Instant): { micros: number; loop: number } {
 		const elapsed = at.since(this.#zero);
 		let loop = this.loops ? Math.floor(elapsed.divDuration(this.#duration)) : 0;
 		// The quotient is a float, so step back a pass if it rounded up past the elapsed time.
 		if (loop > 0 && this.#duration.mul(loop).gt(elapsed)) loop -= 1;
-		return { timestamp: elapsed.sub(this.#duration.mul(loop)), loop };
+		return { micros: this.#start + elapsed.sub(this.#duration.mul(loop)).asMicros(), loop };
 	}
 }

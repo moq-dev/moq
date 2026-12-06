@@ -6,6 +6,7 @@
 mod caps;
 mod refresh;
 
+pub use caps::Limits;
 pub(crate) use caps::{Caps, Pacer};
 
 use std::collections::VecDeque;
@@ -271,6 +272,8 @@ pub struct Granted {
 	/// Subtrees read from elsewhere on the origin: each path, relative to `root`,
 	/// resolves at the absolute path it maps to.
 	pub mounts: Vec<(Path, Path)>,
+	/// Prefixes, relative to `root`, beneath which the session publishes no hidden path.
+	pub exclude_hidden: Vec<Path>,
 	/// What the session may subscribe to, relative to `root`, and its cap.
 	pub subscribe: moq_auth::Access,
 	/// What the session may publish, relative to `root`, and its cap.
@@ -309,8 +312,12 @@ impl Granted {
 				.map(|(at, target)| Ok((Path::new(at)?, Path::new(target)?)))
 				.collect::<Result<_, _>>()
 				.map_err(invalid)?,
+			exclude_hidden: (grant.publish.exclude_hidden.iter())
+				.map(|prefix| Path::new(prefix.as_str()))
+				.collect::<Result<_, _>>()
+				.map_err(invalid)?,
 			subscribe: grant.subscribe.clone(),
-			publish: grant.publish.clone(),
+			publish: grant.publish.access(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
 			label: Path::new(grant.label.as_deref().unwrap_or_default()).map_err(invalid)?,
 			link: grant.link,
@@ -323,11 +330,12 @@ impl Granted {
 		Self::new(&self.path, grant)
 	}
 
-	/// Whether `other` still covers everything this scopes: the same root and
-	/// mounts, and every path still held.
+	/// Whether `other` still covers everything this scopes: the same root, mounts, and
+	/// hidden exclusions, and every path still held.
 	pub(crate) fn covered_by(&self, other: &Self) -> bool {
 		self.root == other.root
 			&& self.mounts == other.mounts
+			&& self.exclude_hidden == other.exclude_hidden
 			&& other.subscribe.path.covers(&self.subscribe.path)
 			&& other.publish.path.covers(&self.publish.path)
 	}
@@ -378,19 +386,33 @@ impl Lease {
 		Self::from_grant(path, &grant, consumer, None)
 	}
 
+	/// Hold a gateway session's grant and apply its caps to the supplied `limits`.
+	///
+	/// Each limit must be shared with the transport enforcing that direction. A cap
+	/// with no enforcer refuses admission or ends the lease on revalidation.
+	pub fn gateway(path: &str, consumer: lease::Consumer, limits: Limits) -> Result<Self, Error> {
+		let grant = consumer.grant();
+		grant.validate()?;
+		Self::from_grant(path, &grant, consumer, Some(Pacer::Gateway(limits)))
+	}
+
 	/// Hold `consumer` with its token built from `grant`, a snapshot of it. A later
 	/// update still reaches [`Self::ended`] as a change, which re-checks it.
 	///
 	/// A capped grant needs `pacer` to hold the connection to it, and is refused without.
 	fn from_grant(path: &str, grant: &Grant, consumer: lease::Consumer, pacer: Option<Pacer>) -> Result<Self, Error> {
 		let caps = Caps::of(grant);
-		if caps.is_capped() && pacer.is_none() {
+		if !Pacer::supports(pacer.as_ref(), caps) {
 			return Err(Error::Forbidden(caps::UNENFORCED.into()));
+		}
+		let token = Granted::new(path, grant)?;
+		if let Some(pacer @ Pacer::Gateway(_)) = &pacer {
+			pacer.pace(caps);
 		}
 		Ok(Self {
 			refresh: None,
 			source: None,
-			token: Granted::new(path, grant)?,
+			token,
 			expires: grant.deadline(),
 			consumer,
 			session: None,
@@ -421,7 +443,7 @@ impl Lease {
 
 	pub(crate) fn close_session(self, error: &moq_net::Error, bytes: Bytes) {
 		let reason = match error {
-			moq_net::Error::Cancel => "closed".to_string(),
+			moq_net::Error::Session(moq_net::SessionError::Cancel) => "closed".to_string(),
 			error => error.to_string(),
 		};
 		self.close(reason, bytes);
@@ -498,6 +520,10 @@ impl Lease {
 						if fresh.mounts != self.token.mounts {
 							return "mounts changed".into();
 						}
+						// A session's routes are filed under the exclusions it had.
+						if fresh.exclude_hidden != self.token.exclude_hidden {
+							return "hidden exclusions changed".into();
+						}
 						// Routes the session already announced were recorded as
 						// entering here or from a peer; a flip would misreport them.
 						if fresh.link != self.token.link {
@@ -505,11 +531,13 @@ impl Lease {
 						}
 						let caps = Caps::of(&grant);
 						if caps != self.caps {
-							let Some(pacer) = &self.pacer else {
+							if !Pacer::supports(self.pacer.as_ref(), caps) {
 								return caps::UNENFORCED.into();
-							};
+							}
 							tracing::info!(%caps, "bitrate caps changed");
-							pacer.pace(caps);
+							if let Some(pacer) = &self.pacer {
+								pacer.pace(caps);
+							}
 							self.caps = caps;
 						}
 						(self.token.publish.rate, self.token.subscribe.rate) = (fresh.publish.rate, fresh.subscribe.rate);
@@ -605,7 +633,7 @@ pub(crate) fn error(reason: &lease::Reason) -> moq_net::Error {
 	match reason {
 		lease::Reason::Expired => moq_net::Error::Expired,
 		lease::Reason::Shutdown => moq_net::Error::GoingAway,
-		_ => moq_net::Error::Unauthorized,
+		_ => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 	}
 }
 
@@ -1067,10 +1095,9 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 	};
 	let mut out = auth.request(transport, path);
 	out.query = request.query().map(str::to_owned);
-	out.token = request.token().map(|token| moq_auth::Token {
-		kind: token.kind,
-		value: token.value.clone(),
-	});
+	out.token = request
+		.token()
+		.map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
 	out.remote = request.remote_addr();
 	out.local = request.local_addr();
 	// Only the SNI: a WebTransport CONNECT authority or WebSocket `Host` is client-chosen
@@ -1097,10 +1124,9 @@ pub(crate) fn request_for_setup(
 	};
 	let mut request = auth.request(transport, if path.is_empty() { "/" } else { path });
 	request.query = query;
-	request.token = setup.token().map(|token| moq_auth::Token {
-		kind: token.kind,
-		value: token.value.clone(),
-	});
+	request.token = setup
+		.token()
+		.map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
 	request.role = setup.role().and_then(role);
 	request.implementation = setup.peer_implementation().map(str::to_owned);
 	request
@@ -1141,12 +1167,12 @@ pub(crate) fn peer(identity: &moq_tokio::tls::PeerIdentity) -> Option<moq_auth::
 		.lineage()
 		.inspect_err(|err| tracing::debug!(%err, %fingerprint, "client certificate lineage"))
 		.unwrap_or_default();
-	Some(moq_auth::Peer {
-		name: identity.name().unwrap_or_else(|| fingerprint.clone()),
-		fingerprint,
-		chain,
-		expires: identity.expiry(),
-		issuer: identity.issuer().unwrap_or_default(),
+	Some({
+		let mut peer = moq_auth::Peer::new(identity.name().unwrap_or_else(|| fingerprint.clone()), fingerprint);
+		peer.chain = chain;
+		peer.expires = identity.expiry();
+		peer.issuer = identity.issuer().unwrap_or_default();
+		peer
 	})
 }
 
@@ -1451,6 +1477,36 @@ mod tests {
 		assert_eq!(lease.ended().await.to_string(), caps::UNENFORCED);
 	}
 
+	#[kio::test]
+	async fn a_gateway_lease_only_admits_caps_its_transport_enforces() {
+		use futures::FutureExt;
+		use moq_net::bandwidth::{Cap, Limit, Rate};
+
+		let mut publish = Limit::default();
+		let limits = Limits {
+			publish: Some(publish.clone()),
+			..Limits::default()
+		};
+		let mut grant = Grant::new(Prefix::all(), Prefix::all());
+		grant.publish.rate = Some(moq_auth::Rate::from_bps(8000).unwrap());
+		let (producer, consumer) = lease::Producer::new(grant.clone());
+		let mut lease = Lease::gateway("/room", consumer, limits.clone()).unwrap();
+		assert_eq!(publish.get(), Some(Cap::new(Rate::from_bps(8000))));
+
+		grant.publish.rate = None;
+		producer.update(grant.clone());
+		assert!(lease.ended().now_or_never().is_none());
+		assert_eq!(publish.get(), None);
+
+		grant.subscribe.rate = Some(moq_auth::Rate::from_bps(8000).unwrap());
+		assert!(matches!(
+			Lease::gateway("/room", lease::Consumer::fixed(grant.clone()), limits),
+			Err(Error::Forbidden(_))
+		));
+		producer.update(grant);
+		assert_eq!(lease.ended().await.to_string(), caps::UNENFORCED);
+	}
+
 	#[test]
 	fn exactly_one_source() {
 		assert!(config(None, &[]).validate(false).is_err());
@@ -1473,20 +1529,6 @@ mod tests {
 	fn unknown_keys_are_refused() {
 		let error = toml::from_str::<Config>("url = \"http://127.0.0.1:4440/\"\nverifications = 4\n").unwrap_err();
 		assert!(error.to_string().contains("verifications"), "{error}");
-	}
-
-	/// Public rules grant a certificate what they grant anyone, so a client CA
-	/// needs an auth server, and `init` refuses it like `validate` does.
-	#[test]
-	fn a_client_ca_needs_an_auth_server() {
-		let public = config(None, &["anon"]);
-		let err = public.validate(true).unwrap_err().to_string();
-		assert!(err.contains("--auth-public ignores"), "{err}");
-		let Err(err) = public.init("relay-1", &moq_tokio::tls::Connect::default(), true) else {
-			panic!("init accepted a client CA under public rules");
-		};
-		assert!(err.to_string().contains("--auth-public ignores"), "{err}");
-		assert!(config(Some("http://127.0.0.1:4440/"), &[]).validate(true).is_ok());
 	}
 
 	/// The public rules are rooted at `/`, like a token with an empty root. The empty
@@ -1531,10 +1573,7 @@ mod tests {
 			.init("relay-1", &moq_tokio::tls::Connect::default(), false)
 			.unwrap();
 		let mut setup = auth.request(moq_auth::Transport::Quic, "/");
-		setup.token = Some(moq_auth::Token {
-			kind: moq_auth::Token::CAT,
-			value: b"anything".to_vec(),
-		});
+		setup.token = Some(moq_auth::Token::new(moq_auth::Token::CAT, b"anything".to_vec()));
 		let Err(err) = auth.admit(setup).await else {
 			panic!("a token was admitted on the public grant");
 		};
@@ -1554,12 +1593,11 @@ mod tests {
 			.unwrap();
 		let anonymous = auth.request(moq_auth::Transport::Quic, "/anon/room");
 		let mut certificate = anonymous.clone();
-		certificate.tls = Some(moq_auth::Peer {
-			name: "edge0".into(),
-			fingerprint: "ab".repeat(32),
-			chain: vec!["ab".repeat(32)],
-			expires: None,
-			issuer: "CN=cluster".into(),
+		certificate.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge0", "ab".repeat(32));
+			peer.chain = vec!["ab".repeat(32)];
+			peer.issuer = "CN=cluster".into();
+			peer
 		});
 		for request in [anonymous, certificate] {
 			let lease = auth.admit(request).await.unwrap();
@@ -1577,12 +1615,10 @@ mod tests {
 			.init("relay-1", &moq_tokio::tls::Connect::default(), false)
 			.unwrap();
 		let mut request = auth.request(moq_auth::Transport::Quic, "/anon/room");
-		request.tls = Some(moq_auth::Peer {
-			name: "edge0".into(),
-			fingerprint: "ab".repeat(32),
-			chain: Vec::new(),
-			expires: None,
-			issuer: "CN=cluster".into(),
+		request.tls = Some({
+			let mut peer = moq_auth::Peer::new("edge0", "ab".repeat(32));
+			peer.issuer = "CN=cluster".into();
+			peer
 		});
 		assert!(matches!(auth.admit(request).await, Err(Error::Request(_))));
 	}

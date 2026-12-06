@@ -69,8 +69,12 @@ class State {
 		this.bytes = 0;
 	}
 
+	/** Told as the track ends, before it closes, with whether it finished. */
+	onEnd: ((finished: boolean) => void)[] = [];
+
 	end(error?: Error): void {
 		if (this.closed.peek() !== undefined) return;
+		for (const listener of this.onEnd.splice(0)) listener(error === undefined);
 		this.closed.set(error ?? null);
 		if (error || this.consumers.size === 0) this.release();
 	}
@@ -102,6 +106,11 @@ async function info(state: State, local?: GetPromise<Error | null>): Promise<Inf
 }
 
 let consume: (name: string, state: State, cursor?: bigint, priority?: number | null) => Consumer;
+let accept: (producer: Producer, properties: Partial<Info>) => Producer;
+
+// The properties a producer is built with while a request for it waits to be accepted. Not
+// exported, so only this package builds a producer without its properties.
+const PENDING: Partial<Info> = Object.freeze({});
 let push: (state: State, datagram: Datagram, wire?: bigint) => void;
 
 /** Writes a live datagram track, independently of any stream track of the same name. */
@@ -110,12 +119,16 @@ export class Producer {
 	readonly name: string;
 	#state = new State();
 
-	constructor(name: string) {
+	/** A track named `name` with these publisher properties; an omitted one takes its default. */
+	constructor(name: string, properties: Partial<Info>) {
 		checkName(name);
 		this.name = name;
+		if (properties !== PENDING) this.#accept(properties);
 	}
 
 	static {
+		hooks.pendingDatagrams = (name) => new Producer(name, PENDING);
+		accept = (producer, properties) => producer.#accept(properties);
 		push = (state, datagram, wire) => {
 			const closed = state.closed.peek();
 			if (closed !== undefined) throw closed ?? new Error("datagram track is closed");
@@ -137,15 +150,17 @@ export class Producer {
 		hooks.writeDatagramWire = (producer, datagram, wire) => push(producer.#state, datagram, wire);
 		hooks.observeDatagrams = (producer) => consume(producer.name, producer.#state, undefined, null);
 		hooks.datagramInfo = (producer) => producer.#state.info.peek();
+		hooks.onDatagramsEnd = (producer, listener) => producer.#state.onEnd.push(listener);
 		hooks.closeUnusedDatagrams = (producer) => {
 			if (producer.#state.consumers.size > 0) return false;
-			producer.abort(new StreamError(StreamCode.Cancel));
+			producer.close();
 			return true;
 		};
+		hooks.abortDatagrams = (producer, error) => producer.#state.end(error);
 	}
 
-	/** Commit the immutable publisher properties, returning this producer. */
-	accept(properties: Partial<Info> = {}): this {
+	// Commit the immutable publisher properties, returning this producer.
+	#accept(properties: Partial<Info>): this {
 		try {
 			const state = this.#state;
 			if (state.closed.peek() !== undefined) throw state.closed.peek() ?? new Error("datagram track is closed");
@@ -154,7 +169,8 @@ export class Producer {
 			state.info.set(Object.freeze({ timescale, priority: priority(properties.priority ?? 0) }));
 			return this;
 		} catch (error) {
-			this.abort(error instanceof Error ? error : new Error(String(error)));
+			// Waiting consumers learn why, as a refused request tells them.
+			this.#state.end(error instanceof Error ? error : new Error(String(error)));
 			throw error;
 		}
 	}
@@ -196,9 +212,14 @@ export class Producer {
 		this.#state.end();
 	}
 
-	/** Abort immediately, discarding buffered datagrams. */
-	abort(error: Error): void {
-		this.#state.end(error);
+	/**
+	 * Release this producer, discarding buffered datagrams unless it finished: consumers then end
+	 * with a `Cancel` {@link StreamError}. Idempotent. Mirrors a dropped Rust `datagram::Producer`.
+	 */
+	close(): void {
+		this.#state.end(
+			new StreamError(StreamCode.Cancel, { message: `datagram track ${this.name} closed without finish` }),
+		);
 	}
 }
 
@@ -232,12 +253,12 @@ export class Request {
 	/** Accept the request and produce datagrams with these properties. */
 	accept(properties: Partial<Info> = {}): Producer {
 		this.#pending.delete(this);
-		return this.#producer.accept(properties);
+		return accept(this.#producer, properties);
 	}
 	/** Refuse the request with the error its consumers receive. */
 	reject(error: Error): void {
 		this.#pending.delete(this);
-		this.#producer.abort(error);
+		hooks.abortDatagrams(this.#producer, error);
 	}
 }
 

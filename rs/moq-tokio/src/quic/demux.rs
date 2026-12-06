@@ -1,7 +1,7 @@
 //! One UDP port shared by QUIC and the WebRTC media path.
 //!
 //! A QUIC listener's socket classifies every datagram it reads with
-//! [`moq_sock::demux`]: QUIC stays on the endpoint, and ICE, DTLS, and RTP
+//! [`kuic_sock::demux`]: QUIC stays on the endpoint, and ICE, DTLS, and RTP
 //! are diverted to a [`WebRtc`] feed that an embedder hands to its WebRTC stack.
 //! Anything else is dropped and counted. The split runs inline in the endpoint's
 //! receive, so a QUIC datagram is never copied or handed across tasks.
@@ -14,12 +14,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use moq_sock::{
+use kuic_sock::{
 	demux::{Flows, Queue, Route},
 	udp::RecvMeta,
 };
 
-pub use moq_sock::{
+pub use kuic_sock::{
 	demux::{Counters, Discard, Pin},
 	udp::Transmit,
 };
@@ -172,7 +172,7 @@ impl WebRtc {
 	///
 	/// A datagram sent once the listener has released its socket is lost, as UDP
 	/// allows. Errors are those of the endpoint's own sends: an unreachable destination
-	/// ([`moq_sock::udp::is_unreachable_err`]) comes back, and anything else is logged.
+	/// ([`kuic_sock::udp::is_unreachable_err`]) comes back, and anything else is logged.
 	#[kio::wrapper]
 	pub fn poll_send(&self, waiter: &kio::Waiter, transmit: &Transmit<'_>) -> Poll<io::Result<()>> {
 		// Any member of a reuseport group answers from the same port.

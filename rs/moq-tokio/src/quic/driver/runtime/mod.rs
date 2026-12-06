@@ -7,7 +7,7 @@ use std::{
 	time::Duration,
 };
 
-use moq_sock::udp::{RecvMeta, Transmit};
+use kuic_sock::udp::{RecvMeta, Transmit};
 
 use crate::quic::driver::Instant;
 
@@ -29,7 +29,7 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
 	/// Send a datagram if the socket has room for it, or fail with
 	/// [`WouldBlock`](io::ErrorKind::WouldBlock)
 	///
-	/// An error matching [`moq_sock::udp::is_unreachable_err`] reaches
+	/// An error matching [`kuic_sock::udp::is_unreachable_err`] reaches
 	/// [`kuic::connection::Connection::handle_unreachable`]; any other is logged and the
 	/// datagram counted as lost.
 	fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()>;
@@ -197,12 +197,12 @@ const IO_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// decides whether to give up on the peer. Anything else is logged at most once per
 /// [`IO_ERROR_LOG_INTERVAL`] and treated as loss, which UDP always allows.
 fn send_failed(last_send_error: &mut Option<Instant>, error: io::Error, transmit: &Transmit<'_>) -> io::Result<()> {
-	if moq_sock::udp::is_unreachable_err(&error) {
+	if kuic_sock::udp::is_unreachable_err(&error) {
 		return Err(error);
 	}
 	#[cfg(unix)]
 	// Unix `EMSGSIZE` is expected for MTU probes.
-	if moq_sock::udp::is_msg_size_err(&error) {
+	if kuic_sock::udp::is_msg_size_err(&error) {
 		return Ok(());
 	}
 

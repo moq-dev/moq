@@ -9,9 +9,10 @@
 //!
 //! - `capture` describes an audio source (`capture::Config`) and grabs buffers
 //!   per platform: a microphone via cpal (CoreAudio / WASAPI / ALSA) everywhere,
-//!   or macOS system audio via ScreenCaptureKit. `capture::Source` picks between
-//!   them and `capture::devices` lists the inputs and hands back the ids it
-//!   takes. Open `capture::Producer` once, give each bus or encoder a consumer,
+//!   system audio via ScreenCaptureKit on macOS or WASAPI process loopback on
+//!   Windows, or one application's audio on Windows. `capture::Source` picks
+//!   between them, and `capture::devices` and `capture::apps` list the inputs
+//!   and applications and hand back the ids it takes. Open `capture::Producer` once, give each bus or encoder a consumer,
 //!   and drive its `run` alongside them. Requires the `capture` feature:
 //!   they don't exist in a default build.
 //! - [`encode`] encodes PCM and publishes it through `moq_mux::container`,
@@ -19,9 +20,9 @@
 //!   - `encode::publish_capture` publishes an already-open capture consumer,
 //!     returning a `Publication` that reports its state and level, and the
 //!     `Driver` that encodes. Its rendition is registered before processing
-//!     samples. Capture keeps running while raw audio waits for a subscriber,
-//!     then encodes that history and continues live. Set
-//!     `encode::Capture::retain` to false to encode continuously instead.
+//!     samples. It encodes continuously; with `encode::Capture::on_demand`,
+//!     capture keeps running while raw audio waits for a subscriber, which
+//!     then encodes that history and continues live.
 //!   - [`encode::Producer`] publishes PCM you hand it.
 //! - [`decode`] subscribes to an encoded track and decodes it back to PCM.
 //!   [`decode::Consumer`] is the mirror of [`encode::Producer`]. It reads AAC-LC
