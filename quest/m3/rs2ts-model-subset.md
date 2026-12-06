@@ -11,9 +11,11 @@ with no hand-written stand-ins for moq's own logic.
 
 [moq-dev/moq#10624](https://github.com/moq-dev/moq/pull/10624) landed everything but
 kio's lock-free `log`: ids in place of address keys, `ptr::eq` for `FrameContent`, the
-`group::Expiry` enum, the safe `[Option<Frame>; 8]` frame batch, and std-backed `Ordered`
-and `Slots` in place of `hashlink` and the listing's `slab`. `frame.rs`'s `Segment` stays
-`unsafe` for rust2-ts to translate as it is. What remains is the log.
+safe `[Option<Frame>; 8]` frame batch, and std-backed `Ordered` and `Slots` in place of
+`hashlink` and the listing's `slab`. `frame.rs`'s `Segment` stays `unsafe` for rust2-ts to
+translate as it is. `group::Expiry` stays a trait object, which rust2-ts translates as
+`Arc<dyn Trait>`: as an enum, proving `Send` for every crate using the model overflowed
+rustc's recursion limit. What remains is the log.
 
 Standing decisions:
 
@@ -30,6 +32,10 @@ Standing decisions:
   ✅ land #10624 without a safe log, keep the current lock-free log, and keep the safe
   log open here (rejected: taking candidate B now, at 5 to 12% slower group writes and up
   to 64 frames per group held past eviction; trying B with 8-slot segments first).
+- Decided 2026-12-06 (maintainer, [moq-dev/moq#10624](https://github.com/moq-dev/moq/pull/10624#issuecomment-7461348908)):
+  ✅ keep `group::Expiry` behind a dyn boundary, so no crate needs a raised
+  `recursion_limit` (rejected: raising `#![recursion_limit]` in moq-hls and the other
+  overflowing crates; `/quest-advice`).
 
 Candidates measured in #10624 against the current log, natively on a shared Windows host
 (noise about ±5%, up to ±12%). Each keeps the log's API: `Arc` segments of write-once
