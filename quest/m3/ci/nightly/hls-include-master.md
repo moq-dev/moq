@@ -12,9 +12,9 @@ Found in Nightly [47670396955](https://github.com/moq-dev/moq/actions/runs/47670
 (`20ac31bc18`), paired against 12-05's `8cdf41b658` over 3 rounds. Every one
 of the 9 cells (`1c`, `8c`, and `64c` by `1r`, `4r`, and `16r`) is +68.7% to
 +82.4%. The `lookup` cells beside them did not move this time, so the cost is
-in `Broadcaster::master_playlist`, not in routing a request. The uniform
-slowdown across shapes points to a fixed per-render cost, not a per-include
-one.
+in `Broadcaster::master_playlist`, not in routing a request. Compare the
+absolute increase across the nine shapes (1 to 1,024 variants) to tell a
+fixed per-render cost from per-include or per-rendition work.
 
 Suspect: [moq-dev/moq#10737](https://github.com/moq-dev/moq/pull/10737)
 (`89fe5457d3`, follow a cold on-demand claim onto its job), which rewrote
@@ -23,9 +23,11 @@ moq-hls changes in the window are API cuts:
 [moq-dev/moq#10682](https://github.com/moq-dev/moq/pull/10682) (`1e1b1a12c5`),
 [moq-dev/moq#10616](https://github.com/moq-dev/moq/pull/10616) (`c945b3832f`),
 and [moq-dev/moq#10687](https://github.com/moq-dev/moq/pull/10687) (`f0d31246f6`).
-Confirm with instruction counts (`just rs instructions compare 8cdf41b658`;
-see [the bench README](/bench/README.md)), bisect, then fix or accept with
-numbers.
+`sh/rs/instructions.sh` does not count this target, so confirm and bisect
+with paired Criterion runs
+(`BENCH_BASE=8cdf41b658 just gh criterion -p moq-hls --bench include -- hls/include/master`;
+see [Paired comparison](/bench/README.md#paired-comparison)), then fix or
+accept with numbers.
 
 Public API: none expected. Wire: none.
 

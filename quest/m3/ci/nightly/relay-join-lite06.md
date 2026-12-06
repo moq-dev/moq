@@ -20,12 +20,14 @@ the window's lite-05/06-only changes:
 drop deferral covers split-off fills) and
 [moq-dev/moq#10770](https://github.com/moq-dev/moq/pull/10770) (`075ce293ec`,
 a fill's recovery answers a group its subscription drops). Both changed
-`rs/moq-net/src/lite/subscriber.rs` and `model/track/fill.rs`. Next look at
+`rs/moq-net/src/lite/subscriber.rs` and `model/track/fill.rs`. Then look at
 [moq-dev/moq#10735](https://github.com/moq-dev/moq/pull/10735) (`6e8e6ea43f`,
-`model/origin.rs` claim standby), since eight relays deepen the route chain.
+`model/origin.rs` claim standby). Only the eight-relay mesh moved, but the
+fixture peers every relay pair, so the timed join still crosses one
+relay-to-relay hop.
 
-Bisect with paired runs ([Paired comparison](/bench/README.md#paired-comparison),
-`BENCH_BASE=<commit>`) or instruction counts. Then either fix the slowdown,
+`sh/rs/instructions.sh` does not count this target, so bisect with paired runs
+([Paired comparison](/bench/README.md#paired-comparison), `BENCH_BASE=<commit>`). Then either fix the slowdown,
 or accept it if the culprit traded the time for a correctness fix. Record the
 culprit, the before and after numbers, and the reason in the PR.
 
