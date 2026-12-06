@@ -206,7 +206,8 @@ class Inputs(unittest.TestCase):
 
         def run_recording_notes(args, **kwargs):
             if args[2] == "create":
-                notes_files.append(pathlib.Path(args[args.index("--notes-file") + 1]).read_text())
+                self.assertEqual(args[args.index("--notes-file") + 1], "-")
+                notes_files.append(kwargs["input"])
             return run(args, **kwargs)
 
         def check_output(args, **kwargs):

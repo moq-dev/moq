@@ -169,13 +169,11 @@ def publish(release, directory, prev_tag):
             raise RuntimeError(result.stderr.decode())
         # The other moq-ffi publishers' notes (sh/gh/release.sh), so they never depend on who wins the race.
         notes = subprocess.check_output([str(RELEASE_SH), "notes", tag, prev_tag], text=True)
-        with tempfile.NamedTemporaryFile("w", suffix=".md") as file:
-            file.write(notes)
-            file.flush()
-            title = f"moq-ffi v{release}"
-            created = subprocess.run(
-                ["gh", "release", "create", tag, "--verify-tag", "--title", title, "--notes-file", file.name]
-            )
+        created = subprocess.run(
+            ["gh", "release", "create", tag, "--verify-tag", "--title", f"moq-ffi v{release}", "--notes-file", "-"],
+            input=notes,
+            text=True,
+        )
         if created.returncode:
             # Another language publisher can create the same release concurrently.
             subprocess.run(["gh", "release", "view", tag], check=True)
