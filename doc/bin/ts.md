@@ -126,13 +126,14 @@ and PES framing, since a source such as FFmpeg's default audio-only output has
 no null packets to make room for them. Below 50 ms of `--delay`, audio can't
 go out a slot ahead, so a padded AAC export runs at least at the rate each slot
 needs for two AAC frames. Set `--mux-rate` to pad to an explicit rate with
-each PCR within 500 ns of its byte position. Use `--mux-rate 0` to disable
-padding, as with a variable-rate source.
+each PCR within 500 ns of its byte position. Variable-rate sources export
+unpadded by default. Use `--mux-rate 0` to disable padding for any source.
 
 Each media frame is placed as early as the receiver's buffers admit, up to
 `--delay` (default 1 s) ahead of its decode time. The export trails the source
-by that delay and releases the multiplex across each PCR interval, in runs of
-seven packets. Send each run as it arrives, for example with
+by that delay and releases the multiplex across each PCR interval in runs of
+up to seven packets. A slot goes out whole with `--delay 0` or without an
+adjacent successor. Send each run as it arrives, for example with
 `tsp --realtime --max-input-packets 7 -I file - -O ip HOST:PORT`.
 Audio's decoder buffer fills no faster than the multiplex, so a slow
 padded multiplex sends audio up to half of `--delay` ahead, spreading it across

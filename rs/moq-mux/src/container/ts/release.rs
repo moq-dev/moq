@@ -137,6 +137,11 @@ impl Spread {
 					.and_then(|interval| interval.as_micros())
 					.is_ok_and(|micros| micros <= SPREAD.as_micros())
 		});
+		Self::paced(frame, start, next)
+	}
+
+	/// Spread an already settled slot on its own byte clock.
+	pub(super) fn paced(frame: Frame, start: Instant, next: Option<(Instant, moq_net::Timestamp)>) -> Self {
 		let runs = match next {
 			Some(_) => frame.payload.len().div_ceil(RUN).max(1),
 			None => 1,
@@ -162,9 +167,14 @@ impl Spread {
 		self.start.saturating_add(Duration::from_nanos(offset as u64))
 	}
 
-	/// Every run due by `now`, as one frame stamped with the first one's time.
-	pub(super) fn take(&mut self, now: Instant) -> Option<Frame> {
-		let due = (self.sent..self.runs).take_while(|&i| self.due(i) <= now).count();
+	/// A due run, optionally including the rest due by `now`.
+	pub(super) fn take(&mut self, now: Instant, coalesce: bool) -> Option<Frame> {
+		let end = if coalesce {
+			self.runs
+		} else {
+			self.runs.min(self.sent + 1)
+		};
+		let due = (self.sent..end).take_while(|&i| self.due(i) <= now).count();
 		if due == 0 {
 			return None;
 		}
@@ -193,14 +203,27 @@ impl Spread {
 		self.sent == self.runs
 	}
 
+	pub(super) fn sent(&self) -> usize {
+		if self.done() {
+			self.frame.payload.len()
+		} else {
+			self.sent * RUN
+		}
+	}
+
 	/// When the next run is due, until the object has gone out.
 	pub(super) fn deadline(&self) -> Option<Instant> {
 		(!self.done()).then(|| self.due(self.sent))
 	}
 
-	pub(super) fn poll_take(&mut self, timer: &mut Option<Pin<Box<Sleep>>>, waiter: &kio::Waiter) -> Poll<Frame> {
+	pub(super) fn poll_take(
+		&mut self,
+		timer: &mut Option<Pin<Box<Sleep>>>,
+		waiter: &kio::Waiter,
+		coalesce: bool,
+	) -> Poll<Frame> {
 		loop {
-			if let Some(run) = self.take(kio::clock::now()) {
+			if let Some(run) = self.take(kio::clock::now(), coalesce) {
 				return Poll::Ready(run);
 			}
 			std::task::ready!(poll_deadline(timer, self.deadline().expect("an unsent run"), waiter));
@@ -347,7 +370,7 @@ impl Release {
 			self.spread = Some(Spread::new(ready.item.frame, start, next));
 		}
 		if let Some(spread) = self.spread.as_mut() {
-			let run = std::task::ready!(spread.poll_take(&mut self.timer, waiter));
+			let run = std::task::ready!(spread.poll_take(&mut self.timer, waiter, true));
 			if spread.done() {
 				self.spread = None;
 				self.timer = None;

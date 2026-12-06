@@ -1324,7 +1324,7 @@ pub struct Transport {
 	/// source (`mpegts.muxRate`), plus 60,160 b/s (a packet every 25 ms slot) for
 	/// the export's own clock and framing, and below 50 ms of `--delay` at least two
 	/// AAC frames a slot. Use 0 to leave the output unpadded, even with a catalog rate.
-	/// Other values must be between 60,160 and 1,000,000,000 b/s and are used as given.
+	/// Padded rates must be greater than 60,160 b/s and at most 1,000,000,000 b/s.
 	#[usage(long)]
 	pub mux_rate: Option<u64>,
 

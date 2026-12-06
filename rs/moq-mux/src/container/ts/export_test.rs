@@ -7978,9 +7978,9 @@ async fn zero_override_disables_padding() {
 
 #[tokio::test(start_paused = true)]
 async fn export_mux_rate_override_is_bounded() {
-	for rate in [1, 60_159, 1_000_000_001, u64::MAX] {
+	for rate in [1, 60_160, 1_000_000_001, u64::MAX] {
 		let err = export_fixture(super::fixture::BBB_CBR, Some(rate)).await.unwrap_err();
-		assert!(err.to_string().contains("--mux-rate"), "{err}");
+		assert!(err.to_string().contains("multiplex rate"), "{err}");
 	}
 }
 
@@ -7998,6 +7998,13 @@ async fn export_refuses_an_absurd_catalog_mux_rate() {
 
 	let err = export_of(&consumer).await.next().await.unwrap_err();
 	assert!(err.to_string().contains("catalog MPEG-TS multiplex rate"), "{err}");
+
+	let mut unpadded = export_of(&consumer).await.with_mux_rate(0).unwrap();
+	assert!(
+		kio::clock::timeout(Duration::from_millis(10), unpadded.next())
+			.await
+			.is_err()
+	);
 }
 
 /// A VBR source records no rate, and without one nothing is padded.
@@ -8700,8 +8707,13 @@ async fn a_skipped_group_flags_the_clock() {
 			}
 			assert_skip_discontinuity(&out, flags);
 			let ts: Vec<u8> = out.iter().flat_map(|f| f.payload.iter().copied()).collect();
+			let max_interval = rate.map_or(PCR_INTERVAL.as_micros(), |rate| {
+				let packets = u128::from(rate.div_ceil(super::schedule::PACKET));
+				(packets * 188 * 8 * 1_000_000).div_ceil(u128::from(rate))
+			});
 			for pair in out.windows(2) {
-				let jumped = pair[1].timestamp.as_micros().unwrap() > pair[0].timestamp.as_micros().unwrap() + 25_000;
+				let jumped =
+					pair[1].timestamp.as_micros().unwrap() > pair[0].timestamp.as_micros().unwrap() + max_interval;
 				assert_eq!(count_discontinuity(&pair[1..]), usize::from(jumped));
 			}
 			// Each flag lands right before the audio that resumes after its hole.
@@ -10752,7 +10764,7 @@ async fn a_follower_continues_through_a_same_identity_handoff_after_a_gap() {
 	);
 
 	assert_eq!(pes_count(&frames), 20, "every frame of both routes went out");
-	assert_skip_discontinuity(&frames, 0);
+	assert_skip_discontinuity(&frames, 1);
 	assert_eq!(follower.export().discontinuity(), 0);
 	assert!(
 		pats(&frames).iter().all(|&(version, _)| version == 0),

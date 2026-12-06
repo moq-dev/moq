@@ -86,8 +86,8 @@ const SRT_PAYLOAD: usize = 7 * 188;
 
 /// Stamps the muxer's paced runs for SRT's receiver clock.
 ///
-/// Each run goes out immediately, including one that only carries a PCR. A late
-/// read can combine runs, which are split at the SRT payload size.
+/// Each run goes out immediately, including one that only carries a PCR. A slot
+/// without an adjacent successor can be returned whole and needs splitting.
 ///
 /// Each payload is paced on the media clock: the [`Instant`] handed to `send` is
 /// the payload's origin time feeding the receiver's TSBPD, which reconstructs the

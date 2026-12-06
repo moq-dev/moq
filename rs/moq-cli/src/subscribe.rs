@@ -524,7 +524,7 @@ impl Subscribe {
 		let catalog = self.source.catalog::<moq_mux::container::ts::Ext>(self.catalog).await?;
 		let mut ts = moq_mux::container::ts::Export::new(self.source, catalog, self.args.max_delay);
 		if let Some(mux_rate) = self.args.mux_rate {
-			ts = ts.with_mux_rate(mux_rate)?;
+			ts = ts.with_mux_rate(mux_rate).context("invalid --mux-rate")?;
 		}
 
 		// A TS byte stream carries no per-frame timing, so delivery time is the only

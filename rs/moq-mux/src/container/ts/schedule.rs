@@ -119,6 +119,20 @@ fn packets_before(index: u128, rate: u64) -> u128 {
 	index * u128::from(rate) / u128::from(PACKET)
 }
 
+fn packet_time(packet: u128, rate: u64) -> u128 {
+	packet * TsPacket::SIZE as u128 * 8 * 1_000_000_000 / u128::from(rate)
+}
+
+/// The padded slot's byte time on the same grid as its PCR, before backing off one slot.
+pub(super) fn rate_time(index: u128, rate: u64) -> u128 {
+	packet_time(packets_before(index, rate), rate)
+}
+
+/// A fixed offset at this rate keeps each byte-timed start at or after slot settlement.
+pub(super) fn rate_hold(rate: u64) -> u128 {
+	(TsPacket::SIZE as u128 * 8 * 1_000_000_000).div_ceil(u128::from(rate))
+}
+
 /// The PCR that opens slot `index` at `rate`: the time of its first byte, the timeline's
 /// packets before it at the rate, one slot behind like [`grid_pcr`]. It is a function of the
 /// slot alone, so every exporter of a broadcast stamps a slot alike.
@@ -533,6 +547,8 @@ fn with_pcr(packets: &[u8], ticks: u64) -> Option<Vec<u8>> {
 /// One grid slot's worth of output.
 pub(super) struct Slot {
 	pub index: u128,
+	/// The rate used to place this slot's packets.
+	pub rate: Option<u64>,
 	/// The first PCR after skipped schedule slots declares a clock jump.
 	pub discontinuity: bool,
 	/// The PCR that opens the slot, in system clock ticks.
@@ -558,9 +574,11 @@ pub(super) struct Slot {
 	/// How many units of program tables begin in the slot, each laying the tables as they
 	/// stood ([`Schedule::set_psi`]).
 	pub begun: usize,
-	/// The payload of the frames whose units finish in the slot, to count once it goes out.
-	pub charges: Vec<Charge>,
+	/// A completed unit's position in `packets` and the frames it carries.
+	charges: Vec<(usize, Vec<Charge>)>,
 }
+
+pub(super) type Completions = VecDeque<(usize, Vec<Charge>)>;
 
 impl Slot {
 	/// The whole slot, opening with its `clock` packet unless it is [`Self::clocked`]. Padded
@@ -576,8 +594,16 @@ impl Slot {
 	/// them, so they still lead the keyframe they were written for and a reader knows each PID
 	/// before its first packet. Without a multiplex rate nothing paces them against TBsys and
 	/// Bsys: unpadded output makes no system-buffer claim.
-	pub fn layout(&self, clock: &[u8], pmt_pid: u16, null: &[u8]) -> Vec<u8> {
+	pub fn layout(&mut self, clock: &[u8], pmt_pid: u16, null: &[u8]) -> (Vec<u8>, Completions) {
 		let packets = self.packets.as_chunks::<{ TsPacket::SIZE }>().0;
+		let finish = |positions: &[usize], charges: Vec<(usize, Vec<Charge>)>| {
+			let mut charges: Vec<_> = charges
+				.into_iter()
+				.map(|(packet, charges)| (positions[packet] + 1, charges))
+				.collect();
+			charges.sort_unstable_by_key(|(through, _)| *through);
+			Completions::from(charges)
+		};
 		if let Some(positions) = &self.positions {
 			let count = usize::from(!self.clocked) + packets.len() + self.nulls;
 			let mut out = Vec::with_capacity(count * TsPacket::SIZE);
@@ -593,7 +619,7 @@ impl Slot {
 			while out.len() / TsPacket::SIZE < count {
 				out.extend_from_slice(null);
 			}
-			return out;
+			return (out, finish(positions, std::mem::take(&mut self.charges)));
 		}
 		let mut tables = VecDeque::new();
 		// Each PID's packets in mux order: the clock's PID first, then the rest as they appear.
@@ -625,6 +651,11 @@ impl Slot {
 		let mut left = total - 1;
 
 		let mut out = Vec::with_capacity((1 + packets.len() + self.nulls) * TsPacket::SIZE);
+		let mut positions = if self.charges.is_empty() {
+			Vec::new()
+		} else {
+			vec![0; packets.len()]
+		};
 		out.extend_from_slice(clock);
 		loop {
 			let pick = (left > 0).then(|| {
@@ -645,6 +676,9 @@ impl Slot {
 				.filter(|&table| next.is_none_or(|next| next.is_some_and(|i| table < i)));
 			if let Some(table) = table {
 				tables.pop_front();
+				if let Some(position) = positions.get_mut(table) {
+					*position = out.len() / TsPacket::SIZE;
+				}
 				out.extend_from_slice(&packets[table]);
 				continue;
 			}
@@ -661,13 +695,16 @@ impl Slot {
 					let i = lane
 						.pop_front()
 						.expect("a lane takes no more positions than its weight");
+					if let Some(position) = positions.get_mut(i) {
+						*position = out.len() / TsPacket::SIZE;
+					}
 					&packets[i]
 				}
 				None => null,
 			};
 			out.extend_from_slice(packet);
 		}
-		out
+		(out, finish(&positions, std::mem::take(&mut self.charges)))
 	}
 }
 
@@ -1212,16 +1249,12 @@ impl Schedule {
 				.is_none_or(|horizon| self.next.is_some_and(|next| next > horizon))
 	}
 
-	/// Move each unit that has gone out whole into its decoder buffer, returning the charges
-	/// of the frames it carries.
-	fn retire(&mut self) -> Vec<Charge> {
-		let mut charges = Vec::new();
-		for unit in self.units.iter_mut().filter(|unit| unit.remaining() == 0) {
+	/// Move each unit that has gone out whole into its decoder buffer.
+	fn retire(&mut self) {
+		for unit in self.units.iter().filter(|unit| unit.remaining() == 0) {
 			self.decoding.extend(unit.leaving());
-			charges.append(&mut unit.charges);
 		}
 		self.units.retain(|unit| unit.remaining() > 0);
-		charges
 	}
 
 	/// PIDs whose next packet continues a PES or section already on the wire.
@@ -1295,7 +1328,7 @@ impl Schedule {
 			(None, Some(first)) => Some(first),
 			// Skip the empty slots of a long gap, keeping the second before what comes next.
 			(Some(next), first) => {
-				let mut target = first.into_iter().chain(known).min();
+				let mut target = first.or(known);
 				// The opening's PCR interval runs slot by slot to its gate, so what it holds goes
 				// out on a clock the reader has measured.
 				if self.opening || !self.unclocked.is_empty() {
@@ -1314,10 +1347,19 @@ impl Schedule {
 		Some((index, index + 1))
 	}
 
+	pub fn rate(&self) -> Option<u64> {
+		self.rate
+	}
+
 	/// Skip slots in an empty grid after its sink fell behind.
 	pub fn skip_empty(&mut self, index: u128) {
 		debug_assert!(self.is_empty());
 		self.next = Some(index);
+	}
+
+	#[cfg(test)]
+	pub fn next(&mut self, known: Option<u128>) -> Result<Option<Slot>> {
+		self.advance(known, false)
 	}
 
 	/// Lay out the next slot, if it is settled.
@@ -1325,11 +1367,11 @@ impl Schedule {
 	/// `known` is the first slot a unit still to be pushed could go out in ([`Self::release`]),
 	/// which settles every slot before it; `None` means nothing more is coming, so every
 	/// queued unit goes out and the clock runs on to the last decode time.
-	pub fn next(&mut self, known: Option<u128>) -> Result<Option<Slot>> {
+	pub fn advance(&mut self, known: Option<u128>, continuous: bool) -> Result<Option<Slot>> {
 		if known.is_none() && self.is_empty() {
 			return Ok(None);
 		}
-		let Some(index) = self.index(known) else {
+		let Some(index) = self.next.filter(|_| continuous).or_else(|| self.index(known)) else {
 			return Ok(None);
 		};
 		if known.is_some_and(|known| index >= known) {
@@ -1402,6 +1444,7 @@ impl Schedule {
 		let mut keyframe = false;
 		let mut units = Vec::new();
 		let mut begun = 0;
+		let mut charges = Vec::new();
 		// The copies of the tables go out together where the first stands in the queue: any on
 		// its way first, then as admitted, then any forced out, so the one left part-way is last.
 		let tables = |i: &usize| self.units[*i].is_tables() && take[*i] > 0;
@@ -1456,13 +1499,17 @@ impl Schedule {
 			let from = unit.sent * TsPacket::SIZE;
 			packets.extend_from_slice(&unit.packets[from..from + take * TsPacket::SIZE]);
 			unit.sent += take;
+			if unit.remaining() == 0 && !unit.charges.is_empty() {
+				charges.push((packets.len() / TsPacket::SIZE - 1, std::mem::take(&mut unit.charges)));
+			}
 		}
 		let tables = (0..self.units.len())
 			.filter(|&i| self.units[i].remaining() == 0 && self.enforce(i, index))
 			.count();
-		let charges = self.retire();
+		self.retire();
 		Ok(Some(Slot {
 			index,
+			rate: None,
 			discontinuity,
 			pcr: grid_pcr(index) as u64,
 			packets,
@@ -1541,12 +1588,11 @@ impl Schedule {
 	fn padded(&mut self, index: u128, rate: u64) -> Result<Slot> {
 		let first = packets_before(index, rate);
 		let count = (packets_before(index + 1, rate) - first).max(1) as usize;
-		let time = |position: usize| {
-			((first + position as u128) * TsPacket::SIZE as u128 * 8 * 1_000_000_000 / u128::from(rate)) as i128
-				- PCR_INTERVAL.as_nanos() as i128
-		};
+		let time =
+			|position: usize| packet_time(first + position as u128, rate) as i128 - PCR_INTERVAL.as_nanos() as i128;
 		let mut out = Slot {
 			index,
+			rate: Some(rate),
 			discontinuity: false,
 			pcr: rate_pcr(index, rate) as u64,
 			packets: Vec::new(),
@@ -1856,6 +1902,12 @@ impl Schedule {
 					*occupancy.entry(unit.pid).or_default() += bytes;
 				}
 				if unit.remaining() == 0 {
+					if !unit.charges.is_empty() {
+						out.charges.push((
+							out.packets.len() / TsPacket::SIZE - 1,
+							std::mem::take(&mut unit.charges),
+						));
+					}
 					if let Some(version) = unit.version().filter(|_| !unit.runs.is_empty())
 						&& let Some((empty, _)) = self.system
 					{
@@ -1914,7 +1966,7 @@ impl Schedule {
 			}) {
 			return Err(self.missed(unit.pid, index, rate));
 		}
-		out.charges = self.retire();
+		self.retire();
 		self.busy_slots = if out.nulls > 0 { 0 } else { self.busy_slots + 1 };
 		Ok(out)
 	}
@@ -2130,7 +2182,7 @@ mod tests {
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
 		let (mut fill, mut previous, mut sent) = (0.0f64, None::<f64>, 0);
-		while let Some(slot) = schedule.next(None).unwrap() {
+		while let Some(mut slot) = schedule.next(None).unwrap() {
 			sent += slot
 				.packets
 				.as_chunks::<{ TsPacket::SIZE }>()
@@ -2139,7 +2191,7 @@ mod tests {
 				.filter(|packet| pid(*packet) == 1)
 				.map(|packet| payload(packet).len())
 				.sum::<usize>();
-			for (position, packet) in slot.layout(&unit(clock, 1), 100, &null).chunks(188).enumerate() {
+			for (position, packet) in slot.layout(&unit(clock, 1), 100, &null).0.chunks(188).enumerate() {
 				let at = slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * 1504.0 / rate as f64;
 				if let Some(previous) = previous {
 					fill = (fill - (at - previous) * rx as f64 / 8.0).max(0.0);
@@ -2161,8 +2213,8 @@ mod tests {
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
 		let mut out = Vec::new();
-		while let Some(slot) = schedule.next(None).unwrap() {
-			for (position, packet) in slot.layout(clock, 100, &null).chunks(TsPacket::SIZE).enumerate() {
+		while let Some(mut slot) = schedule.next(None).unwrap() {
+			for (position, packet) in slot.layout(clock, 100, &null).0.chunks(TsPacket::SIZE).enumerate() {
 				let at = slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * 1504.0 / rate;
 				out.push((at, packet.to_vec()));
 			}
@@ -3116,7 +3168,7 @@ mod tests {
 			// the PCR.
 			let (mut leave, mut at, mut level, mut drain, mut peak) = (f64::MIN, f64::MIN, 0.0f64, 0.0f64, 0.0f64);
 			let mut slots = 0;
-			while let Some(slot) = schedule.next(None).unwrap() {
+			while let Some(mut slot) = schedule.next(None).unwrap() {
 				let rate = schedule.rate.unwrap();
 				let rsys = system_rate(rate) as f64;
 				let begin = slot.pcr as f64 / SYSTEM_CLOCK as f64;
@@ -3127,7 +3179,7 @@ mod tests {
 					peak = peak.max(level);
 				}
 				(at, drain) = (at.max(begin), rsys);
-				for (position, packet) in slot.layout(&unit(7, 1), 100, null).chunks(TsPacket::SIZE).enumerate() {
+				for (position, packet) in slot.layout(&unit(7, 1), 100, null).0.chunks(TsPacket::SIZE).enumerate() {
 					if ![0, 100].contains(&pid(packet)) {
 						continue;
 					}
@@ -3279,8 +3331,8 @@ mod tests {
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
 		let (mut parts, mut queued) = (Vec::new(), false);
-		while let Some(slot) = schedule.next(None).unwrap() {
-			let laid = slot.layout(&unit(9, 1), 100, &null);
+		while let Some(mut slot) = schedule.next(None).unwrap() {
+			let laid = slot.layout(&unit(9, 1), 100, &null).0;
 			parts.extend(
 				laid.chunks(TsPacket::SIZE)
 					.filter(|packet| pid(packet) == 100)
@@ -3344,8 +3396,8 @@ mod tests {
 		let wire = 1504.0 / rate as f64;
 		let drain = 1504.0 / teletext.rate as f64;
 		let (mut leave, mut peak, mut sent) = (f64::MIN, 0.0f64, 0);
-		while let Some(slot) = schedule.next(None).unwrap() {
-			for (position, packet) in slot.layout(&unit(7, 1), 100, &[0xff; 188]).chunks(188).enumerate() {
+		while let Some(mut slot) = schedule.next(None).unwrap() {
+			for (position, packet) in slot.layout(&unit(7, 1), 100, &[0xff; 188]).0.chunks(188).enumerate() {
 				if pid(packet) != 9 {
 					continue;
 				}
@@ -3383,8 +3435,8 @@ mod tests {
 			let wire = 1504.0 / rate as f64;
 			let drain = 1504.0 / rx as f64;
 			let (mut leave, mut since, mut longest, mut sent) = (f64::MIN, 0.0, 0.0f64, 0);
-			while let Some(slot) = schedule.next(None).unwrap() {
-				let laid = slot.layout(&unit(clock as u8, 1), 100, &[0xff; 188]);
+			while let Some(mut slot) = schedule.next(None).unwrap() {
+				let laid = slot.layout(&unit(clock as u8, 1), 100, &[0xff; 188]).0;
 				for (position, packet) in laid.chunks(188).enumerate() {
 					if pid(packet) != 9 {
 						continue;
@@ -3627,10 +3679,10 @@ mod tests {
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
 		let (mut tb, mut mb, mut previous, mut sent) = (0.0f64, 0.0f64, None::<f64>, 0);
-		while let Some(slot) = schedule.next(None).unwrap() {
+		while let Some(mut slot) = schedule.next(None).unwrap() {
 			let mut clock = unit(1, 1);
 			(clock[3], clock[4]) = (0x20, 183);
-			for (position, packet) in slot.layout(&clock, 100, &null).chunks(188).enumerate() {
+			for (position, packet) in slot.layout(&clock, 100, &null).0.chunks(188).enumerate() {
 				let at = slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * 1504.0 / rate as f64;
 				if let Some(previous) = previous {
 					tb = (tb - (at - previous) * RX / 8.0).max(0.0);
@@ -4080,9 +4132,10 @@ mod tests {
 		}
 		packets.extend(unit(131, 1));
 		let media = packets.len() / TsPacket::SIZE;
-		let slot = Slot {
+		let mut slot = Slot {
 			discontinuity: false,
 			index: 0,
+			rate: None,
 			pcr: 0,
 			packets,
 			nulls: 416 - 1 - media,
@@ -4097,7 +4150,7 @@ mod tests {
 		};
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
-		let laid = slot.layout(&unit(111, 1), 100, &null);
+		let laid = slot.layout(&unit(111, 1), 100, &null).0;
 
 		// TB: 188 B in per packet on the PID, drained at Rx = 1.2 x 17,999,872 b/s.
 		let drain = 21_599_846.0 / 8.0 * (188.0 * 8.0 / 25_000_000.0);
@@ -4123,9 +4176,10 @@ mod tests {
 		packets.extend(unit(100, 1));
 		packets.extend(unit(1, 1));
 		packets.extend(unit(3, 4));
-		let slot = Slot {
+		let mut slot = Slot {
 			discontinuity: false,
 			index: 0,
+			rate: None,
 			pcr: 0,
 			packets,
 			nulls: 2,
@@ -4136,12 +4190,18 @@ mod tests {
 			clock: None,
 			tables: 0,
 			begun: 0,
-			charges: Vec::new(),
+			charges: vec![(2, vec![(Default::default(), 2)]), (3, vec![(Default::default(), 3)])],
 		};
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
-		let laid: Vec<u16> = slot.layout(&unit(1, 1), 100, &null).chunks(188).map(pid).collect();
+		let (laid, charges) = slot.layout(&unit(1, 1), 100, &null);
+		let laid: Vec<u16> = laid.chunks(188).map(pid).collect();
 		assert_eq!(laid, [1, 0, 100, 3, 0x1fff, 3, 3, 1, 0x1fff, 3]);
+		let completions: Vec<_> = charges
+			.into_iter()
+			.map(|(through, charges)| (through, charges[0].1))
+			.collect();
+		assert_eq!(completions, [(4, 3), (8, 2)]);
 	}
 
 	/// A PAT and a multi-packet PMT go out at TBsys's rate rather than in a burst, still in
@@ -4276,8 +4336,8 @@ mod tests {
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
 		let (mut sent, mut clocked) = (HashMap::<u16, usize>::new(), Vec::new());
-		while let Some(slot) = schedule.next(None).unwrap() {
-			let laid = slot.layout(&clock, 100, &null);
+		while let Some(mut slot) = schedule.next(None).unwrap() {
+			let laid = slot.layout(&clock, 100, &null).0;
 			assert_eq!(laid.len(), 40 * TsPacket::SIZE, "slot {} keeps its size", slot.index);
 			let first = &laid[..TsPacket::SIZE];
 			match slot.clocked {
@@ -4330,8 +4390,8 @@ mod tests {
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
 		let mut carried = Vec::new();
-		while let Some(slot) = schedule.next(None).unwrap() {
-			let laid = slot.layout(&clock, 100, &null);
+		while let Some(mut slot) = schedule.next(None).unwrap() {
+			let laid = slot.layout(&clock, 100, &null).0;
 			if slot.clocked {
 				assert_eq!(pcr_of(&laid), Some(slot.pcr), "slot {}", slot.index);
 				carried.push(laid.len() / TsPacket::SIZE);
@@ -4387,8 +4447,13 @@ mod tests {
 		let mut null = unit(0, 1);
 		(null[1], null[2]) = (0x1f, 0xff);
 		let mut starts = Vec::new();
-		while let Some(slot) = schedule.next(None).unwrap() {
-			for (position, packet) in slot.layout(&unit(9, 1), 100, &null).chunks(TsPacket::SIZE).enumerate() {
+		while let Some(mut slot) = schedule.next(None).unwrap() {
+			for (position, packet) in slot
+				.layout(&unit(9, 1), 100, &null)
+				.0
+				.chunks(TsPacket::SIZE)
+				.enumerate()
+			{
 				if pid(packet) == 1 && packet[1] & 0x40 != 0 {
 					starts.push(slot.pcr as f64 / SYSTEM_CLOCK as f64 + position as f64 * 1504.0 / RATE as f64);
 				}

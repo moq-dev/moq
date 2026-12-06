@@ -1006,9 +1006,14 @@ async fn a_slot_is_spread_across_its_pcr_interval() {
 			[415, 416].contains(&packets),
 			"25 Mb/s over {interval:?}: {packets} packets"
 		);
+		let span = Duration::from_nanos(packets as u64 * 188 * 8 * 1_000_000_000 / live.rate);
+		assert!(
+			interval.abs_diff(span) < Duration::from_micros(2),
+			"{packets} packets over {interval:?}, expected {span:?}"
+		);
 		let mut position = 0;
 		for (sent, frame) in &leg.out[first..next] {
-			let offset = (interval.as_nanos() * position as u128 / packets as u128) as u64;
+			let offset = position as u64 * 188 * 8 * 1_000_000_000 / live.rate;
 			assert!((*sent - start).abs_diff(Duration::from_nanos(offset)) < Duration::from_micros(2));
 			assert!(!frame.payload.is_empty() && frame.payload.len().is_multiple_of(188));
 			assert!(frame.payload.len() <= 7 * 188);
@@ -1375,25 +1380,28 @@ async fn a_blocked_sink_resumes_on_the_current_slot() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_blocked_sink_skips_overdue_padding_during_a_hole() {
-	let mut live = Live::new(1.0, 0).await;
-	let mut leg = live.join(Duration::ZERO).await;
-	live.run(8 * GOP, &mut [&mut leg], |_| false);
-	live.fall_silent(3 * DELAY, &mut [&mut leg]);
+async fn a_blocked_sink_skips_overdue_slots_during_a_hole() {
+	for rate in [0, MUX_RATE] {
+		let mut live = Live::new(1.0, 0).await;
+		live.rate = rate;
+		let mut leg = live.join(Duration::ZERO).await;
+		live.run(8 * GOP, &mut [&mut leg], |_| false);
+		live.fall_silent(3 * DELAY, &mut [&mut leg]);
 
-	let resume = kio::clock::now().saturating_add(Duration::from_secs(3));
-	leg.busy = Some(resume);
-	live.fall_silent(Duration::from_secs(4), &mut [&mut leg]);
+		let resume = kio::clock::now().saturating_add(Duration::from_secs(3));
+		leg.busy = Some(resume);
+		live.fall_silent(Duration::from_secs(4), &mut [&mut leg]);
 
-	let burst: usize = leg
-		.out
-		.iter()
-		.filter(|(at, _)| *at == resume)
-		.map(|(_, frame)| frame.payload.len())
-		.sum();
-	let slot = (MUX_RATE / 8 / 40) as usize;
-	assert!((1..=2 * slot).contains(&burst), "{burst} bytes on resuming");
-	assert_eq!(flagged(&leg, resume), 1);
+		let burst: usize = leg
+			.out
+			.iter()
+			.filter(|(at, _)| *at == resume)
+			.map(|(_, frame)| frame.payload.len())
+			.sum();
+		let slot = (rate / 8 / 40).max(188) as usize;
+		assert!((1..=2 * slot).contains(&burst), "{rate} b/s: {burst} bytes on resuming");
+		assert_eq!(flagged(&leg, resume), 1, "{rate} b/s");
+	}
 }
 
 /// A sink draining at half the multiplex rate keeps a bounded lag, shedding what it cannot
