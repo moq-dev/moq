@@ -219,12 +219,12 @@ pypi_exists() {
 
     local exists
     case "$code" in
-    200) exists=true ;;
-    404) exists=false ;;
-    *)
-        echo "Unexpected status $code querying $url" >&2
-        exit 1
-        ;;
+        200) exists=true ;;
+        404) exists=false ;;
+        *)
+            echo "Unexpected status $code querying $url" >&2
+            exit 1
+            ;;
     esac
 
     if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
@@ -256,13 +256,13 @@ maven_exists() {
 
     local exists
     case "$code" in
-    200) if grep -qF "<version>${version}</version>" "$body"; then exists=true; else exists=false; fi ;;
-    404) exists=false ;;
-    *)
-        rm -f "$body"
-        echo "Unexpected status $code querying $url" >&2
-        exit 1
-        ;;
+        200) if grep -qF "<version>${version}</version>" "$body"; then exists=true; else exists=false; fi ;;
+        404) exists=false ;;
+        *)
+            rm -f "$body"
+            echo "Unexpected status $code querying $url" >&2
+            exit 1
+            ;;
     esac
     rm -f "$body"
 
@@ -303,17 +303,17 @@ ffi_unreleased() {
 
 # Dispatch subcommands
 case "${1:-}" in
-parse-version) parse_version "$2" ;;
-prev-tag) prev_tag "$2" ;;
-notes) release_notes "$2" "${3:-}" ;;
-create) create_release "$2" ;;
-git-tag-exists) git_tag_exists "$2" "$3" ;;
-read-version) read_version "$2" ;;
-pypi-exists) pypi_exists "$2" "$3" ;;
-maven-exists) maven_exists "$2" "$3" "$4" ;;
-ffi-unreleased) ffi_unreleased "$2" ;;
-*)
-    echo "Usage: $0 {parse-version|prev-tag|notes|create|git-tag-exists|read-version|pypi-exists|maven-exists|ffi-unreleased} <args>" >&2
-    exit 1
-    ;;
+    parse-version) parse_version "$2" ;;
+    prev-tag) prev_tag "$2" ;;
+    notes) release_notes "$2" "${3:-}" ;;
+    create) create_release "$2" ;;
+    git-tag-exists) git_tag_exists "$2" "$3" ;;
+    read-version) read_version "$2" ;;
+    pypi-exists) pypi_exists "$2" "$3" ;;
+    maven-exists) maven_exists "$2" "$3" "$4" ;;
+    ffi-unreleased) ffi_unreleased "$2" ;;
+    *)
+        echo "Usage: $0 {parse-version|prev-tag|notes|create|git-tag-exists|read-version|pypi-exists|maven-exists|ffi-unreleased} <args>" >&2
+        exit 1
+        ;;
 esac

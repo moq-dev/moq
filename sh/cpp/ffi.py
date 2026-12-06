@@ -172,8 +172,9 @@ def publish(release, directory, prev_tag):
         with tempfile.NamedTemporaryFile("w", suffix=".md") as file:
             file.write(notes)
             file.flush()
+            title = f"moq-ffi v{release}"
             created = subprocess.run(
-                ["gh", "release", "create", tag, "--verify-tag", "--title", f"moq-ffi v{release}", "--notes-file", file.name]
+                ["gh", "release", "create", tag, "--verify-tag", "--title", title, "--notes-file", file.name]
             )
         if created.returncode:
             # Another language publisher can create the same release concurrently.
