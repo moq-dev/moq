@@ -595,20 +595,32 @@ impl FillState {
 	/// The parts of `groups` a fill of whole groups out, queued or taken, still owes: a
 	/// frame slice asks for part of a group, which a subscription cannot.
 	pub(super) fn owing(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		let whole = |pending: &Pending| !pending.flight && pending.start.frame == 0 && pending.frame_end.is_none();
 		let mut owed = RangeSet::new();
-		// Every fill, not only those `covers` routes keys to: a whole-group fill split off a
-		// partial one covering the same group is routed nowhere, yet still owes it.
-		for pending in self.pending.values() {
-			if pending.flight || pending.start.frame != 0 || pending.frame_end.is_some() {
-				continue;
+		let mut partial = false;
+		for (run, id) in self.covers.overlapping(&groups) {
+			match self.pending.get(id) {
+				Some(pending) if whole(pending) => owed.insert(run.start.max(groups.start)..run.end.min(groups.end)),
+				Some(_) => partial = true,
+				None => {}
 			}
-			let result = pending.result.read();
-			for (run, _) in pending.wants.overlapping(&groups) {
-				owed.extend(
-					result
-						.resolved
-						.gaps(&(run.start.max(groups.start)..run.end.min(groups.end))),
-				);
+		}
+		// A whole-group fill split off a partial one covering the same group is routed nowhere,
+		// yet still owes it. Only a route change asks for part of a group, so only then are
+		// the fills searched for one.
+		if partial {
+			for pending in self.pending.values() {
+				if !whole(pending) || pending.start.group >= groups.end || pending.end <= groups.start {
+					continue;
+				}
+				let result = pending.result.read();
+				for (run, _) in pending.wants.overlapping(&groups) {
+					owed.extend(
+						result
+							.resolved
+							.gaps(&(run.start.max(groups.start)..run.end.min(groups.end))),
+					);
+				}
 			}
 		}
 		owed
