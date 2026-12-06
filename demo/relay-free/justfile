@@ -1,0 +1,22 @@
+set fallback
+
+# Start the producer and browser viewer.
+default: dependencies
+    bun run concurrently --kill-others --names producer,web \
+        "just producer" \
+        "../../sh/demo/wait.sh http://127.0.0.1:4444/certificate.sha256 && just web"
+
+[private]
+dependencies:
+    uv run --no-project python ../../sh/js/install.py update
+
+producer port="4444":
+    cargo run --release -p moq-demo-relay-free -- {{port}}
+
+web:
+    bun --bun vite --host 127.0.0.1 --open
+
+# Run the browser against a real local producer. Playwright Chromium must be installed.
+smoke: dependencies
+    cargo build --release -p moq-demo-relay-free
+    bun run smoke

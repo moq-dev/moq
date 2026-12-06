@@ -69,6 +69,7 @@
 		"demo/boy",
 		"demo/web",
 		"demo/carla/web",
+		"demo/relay-free",
 		"demo/vr",
 		"test/audio-quality/clients/js",
 		"test/interop/clients/js",

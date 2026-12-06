@@ -1,6 +1,6 @@
 ---
 title: Demos
-description: The web demo, MoQ Boy, CARLA, and VR
+description: The web demo, relay-free interactive video, MoQ Boy, CARLA, and VR
 ---
 
 # Demos
@@ -25,6 +25,17 @@ that uses the [`<moq-watch>`](/lib/js/watch) and
 
 `just web serve https://cdn.moq.dev/anon` points it at the public relay
 instead of a local one.
+
+## Relay-free interactive video
+
+`just relay-free` runs a CPU-rendered grid and opens the browser viewer. WASD
+moves the camera, and the arrow keys or a mouse drag change its direction.
+The browser sends controls and receives video on a single MoQ session
+directly to the producer. The viewer shows input-to-canvas latency, from a
+browser input event to drawing the first video frame that reflects it, along
+with producer and browser timing breakdowns.
+
+Code and smoke test: [`demo/relay-free`](https://github.com/moq-dev/moq/tree/main/demo/relay-free).
 
 ## MoQ Boy
 
