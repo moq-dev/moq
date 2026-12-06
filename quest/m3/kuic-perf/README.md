@@ -44,7 +44,7 @@ kuic PRs; the rule and the nightly series alone).
 [The landing quest](/quest/m3/kuic-perf/landing.md) builds it. This is
 newer than [landing counts](/quest/m3/landing-counts/README.md)' 2026-12-01
 rejection of a kuic-scoped, post-merge count, and wins for kuic; the
-Nightly batch count still covers every other crate.
+Nightly batch count still covers every crate, kuic included.
 
 **Where the rule lives.** Crate rules live in a nested `AGENTS.md`
 (`rs/kio`, `rs/moq-net`, `rs/moq-relay`), and kuic had none: its only rules
@@ -102,13 +102,14 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    each row. A row the PR adds is counted on both sides by applying the
    PR's bench-only commits to the merge-base, where the merge-base can run
    the workload; a workload only the head can run is compared at the
-   head, on its own budget. One side of the 111 rows builds in a minute
+   head, on its own budget. One side of the 111 rows on `main` (115 with the four that
+   #9897's bench-only commits add) builds in a minute
    and counts in half a minute on the measurement host.
 2. **Code size.** `.text` of each kuic bench binary (`size`), and of the
    send and receive paths' largest functions (`cargo bloat`), both sides.
 3. **Hardware**, when step 1 or 2 moved. Build the benches natively on
    both sides (`cargo bench --locked -p kuic --features fuzz --no-run`),
-   copy the base's binaries a second time for the A/A, and for each of
+   copy each side's binaries several times for the A/A, and for each of
    four rows (the large `receive_lease` read, the 16 KiB send, one
    `connection_blocked` row, `endpoint_handshake`) run every binary under
    `perf stat` with `--profile-time 2`, ten repetitions, rotating which
@@ -123,18 +124,26 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
      and for the instruction cache `ic_cache_fill_l2` plus
      `ic_cache_fill_sys`. Two copies of one binary agree on those refills
      within 1.4% and differ by up to 13% on `L1-icache-load-misses`.
-   - The noise floor is the A/A. Two copies of one binary differ by up to
-     1.5% in cycles per instruction, the same way run after run, while
-     repetitions of either agree within 0.6%, so repetitions alone
-     understate it.
+   - The noise floor is the A/A over copies of both sides. Two copies of
+     one binary differed by up to 1.5% in cycles per instruction while
+     planning, the same way run after run, while repetitions of either
+     agreed within 0.6%, so repetitions alone understate it; on
+     [the route seam](https://github.com/moq-dev/moq/pull/10049) they
+     differed by up to 9%, and refills by up to 12%, from where the
+     binary's pages landed
+     ([finding](https://github.com/moq-dev/moq/pull/10021#issuecomment-7297240993)).
+     A head copy can land worse than the base copies by placement alone,
+     so compare distributions, not one base copy.
    - Report `stalled-cycles-frontend` (8% between copies) and
      `iTLB-load-misses` (a few per hundred million instructions) without
      judging by them.
-   The four rows take about ten minutes for a base, its copy, and a head.
-4. **Relay**, when step 3 shows more refills than the noise: `just
-   bench-relay <merge-base> quic`, one-path traffic on both sides. A
-   relay's instruction footprint is many times a bench's, so it is where a
-   larger hot path costs cycles first.
+   The four rows took about ten minutes for a base, one copy, and a head;
+   each further copy adds a few minutes.
+4. **Wall clock**, whenever step 3 runs: `just bench <merge-base> quic`,
+   the paired thread-CPU rounds of kuic's benches and the relay workloads
+   over QUIC, one-path traffic on both sides, within noise. A relay's
+   instruction footprint is many times a bench's, so it is where a larger
+   hot path costs time first, with or without more refills.
 5. **A miss is attributed.** A Callgrind diff between the two symbol
    builds, or `cargo bloat`, names the functions. One build in the
    measurements above had fewer instructions and fewer refills than its

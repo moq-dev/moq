@@ -34,7 +34,8 @@ Guidance, for the implementer to confirm against the tree:
 
 - **Trigger** on a push to `main` whose diff touches what can move kuic's
   counts: `rs/kuic/**`, the workspace crates it builds on, `Cargo.lock`
-  (a dependency bump moved a row during planning), the toolchain,
+  (a dependency bump moved a row during planning), the root `Cargo.toml`
+  (its release profile sets LTO and codegen units), the toolchain,
   `flake.lock`, the swole pin, and `sh/rs/instructions.sh`. One run per
   landing; a landing that touches none of these runs nothing.
 - **Count** with [the command](/quest/m3/kuic-perf/compare.md)'s

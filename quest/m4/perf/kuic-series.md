@@ -32,7 +32,7 @@ What exists, to build on and not beside:
 - **The command.** [One command](/quest/m3/kuic-perf/compare.md) measures a
   kuic branch against a base with the rule's bounds and this kind of
   CPU's quirks built in (one core of one type, no more events a pass than
-  counters free, the vendor's refill events, a second copy of the base
+  counters free, the vendor's refill events, several copies of each side's
   binary as the A/A). The series runs that command against the previous
   night's commit and keeps what it prints. It adds no second way to
   measure.
@@ -68,13 +68,15 @@ What this quest adds:
    connections at once, CPU and instructions per delivered frame, from the
    workload the multipath epic's paths-on-Linux quest adds to `bench/`.
    Before that lands the cell runs one-path traffic alone.
-4. **Detection and bisect.** The run uploads `kixel-metrics` as the
-   Instructions workflow does, so Kixel Quest files and bisects its
-   regressions the same way, each bisect step on this host, one at a
-   time. A cycles change with no change in instructions or refills is
-   checked from a second copy of the binary before anything is tuned. Ask
-   kixel-ai/kixel.quest what a series must carry for its rule to use a
-   per-series noise band.
+4. **Detection and bisect.** Kixel Quest's filer and bisector were
+   retired ([kixel-ai/kixel.quest#312](https://github.com/kixel-ai/kixel.quest/pull/312)),
+   so the run judges its own night: a row outside its A/A fails the run,
+   which bisects the night's range on this host, one step at a time, and
+   reports the culprit PR the way [the batch count](/quest/m3/landing-counts/batch-count.md)
+   does, so a red run files an m0 quest. It still uploads `kixel-metrics`
+   as evidence. A cycles change with no change in instructions or refills
+   is checked against more copies of each binary before anything is
+   tuned.
 
 Recommended, for the implementer to confirm:
 

@@ -2,12 +2,13 @@
 
 ## Goal
 
-On the measurement host, one command takes a kuic branch, builds it and
-its merge-base with `main`, and reports what
+On the measurement host, one command takes a kuic head and a base
+revision (the head's merge-base with `main` by default), builds both, and
+reports what
 [the rule](/quest/m3/kuic-perf/README.md) asks a PR to record:
 instructions for every counted kuic row, code size, and, when either
-moved, cycles and instruction-cache refills per instruction with the run's
-own A/A noise. It prints the table a PR pastes under `## Validation`, and
+moved, cycles and instruction-cache refills per instruction and paired wall
+clock, with the run's own A/A noise over copies of both sides. It prints the table a PR pastes under `## Validation`, and
 exits non-zero on a miss. `rs/kuic/AGENTS.md` then names the command where
 it names a procedure today, and `bench/README.md` documents it.
 
@@ -31,8 +32,8 @@ Recommended, for the implementer to confirm:
 - **What swole lacks goes to swole.** Three things the rule needs were
   measured to matter and are not known to be in swole's `bench` mode: the
   instruction cache counted with the vendor's refill events where the
-  generic miss event is noise, an A/A from a second copy of the base
-  binary, and every run pinned to one core of one type on a CPU that mixes
+  generic miss event is noise, an A/A from several copies of each
+  side's binary, and every run pinned to one core of one type on a CPU that mixes
   two. Check each against swole first; what is missing is a quest in
   kixel-ai/swole, with a local fallback here only while it is open.
 - **Hardware only when needed.** The exact count and the code size run
@@ -52,6 +53,9 @@ Recommended, for the implementer to confirm:
   can run the workload, otherwise compared at the head.
 - **The counted rows exist.** The warmed receive, send, and handshake rows
   landed in [moq-dev/moq#10025](https://github.com/moq-dev/moq/pull/10025).
+- **An explicit base.** [The landing count](/quest/m3/kuic-perf/landing.md)
+  passes a landing's parent and [the nightly series](/quest/m4/perf/kuic-series.md)
+  the previous night's commit; on `main` the merge-base is the head itself.
 - **The landing count reuses it.** [The landing quest](/quest/m3/kuic-perf/landing.md)
   runs the same instruction count and bounds against a landing's parent,
   so keep that half callable on its own, without the hardware pass.
