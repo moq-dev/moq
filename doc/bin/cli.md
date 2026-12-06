@@ -303,7 +303,10 @@ first: under congestion the smallest keeps playing while larger ones pause.
 says, and each window's app. A display id stays the same for as long as that monitor
 stays connected: on Windows, the graphics adapter's device path and the
 connector's target id, which also hold while the monitor sleeps and across
-reboots, and on X11, `x11:` followed by the RandR monitor name.
+reboots, and on X11, `x11:` followed by the RandR monitor name. A Windows
+session that cannot read the display configuration, such as a Remote Desktop
+one, lists displays by GDI name (`\\.\DISPLAY1`), which can move to another
+monitor when one is plugged in, so list again before reusing one.
 
 On Wayland, bare `--window` and bare `--display` ask the system portal to
 choose one window or screen; there is no id to look up or supply. An explicit

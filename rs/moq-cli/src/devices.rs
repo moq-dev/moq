@@ -153,10 +153,9 @@ mod tests {
 		runtime.block_on(async {
 			moq_audio::capture::devices().await.expect("list WASAPI inputs");
 			moq_video::capture::cameras().await.expect("list cameras after WASAPI");
-			moq_video::capture::displays()
+			moq_video::capture::desktop()
 				.await
-				.expect("list displays after WASAPI");
-			moq_video::capture::windows().await.expect("list windows after WASAPI");
+				.expect("list the desktop after WASAPI");
 		});
 	}
 }

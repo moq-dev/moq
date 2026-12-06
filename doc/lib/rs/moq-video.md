@@ -90,7 +90,7 @@ identity that survives a restart and an icon from `capture::icon`.
 `capture::Watch` follows either list as it changes, driven by system events,
 except on macOS without the Accessibility permission, where it lists once a
 second. A preview is an ordinary capture opened small and at one frame per
-second, which measured 0.05% to 1.4% of a core per display in the
+second, which measured 0.05% to 1.1% of a core per display in the
 [configurations the crate lists](https://github.com/moq-dev/moq/blob/main/rs/moq-video/README.md#pictures).
 On Wayland the system picker owns displays and windows, so listing them returns
 `Error::Unsupported`; cameras still list and watch.

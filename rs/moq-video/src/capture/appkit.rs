@@ -23,7 +23,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXObserver, AXUIElement};
 use objc2_core_foundation::{
-	CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, CFString, kCFRunLoopCommonModes,
+	CFArray, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, CFString, CFType, kCFRunLoopCommonModes,
 	kCFRunLoopDefaultMode,
 };
 use objc2_core_graphics::{
@@ -485,11 +485,9 @@ fn observe(publisher: &Publisher<Desktop>, signal: &Arc<Signal>, ready: std::syn
 
 unsafe extern "C-unwind" fn nothing(_: *mut c_void) {}
 
-/// The window changes an `AXObserver` asks each app for.
-const NOTIFICATIONS: [&str; 9] = [
+/// The window changes an `AXObserver` asks each app's element for.
+const NOTIFICATIONS: [&str; 7] = [
 	"AXWindowCreated",
-	"AXUIElementDestroyed",
-	"AXTitleChanged",
 	"AXWindowMoved",
 	"AXWindowResized",
 	"AXWindowMiniaturized",
@@ -497,6 +495,14 @@ const NOTIFICATIONS: [&str; 9] = [
 	"AXApplicationHidden",
 	"AXApplicationShown",
 ];
+
+/// The changes asked of each window's own element: asked of the app's, they
+/// would come for every label it retitles and every menu it closes.
+const WINDOW_NOTIFICATIONS: [&str; 2] = ["AXTitleChanged", "AXUIElementDestroyed"];
+
+/// How long an Accessibility call waits on an app, so a hung app holds up a
+/// listing for a moment rather than the system's default of about 6 s a call.
+const AX_TIMEOUT: f32 = 0.25;
 
 /// One app's observer, kept while the app runs.
 struct Observer {
@@ -506,6 +512,8 @@ struct Observer {
 	/// The notifications the app refused for now, such as while it is still
 	/// launching, asked for again on each listing.
 	missing: Vec<&'static str>,
+	/// The windows asked for [`WINDOW_NOTIFICATIONS`].
+	windows: Vec<CFRetained<AXUIElement>>,
 }
 
 impl Observer {
@@ -531,6 +539,43 @@ impl Observer {
 				}
 			}
 		});
+	}
+
+	/// Ask each window the app lists that is not followed yet for
+	/// [`WINDOW_NOTIFICATIONS`], and forget windows it no longer lists.
+	fn follow_windows(&mut self, pid: i32, info: *mut c_void) {
+		let attribute = CFString::from_static_str("AXWindows");
+		let mut value: *const CFType = std::ptr::null();
+		// SAFETY: `value` is a valid out pointer.
+		let error = unsafe { self.element.copy_attribute_value(&attribute, NonNull::from(&mut value)) };
+		let Some(value) = NonNull::new(value.cast_mut()).filter(|_| error == AXError::Success) else {
+			return;
+		};
+		// SAFETY: AXUIElementCopyAttributeValue returned a +1 reference.
+		let value = unsafe { CFRetained::from_raw(value) };
+		let Ok(windows) = value.downcast::<CFArray>() else {
+			return;
+		};
+		// SAFETY: `AXWindows` is an array of window elements.
+		let windows = unsafe { CFRetained::cast_unchecked::<CFArray<AXUIElement>>(windows) }.to_vec();
+		self.windows.retain(|known| windows.contains(known));
+		for window in windows {
+			if self.windows.contains(&window) {
+				continue;
+			}
+			// SAFETY: the element is valid; the timeout belongs to the element it is set on.
+			unsafe { window.set_messaging_timeout(AX_TIMEOUT) };
+			// SAFETY: `info` points at the signal, which outlives the observer.
+			let followed = WINDOW_NOTIFICATIONS.iter().all(|name| {
+				let error = unsafe { self.observer.add_notification(&window, &CFString::from_str(name), info) };
+				matches!(error, AXError::Success | AXError::NotificationAlreadyRegistered)
+			});
+			match followed {
+				true => self.windows.push(window),
+				// Asked again on the next listing.
+				false => tracing::trace!(pid, "could not observe a window"),
+			}
+		}
 	}
 }
 
@@ -562,6 +607,7 @@ fn sync(
 			if !observer.missing.is_empty() {
 				observer.register(pid, info);
 			}
+			observer.follow_windows(pid, info);
 			continue;
 		}
 		let mut raw = std::ptr::null_mut();
@@ -578,6 +624,8 @@ fn sync(
 		let observer = unsafe { CFRetained::from_raw(observer) };
 		// SAFETY: `pid` is a running process; the element is a +1 reference.
 		let element: CFRetained<AXUIElement> = unsafe { AXUIElement::new_application(pid) };
+		// SAFETY: the element is valid; the timeout covers every call made through it.
+		unsafe { element.set_messaging_timeout(AX_TIMEOUT) };
 		// SAFETY: the observer is valid; the source is a +0 reference retained here.
 		let source = unsafe { observer.run_loop_source() };
 		run_loop.add_source(Some(&source), mode);
@@ -586,10 +634,12 @@ fn sync(
 			element,
 			source,
 			missing: NOTIFICATIONS.to_vec(),
+			windows: Vec::new(),
 		};
 		// What the app accepts is heard at once; what it refuses, such as
 		// while it is still launching, is asked for again on the next listing.
 		observer.register(pid, info);
+		observer.follow_windows(pid, info);
 		observers.insert(pid, observer);
 	}
 }

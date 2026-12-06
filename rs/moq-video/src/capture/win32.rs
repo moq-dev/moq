@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use kio::clock::Instant;
@@ -182,9 +182,10 @@ fn monitors() -> Result<Vec<Monitor>, Error> {
 		let mut info = MONITORINFOEXW::default();
 		info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
 		// SAFETY: `cbSize` says `info` is the extended struct, which outlives the call.
-		unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) }
-			.ok()
-			.map_err(|e| error("get monitor info", e))?;
+		// A monitor unplugged since the enumeration is gone, not an error.
+		if !unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) }.as_bool() {
+			continue;
+		}
 		let device = wide(&info.szDevice);
 		let primary = info.monitorInfo.dwFlags & 1 != 0; // MONITORINFOF_PRIMARY
 		let (id, name) = match targets.get(&device) {
@@ -219,6 +220,7 @@ unsafe extern "system" fn collect_monitor(
 }
 
 /// The output behind a GDI device.
+#[derive(Clone)]
 struct Target {
 	/// The [`Display::id`]: the adapter's device path and the target's id on it.
 	id: String,
@@ -227,12 +229,15 @@ struct Target {
 
 /// The output shown on each active GDI device, by the device's name.
 ///
-/// A session without access to the console's display configuration, such as
-/// a Remote Desktop one, gets none, and its displays list by their GDI names.
+/// A process denied the display configuration gets the last it read, since
+/// the lock screen and UAC's secure desktop deny it too, and a display's id
+/// should not change while they show. One that never read it, such as in a
+/// Remote Desktop session, gets none, and its displays list by GDI name.
 fn targets() -> Result<HashMap<String, Target>, Error> {
+	static LAST: Mutex<Option<HashMap<String, Target>>> = Mutex::new(None);
 	let denied = || {
-		tracing::debug!("the display configuration is not this session's to read; listing displays by GDI name");
-		Ok(HashMap::new())
+		tracing::debug!("the display configuration is not this session's to read now");
+		Ok(LAST.lock().unwrap().clone().unwrap_or_default())
 	};
 	let paths = loop {
 		let (mut path_count, mut mode_count) = (0u32, 0u32);
@@ -317,6 +322,7 @@ fn targets() -> Result<HashMap<String, Target>, Error> {
 		// A mirrored output shows on several monitors; the first names it.
 		targets.entry(device).or_insert(Target { id, name });
 	}
+	*LAST.lock().unwrap() = Some(targets.clone());
 	Ok(targets)
 }
 
@@ -812,6 +818,9 @@ fn pump<T: PartialEq>(
 		}
 		if pace.due(Instant::now()) {
 			publisher.publish(list()?);
+			// Listing can dispatch window events, as a COM call pumps messages;
+			// check for them before sleeping.
+			continue;
 		}
 		let timeout = pace.timeout(Instant::now()).map_or(INFINITE, |wait| {
 			// Round up, so a wait never ends just short of the deadline.
