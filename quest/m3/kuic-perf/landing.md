@@ -1,66 +1,72 @@
-# [S] A kuic regression is pinned to the PR that landed it
+# [S] Each landing that can move kuic is counted against its parent
 
 ## Goal
 
-When a change makes kuic slower, the PR that did it is known within
-minutes of its landing, or before it, without a bisect across a night's
-landings. How is the open decision below; the outcome is that no kuic
-regression waits for a nightly job to be noticed and then for a search to
-be blamed.
+Right after a landing that can move kuic's counts reaches `main`, an exact
+instruction count of kuic's counted rows runs against that landing's
+parent. A row over the bound names that PR, its moved rows, and the
+functions that moved, and files an m0 quest, within minutes of the landing
+and without a bisect. Nothing gates the merge queue.
+
+Non-goals: hardware counters or wall-clock timing per landing (the
+author's run under [the rule](/quest/m3/kuic-perf/README.md) and
+[the nightly series](/quest/m4/perf/kuic-series.md) cover those); other
+crates, which [the batch count](/quest/m3/landing-counts/batch-count.md)
+covers.
 
 ## Plan
 
-The maintainer's concern, from the pick round of
-[moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010#issuecomment-7283310247):
-leaving it all to a nightly job makes regressions hard to pin to a change
-at the pace of agent-written PRs.
+Decided 2026-12-06 (maintainer, /quest-run, on
+[moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021#issuecomment-7459624807)):
+✅ count every landing that can move kuic on `main` right after it lands,
+each against its parent, so a regression names its PR without a bisect;
+nothing gates the merge queue, so the 2026-10-20 "benchmarks never gate the
+queue" decision ([the performance audit](/quest/m3/audit-perf.md)) stands
+(rejected: gating the queue on the exact count for kuic PRs; the rule and
+the nightly series alone). The maintainer's concern, from the pick round of
+[moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010#issuecomment-7283310247),
+was that a nightly job alone makes regressions hard to pin to a change at
+the pace of agent-written PRs. This is newer than
+[landing counts](/quest/m3/landing-counts/README.md)' 2026-12-01 rejection
+of a kuic-scoped post-merge count, and wins for kuic.
 
-What exists: the Instructions workflow counts every deterministic bench
-nightly on `main` on a hosted runner, and Kixel Quest files a regression
-and bisects it by dispatching that workflow per step (`bench/README.md`).
-[Nightly's `benchmarks` input](/quest/m3/nightly-benchmarks-input.md)
-makes a step run only what it names. A kuic regression Nightly flagged on
-2026-11-29 is still being traced by hand, with code layout suspected
-([wire_ack](/quest/m0/nightly/wire-ack-creep.md)).
+Guidance, for the implementer to confirm against the tree:
 
-Decided 2026-10-20 (maintainer, recorded in
-[the performance audit](/quest/m3/audit-perf.md)): benchmarks never gate
-the merge queue, and Nightly's paired comparison covers drift. Nightly's
-benches are timed on shared runners, where paired A/A runs cross 10%
-either way; an instruction count through swole's `sim` is exact. A gate on
-it would not be a flaky one, but it would still be a benchmark gating the
-queue, and only the maintainer revisits that decision.
+- **Trigger** on a push to `main` whose diff touches what can move kuic's
+  counts: `rs/kuic/**`, the workspace crates it builds on, `Cargo.lock`
+  (a dependency bump moved a row during planning), the toolchain,
+  `flake.lock`, the swole pin, and `sh/rs/instructions.sh`. One run per
+  landing; a landing that touches none of these runs nothing.
+- **Count** with [the command](/quest/m3/kuic-perf/compare.md)'s
+  instruction half and its bounds, head against the landing's parent
+  (`HEAD^` of the squash commit), so the rule, the author's run, and this
+  count agree by construction. No row more than 1% over for a connection
+  that negotiated no extension; control rows unmoved unless the landing
+  touched their code.
+- **Where it runs.** Not a cold build on a hosted runner (landing counts
+  rejected that): run on our own hosts with the shared build caches, so
+  the parent's build is already warm. Measured on the planning host, one
+  side of kuic's counted rows builds in about a minute and counts in about
+  half a minute on 24 threads.
+- **A miss** names the PR (from the squash commit's subject), the rows,
+  and the functions that moved (Callgrind diff of the symbol builds), and
+  files an m0 quest as [the batch count](/quest/m3/landing-counts/batch-count.md)
+  does, so it holds every release until fixed or accepted by deleting it
+  with the decision recorded. When that batch count later finds the same
+  kuic regression in its range, it is the same quest, not a second one.
+- **A failed count** (a bench that won't build, a swole error) is reported
+  the same way, naming the landing; it never passes silently.
+- **Hardware stays out.** Byte-identical copies of one bench binary differ
+  by up to about 9% in cycles per instruction from page placement
+  ([finding](https://github.com/moq-dev/moq/pull/10021#issuecomment-7297240993)),
+  far above the 1% bound.
 
-Measured on the planning host: one side of kuic's 111 counted rows builds
-in a minute and counts in half a minute on 24 threads, so a count against
-a parent is about three minutes there. A hosted runner with four cores was
-not timed.
-
-Recommended, whichever way the decision goes:
-
-- Trigger on what can move kuic's counts: `rs/kuic/**`, the crates it
-  builds on, and `Cargo.lock`, since a dependency bump moved a row during
-  planning.
-- Count against the landing's own parent on `main`, with
-  [the command](/quest/m3/kuic-perf/compare.md)'s bounds, so the rule, the
-  author's run, and this check agree by construction.
-- A miss names the PR, the rows, and the functions that moved, and files
-  its quest in m0 as Nightly's regressions do. Check with
-  kixel-ai/kixel.quest that a sample per landing reads as that landing's,
-  not as a night's.
-- Hardware counters stay out of it: they need the quiet host, and their
-  noise floor (1.5% in cycles per instruction between two copies of one
-  binary) is above the bound. The author's run under the rule and
-  [the nightly series](/quest/m4/perf/kuic-series.md) cover them.
+Verify on the real surface: land a scratch change that adds a loop to one
+counted kuic row and check its m0 quest names that PR within minutes, then
+revert it and check the revert's count passes; and check a landing outside
+the trigger runs nothing.
 
 Public API: none. Wire: none.
-
-## Waiting
-
-- Maintainer: Every kuic change is to be measured before it merges, by a rule in `rs/kuic/AGENTS.md` that the author follows and records in the PR. The open question is what enforces it. Your concern is that leaving it all to a nightly job makes regressions hard to pin to a change at the pace of agent-written PRs. On 2026-10-20 you decided that benchmarks never gate the merge queue. An exact instruction count is not the noisy timing a benchmark gate usually means, but a gate on it would still revisit that decision. A hardware-counter gate is left out: it would send every kuic PR through one quiet machine whose noise is above the 1% bound. What should happen when a kuic PR lands?
-  - Count every landing that can move kuic on `main`, right after it lands (Recommended) - each landing gets its own exact count against its parent, so a regression names its PR within minutes and needs no bisect; nothing gates the queue, so the 2026-10-20 decision stands; a regression is on `main` until someone reverts or fixes it
-  - Gate the merge queue on the exact count for PRs that touch kuic - nothing over the bound lands without a maintainer's recorded acceptance; revisits the 2026-10-20 decision for exact counts in one crate, adds a few minutes and Valgrind to those queue builds, and needs an override for a cost that is the point
-  - The rule and the nightly series alone - nothing to build; this is the arrangement the concern is about, since a night at agent pace holds many kuic landings
 
 ## Required
 

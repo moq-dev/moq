@@ -36,13 +36,13 @@ What exists, to build on and not beside:
   binary as the A/A). The series runs that command against the previous
   night's commit and keeps what it prints. It adds no second way to
   measure.
-- **Instructions, nightly.** The Instructions workflow counts kuic's rows
-  on a hosted runner and uploads `kixel-metrics`; Kixel Quest files and
-  bisects from them (`bench/README.md`).
+- **Instructions, per landing and per batch.**
+  [kuic's landing count](/quest/m3/kuic-perf/landing.md) counts each
+  landing that can move kuic against its parent, and
+  [the batch count](/quest/m3/landing-counts/batch-count.md) counts every
+  crate's range and bisects it.
   [Repeatable counts](/quest/m3/repeatable-instruction-counts.md) owns
-  their determinism and
-  [Nightly's `benchmarks` input](/quest/m3/nightly-benchmarks-input.md)
-  the targeted rerun. Nothing here redoes those.
+  their determinism. Nothing here redoes those.
 - **Wall clock, nightly.** Nightly's paired comparison times every bench
   on hosted runners and confirms a regression past 10%: right for a
   shared VM, ten times too coarse for kuic's 1%.
@@ -50,7 +50,7 @@ What exists, to build on and not beside:
   instructions`. [Loaded cells](/quest/m4/perf/bench-loaded-cells.md)
   makes the latter refuse a figure another process disturbed; use its
   rule, not a second one.
-- **Real crypto.** [Bench coverage](/quest/m4/quic-fuzz-and-bench-coverage.md)
+- **Real crypto.** [Bench coverage](/quest/m3/quic-fuzz-and-bench-coverage.md)
   plans the `rind` AEAD and header-protection benches, and the multipath
   protocol quest adds a real-TLS handshake and seal and open first. The
   series takes whichever exist.
@@ -104,4 +104,4 @@ Public API: none. Wire: none.
 - [Performance audit](/quest/m3/audit-perf.md) - each release's audit reads these series for kuic
 - [The instruction bench rejects cells measured on a busy host](/quest/m4/perf/bench-loaded-cells.md) - the rule for refusing a disturbed run
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - determinism of the counts this adds hardware beside
-- [Close kuic fuzzing, real-crypto benchmark, and sim coverage gaps](/quest/m4/quic-fuzz-and-bench-coverage.md) - the real-crypto rows the series takes
+- [Close kuic fuzzing, real-crypto benchmark, and sim coverage gaps](/quest/m3/quic-fuzz-and-bench-coverage.md) - the real-crypto rows the series takes

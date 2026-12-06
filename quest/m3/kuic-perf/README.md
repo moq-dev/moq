@@ -34,8 +34,17 @@ Decided earlier the same day (maintainer, on
 and wall-clock checks on a quiet host (rejected: a frozen baseline commit;
 instruction counts alone).
 
-Open: whether a kuic PR must pass a check, and where. It is
-[the landing quest](/quest/m3/kuic-perf/landing.md)'s decision.
+Decided 2026-12-06 (maintainer, /quest-run, on
+[moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021#issuecomment-7459624807)):
+✅ count every landing that can move kuic on `main` right after it lands,
+each against its parent, so a regression names its PR without a bisect;
+nothing gates the merge queue, so the 2026-10-20 "benchmarks never gate the
+queue" decision stands (rejected: gating the queue on the exact count for
+kuic PRs; the rule and the nightly series alone).
+[The landing quest](/quest/m3/kuic-perf/landing.md) builds it. This is
+newer than [landing counts](/quest/m3/landing-counts/README.md)' 2026-12-01
+rejection of a kuic-scoped, post-merge count, and wins for kuic; the
+Nightly batch count still covers every other crate.
 
 **Where the rule lives.** Crate rules live in a nested `AGENTS.md`
 (`rs/kio`, `rs/moq-net`, `rs/moq-relay`), and kuic had none: its only rules
@@ -63,11 +72,9 @@ when one attribute moved.
   finds (`bench/README.md`).
   [Repeatable counts](/quest/m3/repeatable-instruction-counts.md) owns
   determinism.
-- [moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010) plans
-  `quest/m3/quic-multipath/counted-rows.md`: warmed receive, send, and
-  handshake rows, and a count `mbx` cannot change. It stays in that PR
-  because the route seam requires it and should not wait on this plan; the
-  quests here build on it once it is on `main`.
+- [moq-dev/moq#10025](https://github.com/moq-dev/moq/pull/10025) added
+  the warmed receive, send, and handshake rows, and made
+  `sh/rs/instructions.sh` bypass `mbx` (`MBX_DISABLE=1`).
 - [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) moves every
   bench to swole's harness, after which `just bench <base> -- -p kuic ...`
   times each bench under the benchmark lock and reads the hardware
@@ -81,10 +88,9 @@ when one attribute moved.
 **The procedure by hand**, until the command replaces it. Hold the
 benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
 
-1. **Instructions.** From a build that did not go through `mbx` (take
-   `~/.local/share/mbx/bin` off `PATH` inside `nix develop` until the
-   counted rows land the fix), with `VALGRIND_BUG_494162=1` and the
-   `RUSTFLAGS` `sh/rs/instructions.sh` sets:
+1. **Instructions.** From a build that did not go through `mbx`
+   (`MBX_DISABLE=1`), with `VALGRIND_BUG_494162=1` and the `RUSTFLAGS`
+   `sh/rs/instructions.sh` sets:
 
    ```bash
    nix run --inputs-from . swole -- sim "$(git merge-base HEAD origin/main)" -- \
@@ -136,8 +142,7 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    noise is explained before anything is tuned.
 
 The children run in order: [the command](/quest/m3/kuic-perf/compare.md),
-then [pinning a regression to its PR](/quest/m3/kuic-perf/landing.md) once
-its decision is made. The epic has no work of its own.
+then [counting each landing against its parent](/quest/m3/kuic-perf/landing.md). The epic has no work of its own.
 
 ## Related
 

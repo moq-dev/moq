@@ -50,6 +50,11 @@ Recommended, for the implementer to confirm:
 - **Rows a PR adds, and rows only the head can run,** follow the rule in
   the epic's README: bench-only commits applied to the merge-base where it
   can run the workload, otherwise compared at the head.
+- **The counted rows exist.** The warmed receive, send, and handshake rows
+  landed in [moq-dev/moq#10025](https://github.com/moq-dev/moq/pull/10025).
+- **The landing count reuses it.** [The landing quest](/quest/m3/kuic-perf/landing.md)
+  runs the same instruction count and bounds against a landing's parent,
+  so keep that half callable on its own, without the hardware pass.
 
 Verify it two ways:
 
@@ -66,7 +71,3 @@ Public API: none. Wire: none.
 ## Hosts
 
 - linux - Callgrind and `perf_event_open`
-
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010) lands. It adds `quest/m3/quic-multipath/counted-rows.md` (warmed receive, send, and handshake rows, and a count `mbx` cannot change), which this builds on. Once that file is on `main`, replace this item with a `Required` link to it.
