@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.17.2"
+version = "0.22.0"
 edition = "2024"
 # sysinfo 0.39 (cache governor cgroup limits) needs 1.95, above the 1.91
 # workspace floor. moq-relay is lib+bin, so this applies to its library target
@@ -35,10 +35,9 @@ path = "src/main.rs"
 doc = false
 
 [features]
-# A programmatic relay fixture with generated TLS and ephemeral ports,
-# `cluster::Options::network`, which routes peer dials over in-memory links, the `sim`
-# network of named relays those links join, and `cluster::Options::sim`, which binds
-# them on a simulated QUIC host.
+# A programmatic relay fixture with generated TLS and ephemeral ports, the `sim`
+# network of named relays, and `cluster::Options::sim`, a `moq_tokio::client::Sim`
+# that routes peer dials over in-memory links or binds them on a simulated QUIC host.
 test-support = ["kio/sim", "moq-tokio/test-support"]
 jemalloc = ["moq-tokio/jemalloc"]
 
@@ -64,8 +63,8 @@ kuic = { workspace = true }
 moq-auth = { workspace = true, features = ["async", "client"] }
 moq-net = { workspace = true }
 moq-stats = { workspace = true, features = ["async"] }
-# `relay` offers the lite-07 `ietf` extension on the relay's own links.
-moq-tokio = { workspace = true, features = ["env-filter", "relay", "toml", "watch"] }
+# `_relay` offers the lite-07 `ietf` extension on the relay's own links.
+moq-tokio = { workspace = true, features = ["_relay", "env-filter", "toml", "watch"] }
 # The /metrics text encoder; the protobuf features stay off.
 prometheus-client = "0.26.0"
 qmux = { workspace = true }
@@ -93,8 +92,6 @@ usage-rs = { workspace = true, features = ["completions", "config"] }
 # io-uring ships prebuilt kernel bindings for; build.rs sets `cfg(uring)` to match.
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dependencies]
 moq-uring = { workspace = true, features = ["quic"] }
-# The WebTransport CONNECT response the io_uring listener answers with.
-web-transport-proto = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The reuseport group and descriptor passing a handoff carries the sockets with.
@@ -114,7 +111,7 @@ kongest = { path = "../kongest" }
 moq-auth = { path = "../moq-auth", features = ["client", "serve"] }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the
 # extensions each side offers.
-moq-net = { path = "../moq-net", features = ["fuzz", "relay", "test-support"] }
+moq-net = { path = "../moq-net", features = ["_relay", "fuzz", "test-support"] }
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests dial and serve bare QUIC and WebTransport through moq-tokio's driver.
 moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
@@ -128,8 +125,6 @@ tempfile = { workspace = true }
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }
-# The CONNECT requests the WebTransport tests dial with.
-web-transport-proto = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dev-dependencies]

@@ -107,7 +107,7 @@ fn timed() -> track::Info {
 
 /// The lite draft production negotiates, the next one (opt-in), and the newest
 /// IETF draft.
-const VERSIONS: [&str; 3] = ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22"];
+const VERSIONS: [&str; 3] = ["moq-lite-06", "moq-lite-07", "moq-transport-22"];
 
 /// Frames per group, so per-frame and per-group costs both appear.
 const FRAMES: usize = 4;
@@ -225,7 +225,7 @@ impl Shape {
 			!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22";
 		// A lite-05/06 copy is live-only: it refuses a fetch by key.
 		let fetch = !self.fetch || version != "moq-lite-06";
-		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07-wip")
+		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07")
 	}
 
 	/// The broadcasts viewer `viewer` watches: a contiguous window starting at
@@ -376,11 +376,7 @@ fn at(group: &group::Producer) -> Timestamp {
 
 /// The groups from the one starting at `key` onward.
 fn from(key: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(key),
-		end: None,
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(key))
 }
 
 fn write_group(track: &track::Producer, payload: &Bytes, frames: usize) -> u64 {
@@ -610,7 +606,7 @@ impl<B: Backend> Cluster<B> {
 		options.transport.stream_buffer = self.window;
 		// Draft 22 keeps its SETUP stream open beside the groups, and moq-lite-07 the
 		// relay's Announce Stream: neither may take the one grant the groups share.
-		let persistent = !self.version.is_lite() || self.version.as_str() == "moq-lite-07-wip";
+		let persistent = !self.version.is_lite() || self.version.as_str() == "moq-lite-07";
 		options.transport.max_concurrent_uni_streams = self.credit.map(|credit| credit + usize::from(persistent));
 		options.client_discovers_all = self.discovers_all;
 		// Hidden included, as the dash's `.stats/` scope sees its subtree.
@@ -857,7 +853,7 @@ impl<B: Backend> Room<B> {
 			// Every request names one group and its type encodes in one byte. moq-lite-07 has no
 			// FETCH: it asks for a held group with a SUBSCRIBE bounded to it.
 			let kind = match room.cluster.version.as_str() {
-				"moq-lite-07-wip" => 2,
+				"moq-lite-07" => 2,
 				_ => 0x16,
 			};
 			let upstream_fetches = room
@@ -2213,7 +2209,7 @@ impl fmt::Display for Fanout {
 pub(crate) fn fanouts() -> Vec<Fanout> {
 	[1, 16]
 		.into_iter()
-		.flat_map(|workers| ["moq-lite-06", "moq-lite-07-wip"].map(|version| Fanout { version, workers }))
+		.flat_map(|workers| ["moq-lite-06", "moq-lite-07"].map(|version| Fanout { version, workers }))
 		.collect()
 }
 

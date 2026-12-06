@@ -38,7 +38,7 @@ Decided 2026-11-04 (maintainer, /quest-plan):
   before the first input sample, as `moq-audio` does. An AudioSpecificConfig
   has no field for it, so the catalog is unchanged.
 - Opus: when the encoder emits no OpusHead, synthesize one carrying the
-  measured pre-skip, as `moq-audio` does (`js/hang/src/util/opus.ts` reads
+  measured pre-skip, as `moq-audio` does (`js/hang/src/catalog/opus.ts` reads
   them). When the emitted pre-skip disagrees with the measurement, fail the
   rendition: a wrong pre-skip cannot be repaired downstream, and failing loud
   surfaces the browser bug.
@@ -60,7 +60,7 @@ Decided 2026-11-04 (maintainer, /quest-plan):
   Chromium and Firefox; there, AAC skips through the existing capability probe.
   The mocked `AudioEncoder` in `js/publish/src/audio/encoder.test.ts`, given a
   stated delay, covers the AAC stamping and the Opus mismatch error. The
-  [macOS browser lane](/quest/m4/macos-browser-lane.md) proves AAC in real
+  [macOS browser lane](/quest/m3/macos-browser-lane.md) proves AAC in real
   browser encoders.
 - Public API: none expected. An Opus catalog may now carry a `description`
   where the browser emitted none. Wire: none.

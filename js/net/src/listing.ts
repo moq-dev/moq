@@ -1,8 +1,8 @@
 /**
  * A broadcast's track listing: the tracks it lists, reported to each reader in order.
  *
- * A track is listed while it is in the broadcast's table: created by its producer (a track of
- * groups until it aborts or is removed, a datagram track until it ends), or answered by a
+ * A track is listed while its producer holds it: created by its producer (a track of groups until
+ * it is released, aborted, or removed, a datagram track until it ends), or answered by a
  * {@link Lister}, as a session lists its peer's tracks. A track served only on request is never
  * listed, and listing never requests one.
  *
@@ -23,12 +23,20 @@ import { hooks } from "./internal.ts";
 import type * as track from "./track.ts";
 
 /**
- * A listed track's kind and fixed properties: a track of groups with its {@link track.Info}, or
- * with `datagrams` set, a datagram track with its {@link datagram.Info}.
+ * Which of a broadcast's two namespaces a listed track is in: a track of groups, or a datagram
+ * track. A name is unique within its kind.
  *
  * @public
  */
-export type Listed = { datagrams?: false; info: track.Info } | { datagrams: true; info: datagram.Info };
+export type Kind = "track" | "datagrams";
+
+/**
+ * A listed track's {@link Kind} and fixed properties: a track of groups with its
+ * {@link track.Info}, or a datagram track with its {@link datagram.Info}.
+ *
+ * @public
+ */
+export type Listed = { type: "track"; info: track.Info } | { type: "datagrams"; info: datagram.Info };
 
 /**
  * What a {@link Tracks} listing reports, in order.
@@ -40,18 +48,18 @@ export type Listed = { datagrams?: false; info: track.Info } | { datagrams: true
  * never signals a complete list. `removed`: a track an earlier `added` reported is no longer listed,
  * unfinished: its producer aborted, or the answer that listed it withdrew it; a handler may still
  * serve its name on request. `finished`: a track an earlier `added` reported is no longer listed
- * because it finished. A removal of a datagram track sets `datagrams`, as its `added` did.
+ * because it finished. A removal carries the `type` its `added` did.
  *
  * @public
  */
 export type TracksEvent =
 	| ({ kind: "added"; name: string } & Listed)
 	| { kind: "synced" }
-	| { kind: "removed"; name: string; datagrams?: boolean }
-	| { kind: "finished"; name: string; datagrams?: boolean };
+	| { kind: "removed"; name: string; type: Kind }
+	| { kind: "finished"; name: string; type: Kind };
 
 /** A producer whose track the listing lists. */
-type Own = { datagrams?: false; producer: track.Producer } | { datagrams: true; producer: datagram.Producer };
+type Own = { type: "track"; producer: track.Producer } | { type: "datagrams"; producer: datagram.Producer };
 
 /**
  * Whether `own` leaves the listing as finished: it closed cleanly, or a track of groups declared
@@ -59,7 +67,7 @@ type Own = { datagrams?: false; producer: track.Producer } | { datagrams: true; 
  * its track.
  */
 function finished(own: Own): boolean {
-	if (own.datagrams) return own.producer.closed.peek() === null;
+	if (own.type === "datagrams") return own.producer.closed.peek() === null;
 	const released = hooks.trackReleased(own.producer).peek();
 	return released === null || (released === undefined && hooks.trackFinished(own.producer));
 }
@@ -69,15 +77,15 @@ function finished(own: Own): boolean {
  *
  * @internal
  */
-export function keyOf(name: string, datagrams: boolean | undefined): string {
-	return (datagrams ? "d" : "t") + name;
+export function keyOf(name: string, type: Kind): string {
+	return (type === "datagrams" ? "d" : "t") + name;
 }
 
 /** The event for the track under `key` leaving the listing. */
 function removal(key: string, finished: boolean): TracksEvent {
 	const kind = finished ? "finished" : "removed";
 	const name = key.slice(1);
-	return key[0] === "d" ? { kind, name, datagrams: true } : { kind, name };
+	return { kind, name, type: key[0] === "d" ? "datagrams" : "track" };
 }
 
 /** One listed track and who lists it. */
@@ -291,16 +299,16 @@ export class Listing {
 
 	/** List the track of groups `producer` created. */
 	listTrack(producer: track.Producer, info: track.Info) {
-		this.#listOwn(producer.name, { producer }, { info });
+		this.#listOwn(producer.name, { type: "track", producer }, { type: "track", info });
 	}
 
 	/** List the datagram track `producer` created. */
 	listDatagrams(producer: datagram.Producer, info: datagram.Info) {
-		this.#listOwn(producer.name, { datagrams: true, producer }, { datagrams: true, info });
+		this.#listOwn(producer.name, { type: "datagrams", producer }, { type: "datagrams", info });
 	}
 
 	#listOwn(name: string, own: Own, listed: Listed) {
-		const key = keyOf(name, listed.datagrams);
+		const key = keyOf(name, listed.type);
 		const entry = this.#live.get(key);
 		if (!entry) {
 			this.#insert(key, { listed, own, answered: false });
@@ -315,13 +323,16 @@ export class Listing {
 		}
 	}
 
-	/** Unlist the track `producer` created, as it ended, unless a later one took its name. */
-	unlistOwn(producer: track.Producer | datagram.Producer, datagrams = false) {
-		const entry = this.#live.get(keyOf(producer.name, datagrams));
+	/**
+	 * Unlist the track `producer` created, as one that `finished` or left unfinished (by default,
+	 * as it ended), unless a later one took its name.
+	 */
+	unlistOwn(producer: track.Producer | datagram.Producer, type: Kind = "track", done?: boolean) {
+		const entry = this.#live.get(keyOf(producer.name, type));
 		if (!entry?.own || entry.own.producer !== producer) return;
 		const own = entry.own;
 		entry.own = undefined;
-		if (!entry.answered) this.#remove(keyOf(producer.name, datagrams), finished(own));
+		if (!entry.answered) this.#remove(keyOf(producer.name, type), done ?? finished(own));
 	}
 
 	/** Lister support; see {@link Lister}. */
@@ -341,20 +352,23 @@ export class Listing {
 	}
 
 	answerAdd(name: string, listed: Listed) {
-		const key = keyOf(name, listed.datagrams);
+		const key = keyOf(name, listed.type);
 		const entry = this.#live.get(key);
 		if (entry?.answered) throw new Error(`duplicate listed track: ${name}`);
 		if (entry) entry.answered = true;
 		// Copied, so an event forwarded as the answer lends it nothing else.
 		else
 			this.#insert(key, {
-				listed: listed.datagrams ? { datagrams: true, info: listed.info } : { info: listed.info },
+				listed:
+					listed.type === "datagrams"
+						? { type: "datagrams", info: listed.info }
+						: { type: "track", info: listed.info },
 				answered: true,
 			});
 	}
 
-	answerRemove(name: string, finished: boolean, datagrams = false) {
-		this.#answerRemove(keyOf(name, datagrams), finished);
+	answerRemove(name: string, finished: boolean, type: Kind = "track") {
+		this.#answerRemove(keyOf(name, type), finished);
 	}
 
 	#answerRemove(key: string, finished: boolean) {
@@ -514,19 +528,19 @@ export class Lister {
 	}
 
 	/**
-	 * Stop listing a track that left unfinished, reported as `removed`; a datagram track with
-	 * `datagrams`. Throws if this answer does not list that kind and name.
+	 * Stop listing a track of `type` that left unfinished, reported as `removed`. Throws if this
+	 * answer does not list that kind and name.
 	 */
-	remove(name: string, datagrams = false): void {
-		this.#answering?.answerRemove(name, false, datagrams);
+	remove(name: string, type: Kind = "track"): void {
+		this.#answering?.answerRemove(name, false, type);
 	}
 
 	/**
-	 * Stop listing a track that finished, reported as `finished`; a datagram track with
-	 * `datagrams`. Throws if this answer does not list that kind and name.
+	 * Stop listing a track of `type` that finished, reported as `finished`. Throws if this answer
+	 * does not list that kind and name.
 	 */
-	finish(name: string, datagrams = false): void {
-		this.#answering?.answerRemove(name, true, datagrams);
+	finish(name: string, type: Kind = "track"): void {
+		this.#answering?.answerRemove(name, true, type);
 	}
 
 	/** The answer holds everything this hop knows now; later changes are live. */

@@ -158,9 +158,9 @@ impl Demux {
 		Some((self.position + found as u64, pkt))
 	}
 
-	/// The whole PAT `pkt`, the next packet on PID 0, would complete, read without routing it.
-	pub fn pat_after(&self, pkt: &[u8; TsPacket::SIZE]) -> Option<psi::Pat> {
-		self.pat.clone().push(pkt, &mut 0)
+	/// Continue reading the PAT from the routing cursor without consuming input.
+	pub fn pat_reader(&self) -> PatReader {
+		self.pat.clone()
 	}
 
 	/// The input pushed but not yet framed: what [`next`](Self::next) would read on.
@@ -182,6 +182,12 @@ impl Demux {
 
 	/// No input follows: release the storage that held a partial packet for the next push.
 	pub fn finish(&mut self) {
+		// At EOF a partial packet is discarded. A whole packet still waiting to route
+		// belongs to the replacement identity, which grades its own input.
+		let (mut cursor, mut framer) = self.cursor();
+		if self.peek(&mut cursor, &mut framer).is_none() {
+			self.health.drained(&self.scratch, self.scratch.len());
+		}
 		self.scratch = Vec::new();
 		self.arrivals = VecDeque::new();
 	}

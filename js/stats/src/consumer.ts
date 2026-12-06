@@ -1,5 +1,5 @@
 import * as Json from "@moq/json";
-import type { Broadcast, Timed } from "@moq/net";
+import { type Broadcast, Path, type Timed } from "@moq/net";
 import { race } from "@moq/signals";
 import type * as z from "zod/mini";
 import {
@@ -45,9 +45,12 @@ export class Consumer {
 		return makeReader(this.#broadcast, prefixTrack(path), PrefixFrameSchema);
 	}
 
-	/** Read bucket `bucket`, following the track listing to each new counter run. */
+	/**
+	 * Read bucket `bucket`, following the track listing to each new counter run. Throws for a bucket
+	 * that is not a path's one spelling, which no track could ever match, like {@link presence}.
+	 */
 	bucket(bucket: string): BucketReader {
-		return makeBucketReader(this.#broadcast, bucket);
+		return makeBucketReader(this.#broadcast, Path.from(bucket));
 	}
 }
 
@@ -171,7 +174,7 @@ export class BucketReader {
 				return undefined;
 			}
 			// Buckets are tracks of groups, so a datagram track of the same name is not one.
-			if (event.kind === "synced" || event.datagrams) continue;
+			if (event.kind === "synced" || event.type === "datagrams") continue;
 			if (event.kind === "added" && parseBucketTrack(event.name)?.bucket === this.#bucket) {
 				// A newer run supersedes the current one.
 				if (this.#run) this.#end(this.#run);

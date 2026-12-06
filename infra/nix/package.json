@@ -9,9 +9,10 @@
 		"typescript": "7.0.2",
 		"wrangler": "^4"
 	},
-	"//overrides": "Drop this when upstream stops pinning a vulnerable undici.",
+	"//overrides": "Drop this when upstream stops pinning vulnerable undici and ws.",
 	"overrides": {
-		"undici@7": "^7.30.1"
+		"undici@7": "^7.30.1",
+		"ws@8": "^8.23.0"
 	},
 	"dependencies": {
 		"aws4fetch": "^1.0.20"

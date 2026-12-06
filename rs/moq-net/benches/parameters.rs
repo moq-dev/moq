@@ -13,7 +13,7 @@ fn wire(count: u64) -> Vec<u8> {
 		.chain((100..100 + count).flat_map(|kind| [kind, 0]))
 		.collect();
 	// The existing fuzz adapter round-trips the private parameter codec on lite-07.
-	let mut wire = vec![6, 20];
+	let mut wire = vec![6, 19];
 	encode_varints(&values, true, &mut wire);
 	assert!(lite_wire(&wire));
 	wire

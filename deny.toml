@@ -1,6 +1,7 @@
 # cargo-deny configuration. See https://embarkstudios.github.io/cargo-deny/
 #
-# Run `just rs audit` to validate; runs nightly.
+# `just rs bans` checks the bans, which the gate runs on every Rust diff and on any
+# change here; `just rs audit` runs every check nightly.
 
 [graph]
 all-features = true
@@ -78,6 +79,12 @@ multiple-versions = "warn"
 wildcards = "deny"
 # Path/workspace deps don't carry versions; that's fine for intra-workspace use.
 allow-wildcard-paths = true
+
+# Fat LTO puts every rind's assembly in one module, where two versions' labels
+# collide: a binary linking two rinds builds in debug but fails to link in release.
+[[bans.deny]]
+crate = "rind"
+deny-multiple-versions = true
 
 [sources]
 unknown-registry = "deny"

@@ -696,13 +696,7 @@ pub(super) fn poll_read(
 	s: StreamId,
 	waiter: &kio::Waiter,
 ) -> Poll<Result<Option<Bytes>, recv::Error>> {
-	let mut recv = pair.server_recv(ch, s);
-	let mut chunks = recv.read().unwrap();
-	let poll = chunks
-		.poll_next(waiter, usize::MAX)
-		.map(|r| r.map(|chunk| chunk.map(|c| c.bytes)));
-	chunks.finalize();
-	poll
+	pair.server_recv(ch, s).test_reader().poll_next(waiter, usize::MAX)
 }
 
 /// Polls a wait with a waiter nothing wakes, to read its answer as it stands
@@ -1002,6 +996,47 @@ impl TokenLog for SimpleTokenLog {
 			Ok(())
 		} else {
 			Err(TokenReuseError)
+		}
+	}
+}
+
+/// A test application that returns each chunk's credit and remembers the peer's FIN.
+pub(crate) struct TestReader<'a, 'b> {
+	stream: &'a mut recv::Stream<'b>,
+	finished: bool,
+}
+
+impl<'b> recv::Stream<'b> {
+	pub(crate) fn test_reader(&mut self) -> TestReader<'_, 'b> {
+		TestReader {
+			stream: self,
+			finished: false,
+		}
+	}
+}
+
+impl TestReader<'_, '_> {
+	pub(crate) fn poll_next(&mut self, waiter: &kio::Waiter, max: usize) -> Poll<Result<Option<Bytes>, recv::Error>> {
+		if self.finished {
+			return Poll::Ready(Ok(None));
+		}
+		let mut lease = std::task::ready!(self.stream.poll_lease(waiter, 1))?;
+		let chunk = lease
+			.has_remaining()
+			.then(|| lease.copy_to_bytes(max.min(lease.chunk().len())));
+		self.finished = lease.is_fin() && !lease.has_remaining();
+		self.stream.release(lease);
+		Poll::Ready(Ok(chunk))
+	}
+
+	pub(crate) fn try_next(&mut self, max: usize) -> Poll<Result<Option<Bytes>, recv::Error>> {
+		self.poll_next(&kio::Waiter::noop(), max)
+	}
+
+	pub(crate) fn next(&mut self, max: usize) -> Result<Option<Bytes>, recv::Error> {
+		match self.try_next(max) {
+			Poll::Ready(result) => result,
+			Poll::Pending => panic!("expected data or stream end"),
 		}
 	}
 }

@@ -74,11 +74,14 @@ fn capture(case: Case) -> Capture {
 /// Write one buffer to every source, and with `drain`, read it from every reader.
 fn publish(capture: &mut Capture, drain: bool) {
 	for (producer, readers) in capture.producers.iter().zip(&mut capture.consumers) {
-		producer.write(fanout::Buffer {
-			data: capture.data.clone(),
-			captured: capture.captured,
-			gap: false,
-		});
+		producer.write(
+			fanout::Buffer {
+				data: capture.data.clone(),
+				captured: capture.captured,
+				gap: false,
+			},
+			0,
+		);
 		for reader in readers.iter_mut().filter(|_| drain) {
 			assert!(matches!(
 				std::hint::black_box(reader.poll_read(&capture.waiter)),

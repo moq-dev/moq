@@ -31,7 +31,7 @@ impl fmt::Display for Case {
 fn cases() -> Vec<Case> {
 	LiteSample::ALL
 		.into_iter()
-		.flat_map(|sample| ["moq-lite-06", "moq-lite-07-wip"].map(|version| Case { sample, version }))
+		.flat_map(|sample| ["moq-lite-06", "moq-lite-07"].map(|version| Case { sample, version }))
 		.collect()
 }
 

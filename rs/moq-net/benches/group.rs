@@ -285,11 +285,7 @@ fn filled_track(n: usize, payload: &Bytes) -> TrackCtx {
 
 /// Request the full cache window instead of the default live edge.
 fn replay() -> track::Subscription {
-	track::Subscription::default().with_ranges([track::Range {
-		start: track::Start::Time(0),
-		end: None,
-		..Default::default()
-	}])
+	track::Subscription::default().with_ranges([track::Range::from(track::Start::Time(0))])
 }
 
 /// Drain N cached groups from a track, in arrival order and in key order.
@@ -481,6 +477,75 @@ mod group_relay_objects {
 /// A group's first frame is checked against the nearest starts on either side, once per
 /// group. A fresh track takes at most N more groups before `before` replaces it,
 /// so the cache stays within 2N.
+/// Each moq-transport join on a timed track reports the live group's last moq-timestamp
+/// Object ID as its Largest Object. Swept over the frames the group holds, with every fourth
+/// frame tied to its predecessor, and the joins asked of it, so a join that rederives every
+/// frame's ID shows as a slope over `frames`.
+mod group_last_timed_id {
+	use std::fmt;
+	use std::hint::black_box;
+
+	use swole::bench;
+
+	use super::*;
+
+	/// The frames the live group holds and the joins asked per call, named `frames=<F>/<J>`.
+	#[derive(Clone, Copy)]
+	struct Case {
+		frames: u64,
+		joins: u64,
+	}
+
+	impl fmt::Display for Case {
+		fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+			write!(f, "frames={}/{}", self.frames, self.joins)
+		}
+	}
+
+	fn cases() -> Vec<Case> {
+		[16, 256, 4096]
+			.into_iter()
+			.flat_map(|frames| [1, 100].map(|joins| Case { frames, joins }))
+			.collect()
+	}
+
+	/// A live group of `frames` frames, held open, and a consumer of it.
+	struct Live {
+		_broadcast: broadcast::Producer,
+		_group: group::Producer,
+		consumer: group::Consumer,
+		joins: u64,
+	}
+
+	fn live(case: Case) -> Live {
+		let broadcast = broadcast::Producer::new(broadcast::Info::default());
+		let track = broadcast.create_track("video", timed()).unwrap();
+		let stamp = |index: u64| Timestamp::from_millis(1_000 + index - index / 4).unwrap();
+		let mut group = track
+			.append_group(Frame::new(stamp(0), Bytes::from_static(b"f")))
+			.unwrap();
+		for index in 1..case.frames {
+			group
+				.write_frame(Frame::new(stamp(index), Bytes::from_static(b"f")))
+				.unwrap();
+		}
+		let consumer = group.consume();
+		Live {
+			_broadcast: broadcast,
+			_group: group,
+			consumer,
+			joins: case.joins,
+		}
+	}
+
+	#[bench(args = cases(), setup = live, items = |case: Case| case.joins)]
+	fn joins(live: &mut Live) {
+		for _ in 0..live.joins {
+			black_box(moq_net::fuzz::last_timed_id(&live.consumer));
+		}
+	}
+}
+
 mod track_stamp_groups {
 	use swole::bench;
 
@@ -1462,7 +1527,7 @@ fn replay_flights(ctx: &Flights, payloads: &[Bytes], readers: usize, apart: usiz
 				*read += 1;
 			}
 		}
-		while let Poll::Ready(Ok(fill)) = ctx.requests.poll_requested_fill(&waiter) {
+		while let Poll::Ready(Ok(Some(fill))) = ctx.requests.poll_requested_fill(&waiter) {
 			let start = fill.start();
 			let group = fill.accept(start.group, None).unwrap().expect("a fresh group");
 			let demand = group.demand();

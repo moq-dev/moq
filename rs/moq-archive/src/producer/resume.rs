@@ -14,9 +14,11 @@ use crate::{Error, Info, Result, Store};
 /// One track as stored.
 pub(super) struct Stored {
 	pub info: Info,
-	/// Every object's key, oldest first.
-	pub objects: Vec<Path>,
-	/// Where the track continues: just past its newest object's last frame.
+	/// Objects a newer media object superseded, oldest first.
+	pub superseded: Vec<Path>,
+	/// The newest media object and any end-only continuation.
+	pub newest: Vec<Path>,
+	/// Where the track continues, past the last stored frame or declared group end.
 	pub next: Option<Position>,
 	/// How its last run ended, when the producer that stored it saw that.
 	pub end: Option<End>,
@@ -83,20 +85,25 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Stor
 	}
 	objects.sort();
 
+	let mut retained = 0;
 	let next = match objects.last() {
 		Some((start, path)) => {
 			let object = Object::decode(store.inner().get(path).await?.bytes().await?, timed)?;
 			if object.start()? != *start {
 				return Err(Error::Path(path.to_string()));
 			}
-			Some(object.end()?)
+			// An end-only object is written immediately after the media it closes.
+			retained = if object.is_end_only() { 2 } else { 1 };
+			Some(object.next()?)
 		}
 		None => None,
 	};
 
+	let newest = objects.split_off(objects.len().saturating_sub(retained));
 	Ok(Stored {
 		info,
-		objects: objects.into_iter().map(|(_, path)| path).collect(),
+		superseded: objects.into_iter().map(|(_, path)| path).collect(),
+		newest: newest.into_iter().map(|(_, path)| path).collect(),
 		next,
 		end,
 	})

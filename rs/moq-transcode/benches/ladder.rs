@@ -17,6 +17,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use moq_mux::catalog::Stream as _;
 use moq_transcode::{Config, Ladder, Rung};
 
 /// The decoded source picture every rung is fed.
@@ -169,7 +170,7 @@ impl Source {
 	/// Republish the rendition at `size`, as an importer does when the picture changes.
 	fn publish(&mut self, size: moq_video::Size) {
 		let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -179,7 +180,7 @@ impl Source {
 		video.bitrate = Some(1_000_000);
 		video.framerate = Some(30.0);
 
-		let mut guard = self.catalog.modify(self.catalog.next_timestamp()).unwrap();
+		let mut guard = self.catalog.modify(None).unwrap();
 		guard.video = hang::catalog::Video::default();
 		guard.video.insert("video", video).unwrap();
 	}
@@ -193,7 +194,7 @@ fn names(catalog: &moq_mux::catalog::hang::Catalog) -> Vec<String> {
 /// A transcoder deriving a ladder from a source, and the derived catalog's renditions so far.
 struct Flapping {
 	source: Source,
-	catalogs: moq_mux::catalog::hang::Consumer<()>,
+	catalogs: moq_mux::catalog::Consumer<()>,
 	current: Vec<String>,
 	edits: usize,
 	runtime: tokio::runtime::Runtime,
@@ -227,7 +228,7 @@ fn transcoder() -> Flapping {
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		let current = loop {
 			let snapshot = catalogs.next().await.unwrap().unwrap().value;
 			if !snapshot.video.renditions.is_empty() {

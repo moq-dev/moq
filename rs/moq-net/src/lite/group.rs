@@ -58,13 +58,17 @@ impl Clock {
 	/// The wire `Timestamp Delta` of the next FRAME, at `timestamp`, advancing the clock: `None`
 	/// for lite-07's frame 0, which carries none.
 	///
-	/// [`Error::TimestampMismatch`] on lite-07 for frame 0 away from its group's start or a negative delta.
+	/// [`StreamError::TimestampMismatch`] on lite-07 for frame 0 away from its group's start or a negative delta.
 	/// [`Error::BoundsExceeded`] outside `i64` before lite-07.
 	pub fn encode_delta(&mut self, timestamp: u64) -> Result<Option<u64>, crate::Error> {
 		let delta = match (self.implicit, self.unsigned) {
-			(true, _) if timestamp != self.prev => return Err(crate::Error::TimestampMismatch),
+			(true, _) if timestamp != self.prev => {
+				return Err(crate::Error::Stream(crate::StreamError::TimestampMismatch));
+			}
 			(true, _) => None,
-			(false, true) => Some(since(self.prev, timestamp).ok_or(crate::Error::TimestampMismatch)?),
+			(false, true) => {
+				Some(since(self.prev, timestamp).ok_or(crate::Error::Stream(crate::StreamError::TimestampMismatch))?)
+			}
 			(false, false) => {
 				let signed = (timestamp as i128 - self.prev as i128)
 					.try_into()

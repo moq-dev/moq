@@ -318,7 +318,7 @@ async fn main() -> anyhow::Result<()> {
 			if compress {
 				ensure!(
 					(track.info().compression == moq_net::track::Compression::Deflate)
-						== args.get(4).is_some_and(|version| version == "moq-lite-07-wip"),
+						== args.get(4).is_some_and(|version| version == "moq-lite-07"),
 					"wrong compression metadata"
 				);
 			}

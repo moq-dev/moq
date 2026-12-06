@@ -12,7 +12,7 @@ use swole::{Iterations, bench};
 )]
 mod common;
 
-use common::{Pair, Setup, Sink, WriteNow, payload};
+use common::{Pair, Setup, Sink, StreamsNow, WriteNow, payload};
 
 /// Stream data per packet, so a stream of `n` packets spans about `n` datagrams.
 const PACKET: usize = 1100;
@@ -62,7 +62,7 @@ fn receive_loss((case, pair): &mut (Ingest, Pair), iterations: Iterations) -> Du
 		let target = pair.server.received.finished + case.streams as u64;
 		let conn = pair.client();
 		for _ in 0..case.streams {
-			let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+			let id = conn.streams().open_now(Dir::Uni, Default::default());
 			let mut stream = conn.send_stream(id);
 			assert_eq!(stream.write_now(&mut data.clone()), data.len());
 			stream.finish().unwrap();
@@ -119,7 +119,7 @@ fn receive_reset(state: &mut Abandoning) {
 	let conn = pair.client();
 	let ids: Vec<_> = (0..streams)
 		.map(|_| {
-			let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+			let id = conn.streams().open_now(Dir::Uni, Default::default());
 			assert_eq!(conn.send_stream(id).write_now(&mut data.clone()), bytes);
 			id
 		})
@@ -181,7 +181,7 @@ fn receive(pair: &mut Pair, data: &Bytes, streams: usize) {
 	let target = pair.server.received.finished + streams as u64;
 	let conn = pair.client();
 	for _ in 0..streams {
-		let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+		let id = conn.streams().open_now(Dir::Uni, Default::default());
 		let mut stream = conn.send_stream(id);
 		assert_eq!(stream.write_now(&mut data.clone()), data.len());
 		stream.finish().unwrap();
@@ -269,7 +269,7 @@ mod receive_evict {
 			for id in ids {
 				let _ = conn.send_stream(id).reset(VarInt::from_u32(0));
 			}
-			pair.drive_until(|pair| pair.client().streams().send_streams() == 0);
+			pair.drive_until(|pair| kuic::fuzz::send_streams(pair.client()) == 0);
 			pair.settle();
 		}
 		busy
@@ -383,7 +383,7 @@ fn receive_reset_debt((case, pair): &mut (Debt, Pair), iterations: Iterations) -
 		let conn = pair.client();
 		let ids: Vec<_> = (0..resets)
 			.map(|_| {
-				let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+				let id = conn.streams().open_now(Dir::Uni, Default::default());
 				assert_eq!(conn.send_stream(id).write_now(&mut data.clone()), PACKET);
 				id
 			})
@@ -395,20 +395,16 @@ fn receive_reset_debt((case, pair): &mut (Debt, Pair), iterations: Iterations) -
 		for id in ids {
 			conn.send_stream(id).reset(VarInt::from_u32(0)).unwrap();
 		}
-		pair.drive_until(|pair| pair.client().streams().send_streams() == holders);
+		pair.drive_until(|pair| kuic::fuzz::send_streams(pair.client()) == holders);
 		busy += pair.server.busy;
 
 		// Read the resets, freeing the streams, and restore the window.
 		let conn = pair.server.conn();
-		while let Some(id) = conn.streams().accept(Dir::Uni) {
-			let mut stream = conn.recv_stream(id);
-			let mut chunks = stream.read().unwrap();
+		while let Some(id) = conn.streams().accept_now(Dir::Uni) {
 			assert!(matches!(
-				chunks.poll_next(&kio::Waiter::noop(), usize::MAX),
-				Poll::Ready(Err(recv::Error::Reset))
+				conn.recv_stream(id).poll_lease(&kio::Waiter::noop(), 1),
+				Poll::Ready(Err(recv::Error::Reset(_)))
 			));
-			chunks.finalize();
-			assert!(stream.received_reset().unwrap().is_some());
 		}
 		let mut limits = kuic::Limits::default();
 		limits.receive_window = std::num::NonZeroU64::new(window as u64);
@@ -433,7 +429,7 @@ fn receive_stop(state: &mut Abandoning) {
 	for _ in 0..state.case.streams {
 		pair.open_uni(&state.data);
 	}
-	pair.drive_until(|pair| pair.server.received.stopped >= target && pair.client().streams().send_streams() == 0);
+	pair.drive_until(|pair| pair.server.received.stopped >= target && kuic::fuzz::send_streams(pair.client()) == 0);
 	pair.settle();
 }
 

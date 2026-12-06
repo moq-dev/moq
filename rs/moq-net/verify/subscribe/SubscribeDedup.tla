@@ -370,14 +370,15 @@ GiveUp(g) ==
 
 \* The first SUBSCRIBE_START goes out once the publisher applied the readers' ranges, then
 \* every message it held: a shed group names the narrowest Max Age asked now or as each
-\* held group was given up (`TrackRun::hole`), and the bound resets (`release_held`).
+\* held group was given up (`TrackRun::hole`). A group given up without a finite Max Age
+\* remains a DROP. The bound then resets (`release_held`).
 PubStart ==
     /\ ~started
     /\ pubR # {}
     /\ started' = TRUE
     /\ hn' = INF
     /\ LET named == MinOf({PubUnjudged, hn})
-           m(g) == IF verdict[g].kind = "shed" THEN named ELSE verdict[g].m
+           m(g) == IF verdict[g].kind = "shed" /\ verdict[g].gave < INF THEN named ELSE verdict[g].m
        IN /\ verdict' = [g \in Groups |-> IF wire[g] = "held" THEN [verdict[g] EXCEPT !.m = m(g)] ELSE verdict[g]]
           /\ wire' = [g \in Groups |-> IF wire[g] = "held" THEN GivenUp(m(g)) ELSE wire[g]]
     /\ UNCHANGED <<edge, relayVars, pubR, pubSnap, told, sends>>
@@ -430,9 +431,10 @@ NoPoison ==
           [] OTHER -> FALSE
 
 \* A shed group names a Max Age no wider than the narrowest live join's when it was given up,
-\* even when held while the readers widened: a widening since never judged it.
+\* even when held while the readers widened. With no finite Max Age then, it stays a DROP.
 ShedNoWider ==
-    \A g \in Groups : verdict[g].kind = "shed" => verdict[g].m <= verdict[g].gave
+    \A g \in Groups : verdict[g].kind = "shed" =>
+        IF verdict[g].gave = INF THEN verdict[g].m = INF ELSE verdict[g].m <= verdict[g].gave
 
 \* Once quiet, every reader accounted for every group it is owed: it got the group, a
 \* recovery refused it, or it took a stale verdict judged under a Max Age no narrower than

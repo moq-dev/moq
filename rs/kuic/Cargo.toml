@@ -48,7 +48,8 @@ rand = { workspace = true }
 # The Retry integrity tag, which rustls offers no other provider's AES-128 for.
 rind = { workspace = true }
 rustc-hash = { workspace = true }
-rustls = { version = "0.23.5", default-features = false, features = ["std"] }
+# 0.23.33 added the per-path packet key methods RFC 10069 multipath seals with.
+rustls = { version = "0.23.33", default-features = false, features = ["std"] }
 slab = { workspace = true }
 thiserror = { workspace = true }
 tinyvec = { version = "1.1", features = ["alloc"] }
@@ -82,7 +83,8 @@ name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["fuzz"]
 
-# The benches run on the `fuzz` module's plaintext crypto.
+# The benches run on the `fuzz` module's plaintext crypto, all but the `endpoint` bench's
+# `endpoint_tls` group, which runs the process's rustls provider.
 [[bench]]
 name = "streams"
 harness = false

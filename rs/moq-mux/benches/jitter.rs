@@ -60,6 +60,7 @@ async fn steer(tracks: u16, floors: u64) -> u64 {
 			let arrival = jitter::Arrival {
 				arrived: at,
 				read: at,
+				deadline_floor: None,
 				decode: Timestamp::from_millis(second * 1_000).unwrap().try_into().unwrap(),
 				restart: 0,
 				sync: true,
@@ -95,6 +96,7 @@ fn jitter_acquisition(case: Case) {
 						jitter::Arrival {
 							arrived: start,
 							read: start,
+							deadline_floor: None,
 							decode: Timestamp::from_millis(frame * 20).unwrap().try_into().unwrap(),
 							restart: 0,
 							sync: frame % 15 == 0,
@@ -132,6 +134,7 @@ fn jitter_handoff(case: Case) {
 							jitter::Arrival {
 								arrived: start,
 								read: start,
+								deadline_floor: None,
 								decode: Timestamp::from_millis(u64::from(identity) * 10_000 + frame * 20)
 									.unwrap()
 									.try_into()
@@ -168,6 +171,7 @@ fn jitter_admission(case: Case) -> usize {
 		let frame = |decode| jitter::Arrival {
 			arrived: start,
 			read: kio::clock::now(),
+			deadline_floor: None,
 			decode: Timestamp::from_millis(decode).unwrap().try_into().unwrap(),
 			restart: 0,
 			sync: true,

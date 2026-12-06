@@ -56,11 +56,7 @@ fn land(track: &track::Producer, key: u64) {
 
 /// The groups from the one containing `start` through the one containing `end`.
 fn span(start: u64, end: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(start),
-		end: Some(end),
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(start)).with_end(end)
 }
 
 /// Hand out everything the reader has now, returning how many groups.
@@ -165,12 +161,11 @@ impl FillsOut {
 		let start = ranges * 2;
 		moq_net::fuzz::start_at(&mut track, start).unwrap();
 		land(&track, start);
-		let subscription =
-			track::Subscription::default().with_ranges((0..ranges).map(|i| span(i * 2, i * 2)).chain([track::Range {
-				start: track::Start::Time(start),
-				end: None,
-				..Default::default()
-			}]));
+		let subscription = track::Subscription::default().with_ranges(
+			(0..ranges)
+				.map(|i| span(i * 2, i * 2))
+				.chain([track::Range::from(track::Start::Time(start))]),
+		);
 		let mut reader = track.subscribe(subscription);
 		drain(&mut reader);
 		Self {

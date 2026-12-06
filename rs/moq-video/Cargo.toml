@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.1.10"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -59,11 +59,11 @@ openh264 = ["dep:openh264", "dep:openh264-sys2"]
 vpx = ["dep:libvpx-native-sys"]
 # Intel/AMD VAAPI hardware codecs (Linux): the H.264 and H.265 encoders and
 # decoders, and the GPU resize between them. On by default, like `nvidia`:
-# moq-vaapi checks its libva bindings in, so the build needs nothing beyond
+# kodecs-vaapi checks its libva bindings in, so the build needs nothing beyond
 # cargo, and libva is dlopen'd at runtime, so the binary carries no NEEDED libva
 # and still starts on a libva-less host, where automatic backend selection falls
 # back to the next candidate.
-vaapi = ["dep:moq-vaapi"]
+vaapi = ["dep:kodecs-vaapi"]
 # The V4L2 stateful memory-to-memory hardware codecs on Linux: the H.264 encoder
 # and decoder most ARM SoCs expose (a Raspberry Pi's VideoCore, and the
 # equivalent block on Rockchip / Amlogic / Allwinner / Exynos). One feature
@@ -119,6 +119,7 @@ kio = { workspace = true, features = ["runtime"] }
 # Reading the color space an H.264 SPS signals, to label decoded pictures
 # whose backend does not, and the SPS openh264's output order relabels.
 kodecs-h264 = { workspace = true }
+kodecs-h265 = { workspace = true }
 # libvpx bindings for the `vpx` feature. The library itself comes from the build
 # host; see the feature above.
 libvpx-native-sys = { version = "5.0.17", optional = true }
@@ -208,6 +209,13 @@ kodecs-nvenc = { workspace = true, optional = true }
 # videodev2.h structs, `kodecs_v4l::v4l2::vidioc` for the request codes) rather
 # than a second V4L2 crate, so no ioctl struct is hand-rolled.
 kodecs-v4l = { workspace = true, optional = true }
+# Intel/AMD VAAPI hardware H.264 and H.265 encoder and decoder, behind the
+# default `vaapi` feature. libva is dlopen'd at runtime, so the binary carries no
+# NEEDED libva, and the bindings are checked in, so the build needs neither
+# libva-dev nor libclang. A libva-less host still loads: automatic backend
+# selection then falls back to the next candidate instead of failing at load,
+# matching the NVENC and NVDEC backends.
+kodecs-vaapi = { workspace = true, optional = true }
 # Mapping a linear DMA-BUF for the universal CPU I420 fallback, and the V4L2 M2M
 # codec node's poll / mmap flags. Non-linear modifiers stay GPU-only and return
 # an honest error instead of treating tiled memory as rows.
@@ -218,13 +226,6 @@ libc = { workspace = true }
 libloading = { workspace = true, optional = true }
 # Architecture-correct DMA_BUF_IOCTL_SYNC request values for CPU access.
 linux-raw-sys = { workspace = true }
-# Intel/AMD VAAPI hardware H.264 and H.265 encoder and decoder, behind the
-# default `vaapi` feature. libva is dlopen'd at runtime, so the binary carries no
-# NEEDED libva, and the bindings are checked in, so the build needs neither
-# libva-dev nor libclang. A libva-less host still loads: automatic backend
-# selection then falls back to the next candidate instead of failing at load,
-# matching the NVENC and NVDEC backends.
-moq-vaapi = { workspace = true, optional = true }
 # PipeWire video stream for a portal's node or a camera node, behind the
 # `pipewire` feature.
 # Links libpipewire-0.3 via pkg-config at build time; bindgen needs libclang.

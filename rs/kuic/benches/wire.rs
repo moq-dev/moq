@@ -15,7 +15,9 @@ use swole::bench;
 )]
 mod common;
 
-use common::{Forge, Pair, ServerPackets, Setup, ack_frame, datagram_frame, deliver, flush, payload, tick};
+use common::{
+	DatagramsNow, Forge, Pair, ServerPackets, Setup, ack_frame, datagram_frame, deliver, flush, payload, tick,
+};
 
 /// Frame bytes that fit one 1452-byte datagram after the header and tag, with room to spare
 /// for only one more small frame, so N frames of `ROOM / N` bytes pack exactly N per packet.
@@ -240,7 +242,7 @@ fn drain_flight(state: &mut Decoding) {
 	let pair = &mut state.quiet.pair;
 	let conn = pair.server.conn();
 	let mut received = 0;
-	while conn.datagrams().recv().is_some() {
+	while conn.datagrams().recv_now().is_some() {
 		received += 1;
 	}
 	assert_eq!(received, state.packets * state.frames, "server dropped datagrams");

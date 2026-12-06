@@ -175,20 +175,12 @@ fn at(key: u64) -> Timestamp {
 
 /// The groups from the one containing `start` through the one containing `end`.
 fn span(start: u64, end: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(start),
-		end: Some(end),
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(start)).with_end(end)
 }
 
 /// The groups from the one containing `start` onward.
 fn from(start: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(start),
-		end: None,
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(start))
 }
 
 /// Fanout sizes spanning a direct viewer, a small room, and a large room.
@@ -1611,12 +1603,26 @@ mod track_sparse_poll {
 
 	use super::{GAPS, Sparse, timed_sparse, untimed_sparse};
 
-	#[bench(args = GAPS, setup = untimed_sparse)]
+	/// Only repeats of the parked read belong in the measurement, so park it first.
+	fn parked(mut sparse: Sparse) -> Sparse {
+		assert!(sparse.sub.poll_recv_group(&sparse.waiter).is_pending());
+		sparse
+	}
+
+	fn untimed_parked(gaps: u64) -> Sparse {
+		parked(untimed_sparse(gaps))
+	}
+
+	fn timed_parked(gaps: u64) -> Sparse {
+		parked(timed_sparse(gaps))
+	}
+
+	#[bench(args = GAPS, setup = untimed_parked)]
 	fn untimed(sparse: &mut Sparse) {
 		assert!(black_box(sparse.sub.poll_recv_group(&sparse.waiter)).is_pending());
 	}
 
-	#[bench(args = GAPS, setup = timed_sparse)]
+	#[bench(args = GAPS, setup = timed_parked)]
 	fn timed(sparse: &mut Sparse) {
 		assert!(black_box(sparse.sub.poll_recv_group(&sparse.waiter)).is_pending());
 	}
@@ -2151,7 +2157,7 @@ impl Fills {
 		let (mut lookups, mut fills) = (0, 0);
 		// The time starts go out first, and the misses they leave behind them.
 		for _ in 0..2 {
-			while let Poll::Ready(Ok(fill)) = self.dynamic.poll_requested_fill(&waiter) {
+			while let Poll::Ready(Ok(Some(fill))) = self.dynamic.poll_requested_fill(&waiter) {
 				assert_eq!(fill.priority(), 1, "the update reached the fill");
 				match fill.floor() < fill.start().group {
 					true => {
@@ -2251,7 +2257,7 @@ impl RangeFills {
 		let mut filled = vec![0; self.readers.len()];
 		// The time starts go out first, and the misses they leave behind them.
 		for _ in 0..2 {
-			while let Poll::Ready(Ok(fill)) = self.dynamic.poll_requested_fill(&waiter) {
+			while let Poll::Ready(Ok(Some(fill))) = self.dynamic.poll_requested_fill(&waiter) {
 				// A refusal would fail the reader instead.
 				if fill.floor() < fill.start().group {
 					continue;
@@ -2344,7 +2350,7 @@ impl RefusedFill {
 				reader
 			})
 			.collect();
-		let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
 			panic!("the miss below the start is asked");
 		};
 		assert!(

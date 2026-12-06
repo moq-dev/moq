@@ -27,7 +27,7 @@ pub struct Tracks {
 	pub identity: Option<crate::Identity>,
 	/// The forwarding node whose claim the request follows, or `None` for whichever the
 	/// publisher selects. Lite07+ only.
-	pub node: Option<crate::route::NodeId>,
+	pub node: Option<crate::route::NodeName>,
 }
 
 impl<'a> Message<'a> for Tracks {
@@ -343,7 +343,7 @@ mod test {
 		let msg = Tracks {
 			broadcast: Path::from_static("room/alice"),
 			identity: Some(identity.clone()),
-			node: Some(crate::route::NodeId {
+			node: Some(crate::route::NodeName {
 				relay: 0x7a3f,
 				marked: false,
 			}),
@@ -354,7 +354,7 @@ mod test {
 		assert_eq!(got.identity, Some(identity));
 		assert_eq!(
 			got.node,
-			Some(crate::route::NodeId {
+			Some(crate::route::NodeName {
 				relay: 0x7a3f,
 				marked: false,
 			})

@@ -300,7 +300,7 @@ try {
 					],
 				});
 				if (compress)
-					assert.equal((await track.info()).compression, version === "moq-lite-07-wip" ? "deflate" : "none");
+					assert.equal((await track.info()).compression, version === "moq-lite-07" ? "deflate" : "none");
 				const seen: number[] = [];
 				try {
 					if (late) {

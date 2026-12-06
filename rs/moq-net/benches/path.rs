@@ -279,7 +279,10 @@ mod origin {
 
 		fn unroutable_str(&mut self) {
 			let result = self.consumer.request(self.missing.as_str(), None).now_or_never();
-			assert!(matches!(result, Some(Err(Error::Unroutable))));
+			assert!(matches!(
+				result,
+				Some(Err(Error::Stream(moq_net::StreamError::Unroutable)))
+			));
 		}
 	}
 

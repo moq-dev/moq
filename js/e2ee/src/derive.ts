@@ -1,5 +1,6 @@
 import { Failure } from "./failure.ts";
 import {
+	DATAGRAM_KEY_SHIFT,
 	KEY_LABEL,
 	MAX_BYTES,
 	MAX_U32,
@@ -33,7 +34,7 @@ export function checkU53(value: number): void {
 
 const MAX_GROUP = BigInt(MAX_U53);
 
-/** Refuse a group that is not in `0..=2^53-1`. */
+/** Refuse a group start, datagram timestamp, or key index that is not in `0..=2^53-1`. */
 export function checkGroup(value: bigint): void {
 	if (typeof value !== "bigint" || value < 0n || value > MAX_GROUP) throw new Failure("identity");
 }
@@ -47,7 +48,7 @@ function checkU32(value: number): void {
  * The UTF-8 bytes of `text`, refusing a lone surrogate with {@link Failure} `identity`.
  *
  * `TextEncoder` maps a lone surrogate to U+FFFD, so two distinct strings would share one name
- * and one payload key while claims and budgets, keyed by string, told them apart.
+ * and one payload key while claims, keyed by string, told them apart.
  */
 function utf8(text: string): Uint8Array<ArrayBuffer> {
 	if (!text.isWellFormed()) throw new Failure("identity");
@@ -80,12 +81,14 @@ class Info {
 		return this.bytes(utf8(text));
 	}
 
-	u64(value: number): this {
-		checkU53(value);
+	raw(data: Uint8Array): this {
+		return this.#push(data);
+	}
+
+	u64(value: bigint): this {
+		checkGroup(value);
 		const out = new Uint8Array(8);
-		const view = new DataView(out.buffer);
-		view.setUint32(0, Math.floor(value / 2 ** 32));
-		view.setUint32(4, value >>> 0);
+		new DataView(out.buffer).setBigUint64(0, value);
 		return this.#push(out);
 	}
 
@@ -110,30 +113,43 @@ class Info {
 	}
 }
 
-/** `"moq-e2ee-01-wip path" || bytes(context) || u64(kid) || bytes(semantic)`. */
-export function pathInfo(context: Uint8Array, kid: number, semantic: string): Uint8Array<ArrayBuffer> {
-	return new Info().label(PATH_LABEL).bytes(context).u64(kid).text(semantic).finish();
+/** `"moq-e2ee-01 path" || bytes(context) || u64(kid) || bytes(broadcast)`. */
+export function pathInfo(context: Uint8Array, kid: number, broadcast: string): Uint8Array<ArrayBuffer> {
+	return new Info().label(PATH_LABEL).bytes(context).u64(BigInt(kid)).text(broadcast).finish();
 }
 
-/** `"moq-e2ee-01-wip name-mac" || bytes(context) || bytes(epoch) || u64(kid)`. */
-export function nameMacInfo(context: Uint8Array, epoch: string, kid: number): Uint8Array<ArrayBuffer> {
-	return new Info().label(NAME_MAC_LABEL).bytes(context).text(epoch).u64(kid).finish();
+/**
+ * `bytes(context) || bytes(broadcast) || bytes(instance) || u64(kid)`: what every
+ * generation-scoped derivation binds.
+ */
+export function scope(context: Uint8Array, broadcast: string, instance: string, kid: number): Uint8Array<ArrayBuffer> {
+	return new Info().bytes(context).text(broadcast).text(instance).u64(BigInt(kid)).finish();
 }
 
-/** `"moq-e2ee-01-wip name-key" || bytes(context) || bytes(epoch) || u64(kid)`. */
-export function nameKeyInfo(context: Uint8Array, epoch: string, kid: number): Uint8Array<ArrayBuffer> {
-	return new Info().label(NAME_KEY_LABEL).bytes(context).text(epoch).u64(kid).finish();
+/** `"moq-e2ee-01 name-mac" || scope`. */
+export function nameMacInfo(scope: Uint8Array): Uint8Array<ArrayBuffer> {
+	return new Info().label(NAME_MAC_LABEL).raw(scope).finish();
 }
 
-/** `"moq-e2ee-01-wip key" || bytes(context) || bytes(epoch) || u64(kid) || bytes(semantic) || domain`. */
-export function keyInfo(
-	context: Uint8Array,
-	epoch: string,
-	kid: number,
-	semantic: string,
-	domain: Domain,
-): Uint8Array<ArrayBuffer> {
-	return new Info().label(KEY_LABEL).bytes(context).text(epoch).u64(kid).text(semantic).u8(domain).finish();
+/** `"moq-e2ee-01 name-key" || scope`. */
+export function nameKeyInfo(scope: Uint8Array): Uint8Array<ArrayBuffer> {
+	return new Info().label(NAME_KEY_LABEL).raw(scope).finish();
+}
+
+/** `"moq-e2ee-01 key" || scope || bytes(semantic) || domain`: the info every key of one name and domain shares. */
+export function keyPrefix(scope: Uint8Array, semantic: string, domain: Domain): Uint8Array<ArrayBuffer> {
+	return new Info().label(KEY_LABEL).raw(scope).text(semantic).u8(domain).finish();
+}
+
+/** `prefix || u64(index)`: the info of the key at `index`. */
+export function keyInfo(prefix: Uint8Array, index: bigint): Uint8Array<ArrayBuffer> {
+	return new Info().raw(prefix).u64(index).finish();
+}
+
+/** The key index of the object at `id`: a group's start, or a datagram timestamp's high bits. */
+export function keyIndex(domain: Domain, id: bigint): bigint {
+	checkGroup(id);
+	return domain === DATAGRAM ? id >> BigInt(DATAGRAM_KEY_SHIFT) : id;
 }
 
 /** `semantic || 0x80 || 0x00...`, with the fewest zeros that reach a multiple of 16 bytes. */

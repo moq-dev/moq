@@ -6,24 +6,13 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, worker};
 
 use std::net::UdpSocket;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use moq_uring::{Config, Error, Worker, quic, udp};
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring identity test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
+use moq_uring::{Config, Worker, quic, udp};
 
 const ALPN: &str = "moq-uring-identity";
 
@@ -52,7 +41,7 @@ fn poll_once<F: Future>(future: F) -> Poll<F::Output> {
 /// could only hang.
 #[test]
 fn an_endpoint_refuses_a_stopped_worker() {
-	let Some(worker) = worker() else { return };
+	let Some(worker) = worker("identity") else { return };
 	let sock = socket(&worker.handle());
 	drop(worker);
 
@@ -67,7 +56,7 @@ fn an_endpoint_refuses_a_stopped_worker() {
 /// of parking it forever, whether a dial or an accept.
 #[test]
 fn a_stopped_worker_fails_dials_and_accepts() {
-	let Some(worker) = worker() else { return };
+	let Some(worker) = worker("identity") else { return };
 	let certs = support::certs().expect("certificates");
 	let sock = socket(&worker.handle());
 	let endpoint = quic::Endpoint::new(
@@ -93,8 +82,10 @@ fn a_stopped_worker_fails_dials_and_accepts() {
 /// polled, and completes once its own worker runs.
 #[test]
 fn an_endpoint_runs_on_the_worker_that_adopted_its_socket() {
-	let Some(mut bystander) = worker() else { return };
-	let mut owner = worker().expect("a second worker on the same thread");
+	let Some(mut bystander) = worker("identity") else {
+		return;
+	};
+	let mut owner = worker("identity").expect("a second worker on the same thread");
 	let certs = support::certs().expect("certificates");
 
 	let sock = socket(&owner.handle());

@@ -144,7 +144,9 @@ mod hls_include {
 
 	#[bench(args = cases(), setup = fixture)]
 	fn lookup(fixture: &Fixture) -> axum::response::Response {
-		fixture.runtime.block_on(fixture.server.respond(&fixture.route, None))
+		fixture
+			.runtime
+			.block_on(fixture.server.respond(&fixture.route, Default::default()))
 	}
 }
 

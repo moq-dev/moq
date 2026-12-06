@@ -45,12 +45,12 @@ fn cases() -> Vec<Case> {
 
 fn frames(case: Case) -> (Vec<Frame>, Duration) {
 	let frames = (0..FRAMES as u64)
-		.map(|index| Frame {
-			timestamp: moq_net::Timestamp::from_millis(index * 33).unwrap(),
-			decode: None,
-			duration: None,
-			payload: bytes::Bytes::from(vec![128; case.payload_bytes]),
-			keyframe: index % 30 == 0,
+		.map(|index| {
+			Frame::new(
+				moq_net::Timestamp::from_millis(index * 33).unwrap(),
+				bytes::Bytes::from(vec![128; case.payload_bytes]),
+			)
+			.with_keyframe(index % 30 == 0)
 		})
 		.collect();
 	(frames, Duration::from_millis(case.delay_ms))

@@ -32,8 +32,8 @@
 //! A claim broader than its grant is filed at each of the grant's prefixes beneath it: one
 //! is filed and dropped, swept over those prefixes and the claims already filed at each.
 //!
-//! A claim's answer, and its retraction moving the claim to a fresh identity, is swept
-//! over the paths the claim already answered and the cursors watching it.
+//! A claim's answer, and its retraction leaving the claim as it is, is swept over the
+//! paths the claim already answered and the cursors watching it.
 //!
 //! Peer claims land through the `fuzz` module, as a session lands them.
 //!
@@ -931,7 +931,7 @@ fn answer(claim: &origin::Claim, path: &str) -> origin::Route {
 }
 
 /// A claim at `room` that answered `publishers` paths, and `subscribers` cursors watching.
-struct Lend {
+struct Job {
 	cursors: Vec<origin::Routes>,
 	answered: Vec<(kio::Pending<origin::Requesting>, origin::Route)>,
 	waiter: kio::Waiter,
@@ -942,7 +942,7 @@ struct Lend {
 	n: usize,
 }
 
-impl Lend {
+impl Job {
 	/// Request `path` and answer it through the claim.
 	fn ask(&mut self, path: &str) -> (kio::Pending<origin::Requesting>, origin::Route) {
 		let request = self.consumer.request(path, None);
@@ -951,14 +951,14 @@ impl Lend {
 	}
 }
 
-fn lending(case: Case<(usize, usize)>) -> Lend {
+fn claimed(case: Case<(usize, usize)>) -> Job {
 	let (publishers, subscribers) = case.of;
 	let (producer, driver) = origin::Producer::new(origin::Config::default());
 	let consumer = producer.consume();
 	let claim = producer
 		.claim("room", moq_net::origin::RouteOptions::default())
 		.unwrap();
-	let mut lend = Lend {
+	let mut job = Job {
 		cursors: Vec::new(),
 		answered: Vec::with_capacity(publishers),
 		waiter: kio::Waiter::noop(),
@@ -969,25 +969,24 @@ fn lending(case: Case<(usize, usize)>) -> Lend {
 		n: 0,
 	};
 	for i in 0..publishers {
-		let answered = lend.ask(&format!("room/{i}"));
-		lend.answered.push(answered);
+		let answered = job.ask(&format!("room/{i}"));
+		job.answered.push(answered);
 	}
-	lend.cursors = (0..subscribers).map(|_| lend.consumer.routes()).collect();
-	for cursor in &mut lend.cursors {
+	job.cursors = (0..subscribers).map(|_| job.consumer.routes()).collect();
+	for cursor in &mut job.cursors {
 		while cursor.next().now_or_never().flatten().is_some() {}
 	}
-	lend
+	job
 }
 
-/// A claim's answer delivered to every cursor as a start, then retracted, which moves the
-/// claim to a fresh identity. Swept over the paths the claim already answered and the
-/// cursors watching it, so finding the lending claim by walking the table rather than the
-/// path's covering routes shows up as a slope.
-#[bench(args = shapes(), setup = lending)]
-fn lend(lend: &mut Lend) {
-	lend.n += 1;
-	let (request, output) = lend.ask(&format!("room/incoming{}", lend.n));
-	for cursor in &mut lend.cursors {
+/// A claim's answer delivered to every cursor as a start, then retracted, which leaves the
+/// claim as it is. Swept over the paths the claim already answered and the cursors watching
+/// it, so a job's start or end costing more than its own path shows up as a slope.
+#[bench(args = shapes(), setup = claimed)]
+fn job(job: &mut Job) {
+	job.n += 1;
+	let (request, output) = job.ask(&format!("room/incoming{}", job.n));
+	for cursor in &mut job.cursors {
 		let event = cursor.next().now_or_never().flatten();
 		assert!(
 			matches!(
@@ -1002,13 +1001,9 @@ fn lend(lend: &mut Lend) {
 	}
 	drop(request);
 	drop(output);
-	for cursor in &mut lend.cursors {
+	for cursor in &mut job.cursors {
 		cursor.next().now_or_never().flatten().expect("retract delivered");
-		cursor
-			.next()
-			.now_or_never()
-			.flatten()
-			.expect("the claim's advance delivered");
+		assert!(cursor.next().now_or_never().is_none(), "the claim moved");
 	}
 }
 
@@ -1146,7 +1141,10 @@ mod request {
 				.request("room/missing", None)
 				.now_or_never()
 				.expect("fails synchronously");
-			assert!(matches!(result, Err(moq_net::Error::Unroutable)));
+			assert!(matches!(
+				result,
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
+			));
 		}
 	}
 }

@@ -17,7 +17,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Negotiated IETF and lite-07 wires, plus versions that require plain fallback.
 const VERSIONS: &[&str] = &[
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-lite-06",
 	"moq-lite-03",
 	"moq-transport-18",
@@ -127,7 +127,7 @@ async fn relay(published: Published, hops: [&str; 2], subscription: moq_net::tra
 
 /// Hops that carry a start group and negotiate compression: lite-07 and moq-transport.
 const RANGED: &[&str] = &[
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 	"moq-transport-23",
@@ -148,7 +148,7 @@ async fn a_start_group_arrives_whole() {
 	for &upstream in RANGED {
 		for &downstream in RANGED {
 			let hops = [upstream, downstream];
-			let lite = hops.iter().all(|hop| *hop == "moq-lite-07-wip");
+			let lite = hops.iter().all(|hop| *hop == "moq-lite-07");
 			for compress in [true, false] {
 				// Frames of the group written before the subscription, which a joining FETCH
 				// or fill delivers: frame 0 at least, which opens the group.
@@ -205,7 +205,7 @@ async fn a_start_group_arrives_whole() {
 async fn relay_serves_every_version() {
 	for &version in VERSIONS {
 		kio::clock::timeout(TIMEOUT, async {
-			let mut fixture = connect("moq-lite-07-wip", version).await;
+			let mut fixture = connect("moq-lite-07", version).await;
 			assert_eq!(
 				fixture.subscriber.info().compression == moq_net::track::Compression::Deflate,
 				!matches!(version, "moq-lite-06" | "moq-lite-03"),
@@ -253,7 +253,7 @@ async fn relay_serves_every_version() {
 #[kio::test]
 async fn ietf_ingress_stays_compressed_across_protocols() {
 	for upstream in ["moq-transport-18", "moq-transport-22", "moq-transport-23"] {
-		for downstream in ["moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+		for downstream in ["moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 			kio::clock::timeout(TIMEOUT, async {
 				let mut fixture = connect(upstream, downstream).await;
 				assert!(

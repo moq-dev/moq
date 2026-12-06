@@ -2,9 +2,9 @@
 //! compiles on both sides of a rewrite.
 //!
 //! Both sides run the `fuzz` module's plaintext crypto, which skips TLS and leaves packets
-//! unprotected, and the congestion window is unlimited, so a benchmark measures protocol CPU
-//! rather than AES or a controller's model. Time is virtual: it only advances to
-//! the next timer once no datagram is in flight. A case that times one side of an exchange reads
+//! unprotected, unless a benchmark asks for TLS ([`Setup::tls`]), and the congestion window is
+//! unlimited, so a benchmark measures protocol CPU rather than AES or a controller's model. Time
+//! is virtual: it only advances to the next timer once no datagram is in flight. A case that times one side of an exchange reads
 //! that side's thread CPU time, so a busy host descheduling the benchmark does not inflate it.
 
 use std::{
@@ -19,7 +19,7 @@ use std::{
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cpu_time::ThreadTime;
 use kio::clock::Instant;
-use kongest::{Ack, Ce, Controller, Factory, Init, Loss, Metrics, Packet, Sent};
+use kongest::{Ack, Ce, Controller, Delivery, Factory, Init, Loss, Metrics, Packet, Sent};
 use kuic::{
 	ConnectionId, ConnectionIdGenerator, RandomConnectionIdGenerator, VarInt, client,
 	connection::Connection,
@@ -85,6 +85,9 @@ pub(crate) struct Setup {
 	/// The rate the client probes up to, in bytes per second, under a controller that always
 	/// lets it; zero never probes.
 	pub(crate) client_probe_target: u64,
+	/// Run TLS 1.3 on the process's rustls provider rather than plaintext crypto, to count the
+	/// handshake's and the packet protection's real cost.
+	pub(crate) tls: bool,
 }
 
 impl Default for Setup {
@@ -95,6 +98,7 @@ impl Default for Setup {
 			server_receive_window: VarInt::MAX,
 			client_send_window: SEND_WINDOW,
 			client_probe_target: 0,
+			tls: false,
 		}
 	}
 }
@@ -266,12 +270,12 @@ impl Peer {
 			}
 			if self.sink != Sink::Ignore {
 				for dir in [Dir::Uni, Dir::Bi] {
-					while let Some(id) = conn.streams().accept(dir) {
+					while let Some(id) = conn.streams().accept_now(dir) {
 						self.tasks.start(Task::Read(ch, id));
 					}
 				}
 			}
-			while conn.datagrams().recv().is_some() {
+			while conn.datagrams().recv_now().is_some() {
 				self.received.datagrams += 1;
 			}
 			// Runs what woke, then what those runs woke in turn.
@@ -319,6 +323,58 @@ impl WriteNow for send::Stream<'_> {
 	}
 }
 
+/// Opening and accepting streams without waiting
+pub(crate) trait StreamsNow {
+	/// Open a stream scheduled by `options`.
+	///
+	/// # Panics
+	/// - when the peer's limit allows no other stream, or the connection was lost
+	fn open_now(&mut self, dir: Dir, options: send::Options<'_>) -> StreamId;
+
+	/// A stream the peer opened, or `None` while it opened none.
+	///
+	/// # Panics
+	/// - when the connection was lost
+	fn accept_now(&mut self, dir: Dir) -> Option<StreamId>;
+}
+
+impl StreamsNow for kuic::connection::Streams<'_> {
+	fn open_now(&mut self, dir: Dir, options: send::Options<'_>) -> StreamId {
+		match self.poll_open(&kio::Waiter::noop(), dir, options) {
+			Poll::Ready(Ok(id)) => id,
+			Poll::Ready(Err(err)) => panic!("open failed: {err}"),
+			Poll::Pending => panic!("stream limit"),
+		}
+	}
+
+	fn accept_now(&mut self, dir: Dir) -> Option<StreamId> {
+		match self.poll_accept(&kio::Waiter::noop(), dir) {
+			Poll::Ready(Ok(id)) => Some(id),
+			Poll::Ready(Err(err)) => panic!("accept failed: {err}"),
+			Poll::Pending => None,
+		}
+	}
+}
+
+/// Receiving datagrams without waiting
+pub(crate) trait DatagramsNow {
+	/// A datagram that arrived, or `None` while none did.
+	///
+	/// # Panics
+	/// - when the connection was lost
+	fn recv_now(&mut self) -> Option<Bytes>;
+}
+
+impl DatagramsNow for kuic::connection::Datagrams<'_> {
+	fn recv_now(&mut self) -> Option<Bytes> {
+		match self.poll_recv(&kio::Waiter::noop()) {
+			Poll::Ready(Ok(datagram)) => Some(datagram),
+			Poll::Ready(Err(err)) => panic!("receive failed: {err}"),
+			Poll::Pending => None,
+		}
+	}
+}
+
 /// Runs one woken task, forgetting it once it will not wait again.
 fn run(conn: &mut Connection, task: Task, sink: Sink, received: &mut Received, tasks: &mut Tasks) {
 	let done = match task {
@@ -354,37 +410,29 @@ fn drain(conn: &mut Connection, id: StreamId, sink: Sink, received: &mut Receive
 		}
 		return true;
 	}
-	// A stream already stopped, finished, or reset is gone.
-	let Ok(mut chunks) = stream.read() else {
-		return true;
-	};
-	let mut reset = false;
-	let done = loop {
-		match chunks.poll_next(waiter, usize::MAX) {
-			Poll::Ready(Ok(Some(chunk))) => received.bytes += chunk.bytes.len() as u64,
-			Poll::Ready(Ok(None)) => {
-				received.finished += 1;
-				break true;
+	loop {
+		match stream.poll_lease(waiter, 1) {
+			Poll::Ready(Ok(mut lease)) => {
+				let len = lease.remaining();
+				let finished = lease.is_fin();
+				received.bytes += len as u64;
+				lease.advance(len);
+				stream.release(lease);
+				if finished {
+					received.finished += 1;
+					return true;
+				}
 			}
-			Poll::Pending => break false,
-			Poll::Ready(Err(recv::Error::Reset)) => {
+			Poll::Pending => return false,
+			Poll::Ready(Err(recv::Error::Closed)) => return true,
+			// A read that reaches the reset frees the stream.
+			Poll::Ready(Err(recv::Error::Reset(_))) => {
 				received.reset += 1;
-				reset = true;
-				break true;
+				return true;
 			}
-			#[allow(
-				unreachable_patterns,
-				reason = "unreachable today, but keeps the suite compiling against a rewrite's new variants"
-			)]
-			Poll::Ready(Err(err)) => panic!("read failed: {err}"),
+			Poll::Ready(Err(err)) => panic!("lease failed: {err}"),
 		}
-	};
-	chunks.finalize();
-	// Asking for the reset's code frees the stream.
-	if reset {
-		let _ = stream.received_reset();
 	}
-	done
 }
 
 /// Leases one stream until it waits, releasing whatever it leased, and returns whether it is done
@@ -401,7 +449,7 @@ fn lease(conn: &mut Connection, id: StreamId, want: usize, received: &mut Receiv
 			Poll::Ready(Err(recv::Error::Closed)) => return true,
 			Poll::Ready(Err(err)) => {
 				match err {
-					recv::Error::Reset => received.reset += 1,
+					recv::Error::Reset(_) => received.reset += 1,
 					recv::Error::Evicted => received.evicted += 1,
 					err => panic!("lease failed: {err}"),
 				}
@@ -463,7 +511,7 @@ impl Pair {
 				log: log.clone(),
 			})
 		}));
-		server_endpoint.server = Some(server_config(setup.server_receive_window));
+		server_endpoint.server = Some(server_config(setup.server_receive_window, setup.tls));
 		let server = Endpoint::new(server_endpoint, false).unwrap();
 		let server = Peer::new(server, SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433));
 
@@ -477,7 +525,7 @@ impl Pair {
 			by_addr: HashMap::new(),
 		};
 
-		let client_config = client_config(setup.client_send_window, setup.client_probe_target > 0);
+		let client_config = client_config(setup.client_send_window, setup.client_probe_target > 0, setup.tls);
 		for index in 0..setup.clients {
 			let mut config = endpoint::Config::default();
 			let cid_len = setup.client_cid_len;
@@ -531,7 +579,7 @@ impl Pair {
 		assert_eq!(self.clients.len(), 1, "pair has more than one client");
 		let client = &mut self.clients[0];
 		let (&ch, conn) = client.conns.iter_mut().next().expect("client has a connection");
-		let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+		let id = conn.streams().open_now(Dir::Uni, Default::default());
 		assert_eq!(conn.send_stream(id).write_now(&mut data.clone()), data.len());
 		client.tasks.start(Task::End(ch, id));
 		id
@@ -778,16 +826,46 @@ fn transport(receive_window: VarInt, send_window: u64, probe: bool) -> transport
 	transport
 }
 
-fn server_config(receive_window: VarInt) -> server::Config {
-	let mut config = Plaintext::server();
+fn server_config(receive_window: VarInt, tls: bool) -> server::Config {
+	let mut config = if tls { tls::server() } else { Plaintext::server() };
 	config.transport = transport(receive_window, SEND_WINDOW, false);
 	config
 }
 
-fn client_config(send_window: u64, probe: bool) -> client::Config {
-	let mut config = Plaintext::client();
+fn client_config(send_window: u64, probe: bool, tls: bool) -> client::Config {
+	let mut config = if tls { tls::client() } else { Plaintext::client() };
 	config.transport = transport(VarInt::MAX, send_window, probe);
 	config
+}
+
+/// TLS 1.3 on the process's rustls provider, `moq_crypto::provider::provider()`, which kuic's
+/// config builders read, with a certificate made once for the benches.
+mod tls {
+	use std::sync::{Arc, LazyLock};
+
+	use kuic::{client, server};
+	use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+	/// A self-signed certificate for `localhost`, the server name every client dials, and its key.
+	static IDENTITY: LazyLock<(CertificateDer<'static>, Vec<u8>)> = LazyLock::new(|| {
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+		params.serial_number = Some(1u64.into());
+		let cert = params.self_signed(&key).expect("certificate");
+		(cert.der().clone(), key.serialize_der())
+	});
+
+	pub(super) fn server() -> server::Config {
+		let (cert, key) = &*IDENTITY;
+		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
+		server::Config::with_single_cert(vec![cert.clone()], key).expect("server TLS")
+	}
+
+	pub(super) fn client() -> client::Config {
+		let mut roots = rustls::RootCertStore::empty();
+		roots.add(IDENTITY.0.clone()).expect("root");
+		client::Config::with_root_certificates(Arc::new(roots)).expect("client TLS")
+	}
 }
 
 /// A server connection ID generator that records every ID, so benchmarks can address them.
@@ -821,13 +899,11 @@ struct Unlimited {
 }
 
 impl Controller for Unlimited {
-	fn on_sent(&mut self, _sent: Sent) -> Packet {
-		Packet::default()
-	}
+	fn on_sent(&mut self, _sent: Sent, _packet: &mut Packet) {}
 
-	fn on_ack(&mut self, _ack: Ack<'_>) {}
+	fn on_ack(&mut self, _ack: Ack<'_>, _delivery: &mut Delivery) {}
 
-	fn on_loss(&mut self, _loss: Loss<'_>) {}
+	fn on_loss(&mut self, _loss: Loss<'_>, _delivery: &Delivery) {}
 
 	fn on_ce(&mut self, _ce: Ce) {}
 
@@ -842,11 +918,9 @@ impl Controller for Unlimited {
 	}
 
 	fn metrics(&self) -> Metrics {
-		Metrics {
-			congestion_window: WINDOW,
-			probe_inflight: self.probe.then_some(WINDOW),
-			..Default::default()
-		}
+		let mut metrics = Metrics::new(WINDOW);
+		metrics.probe_inflight = self.probe.then_some(WINDOW);
+		metrics
 	}
 
 	fn probes(&self) -> bool {

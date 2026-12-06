@@ -1,4 +1,5 @@
-//! Endpoint handshakes and routing short header datagrams to the connection that owns their CID.
+//! Endpoint handshakes, routing short header datagrams to the connection that owns their CID, and
+//! real TLS.
 //!
 //! Routing times only `Endpoint::handle`; the routed event is dropped before the connection sees
 //! it, so the same datagrams replay every call.
@@ -126,6 +127,76 @@ mod endpoint_handshake {
 	#[bench(items = HANDSHAKES)]
 	fn plaintext() -> [Pair; HANDSHAKES] {
 		std::array::from_fn(|_| Pair::new(Setup::default()))
+	}
+}
+
+/// TLS 1.3 on the process's rustls provider, since the other benches run plaintext crypto.
+mod endpoint_tls {
+	use swole::bench;
+
+	use super::common::{Pair, Setup, StreamsNow, WriteNow};
+
+	/// Handshakes completed per call.
+	const HANDSHAKES: usize = 16;
+	/// Streams sent before timing, to warm the connection past its first key update.
+	const WARM: usize = 64;
+	/// Streams sent per call.
+	const COUNTED: usize = 16;
+	/// One stream's payload: the 64 KiB `send_write_counted` sends on plaintext crypto.
+	const STREAM: usize = 64 << 10;
+
+	fn setup() -> Setup {
+		Setup {
+			tls: true,
+			..Setup::default()
+		}
+	}
+
+	/// Each pair builds its own configs, so no handshake resumes a session an earlier one cached.
+	/// Returns the pairs, so their drop stays outside the measurement.
+	#[bench(items = HANDSHAKES)]
+	fn handshake() -> [Pair; HANDSHAKES] {
+		std::array::from_fn(|_| Pair::new(setup()))
+	}
+
+	/// A connected pair past its first key update, and the payload each stream carries.
+	struct Warm {
+		pair: Pair,
+		data: bytes::Bytes,
+	}
+
+	fn warm() -> Warm {
+		let data = bytes::Bytes::from(vec![0x5a; STREAM]);
+		let mut pair = Pair::new(setup());
+		for _ in 0..WARM {
+			stream(&mut pair, &data);
+		}
+		// A connection's first key update comes within its first 1000 1-RTT packets, at a count
+		// its seed picks (`key_phase_size`), so warm well past it to keep it out of the count.
+		let sent = pair.client().stats().path.sent_packets;
+		assert!(sent > 2000, "warmed by only {sent} packets");
+		Warm { pair, data }
+	}
+
+	/// Full 1-RTT packets sealed and opened on a warmed connection.
+	#[bench(setup = warm, bytes = COUNTED * STREAM)]
+	fn one_rtt(warm: &mut Warm) {
+		for _ in 0..COUNTED {
+			stream(&mut warm.pair, &warm.data);
+		}
+	}
+
+	/// Send `data` on a stream of its own and wait for the server to read it all
+	fn stream(pair: &mut Pair, data: &bytes::Bytes) {
+		let target = pair.server.received.finished + 1;
+		let conn = pair.client();
+		let id = conn.streams().open_now(kuic::stream::Dir::Uni, Default::default());
+		let mut stream = conn.send_stream(id);
+		assert_eq!(stream.write_now(&mut data.clone()), data.len());
+		stream.finish().unwrap();
+		stream.release();
+		pair.drive_until(|pair| pair.server.received.finished >= target);
+		pair.settle();
 	}
 }
 

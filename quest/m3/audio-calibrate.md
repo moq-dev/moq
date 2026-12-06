@@ -48,7 +48,7 @@ Opus `step` still filing the 26 to 27 underruns a minute it has since #8507,
 against 0 before.
 
 Native rows stay report-only; enforcing them belongs to
-[Audio outlives video under bufferbloat](/quest/m4/audio-bufferbloat-av.md).
+[Audio outlives video under bufferbloat](/quest/m3/audio-bufferbloat-av.md).
 
 ## Waiting
 

@@ -19,7 +19,7 @@ use swole::bench;
 )]
 mod common;
 
-use common::{Pair, Setup, WriteNow, payload};
+use common::{Pair, Setup, StreamsNow, WriteNow, payload};
 
 #[allow(dead_code, reason = "the scheduler benchmark exercises only its queued send paths")]
 #[path = "../src/connection/streams/schedule.rs"]
@@ -205,7 +205,7 @@ fn send(pair: &mut Pair, streams: usize, priorities: usize, writes: usize, size:
 	let target = pair.server.received.finished + streams as u64;
 	let conn = pair.client();
 	for index in 0..streams {
-		let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+		let id = conn.streams().open_now(Dir::Uni, Default::default());
 		let mut stream = conn.send_stream(id);
 		// `as _` follows the priority type, which a scheduler rewrite widens.
 		stream.set_priority((index % priorities) as _).unwrap();
@@ -257,7 +257,7 @@ mod set_priority {
 	use kuic::stream::{Dir, Id};
 	use swole::bench;
 
-	use super::common::{Pair, Setup, WriteNow};
+	use super::common::{Pair, Setup, StreamsNow, WriteNow};
 
 	/// A pair whose client has `ids` queued and never drained.
 	struct Queued {
@@ -271,7 +271,7 @@ mod set_priority {
 		let conn = pair.client();
 		let ids = (0..queued)
 			.map(|_| {
-				let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+				let id = conn.streams().open_now(Dir::Uni, Default::default());
 				assert_eq!(conn.send_stream(id).write_now(&mut &b"x"[..]), 1);
 				id
 			})
@@ -360,7 +360,7 @@ fn group_churn(state: &mut Subscriptions) {
 				group: Some(group),
 				priority: 0,
 			};
-			let id = conn.streams().open(Dir::Uni, options).expect("stream limit");
+			let id = conn.streams().open_now(Dir::Uni, options);
 			let mut stream = conn.send_stream(id);
 			assert_eq!(stream.write_now(&mut state.data.clone()), CHURN_BYTES);
 			stream.finish().unwrap();
@@ -392,11 +392,7 @@ fn group_churn(state: &mut Subscriptions) {
 fn send_windowed(pair: &mut Pair, total: usize, size: usize) {
 	let data = payload(size);
 	let target = pair.server.received.finished + 1;
-	let id = pair
-		.client()
-		.streams()
-		.open(Dir::Uni, Default::default())
-		.expect("stream limit");
+	let id = pair.client().streams().open_now(Dir::Uni, Default::default());
 	let mut written = 0;
 	while written < total {
 		// A write the window cuts short resumes mid-chunk, so every chunk boundary stays put.
@@ -569,14 +565,14 @@ fn blocked(case: Blocked) -> (usize, Pair) {
 		..Setup::default()
 	});
 	// A window can't be zero, so one stream spends its only byte.
-	let id = pair.client().streams().open(Dir::Uni, Default::default()).unwrap();
+	let id = pair.client().streams().open_now(Dir::Uni, Default::default());
 	let noop = kio::Waiter::noop();
 	assert_eq!(
 		pair.client().send_stream(id).poll_write(&noop, &mut &b"x"[..]),
 		Poll::Ready(Ok(1))
 	);
 	for _ in 0..case.live {
-		let id = pair.client().streams().open(Dir::Uni, Default::default()).unwrap();
+		let id = pair.client().streams().open_now(Dir::Uni, Default::default());
 		assert_eq!(
 			pair.client().send_stream(id).poll_write(&noop, &mut &b"x"[..]),
 			Poll::Pending
@@ -593,7 +589,7 @@ fn blocked(case: Blocked) -> (usize, Pair) {
 #[bench(args = blocked_cases(), setup = blocked, items = |case: Blocked| case.churn)]
 fn connection_blocked((churn, mut pair): (usize, Pair)) -> Pair {
 	for _ in 0..churn {
-		let id = pair.client().streams().open(Dir::Uni, Default::default()).unwrap();
+		let id = pair.client().streams().open_now(Dir::Uni, Default::default());
 		let mut stream = pair.client().send_stream(id);
 		assert_eq!(stream.poll_write(&kio::Waiter::noop(), &mut &b"x"[..]), Poll::Pending);
 		stream.reset(0u32.into()).unwrap();
