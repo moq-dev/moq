@@ -3693,6 +3693,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kla"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8078936546a04c5ac991e3baaa216542c477279995ae06177cfb43b3e8b0f299"
+dependencies = [
+ "hashbrown 0.17.2",
+ "siphasher",
+]
+
+[[package]]
 name = "kodecs-h264"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4686,6 +4696,7 @@ dependencies = [
  "futures",
  "hashbrown 0.17.2",
  "kio",
+ "kla",
  "libc",
  "moq-net",
  "num_enum",

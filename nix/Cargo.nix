@@ -16118,6 +16118,25 @@ rec {
         ];
 
       };
+      "kla" = rec {
+        crateName = "kla";
+        version = "0.3.0";
+        edition = "2024";
+        sha256 = "16gjn3lb6hzvghbhdblmk4kpgi22clhsmfp3j74mlk508rjr6y40";
+        dependencies = [
+          {
+            name = "hashbrown";
+            packageId = "hashbrown 0.17.2";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "siphasher";
+            packageId = "siphasher";
+            usesDefaultFeatures = false;
+          }
+        ];
+
+      };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
         version = "0.3.3";
@@ -20590,10 +20609,13 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
-              "model"
               "runtime"
               "sim"
             ];
+          }
+          {
+            name = "kla";
+            packageId = "kla";
           }
           {
             name = "libc";

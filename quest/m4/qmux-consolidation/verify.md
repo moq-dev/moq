@@ -12,7 +12,7 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the QMux audit): ✅ Confirm fu
 
 Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants): ✅ switch QMux verification from standalone TLA+ specs under `rs/moq-net/verify/` to pure `kio::model` state machines with SCC liveness checking, matching the repo-wide retirement of Rust TLA+ models (rejected: adding new TLA+ specs).
 
-Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) lands, keep-alive and close-drain termination with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
+Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](https://github.com/moq-dev/moq/pull/10047) lands, keep-alive and close-drain termination with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
 
 Guidance:
 
@@ -28,4 +28,3 @@ Public API: none. Wire: none.
 ## Required
 
 - [Unify QMux and kuic sans-IO connection state machines](/quest/m4/qmux-consolidation/core.md) - models and tests the unified state machines
-- [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) - provides fairness-based liveness checking for keep-alive and close-drain termination
