@@ -19463,7 +19463,10 @@ rec {
           {
             name = "kio";
             packageId = "kio";
-            features = [ "runtime" ];
+            features = [
+              "manual"
+              "runtime"
+            ];
           }
           {
             name = "moq-e2ee";
@@ -20590,6 +20593,7 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [
+              "manual"
               "model"
               "runtime"
               "sim"
