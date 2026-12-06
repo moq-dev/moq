@@ -354,7 +354,7 @@ struct Track {
 }
 
 impl Track {
-	/// `timestamp` at the track's timescale, or [`moq_net::Error::TimestampMismatch`] when it is
+	/// `timestamp` at the track's timescale, or [`moq_net::StreamError::TimestampMismatch`] when it is
 	/// unscaled on a timed track, scaled on a scale-less one, or beyond what the scale can hold.
 	///
 	/// An edit checks this before encoding. Found by `write_frame` instead, the mismatch would
@@ -376,8 +376,8 @@ impl Track {
 	/// Write the header as the first frame of a new group starting at `timestamp`, then close the
 	/// previous group.
 	///
-	/// A start at or before the newest group's is [`moq_net::Error::TimestampMismatch`], and a
-	/// frame too large [`moq_net::Error::FrameTooLarge`]: both are refused before the previous
+	/// A start at or before the newest group's is [`moq_net::StreamError::TimestampMismatch`], and a
+	/// frame too large [`moq_net::StreamError::FrameTooLarge`]: both are refused before the previous
 	/// group closes, leaving no group behind.
 	fn write_header(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
 		let group = self.inner.held()?.append_group(Frame::new(timestamp, payload))?;

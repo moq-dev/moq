@@ -969,7 +969,10 @@ impl Supervisor {
 			self.goaway = None;
 			if let Some(timeout) = timeout {
 				tracing::warn!(?timeout, "peer did not leave before the GOAWAY deadline; closing");
-				self.close(Error::GoawayTimeout, &Error::GoawayTimeout.to_string());
+				self.close(
+					Error::Session(SessionError::GoawayTimeout),
+					&Error::Session(SessionError::GoawayTimeout).to_string(),
+				);
 			}
 		}
 

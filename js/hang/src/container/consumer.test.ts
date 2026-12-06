@@ -122,7 +122,7 @@ function owed(track: Track.Producer, max: number, from: bigint): Track.Subscribe
 // A track at hang's microsecond timescale, as `trackInfo` pins it: the Legacy producer opens each
 // keyframe's group at its timestamp. No publisher max age, so a reader reaches superseded groups.
 function micro(name: string): Track.Producer {
-	return new Track.Producer(name).accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	return new Track.Producer(name, { timescale: Time.Timescale.MICRO, maxAge: null });
 }
 
 // --- LegacyFormat ---

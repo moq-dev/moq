@@ -3032,7 +3032,7 @@ impl SourceServe {
 					}
 					if !self.subscriber.version.has_tracks() {
 						// An empty answer would claim the peer lists nothing.
-						self.lister.abort(Error::Unsupported);
+						self.lister.abort(Error::Stream(crate::StreamError::NotSupported));
 						continue;
 					}
 					listing = Some(TracksRecv {
@@ -3321,7 +3321,7 @@ impl DatagramServe {
 				DatagramState::Open { request } => {
 					self.validity.check(waiter)?;
 					if !version.has_datagrams() || !version.has_track_stream() || self.closed.max_datagram_size() == 0 {
-						return Poll::Ready(Err(Error::Unsupported));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
 					let priority = request.priority().unwrap_or_default();
 					if !version.has_datagram_tracks() {
@@ -6087,7 +6087,10 @@ mod tests {
 	async fn a_lite07_rewind_is_refused() {
 		// Frame 0 at group 5's start, 5ms, before group 4's 1000ms.
 		let (res, _track) = receive_group(Version::Lite07, &[5]).await;
-		assert!(matches!(res, Err(Error::TimestampMismatch)), "{res:?}");
+		assert!(
+			matches!(res, Err(Error::Stream(crate::StreamError::TimestampMismatch))),
+			"{res:?}"
+		);
 	}
 
 	/// A received lite-07 timestamp past 2^61 - 1 is refused, so a relay never holds one that
@@ -6753,13 +6756,19 @@ mod tests {
 	async fn an_answer_read_after_a_replacement_is_refused() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
 			let res = answer_after(version, |selection| selection.replace()).await;
-			assert!(matches!(res, Some(Err(Error::Unroutable))), "{version:?}: {res:?}");
+			assert!(
+				matches!(res, Some(Err(Error::Stream(crate::StreamError::Unroutable)))),
+				"{version:?}: {res:?}"
+			);
 			let res = answer_after(version, |selection| {
 				selection.withdraw();
 				selection.replace();
 			})
 			.await;
-			assert!(matches!(res, Some(Err(Error::Unroutable))), "{version:?}: {res:?}");
+			assert!(
+				matches!(res, Some(Err(Error::Stream(crate::StreamError::Unroutable)))),
+				"{version:?}: {res:?}"
+			);
 		}
 	}
 
@@ -9042,7 +9051,10 @@ mod tests {
 				session.push(&info);
 				let result = fetch.poll_fetch(&run.serve, true, &waiter);
 				if replace {
-					assert!(matches!(result, Poll::Ready(Err(Error::Unroutable))), "{version}");
+					assert!(
+						matches!(result, Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)))),
+						"{version}"
+					);
 				} else {
 					assert!(matches!(result, Poll::Ready(Ok(_))), "{version}");
 				}
@@ -9621,7 +9633,10 @@ mod tests {
 		drop(selected);
 		drop(token);
 		assert!(kio::Task::poll(&mut serve, &kio::Waiter::noop()).is_ready());
-		assert!(matches!(tracks.next().now_or_never(), Some(Err(Error::Unroutable))));
+		assert!(matches!(
+			tracks.next().now_or_never(),
+			Some(Err(Error::Stream(crate::StreamError::Unroutable)))
+		));
 		assert_eq!(session.log.bi_opens(), 0);
 	}
 
@@ -9642,7 +9657,10 @@ mod tests {
 
 		selection.replace();
 		let _ = kio::Task::poll(&mut serve, &kio::Waiter::noop());
-		assert!(matches!(tracks.next().now_or_never(), Some(Err(Error::Unroutable))));
+		assert!(matches!(
+			tracks.next().now_or_never(),
+			Some(Err(Error::Stream(crate::StreamError::Unroutable)))
+		));
 		assert_eq!(session.log.resets(), vec![crate::StreamError::Unroutable.to_code()]);
 	}
 
@@ -13778,7 +13796,7 @@ fn wire_join(range: &lite::Range) -> Option<(Option<Duration>, Option<u64>)> {
 /// this route cannot prove the track's end, so another one is asked, and the session stays up.
 fn lost_proof(serve: &TrackServe) -> Error {
 	tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription tail forgot runs it still owes");
-	Error::Unroutable
+	Error::Stream(crate::StreamError::Unroutable)
 }
 
 /// The narrowest max age among the live joins of `live`, `Duration::MAX` for none: the budget
@@ -15113,7 +15131,7 @@ impl FinishedServe {
 			let info = FetchInfo::Known(serving.info().clone());
 			self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
 		} else {
-			fill.refuse(Error::Unsupported);
+			fill.refuse(Error::Stream(crate::StreamError::NotSupported));
 		}
 	}
 
@@ -15570,7 +15588,7 @@ impl TrackServeRun {
 							let broadcast = self.serve.subscriber.log_path(&self.serve.path);
 							match &err {
 								// A request racing the route's removal: a normal outcome.
-								Error::Unroutable | Error::Stream(crate::StreamError::Unroutable) => {
+								Error::Stream(crate::StreamError::Unroutable) => {
 									tracing::debug!(%broadcast, track = %self.serve.name, %err, "track info failed")
 								}
 								err => tracing::warn!(%broadcast, track = %self.serve.name, %err, "track info failed"),
@@ -15819,7 +15837,7 @@ impl TrackInfoFetch {
 		} else {
 			self.validity.check(waiter)?;
 			if withdrawn(serve, waiter) {
-				return Poll::Ready(Err(Error::Unroutable));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)));
 			}
 		}
 
@@ -15862,8 +15880,8 @@ impl TrackInfoFetch {
 			stream.reader.poll_decode::<lite::ietf::TrackProperties>(waiter)
 		})?;
 		// Refused as moq-transport ingress refuses it.
-		if let Some(err) = properties.0.as_ref().and_then(|properties| properties.refused(&info)) {
-			return Poll::Ready(Err(err));
+		if let Some(refusal) = properties.0.as_ref().and_then(|properties| properties.refused(&info)) {
+			return Poll::Ready(Err(refusal.into()));
 		}
 		info.properties = properties.0;
 		Poll::Ready(Ok((info, HeldTrack(stream))))

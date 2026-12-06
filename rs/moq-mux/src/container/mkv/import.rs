@@ -907,7 +907,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						}
 						TrackKind::Video => frames.keyframe,
 					};
-					let size = usize::try_from(size).map_err(|_| moq_net::Error::FrameTooLarge)?;
+					let size = usize::try_from(size)
+						.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))?;
 					frames.index += 1;
 					let frame = track.track.open(
 						crate::container::Frame {
@@ -1855,14 +1856,19 @@ mod tests {
 		import.decode(&live(vec![entry(1, 1, "V_VP9")])).unwrap();
 		let err = import.decode(&simple_block(1, 1 << 40)).unwrap_err();
 		assert!(
-			matches!(err, crate::Error::Moq(moq_net::Error::FrameTooLarge)),
+			matches!(
+				err,
+				crate::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge))
+			),
 			"{err:?}"
 		);
 		assert!(import.reader.retained() <= 12);
 		// The rest of the refused chunk was never read, so later input cannot continue it.
 		assert!(matches!(
 			import.decode(&[0]),
-			Err(crate::Error::Moq(moq_net::Error::FrameTooLarge))
+			Err(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			)))
 		));
 		let _finished = import.finish().unwrap();
 	}

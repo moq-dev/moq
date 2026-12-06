@@ -153,14 +153,10 @@ fn floor_range(floor: Bound<u64>, delay: crate::container::Delay) -> moq_net::tr
 	use moq_net::track::{Range, Start};
 	match (floor, delay.max) {
 		(Bound::Unbounded, _) => Range::ALL,
-		(_, Some(max)) => Range {
-			start: Start::Live {
-				min: None,
-				max: Some(max),
-			},
-			end: None,
-			..Default::default()
-		},
+		(_, Some(max)) => Range::from(Start::Live {
+			min: None,
+			max: Some(max),
+		}),
 		(Bound::Included(group) | Bound::Excluded(group), None) => Range::from(Start::Time(group)),
 	}
 }
@@ -754,10 +750,6 @@ impl ExportSource {
 				true => track.bill(),
 				false => Default::default(),
 			};
-			let track = match floor {
-				Bound::Unbounded => track,
-				floor => track.with_range((floor, Bound::Unbounded)),
-			};
 			let opaque = media.is_mpeg2ts() && track.info().timescale.is_none();
 			// The subscription states no min once its range starts at a time, so the consumer
 			// takes the delay from here rather than from it.
@@ -765,6 +757,12 @@ impl ExportSource {
 				.continuing(reached)
 				.skipping_at(self.skip.unwrap_or(self.delay))
 				.with_opaque_groups(opaque);
+			// The floor is local to this reader: the subscription keeps its live budget.
+			let consumer = match floor {
+				Bound::Included(group) => consumer.floored(group),
+				Bound::Excluded(group) => consumer.floored(group.saturating_add(1)),
+				Bound::Unbounded => consumer,
+			};
 			let consumer = match live {
 				true => consumer.live(),
 				false => consumer,

@@ -2574,8 +2574,6 @@ mod session_tests {
 			moq_net::Error::WrongSize,
 			moq_net::Error::Stream(moq_net::StreamError::NotFound),
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
-			moq_net::Error::Stream(moq_net::StreamError::NotFound),
-			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
 			moq_net::Error::Stream(moq_net::StreamError::App(1)),
 		] {
@@ -2584,7 +2582,7 @@ mod session_tests {
 		for err in [
 			moq_net::Error::Closed,
 			moq_net::Error::Stream(moq_net::StreamError::Cancel),
-			moq_net::Error::Unroutable,
+			moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 			moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel)),
 			moq_net::Error::Session(moq_net::SessionError::ProtocolViolation),
 			moq_net::Error::Session(moq_net::SessionError::from_code(0x6)),

@@ -144,7 +144,10 @@ try {
 			const fetched = await fetching;
 			try {
 				assert.equal(fetched.start, future);
-				assert.equal(await fetched.readString(), String(future));
+				assert.equal(
+					await fetched.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload)),
+					String(future),
+				);
 			} finally {
 				fetched.close();
 			}

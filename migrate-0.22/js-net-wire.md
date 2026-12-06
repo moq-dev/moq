@@ -103,7 +103,7 @@ Baseline checked against `origin/release:js/net` (0.4.8, `api/index.api.md` ther
 - "Group sequences are `bigint` ([#7681](https://github.com/moq-dev/moq/pull/7681))": groups are now addressed by their start, not a sequence ([#9027](https://github.com/moq-dev/moq/pull/9027), [#8638](https://github.com/moq-dev/moq/pull/8638)), and created from their first frame ([#9848](https://github.com/moq-dev/moq/pull/9848)); `Track.Datagram`, `insertDatagram`, and `appendDatagram` are gone, and `Track.Demand.wanted` is a boolean. Also folds the `writeGroup` line of "Names say one thing". Replace with:
   > ### Groups are keyed by their start and created from their first frame ([#9027](https://github.com/moq-dev/moq/pull/9027), [#9848](https://github.com/moq-dev/moq/pull/9848), [#7681](https://github.com/moq-dev/moq/pull/7681))
   >
-  > A group's key is its start: the first frame's timestamp in the track's timescale, or a key of your choosing on an untimed track. Keys are `bigint` and sparse, so never count groups by subtracting keys. `Group.Producer`/`Consumer.sequence` and `Group.Info.sequence` are `start`; `Track.Position.group` (was `Track.Location.group`), `Track.Bound`, the `group` of `Ordered.readFrame()`, and `Track.Consumer.fetchGroup(key)` are `bigint`.
+  > A group's key is its start: the first frame's timestamp in the track's timescale, or a key of your choosing on an untimed track. Keys are `bigint` and sparse, so never count groups by subtracting keys. `Group.Producer`/`Consumer.sequence` and `Group.Info.sequence` are `start`; `Track.Position.group` (was `Track.Location.group`), the `group` of `Ordered.readFrame()`, and `Track.Consumer.fetchGroup(key)` are `bigint`.
   > A group is created with its first frame: `appendGroup()` followed by a write is `appendGroup(frame)`, and `writeGroup(new Group.Producer(n))` is `createGroup(frame)`. Both return the `Group.Producer` for the rest of the frames. `appendFrame(info)` and `createFrame(info)` stream a large first frame instead. On an untimed track every frame's timestamp is `Time.Timestamp.unscaled(key)` at its group's key.
   > `appendGroup` refuses a start at or before a group the track holds with `TimestampMismatch`, and records every key between it and the previous append as skipped. `createGroup` places a group at any key, replacing a group that holds it. Say which keys will never hold a group with `skipGroups(start, end)`, or that a held group is lost with `dropGroups(start, end)`.
   > The same broadcast, track, and group start always carry the same content: a publisher that restarts keeps its starts moving forward or publishes under a new identity or name.
@@ -135,7 +135,7 @@ Baseline checked against `origin/release:js/net` (0.4.8, `api/index.api.md` ther
   > | `{ groups: { end: { excluded: b } } }` | `{ ranges: [{ end: b - 1n }] }` |
   > | `{ priority: p }` (`0..=255`) | `{ ranges: [{ start: { live: { min: Clock.Duration.ZERO } }, priority: p - 128 }] }` |
   >
-  > A reader reads only its own ranges, whatever another subscriber widens the request to. `withRange` only narrows them; widen with `update({ ranges })`, which replaces every range. moq-lite before 07 and moq-transport carry one priority and order per subscription, the most urgent range's, and send a live join as an omitted start under the widest `max`.
+  > A reader reads only its own ranges, whatever another subscriber widens the request to. Change them with `update({ ranges })`, which replaces every range. moq-lite before 07 and moq-transport carry one priority and order per subscription, the most urgent range's, and send a live join as an omitted start under the widest `max`.
 - "`Subscription.groups` is `ranges` ([#6949](https://github.com/moq-dev/moq/pull/6949))": drop, folded into "A subscription asks for `ranges`".
 - "Ordered subscriptions wait for owed groups": `delay.max` is a live range's `max` ([#9409](https://github.com/moq-dev/moq/pull/9409)). Replace with:
   > An ordered reader on a subscribed track now waits at a missing group while the feed may still deliver it, up to its live range's `max` by media time or wall clock. Local tracks still skip gaps, and the default zero `max` waits for nothing.
@@ -198,11 +198,10 @@ Baseline checked against `origin/release:js/net` (0.4.8, `api/index.api.md` ther
   > A group the publisher cut, or named dropped, after a `Track.Subscriber` saw it is now handed out by `recvGroup`, and its reads reject with the publisher's `StreamError`; before, it was skipped or ended cleanly. A group already held rejects the same way when the drop lands, even while its stream is still arriving. On lite-05 and lite-06 the code is always `StreamCode.Old`.
   > Treat a rejected group read as the loss of that group and keep reading the track. `Ordered.readFrame()` reads past a group that failed for any reason, a publisher's abort included, where it used to end the track with that error ([#9847](https://github.com/moq-dev/moq/pull/9847)); read with `Ordered.nextItem()` to see each loss as a `{ kind: "gap" }` item.
 - "A claim answers by publishing (#5678)": drop. `Origin.Prepared` was added and removed on `main`; see "One `Origin.Route` handle owns what you publish".
-- "`largest()` reports within a reader's `setGroups` bounds": `setGroups` and `withGroups` are `withRange` ([#6138](https://github.com/moq-dev/moq/pull/6138)). Replace with:
-  > ### `withRange` replaces `setGroups` and `withGroups`, and `largest()` honors it ([#6138](https://github.com/moq-dev/moq/pull/6138), [#5924](https://github.com/moq-dev/moq/pull/5924))
+- "`largest()` reports within a reader's `setGroups` bounds": `setGroups` and `withGroups` became `withRange` ([#6138](https://github.com/moq-dev/moq/pull/6138)), which is internal since [#10682](https://github.com/moq-dev/moq/pull/10682). Replace with:
+  > ### `setGroups` and `withGroups` are removed ([#6138](https://github.com/moq-dev/moq/pull/6138), [#10682](https://github.com/moq-dev/moq/pull/10682))
   >
-  > `Track.Subscriber` and `Track.Ordered` replace `setGroups(groups)` and `withGroups(groups)` with `withRange(groups)`, which assigns both bounds and returns the reader. An omitted start is group 0, so pass the floor you want to keep; omit `end` to lift a cap.
-  > `largest()` reports the track's largest only while it is within those bounds. A largest past the cap or below the floor reports nothing, and moving the bounds wakes a pending read. Unbounded readers are unchanged.
+  > `Track.Subscriber` and `Track.Ordered` no longer narrow a reader in place. To skip groups below a floor, check `group.start` in the read loop, which keeps the subscription's live range and age budget; set `ranges` with `update({ ranges })` only to change what is requested, such as asking for history. `largest()` reports the track's largest only while it is within the reader's ranges: a read for one outside them waits until `update` moves the ranges over it.
 - "Lite-07 accounts for groups with `SUBSCRIBE_DROP`": drop. `SubscribeEnd` is an internal codec type and no release published moq-lite-07.
 - "Track demand reports the wanted group (#5930)": [#9054](https://github.com/moq-dev/moq/pull/9054) made `wanted` a boolean and `refresh` an object; [#7036](https://github.com/moq-dev/moq/pull/7036) made broadcast and group demand internal, so "Broadcast and group demand keep `used` and `unused()`" is false. Folds in "Demand is read through `demand()`". Replace with:
   > ### Track demand is read through `demand()` ([#5930](https://github.com/moq-dev/moq/pull/5930), [#9054](https://github.com/moq-dev/moq/pull/9054))
@@ -274,7 +273,7 @@ Baseline checked against `origin/release:js/net` (0.4.8, `api/index.api.md` ther
   > A publisher that continues its group starts across restarts names a stable one with `origin.route(path, { identity: { id: Identity.parse(text), epoch } })`, raising `epoch` on each run.
   > Read `RouteInfo.identity` and `Broadcast.Consumer.identity`, and print one with `Identity.text(identity)`; pin a request or follower to one with `request(path, { identity })` or `follow(path, { identity })`. Only moq-lite-07 carries an identity; moq-lite-06 and moq-transport mint one per announcement.
 - "Publishing never invents a timestamp (#5070)": `readBool` also went ([#8296](https://github.com/moq-dev/moq/pull/8296)), and an untimed write now takes an unscaled key ([#8638](https://github.com/moq-dev/moq/pull/8638)). Replace with:
-  > `Group.Producer` and `Track.Producer` drop `writeString`, `writeJson`, and `writeBool`, `Group.Consumer` and `Track.Ordered` drop `readBool`, and `@moq/net/zod` drops `write`.
+  > `Group.Producer` and `Track.Producer` drop `writeString`, `writeJson`, and `writeBool`, and `Group.Consumer` and `Track.Ordered` drop `readBool`.
   > Encode the payload yourself and write it as a frame with an explicit timestamp: a time on a timed track, `Time.Timestamp.unscaled(key)` on an untimed one. Read a boolean as `(await readFrame())?.payload[0] === 1`.
   >
   > ```ts
@@ -291,6 +290,7 @@ Baseline checked against `origin/release:js/net` (0.4.8, `api/index.api.md` ther
 - "Route cost is a `bigint` (#4661)": `Route` is now `RouteInfo`/`RouteOptions`, and `Cost.zero` is gone. Replace with:
   > `Origin.Cost` is one `bigint` instead of separate `warm` and `cold` numbers, read from `RouteInfo.cost` and set with `RouteOptions.cost` or `setCost`. Pass one value, such as `cost: 10n`, and `0n` for `Cost.zero`.
 - "Datagrams outside the group range are skipped (#4982)": drop. Datagram consumers have no range since [#7846](https://github.com/moq-dev/moq/pull/7846); folded into "Datagrams are their own track kind".
+- [#10682](https://github.com/moq-dev/moq/pull/10682) made `withRange` and `Track.Bound` internal and removed `@moq/net/zod`. In the `## Unreleased` text: drop `Track.Bound` from the `bigint` group-sequence list; replace "`withRange` only narrows them; widen with `update({ ranges })`." with "Change them with `update({ ranges })`."; drop the sentence "A `withRange` cap holding a group back keeps the read open, since the cap may rise."; and drop ", and `@moq/net/zod` drops `write`".
 
 ### Missing notes
 
@@ -338,9 +338,9 @@ When a `Track.Subscriber` holds several groups at once, a backlog or a replayed 
 track.subscribe({ ranges: [{ start: { live: { min: null, max: budget } }, order: "ascending" }] });
 ```
 
-#### `@moq/net/zod` takes `zod` ([#8929](https://github.com/moq-dev/moq/pull/8929))
+#### `@moq/net/zod` is removed ([#8929](https://github.com/moq-dev/moq/pull/8929), [#10682](https://github.com/moq-dev/moq/pull/10682))
 
-The `@zod/mini` peer dependency is gone: install `zod` 4.5 or later, and pass `read(source, schema)` a schema built with `zod/mini`.
+The `@moq/net/zod` entrypoint and its `@zod/mini` peer dependency are gone: read the frame with `readFrame()` and parse it with your own schema.
 
 ### Disposition
 

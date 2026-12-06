@@ -17,17 +17,17 @@ import { wireOf } from "./wire.ts";
 
 const url = new URL("https://localhost:4443/test");
 
-/** A negotiated wire: the protocol to offer, and an explicit version where no ALPN names one. */
+/** A negotiated wire: the protocol to offer, and an explicit version list where no ALPN names one. */
 interface Wire {
 	name: string;
 	protocol: string;
-	version?: number;
+	versions?: string[];
 	/** Whether a timed track arrives timed, with per-frame timestamps. */
 	declares: boolean;
 }
 
 const WIRES: Wire[] = [
-	{ name: "lite-01", protocol: "", version: Lite.Version.DRAFT_01, declares: false },
+	{ name: "lite-01", protocol: "", versions: ["moq-lite-01"], declares: false },
 	{ name: "lite-03", protocol: Lite.ALPN_03, declares: false },
 	{ name: "lite-04", protocol: Lite.ALPN_04, declares: false },
 	{ name: "lite-05", protocol: Lite.ALPN_05, declares: false },
@@ -48,7 +48,7 @@ async function roundTrip(wire: Wire, timescale: Timescale | undefined, timestamp
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect({ url, transport: pair.client }),
-		accept({ transport: pair.server, url, version: wire.version, publish: origin.consume() }),
+		accept({ transport: pair.server, url, versions: wire.versions, publish: origin.consume() }),
 	]);
 
 	const broadcastRoute = origin.route(Path.from("test"));

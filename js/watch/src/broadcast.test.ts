@@ -806,7 +806,9 @@ describe("cross-broadcast renditions", () => {
 			const playable = defined(await waitFor(media, (value) => value !== undefined));
 			const track = playable.track("local").subscribe().ordered();
 			try {
-				expect(await track.readString()).toBe("frame");
+				expect(await track.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload))).toBe(
+					"frame",
+				);
 				expect(source.out.active.peek()).toBe(active);
 				expect(source.out.error.peek()).toBeUndefined();
 				expect(source.out.status.peek()).toBe("live");
@@ -1159,7 +1161,9 @@ describe("wildcard renditions", () => {
 			);
 			expect(active).toBeDefined();
 			const track = active?.track("video").subscribe().ordered();
-			expect(await track?.readString()).toBe("frame");
+			expect(await track?.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload))).toBe(
+				"frame",
+			);
 			track?.close();
 
 			// The answer announcing the path it now serves leaves the rendition where it was.

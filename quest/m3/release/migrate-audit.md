@@ -106,6 +106,3 @@ The landed-so-far pass's open questions (the ledger's `## Decisions` sections ma
 - Decided 2026-12-01 (maintainer, /quest-run): ✅ mark `moq_mux::container::Read` `#[non_exhaustive]` before the cut, in its own PR on `main` (rejected: leaving it exhaustive). [moq-dev/moq#10084](https://github.com/moq-dev/moq/pull/10084) lands it.
 - Decided 2026-12-01 (maintainer, /quest-run): ✅ forward-port an MSF catalog size limit to `main` before the cut as an m2 quest, msf-catalog-limit ([#10101](https://github.com/moq-dev/moq/pull/10101)) (rejected: m3 after the cut).
 
-## Required
-
-- [Breaking release readiness](/quest/m2/README.md) - all breaking work and the MIGRATE.md convention have landed

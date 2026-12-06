@@ -607,7 +607,7 @@ impl Consumer {
 	/// Lists the tracks the producer created and any a session answers with, such as a
 	/// relay's copy listing its upstream's. A track served only on
 	/// request is never listed, and listing never requests one. Fails with
-	/// [`Error::Unroutable`] once the broadcast has ended.
+	/// [`StreamError::Unroutable`](crate::StreamError::Unroutable) once the broadcast has ended.
 	pub fn tracks(&self) -> Result<Tracks, Error> {
 		self.list(None)
 	}
@@ -623,7 +623,7 @@ impl Consumer {
 	fn list(&self, owner: Option<Owner>) -> Result<Tracks, Error> {
 		let mut state = self.state.lock();
 		if state.closing {
-			return Err(Error::Unroutable);
+			return Err(Error::Stream(crate::StreamError::Unroutable));
 		}
 		let (queue, key) = state.listing.read(owner);
 		drop(state);
@@ -1373,7 +1373,10 @@ mod tests {
 		let mut tracks = consumer.tracks().unwrap();
 		broadcast.close();
 		assert_eq!(drain(&mut tracks), ["end"]);
-		assert!(matches!(consumer.tracks(), Err(Error::Unroutable)));
+		assert!(matches!(
+			consumer.tracks(),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 	}
 
 	#[test]

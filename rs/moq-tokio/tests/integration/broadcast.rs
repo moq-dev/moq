@@ -2458,7 +2458,10 @@ async fn prefix_scope_test(version: &str, server_scope: &str) {
 	// The server grant excludes bob's chat, so that otherwise-authorized request is
 	// unroutable. The lobby never passes the client's own scope and is unauthorized.
 	let refused = sub_consumer.request("room/bob/chat", None).await.err();
-	assert!(matches!(refused, Some(moq_net::Error::Unroutable)), "{refused:?}");
+	assert!(
+		matches!(refused, Some(moq_net::Error::Stream(moq_net::StreamError::Unroutable))),
+		"{refused:?}"
+	);
 	let refused = sub_consumer.request("lobby/alice/chat", None).await.err();
 	assert!(
 		matches!(
@@ -3030,7 +3033,7 @@ async fn abort_carries_its_code_to_the_peer() {
 		.expect("connect timed out")
 		.expect("connect failed");
 
-	connection.abort(moq_net::Error::App(42));
+	connection.abort(moq_net::Error::Stream(moq_net::StreamError::App(42)));
 
 	let reason = kio::clock::timeout(TIMEOUT, reason_rx)
 		.await

@@ -446,7 +446,6 @@ Decided 2026-12-05 (maintainer, "we've done enough API reviews just release it")
 
 ## Required
 
-- [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
 - [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
 
 ## Closes

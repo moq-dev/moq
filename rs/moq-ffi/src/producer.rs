@@ -828,7 +828,7 @@ impl MoqTrackRequest {
 		// Refused rather than accepted and released, so its reader learns the broadcast left.
 		if children.is_closed() {
 			self.inner.answer(|request| {
-				request.reject(moq_net::Error::Unroutable);
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 				Ok(())
 			})?;
 			return Err(MoqError::Closed);
@@ -878,7 +878,7 @@ impl MoqTrackRequest {
 			// Without a handle keeping it open, or once closed, the broadcast has ended: refused
 			// rather than accepted and released, so its reader learns the broadcast left.
 			let Some(_broadcast) = self.children.broadcast().filter(|_| !self.children.is_closed()) else {
-				request.reject(moq_net::Error::Unroutable);
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 				return Err(MoqError::Closed);
 			};
 			let track = request.accept(Some(info));
@@ -890,7 +890,7 @@ impl MoqTrackRequest {
 	pub fn reject(&self, error_code: u16) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.inner.answer(|request| {
-			request.reject(moq_net::Error::App(error_code));
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
 			Ok(())
 		})
 	}

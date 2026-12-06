@@ -76,6 +76,15 @@ pub enum Error {
 	/// More segments than [`Path::MAX_PARTS`].
 	#[error("path has more than {} segments", Path::MAX_PARTS)]
 	TooDeep,
+
+	/// A `*`, which no [`Prefix`] can name, so the path could never be listed or granted on
+	/// its own. Refused where a broadcast or route is published.
+	#[error("path contains a `*`")]
+	Wildcard,
+
+	/// A literal `.` or `..` segment. Refused where a broadcast or route is published.
+	#[error("path contains a navigation segment")]
+	Navigation,
 }
 
 // How many segments `s` has; an escaped `/` splits none.
@@ -695,7 +704,9 @@ impl From<Error> for DecodeError {
 	fn from(err: Error) -> Self {
 		match err {
 			Error::TooLong | Error::TooDeep => DecodeError::BoundsExceeded,
-			Error::EmptySegment | Error::InvalidEscape => DecodeError::InvalidValue,
+			Error::EmptySegment | Error::InvalidEscape | Error::Wildcard | Error::Navigation => {
+				DecodeError::InvalidValue
+			}
 		}
 	}
 }

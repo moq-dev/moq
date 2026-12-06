@@ -496,7 +496,7 @@ impl Track {
 		Ok(())
 	}
 
-	/// `timestamp` at the track's timescale, or [`moq_net::Error::TimestampMismatch`] when it is
+	/// `timestamp` at the track's timescale, or [`moq_net::StreamError::TimestampMismatch`] when it is
 	/// unscaled on a timed track, scaled on a scale-less one, or beyond what the scale can hold.
 	///
 	/// An update checks this before encoding. Found by `write_frame` instead, the mismatch would
@@ -514,7 +514,7 @@ impl Track {
 		// leave an empty newest group behind: a snapshot consumer jumps to the newest, so the previous
 		// value would be lost even though this update reported an error.
 		if encoded.payload.len() as u64 > crate::MAX_GROUP_BYTES {
-			return Err(moq_net::Error::FrameTooLarge.into());
+			return Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge).into());
 		}
 
 		match encoded.keyframe {
@@ -526,8 +526,8 @@ impl Track {
 	/// Write a snapshot as the first frame of a new group starting at `timestamp`, then close the
 	/// previous group.
 	///
-	/// A start at or before the newest group's is [`moq_net::Error::TimestampMismatch`], and a
-	/// frame too large [`moq_net::Error::FrameTooLarge`]: both are refused before the previous
+	/// A start at or before the newest group's is [`moq_net::StreamError::TimestampMismatch`], and a
+	/// frame too large [`moq_net::StreamError::FrameTooLarge`]: both are refused before the previous
 	/// group closes, leaving no group behind.
 	fn write_snapshot(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
 		let group = self.inner.held()?.append_group(Frame::new(timestamp, payload))?;

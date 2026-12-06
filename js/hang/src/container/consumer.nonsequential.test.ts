@@ -61,7 +61,7 @@ test("Consumer waits on a non-sequential hang group because it has no per-frame 
 	// the wait. The CMAF path (per-sample duration in the moof) is covered in consumer.test.ts.
 	// An unserved fill owes the missing groups, as a session's feed would, so the ordered read waits
 	// for them up to the max delay.
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	track.requests();
 	const subscriber = track.subscribe(within(Duration.millis(5000)));
 	// Read from group A on, so nothing below it is owed.
@@ -149,7 +149,7 @@ test("Consumer reads on without a gap past a group it skipped", async () => {
 // waiting on the sequences between them, while a missing one is still a gap.
 test("Consumer reads one-packet Opus groups at sparse sequences back to back", async () => {
 	// An unserved fill owes the missing groups, as a session's feed would.
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	track.requests();
 	const config = AudioConfigSchema.parse({
 		codec: "opus",
@@ -192,7 +192,7 @@ test("Consumer reads one-packet Opus groups at sparse sequences back to back", a
 // lands. The finish says nothing of where that frame starts, so a step onto the group waits for it,
 // and a frame continuing the timeline reads on without a gap.
 test("Consumer judges a step onto a frameless group by its first frame, not the track's finish", async () => {
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const config = AudioConfigSchema.parse({
 		codec: "opus",
 		container: { kind: "legacy" },
@@ -225,7 +225,7 @@ test("Consumer judges a step onto a frameless group by its first frame, not the 
 
 // A track at hang's microsecond timescale, whose groups are keyed by their start timestamps.
 function micro(): Track.Producer {
-	return new Track.Producer("test").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	return new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 }
 
 // Groups keyed by their start timestamps are never consecutive integers. Appending declares the starts
