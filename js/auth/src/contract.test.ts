@@ -126,6 +126,21 @@ test("a SETUP token parses as the Rust vector", () => {
 	}
 });
 
+test("an embedded session parses as the Rust vector, with its verified identity", () => {
+	// What `moq_auth::Request` serializes an embedder's session to.
+	const request = RequestSchema.parse(
+		JSON.parse(
+			'{"id":"00ff","event":"connect","node":"relay-1","transport":"embedded","path":"/room","identity":"ed25519:9c41"}',
+		),
+	);
+	expect(request.transport).toBe("embedded");
+	expect(request.identity).toBe("ed25519:9c41");
+
+	// A relay that predates the field sends none.
+	const older = RequestSchema.parse({ id: "1", event: "connect", node: "n", transport: "quic", path: "/" });
+	expect(older.identity).toBeUndefined();
+});
+
 test("a connect must not carry end facts", () => {
 	expect(() => RequestSchema.parse({ id: "1", event: "end", node: "n", transport: "quic", path: "/" })).toThrow();
 });

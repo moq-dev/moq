@@ -77,6 +77,15 @@ pub struct Request {
 
 	/// The verified client certificate, when one was presented.
 	pub tls: Option<Peer>,
+
+	/// The peer's identity as a transport outside X.509 verified it, such as a public
+	/// key its handshake proved, in whatever text form that transport names keys.
+	///
+	/// Verified by the transport, never client-chosen: an embedder accepting sessions on
+	/// a transport of its own sets it from that transport's handshake, and none of the
+	/// relay's own listeners do. Like [`tls`](Self::tls), it admits nothing by itself.
+	/// Absent from a relay that predates it.
+	pub identity: Option<String>,
 }
 
 impl std::fmt::Debug for Request {
@@ -99,6 +108,7 @@ impl std::fmt::Debug for Request {
 			.field("role", &self.role)
 			.field("implementation", &self.implementation)
 			.field("tls", &self.tls)
+			.field("identity", &self.identity)
 			.finish()
 	}
 }
@@ -126,6 +136,7 @@ impl Request {
 			role: None,
 			implementation: None,
 			tls: None,
+			identity: None,
 		}
 	}
 }
@@ -250,6 +261,9 @@ pub enum Transport {
 	WebTransport,
 	/// A TCP connection using qmux framing inside TLS, a `tls://` stream link.
 	Tls,
+	/// A transport the embedding application accepts sessions on itself and hands to
+	/// the relay; [`Request::identity`] names the peer it verified, if any.
+	Embedded,
 	/// A transport name this auth server does not recognize.
 	#[serde(other)]
 	Unknown,
@@ -269,6 +283,7 @@ impl Transport {
 			Self::Srt => "srt",
 			Self::WebRtc => "webrtc",
 			Self::WebTransport => "webtransport",
+			Self::Embedded => "embedded",
 			Self::Unknown => "unknown",
 		}
 	}
@@ -560,6 +575,27 @@ mod tests {
 			assert_eq!(json["transport"], text);
 			assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
 		}
+	}
+
+	/// The exact bytes `js/auth/src/contract.test.ts` parses: an embedder's session names
+	/// its transport generically and carries the identity that transport verified.
+	#[test]
+	fn an_embedded_session_carries_its_verified_identity() {
+		let mut request = Request::new("relay-1", Transport::Embedded, "/room");
+		request.id = "00ff".into();
+		request.identity = Some("ed25519:9c41".into());
+		let json = serde_json::to_string(&request).unwrap();
+		assert_eq!(
+			json,
+			r#"{"id":"00ff","event":"connect","node":"relay-1","transport":"embedded","path":"/room","identity":"ed25519:9c41"}"#
+		);
+		assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
+		assert!(format!("{request:?}").contains("ed25519:9c41"));
+
+		// A relay that predates the field sends none.
+		let mut json = serde_json::to_value(&request).unwrap();
+		json.as_object_mut().unwrap().remove("identity");
+		assert_eq!(serde_json::from_value::<Request>(json).unwrap().identity, None);
 	}
 
 	#[test]

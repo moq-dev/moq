@@ -25,8 +25,8 @@ The relay POSTs one JSON body per session event (`connect`, `attach`, `revalidat
 the relay knows: a session id, its own `node` name, the `relay` software
 (`moq-relay/0.22.0`), the transport, addresses,
 SNI and ALPN, the path and query exactly as dialed, the SETUP
-`token` (or, on `attach`, the credential attached in band), the declared role and implementation, and the verified client
-certificate. Nothing is parsed on the server's behalf: the `jwt` query parameter is a convention of
+`token` (or, on `attach`, the credential attached in band), the declared role and implementation, the verified client
+certificate, and the verified peer [`identity`](#embedded-transports) an embedder's transport reports. Nothing is parsed on the server's behalf: the `jwt` query parameter is a convention of
 `moq auth serve`, not of the relay. A path with a `.` or `..` segment is refused
 before the server is asked: a URL transport resolves those away, but a SETUP
 path arrives verbatim. The grant answers with `publish` and
@@ -436,7 +436,7 @@ subscribe = []
 
 ## Auth server
 
-Upgrade auth servers before relays when adopting the `webtransport` or `tls` transport value.
+Upgrade auth servers before relays when adopting the `webtransport`, `tls`, or `embedded` transport value.
 WebTransport sessions report `webtransport`; native QUIC sessions report `quic`.
 `tls://` sessions report `tls`; plaintext `tcp://` sessions report `tcp`.
 A `moq auth serve` from a `release` build answers 422 to a request naming a transport it predates,
@@ -532,6 +532,25 @@ presented in band is refused after ten seconds. `Admission::attached()` marks a 
 so count sessions only on the others. See
 [docs.rs/moq-relay](https://docs.rs/moq-relay) and
 [moq-auth](/lib/rs/moq-auth).
+
+### Embedded transports
+
+An application that accepts sessions on a transport of its own and hands them
+to the relay builds each request with `Auth::request` and
+`moq_auth::Transport::Embedded`, so the server sees `"transport": "embedded"`.
+When that transport authenticates the peer by something other than an X.509
+certificate, such as a public key its handshake proved, the application puts
+it in `identity` in whatever text form the transport names keys. The relay's
+own listeners never set it, so it is never client-chosen: it is as verified as
+the transport that reported it. Like a certificate, it admits nothing by
+itself: a custom auth server or an in-process `Admission` keys policy on it.
+The reference server, `moq auth serve`, verifies tokens only and ignores
+`identity`. `Auth::admit` passes it to the server, or to the `Admission`,
+unchanged.
+
+A server that predates the field ignores it, and one that predates the
+`embedded` value reads it as described under [Auth server](#auth-server), so
+upgrade auth servers before sending either.
 
 ## Stream listeners
 
