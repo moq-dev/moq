@@ -194,12 +194,11 @@ mostly be upgraded in any order, apart from these:
   0.22 publisher cannot serve resets its stream with `NOT_SUPPORTED` (`0x30`)
   instead of `INTERNAL`. A released `@moq/net` reads `0x30` as `NoCapacity` and
   tries another route once; released Rust reads it as an unknown code.
-  <!-- pending #10682 -->
+
   A relay forwarding a track its upstream refused for an unsupported mandatory
   property answers its moq-transport subscribers `NOT_SUPPORTED` (`0x3`)
   instead of `UNSUPPORTED_EXTENSION` (`0x33`); the publisher that sent the
   property still gets `0x33`.
-  <!-- /pending -->
 
 - **WebSocket needs a QMux subprotocol** (#6231). Relays answer a WebSocket
   upgrade that offers no `qmux-NN` subprotocol with 400 instead of falling back

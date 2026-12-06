@@ -58,7 +58,7 @@ let client = try Client(tls: ClientTls(insecure: true), once: true)
 - `Transport` loses `.iroh` and gains `.webTransport` (`.quic` now means raw QUIC only), `.tls`, and `.unknown`.
 - A panic in a background task throws `.Task(reason:)` with the panic message, and other objects keep running.
 - `Request.reject(code:)` takes an application code only: 401 and 403 no longer mean unauthorized. Call `try await request.rejectUnauthorized()`.
-- `.Cancelled` now means only that you cancelled that handle yourself. A cancelled stream, whether its publisher, the peer, or this side cancelled it (a group `abort()` included), reads as `.Protocol` with kind `.cancel`, and a cleanly closed session, `cancel(code: 0)` included, as `.Closed`. A NOT\_FOUND or UNAUTHORIZED code from the peer reads as `.NotFound` or `.Unauthorized` instead of `.Protocol`. <!-- pending #10682 -->A stream a peer resets with NOT\_SUPPORTED reads as `.Unsupported` instead of `.Protocol`.<!-- /pending -->
+- `.Cancelled` now means only that you cancelled that handle yourself. A cancelled stream, whether its publisher, the peer, or this side cancelled it (a group `abort()` included), reads as `.Protocol` with kind `.cancel`, and a cleanly closed session, `cancel(code: 0)` included, as `.Closed`. A NOT\_FOUND or UNAUTHORIZED code from the peer reads as `.NotFound` or `.Unauthorized` instead of `.Protocol`. A stream a peer resets with NOT\_SUPPORTED reads as `.Unsupported` instead of `.Protocol`.
 
 ### Publishing goes through a `Route` or a `Claim`
 

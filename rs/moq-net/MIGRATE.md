@@ -44,8 +44,6 @@ Use `moq_net::varint::decode_quic(buf)` and `moq_net::varint::encode_quic(v, buf
 
 The flat `Error` variants that repeated a `StreamError` or `SessionError` code are gone, so a condition found here and the same code received from a peer read the same:
 
-<!-- pending #10682 -->
-
 | Before | After |
 | --- | --- |
 | `Error::Cancel`, `NotFound`, `Unauthorized`, `Old`, `Evicted` | `Error::Stream(StreamError::Cancel)`, and so on with the same name |
@@ -56,15 +54,9 @@ The flat `Error` variants that repeated a `StreamError` or `SessionError` code a
 | `Error::InvalidPath(InvalidPattern)` | `Error::Path(path::Error::Wildcard)` |
 | `Error::InvalidJoiningRequestId` | none: a moq-transport-only code, now internal |
 
-<!-- /pending -->
-
 A match that listed both spellings keeps one. `Error::ProtocolViolation`, `TooManyRequests`, `Version`, `WrongSize`, `MalformedTrack`, and `GoingAway` stay flat: each is a verdict this side reached, distinct from a session the peer closed or a stream the peer reset with that code, which reads as `Error::Stream` or `Error::Session`. `Error::Lagged` stays flat too.
 
-<!-- pending #10682 -->
-
 Elsewhere in this guide a bare code such as `TimestampMismatch` or `Unroutable` names its `Error::Stream(StreamError::_)` form.
-
-<!-- /pending -->
 
 Rather than matching variants, ask `Error::retry()`, which returns a `Retry`: `Same` (the source failed to deliver, so asking again may succeed), `Reroute` (only another route continues it), or `Never` (the answer judged the request, so it repeats).
 
@@ -283,11 +275,7 @@ A moq-transport namespace whose escaped path would exceed them is refused when d
 Broadcast creation and route publication refuse literal `.` and `..` segments, including segments in the producer's root.
 Resolve relative references before publishing, or rename broadcasts that used these segments.
 
-<!-- pending #10682 -->
-
 Rust reports `Error::Path(path::Error::Navigation)`; the existing protocol error codes carry the refusal to a peer.
-
-<!-- /pending -->
 
 Path normalization, relative references, and subscription paths retain their semantics.
 
@@ -303,15 +291,13 @@ A prefix naming a moq-transport namespace field that holds `/` escapes it, as in
 Scopes are path prefixes, not wildcard patterns. `moq_net::{Pattern, Patterns, InvalidPattern}` are gone; use `moq_net::{Prefix, Prefixes, InvalidPrefix}` (also under `moq_net::path`), and `moq_net::path::parts` to split a path into its decoded parts. A `Prefix` covers a path and every path beneath it, the empty prefix covers everything, and parsing one holding a `*` fails with `InvalidPrefix::Wildcard`.
 
 - `origin::{Producer, Consumer}::scope(root, &prefixes)` takes `&Prefixes`, and `allowed()` returns `Prefixes`. For a shape a prefix cannot express, such as `*/camera` or `**/*.chat`, a discovery scope can use the enclosing prefix and filter `announce.prefix` yourself; an authorization scope must list each authorized prefix instead, since the enclosing prefix grants requests and publishing on its whole subtree.
-- `announce::Announce` has no `captures`: derive what they held from `announce.prefix`.
 
-<!-- pending #10682 -->
+- `announce::Announce` has no `captures`: derive what they held from `announce.prefix`.
 
 - A path holding `*` is refused where a broadcast or route is published with `Error::Path(path::Error::Wildcard)`, which replaces `Error::InvalidPath(InvalidPattern)`.
 
-<!-- /pending -->
-
 - `stats::Config::with_exclude` takes a `Prefix`, and `stats::Config::exclude` is `Prefixes`.
+
 - `request` and `follow` refuse a path whose rooted form exceeds 32 segments with `Error::BoundsExceeded`.
 
 ```rust
@@ -346,11 +332,7 @@ To stream a large first frame, `track::Producer::append_frame` takes a `frame::I
 Starts strictly increase along `append_group`: one at or below a held group's start fails with `TimestampMismatch`, and it skips every start below it the producer never created, from 0 before the first append. `track::Producer::start_at` is no longer public: the first append skips what lies below it.
 A scale-less track (no `timescale`) has no time: pass `Timestamp::unscaled(key)` as each frame's timestamp, every frame of a group carrying its group's key, with keys increasing as sequences did.
 
-<!-- pending #10682 -->
-
 `Error::Unsupported` is `StreamError::NotSupported`, which resets a moq-lite stream with the new `NOT_SUPPORTED` code (`0x30`) instead of `INTERNAL`; an older peer reads it as an unknown code.
-
-<!-- /pending -->
 
 `Timestamp` changes:
 
@@ -409,11 +391,7 @@ The broadcast remembers nothing of an earlier producer of a track's name. A grou
 `track::Position` is `#[non_exhaustive]`: replace a `Position { group, frame }` literal with `Position::new(group, frame)`, or `Position::group(group)` for a group's first frame.
 `Position::after`, `after_group`, and `group_end` are removed: `after(g, f)` is `Position::new(g, f + 1)`, and `after_group(g)` is `Position::group(g + 1)`.
 
-<!-- pending #10682 -->
-
 `group_end()` bounded a reader's groups; end a subscription's range at the group instead (see "Subscriptions are ranges").
-
-<!-- /pending -->
 
 ### Track ends use positions
 
@@ -659,8 +637,6 @@ A `track::Range { start, end, priority, order }` starts at a `track::Start`:
 `end` includes the group containing that time, or `None` follows the live edge. Both bounds are times in the track's timescale, since a group is keyed by its start (see "Groups are keyed by their start and created from their first frame"); on a scale-less track they are bare group keys. A range starts and ends at whole groups, so a frame position no longer bounds a subscription.
 Only a `Live` range's groups go stale. `Oldest` and `Time` ranges are history, delivered whole within the publisher's `max_age`.
 
-<!-- pending #10682 -->
-
 `Range` and `Start` are `#[non_exhaustive]`: build a range with `Range::from(start)` and its `with_end`, `with_priority`, and `with_order` builders, and match `Start` with a wildcard arm.
 
 | Before | After |
@@ -672,8 +648,6 @@ Only a `Live` range's groups go stale. `Oldest` and `Time` ranges are history, d
 | `.with_priority(p)` | `.with_priority(p)` on each `Range`, an `i8` (see "Priorities are signed") |
 | `subscription.max_age` | the `max` of each `Start::Live` range |
 
-<!-- /pending -->
-
 Here `a` and `b` are group starts. `Range::ALL` is every held group following the live edge; `Range::default()` is `Range::from(Start::LATEST)`.
 `Range::order` (`track::Order::Descending`, newest first, by default, or `Ascending`) picks which pending group goes out first and the order `recv_group` hands them out in (see "A backlog is read newest first").
 To change a subscription, `update` it with new ranges; changing only a live join's `max`, or a range's priority or order, keeps where it joined.
@@ -682,8 +656,6 @@ moq-lite before 07 and moq-transport still carry one priority, order, and max ag
 ### `set_groups` and `set_frames` are gone ([#6138](https://github.com/moq-dev/moq/pull/6138), [#10682](https://github.com/moq-dev/moq/pull/10682))
 
 `group::Consumer::set_frames` is the consuming `group::Consumer::with_range(range) -> Self`: rebind the reader. Both bounds assign: an omitted start is frame 0.
-
-<!-- pending #10682 -->
 
 `track::Subscriber::set_groups` and `track::Ordered::set_groups` have no replacement: nothing public narrows a reader in place. To skip groups below a floor, filter `group.start` in the read loop, which keeps the subscription's live range and age budget; set the subscription's ranges with `update` only to change what is requested, such as asking for history.
 
@@ -698,8 +670,6 @@ while let Some(group) = subscriber.recv_group().await? {
     // ...
 }
 ```
-
-<!-- /pending -->
 
 ### A backlog is read newest first ([#9529](https://github.com/moq-dev/moq/pull/9529))
 
@@ -727,11 +697,7 @@ A reader that relied on groups another subscriber asked for must widen its own r
 When every one of a subscription's `ranges` has an end, `track::Subscriber::recv_group` and `track::Ordered::next_group` return `None` once each group in them was handed out, dropped, skipped as stale, or given up as unfillable, instead of waiting for an update to widen the ranges.
 This holds for a track read through an origin's routes, such as a remote broadcast's, too: it ends once no route it left may still deliver a group in range.
 
-<!-- pending #10682 -->
-
 A reader that wants to widen its ranges later keeps one open (`end: None`).
-
-<!-- /pending -->
 
 A group another reader's fetch or fill cached is handed to every subscriber whose ranges hold it, not only fetches.
 A local track's gap is never timed out: a reader waits at it until the producer says it will not fill it (`skip_groups`, `drop_groups`, an `append_group` past it, or `finish_at`), a `requests()` handler fills it, or a live range's `max` makes it stale. A copy received over moq-lite before 07 or moq-transport, whose wire never names every group, waits for a missing group as long as the readers' widest live `max`, bounded by the track's max age, or one second when neither bounds it.

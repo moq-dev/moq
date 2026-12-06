@@ -184,11 +184,7 @@ Every frame still carries a `Time.Timestamp`. On an untimed track it is `Time.Ti
 
 ### Authored tracks default to a zero `maxAge` ([#7729](https://github.com/moq-dev/moq/pull/7729), [#4242](https://github.com/moq-dev/moq/pull/4242), [#10607](https://github.com/moq-dev/moq/pull/10607))
 
-<!-- pending #10682 -->
-
 `Broadcast.Producer.createTrack(name, info)` and `new Track.Producer(name, info)` take a `Track.InfoInit`. `Track.Producer.accept(info)` is gone: pass the info to the constructor instead of chaining `new Track.Producer(name).accept(info)`.
-
-<!-- /pending -->
 
 An omitted `maxAge` is now zero instead of 5 seconds, and `Track.DEFAULT_MAX_AGE_MS` is gone: a superseded group is stale as soon as its successor arrives, so readers get only the live edge. The newest group never goes stale, so a track that writes one snapshot stays readable to a late joiner.
 `maxAge` is a `Clock.Duration | null`: pass `null` for no publisher limit, or a window. A track whose readers reach back for superseded groups (a live range's `max`, a fetch, a range from a time, or a bounded range) sets it when it creates the track: a superseded group past it is refused as `StreamCode.Old`. A received `Track.Info` reports `maxAge: null` for none and serves onward unchanged.
@@ -204,11 +200,7 @@ broadcast.createTrack("history", { timescale: Time.Timescale.MILLI, maxAge: Cloc
 
 `Group.Producer` and `Track.Producer` drop `writeString`, `writeJson`, and `writeBool`, and `Group.Consumer` and `Track.Ordered` drop `readBool`.
 
-<!-- pending #10682 -->
-
 They drop `readJson()` and `readString()` too, and the `@moq/net/zod` entrypoint (`read`, `write`) is gone with its `zod` and `@zod/mini` peer dependencies. Read with `readFrame()` and decode the payload yourself, parsing it with your own schema: `JSON.parse(new TextDecoder().decode(frame.payload))`.
-
-<!-- /pending -->
 
 Encode the payload yourself and write it as a frame with an explicit timestamp: a time on a timed track, `Time.Timestamp.unscaled(key)` on an untimed one. Read a boolean as `(await readFrame())?.payload[0] === 1`.
 
@@ -279,19 +271,11 @@ A live join (`Track.Live`) starts `min` behind the live edge (`Clock.Duration.ZE
 | `{ groups: { end: { excluded: b } } }` | `{ ranges: [{ end: b - 1n }] }` |
 | `{ priority: p }` (`0..=255`) | `{ ranges: [{ start: { live: { min: Clock.Duration.ZERO } }, priority: p - 128 }] }` |
 
-<!-- pending #10682 -->
-
 A reader reads only its own ranges, whatever another subscriber widens the request to. Change them with `update({ ranges })`, which replaces every range. moq-lite before 07 and moq-transport carry one priority and order per subscription, the most urgent range's, and send a live join as an omitted start under the widest `max`.
-
-<!-- /pending -->
-
-<!-- pending #10682 -->
 
 ### `setGroups` and `withGroups` are gone ([#6138](https://github.com/moq-dev/moq/pull/6138), [#10682](https://github.com/moq-dev/moq/pull/10682))
 
 `Track.Subscriber` and `Track.Ordered` drop `setGroups(groups)` and `withGroups(groups)`, and `Track.Bound` and `Track.Groups` are gone. Put the groups you want in the subscription's `ranges`, with `subscribe({ ranges })` or `update({ ranges })`, or skip groups below a floor in your read loop by checking `group.start`.
-
-<!-- /pending -->
 
 ### Track readers follow `largest()` instead of reading `latest()` and `final()` ([#5725](https://github.com/moq-dev/moq/pull/5725), [#6470](https://github.com/moq-dev/moq/pull/6470), [#8929](https://github.com/moq-dev/moq/pull/8929))
 
@@ -301,11 +285,7 @@ A reader reads only its own ranges, whatever another subscriber widens the reque
 
 ### Bounded reads end ([#6949](https://github.com/moq-dev/moq/pull/6949))
 
-<!-- pending #10682 -->
-
 A `recvGroup` or `nextGroup` whose ranges all end now returns `undefined` once every group in them was handed out, dropped, skipped as stale, or will never arrive. The track goes on: replacing the ranges with `update` reads on from the same subscriber.
-
-<!-- /pending -->
 
 A loop that read a bounded range until a timeout now ends on its own; one that waited for more groups past the end of its ranges must widen them first.
 
@@ -414,11 +394,7 @@ Move the list to the top-level `versions` of `connect` or `Connection`, spelled 
 It now applies to the WebSocket fallback too, so list every fallback you still want, such as `versions: ["moq-lite-07", "moq-lite-06"]`. With no list, every supported version but `moq-transport-23` is offered, preferring moq-lite-07.
 Passing `webtransport.protocols` or `websocket.protocols` throws a `TypeError`; move either to `versions`.
 
-<!-- pending #10682 -->
-
 `Connection.accept`'s `version?: number` is `versions?: readonly string[]`, spelled the same way (`["moq-lite-07"]`); it also refuses an ALPN-pinned session outside the list.
-
-<!-- /pending -->
 
 ### moq-transport drafts 14 through 17, 19, and 21 are removed ([#6753](https://github.com/moq-dev/moq/pull/6753), [#6754](https://github.com/moq-dev/moq/pull/6754))
 

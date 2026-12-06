@@ -10,11 +10,7 @@ Snapshot `update(&value, at)`, `mutate(f, at)`, and `modify(at)`, stream `append
 Nothing is stamped for you any more: replace `update(&value)` with `update(&value, at)`, and `update(Timed::from(&value).at(at))` with `update(&value, at)`.
 `at` must suit the track. `Info::default()` now creates a scale-less track, which takes `Timestamp::unscaled(key)`; to keep stamping capture times, create the track with `.with_timescale(moq_net::Timescale::MILLI)` and pass times from your own clock.
 
-<!-- pending #10682 -->
-
 A mismatch is refused with `Error::Net(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))` before anything is written.
-
-<!-- /pending -->
 
 Timestamps must not go backwards: a write that opens a group (a snapshot, or a window header) must start past every group the track holds, and a frame older than the one before it in its group is refused.
 
