@@ -236,9 +236,9 @@ export interface ConnectProps {
 	/**
 	 * Protocol versions to offer on every transport, most preferred first, spelled like
 	 * `moq-lite-07`. Defaults to every supported version except the work-in-progress
-	 * `moq-lite-08-wip` and the partial `moq-transport-23`; list every fallback you still want. With a peer that negotiates no
-	 * subprotocol (such as WebTransport in Firefox before 155), the version is negotiated in
-	 * SETUP instead, which moq-transport cannot do.
+	 * `moq-lite-08-wip` and the partial `moq-transport-23`; list every fallback you still want.
+	 * With a peer that negotiates no subprotocol (such as WebTransport in Firefox before 155),
+	 * the version is negotiated in SETUP instead, which moq-transport cannot do.
 	 */
 	versions?: readonly string[];
 

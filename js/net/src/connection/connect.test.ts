@@ -624,6 +624,19 @@ test("a server pinned to a version the client did not offer refuses the SETUP", 
 	await expect(accepting).rejects.toThrow("no common version found");
 });
 
+test("a default server answers lite-08-wip in the moql SETUP only when pinned", async () => {
+	for (const pinned of [undefined, Lite.DRAFT_08]) {
+		const pair = createMockTransportPair("");
+		const accepting = accept({ url, transport: pair.server, version: pinned });
+		accepting.catch(() => {});
+		const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
+		await new ClientSetup([Lite.DRAFT_08, Lite.DRAFT_07]).encode(stream.writer);
+		const answer = await ServerSetup.decode(stream.reader);
+		expect(answer.version).toBe(pinned ?? Lite.DRAFT_07);
+		pair.client.close();
+	}
+});
+
 test("a peer without an ALPN is refused when no named version negotiates in SETUP", async () => {
 	const pair = createMockTransportPair("");
 	stubWebTransport(pair.client);

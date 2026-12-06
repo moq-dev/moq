@@ -205,14 +205,19 @@ async function acceptNegotiated(
 	return new Lite.Connection({ url, quic: transport, version: selected, session: stream, ...wiring });
 }
 
+// Work-in-progress lite-08 is answered only when pinned, as moq-net's default versions leave it out.
+const OPT_IN: ReadonlySet<number> = new Set([Lite.Version.DRAFT_08]);
+
 /**
- * The moq-lite version a server answers a `moql` SETUP with: the client's first, or `pinned`
- * only when the client offered it. Mirrors `setup::Client::select` in moq-net.
+ * The moq-lite version a server answers a `moql` SETUP with: the client's first that is not
+ * opt-in, or `pinned` only when the client offered it. Mirrors `setup::Client::select` in moq-net.
  *
  * @internal
  */
 export function select(client: Lite.ClientSetup, pinned?: number): Lite.Version {
-	const selected = client.versions.find((v) => (pinned === undefined ? Lite.isNegotiated(v) : v === pinned));
+	const selected = client.versions.find((v) =>
+		pinned === undefined ? Lite.isNegotiated(v) && !OPT_IN.has(v) : v === pinned,
+	);
 	if (selected === undefined || !Lite.isNegotiated(selected)) {
 		throw new Error(
 			`no common version found; client offered: ${client.versions.map((v) => v.toString(16)).join(", ")}`,

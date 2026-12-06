@@ -567,8 +567,8 @@ pub struct Config {
 
 	/// Restrict the client to specific MoQ protocol version(s).
 	///
-	/// By default, the client offers every supported version except the partial
-	/// `moq-transport-23`, newest first, and lets the server choose.
+	/// By default, the client offers every supported version except the work-in-progress
+	/// `moq-lite-08-wip` and the partial `moq-transport-23`, newest first, and lets the server choose.
 	/// Use this to force a specific version, e.g. `--connect-version moq-lite-02`.
 	/// Can be specified multiple times to offer a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
