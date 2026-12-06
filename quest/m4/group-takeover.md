@@ -119,7 +119,7 @@ parked between frames (waiting for its group's next frame) and fully
 acknowledged. If the stream is mid-frame or the transport cannot prove
 acknowledgment, use the reset path. JS's `Stream.acknowledged()` returns
 `undefined` without send-stream stats. Prove both paths, including with a
-browser publisher. Extend the [subscription state machine checks](/quest/m4/formal-invariants/moq-net-subscribe-machine.md)
+browser publisher. Extend the [subscription state machine checks](/quest/m3/formal-invariants/moq-net-subscribe-machine.md)
 for pause, continuation, and cross-subscription takeover.
 
 Decided 2026-11-13 (maintainer, the pick round of
@@ -134,10 +134,6 @@ and `@moq/net`. Wire: lite-08 paused groups, continuations, a takeover
 marker, and multi-group streams. lite-07 GROUP already carries `Frame Start`
 for a subscription that starts partway through a group. Say how a lite-08
 continuation obtains that position after a pause.
-
-## Required
-
-- [Finalize lite-07](/quest/m2/lite07-finalize.md) - takeover targets lite-08 after lite-07 freezes
 
 ## Related
 

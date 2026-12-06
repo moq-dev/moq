@@ -470,13 +470,13 @@ fn with_pcr(packets: &[u8], ticks: u64) -> Option<Vec<u8>> {
 	let first = packets.first()?;
 	let mut body = Vec::with_capacity(packets.len() * PAYLOAD);
 	let mut flags = Vec::with_capacity(packets.len());
-	for packet in packets {
+	for (index, packet) in packets.iter().enumerate() {
 		if pid(packet) != pid(first) || packet[3] & 0x10 == 0 {
 			return None;
 		}
 		// Only the PES's first packet may start it, and only the flags byte's random access
 		// and discontinuity indicators may be set.
-		if packet != first && packet[1] & 0x40 != 0 {
+		if index != 0 && packet[1] & 0x40 != 0 {
 			return None;
 		}
 		let field = (packet[3] & 0x20 != 0).then(|| &packet[5..5 + usize::from(packet[4])]);
@@ -1222,6 +1222,14 @@ impl Schedule {
 		}
 		self.units.retain(|unit| unit.remaining() > 0);
 		charges
+	}
+
+	/// PIDs whose next packet continues a PES or section already on the wire.
+	pub fn interrupted(&self) -> impl Iterator<Item = u16> {
+		self.units.iter().filter(|unit| unit.sent > 0).filter_map(|unit| {
+			let packet = unit.packets.as_chunks::<{ TsPacket::SIZE }>().0.get(unit.sent)?;
+			(packet[1] & 0x40 == 0).then(|| pid(packet))
+		})
 	}
 
 	/// Drop everything queued and start the grid afresh.
@@ -4236,6 +4244,13 @@ mod tests {
 				"a PES carrying a PCR already is left alone"
 			);
 		}
+	}
+
+	#[test]
+	fn identical_starts_are_separate_units() {
+		let mut packets = audio(100);
+		packets.extend_from_within(..);
+		assert!(with_pcr(&packets, 0).is_none());
 	}
 
 	/// A slot's PCR rides the clock PID's packet when that PID can go out at once, sparing the

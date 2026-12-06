@@ -120,9 +120,9 @@ impl Sequences {
 								true
 							}
 							// openh264 outputs by `profile_idc` alone.
-							None => matches!(parsed.profile_idc, BASELINE | SCALABLE_BASELINE),
+							None => matches!(parsed.profile.value(), BASELINE | SCALABLE_BASELINE),
 						};
-						self.sps[usize::from(parsed.seq_parameter_set_id)] = Some(output);
+						self.sps[usize::from(parsed.id)] = Some(output);
 					}
 				}
 				PPS => {
@@ -161,43 +161,60 @@ impl Sequences {
 	}
 }
 
+/// The start of a NAL unit's RBSP: enough for the three ue(v) ids that open a
+/// PPS or slice, each at most 65 bits, with an emulation prevention byte at most
+/// every third byte, without copying a whole slice.
+fn head(nal: &[u8]) -> Option<Vec<u8>> {
+	let payload = nal.get(1..)?;
+	Some(kodecs_h264::unescape_prefix(&payload[..payload.len().min(64)]).0)
+}
+
 /// A PPS NAL unit's own ID and the ID of the SPS it uses.
 fn pps_ids(nal: &[u8]) -> Option<(u8, u8)> {
-	let mut bits = kodecs_h264::BitReader::ebsp(nal.get(1..)?);
-	let pps = bits.read_ue().ok()?;
+	let rbsp = head(nal)?;
+	let mut bits = kodecs_h264::BitReader::new(&rbsp).ok()?;
+	let pps = bits.read_ue_max(255).ok()?;
 	let sps = bits.read_ue_max(31).ok()?;
-	Some((pps, sps))
+	Some((pps as u8, sps as u8))
 }
 
 /// The `pic_parameter_set_id` of a slice NAL unit.
 fn slice_pps(nal: &[u8]) -> Option<u8> {
-	let mut bits = kodecs_h264::BitReader::ebsp(nal.get(1..)?);
+	let rbsp = head(nal)?;
+	let mut bits = kodecs_h264::BitReader::new(&rbsp).ok()?;
 	// first_mb_in_slice, then slice_type.
-	bits.read_ue::<u32>().ok()?;
-	bits.read_ue::<u32>().ok()?;
-	bits.read_ue().ok()
+	bits.read_ue().ok()?;
+	bits.read_ue().ok()?;
+	Some(bits.read_ue_max(255).ok()? as u8)
 }
 
-/// Parses an SPS NAL unit, or `None` when it is malformed.
-fn parse_sps(nal: &[u8]) -> Option<kodecs_h264::Sps> {
+/// Parses an SPS NAL unit, or `None` when it or its VUI is malformed.
+fn parse_sps(nal: &[u8]) -> Option<kodecs_h264::SpsMetadata> {
 	// The forbidden zero bit set makes no NAL unit openh264 would take.
 	if nal.first()? & 0x80 != 0 {
 		return None;
 	}
-	kodecs_h264::Sps::parse(nal).ok()
+	// The access unit is already whole, so the SPS needs no budget of its own.
+	kodecs_h264::SpsMetadata::parse(nal, usize::MAX)
+		.ok()
+		.filter(|sps| sps.vui.is_ok())
 }
 
 /// Returns the SPS NAL unit `nal` relabelled, when it is one of a Main or High
 /// stream whose pictures come out in decoding order.
-fn relabel_sps(nal: &[u8], sps: &kodecs_h264::Sps) -> Option<Vec<u8>> {
-	let vui = &sps.vui_parameters;
-	let reorder =
-		(sps.vui_parameters_present_flag && vui.bitstream_restriction_flag).then_some(vui.max_num_reorder_frames);
-	if sps.pic_order_cnt_type != 2 && reorder != Some(0) {
+fn relabel_sps(nal: &[u8], sps: &kodecs_h264::SpsMetadata) -> Option<Vec<u8>> {
+	let reorder = sps
+		.vui
+		.as_ref()
+		.ok()?
+		.as_ref()
+		.and_then(|vui| vui.restriction)
+		.map(|restriction| restriction.max_num_reorder_frames);
+	if sps.pic_order_cnt != kodecs_h264::PicOrderCnt::Decode && reorder != Some(0) {
 		return None;
 	}
 
-	match sps.profile_idc {
+	match sps.profile.value() {
 		// The profile is the first payload byte, which is never an emulation
 		// prevention byte, so the rest stays as it is.
 		HIGH => {
@@ -207,7 +224,7 @@ fn relabel_sps(nal: &[u8], sps: &kodecs_h264::Sps) -> Option<Vec<u8>> {
 		}
 		MAIN => {
 			let (&header, payload) = nal.split_first()?;
-			let rbsp = main_as_high(&kodecs_h264::unescape(payload))?;
+			let rbsp = main_as_high(&kodecs_h264::unescape(payload, usize::MAX).ok()?)?;
 			let mut out = Vec::with_capacity(rbsp.len() + 4);
 			out.push(header);
 			kodecs_h264::escape(&rbsp, &mut out);
@@ -286,7 +303,7 @@ impl BitWriter {
 mod tests {
 	use super::*;
 
-	/// The SPS moq-vaapi's encoder writes for 640x360 at 20fps: Main, picture
+	/// The SPS kodecs-vaapi's encoder writes for 640x360 at 20fps: Main, picture
 	/// order count type 0, and a VUI that rules out reordering.
 	const VAAPI_MAIN: &[u8] = &[
 		0x67, 0x4d, 0x00, 0x28, 0x88, 0x89, 0x40, 0x50, 0x17, 0xfc, 0xb8, 0x0b, 0x50, 0x60, 0x10, 0x64, 0x00, 0x00,
@@ -304,8 +321,8 @@ mod tests {
 		relabel_sps(nal, &parse_sps(nal)?)
 	}
 
-	fn parse(nal: &[u8]) -> kodecs_h264::Sps {
-		kodecs_h264::Sps::parse(nal).expect("a valid SPS")
+	fn parse(nal: &[u8]) -> kodecs_h264::SpsMetadata {
+		parse_sps(nal).expect("a valid SPS")
 	}
 
 	/// A Main SPS comes back as Scalable Baseline in High syntax, and says
@@ -313,9 +330,9 @@ mod tests {
 	#[test]
 	fn a_main_sps_gains_the_high_syntax() {
 		let mut before = parse(VAAPI_MAIN);
-		assert_eq!(before.profile_idc, MAIN);
+		assert_eq!(before.profile.value(), MAIN);
 		let after = parse(&sps(VAAPI_MAIN).expect("relabelled"));
-		before.profile_idc = SCALABLE_BASELINE;
+		before.profile = kodecs_h264::Profile::new(SCALABLE_BASELINE);
 		assert_eq!(after, before);
 	}
 
@@ -379,7 +396,7 @@ mod tests {
 			assert_eq!(before.len(), after.len());
 			for (before, after) in before.iter().zip(&after) {
 				match before[0] & 0x1f {
-					SPS => assert_eq!(parse(after).profile_idc, SCALABLE_BASELINE),
+					SPS => assert_eq!(parse(after).profile.value(), SCALABLE_BASELINE),
 					_ => assert_eq!(before, after),
 				}
 			}

@@ -7,45 +7,18 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, within, worker};
 
 use std::net::UdpSocket;
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-uring-credit";
 /// The server's connection window.
 const WINDOW: usize = 32 * 1024;
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring credit test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
-
-/// Await `future`, failing loudly rather than hanging if it never resolves.
-async fn within<T>(handle: &moq_uring::Handle, what: &str, future: impl Future<Output = T>) -> T {
-	let mut deadline = moq_uring::Timer::after(handle, Duration::from_secs(5));
-	let mut future = std::pin::pin!(future);
-	kio::wait(|waiter| {
-		let mut cx = waiter.context();
-		if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-			return Poll::Ready(Some(value));
-		}
-		deadline.poll(waiter).map(|()| None)
-	})
-	.await
-	.unwrap_or_else(|| panic!("timed out waiting for {what}"))
-}
 
 /// Lease at least `want` bytes, returning how many were leased and whether
 /// the FIN follows them.
@@ -85,6 +58,15 @@ fn endpoints(
 	window: usize,
 	stream_window: usize,
 ) -> (quic::Endpoint, quic::Endpoint, quic::client::Config) {
+	endpoints_with_limits(handle, window, stream_window, None)
+}
+
+fn endpoints_with_limits(
+	handle: &moq_uring::Handle,
+	window: usize,
+	stream_window: usize,
+	max_streams: Option<std::num::NonZeroU64>,
+) -> (quic::Endpoint, quic::Endpoint, quic::client::Config) {
 	let certs = support::certs().expect("certificates");
 	let socket = |handle: &moq_uring::Handle| {
 		handle
@@ -92,6 +74,7 @@ fn endpoints(
 			.expect("socket")
 	};
 	let mut server_config = quic::server::Config::new(certs.server(&[ALPN]));
+	server_config.transport.limits.max_streams = max_streams;
 	server_config.transport.limits.receive_window = std::num::NonZeroU64::new(window as u64);
 	server_config.transport.limits.stream_receive_window = std::num::NonZeroU64::new(stream_window as u64);
 	let server = quic::Endpoint::new(
@@ -120,7 +103,7 @@ fn now<F: Future>(future: F) -> Poll<F::Output> {
 
 #[test]
 fn leases_spend_the_connection_window() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("credit") else { return };
 	let handle = worker.handle();
 	// Far smaller than the window: leases must keep replenishing it.
 	let (server, client, dial) = endpoints(&handle, WINDOW, 4096);
@@ -158,7 +141,7 @@ fn leases_spend_the_connection_window() {
 
 #[test]
 fn stuck_window_evicts_the_lower_priority() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("credit") else { return };
 	let handle = worker.handle();
 	// Short of the window, so the first stream cannot keep the second from arriving.
 	let (server, client, dial) = endpoints(&handle, WINDOW, WINDOW / 4 * 3);
@@ -220,7 +203,7 @@ fn stuck_window_evicts_the_lower_priority() {
 fn chunked_writes_stop_at_the_window() {
 	const STREAM_WINDOW: usize = 4096;
 
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("credit") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
@@ -296,7 +279,7 @@ fn chunked_writes_stop_at_the_window() {
 /// receive completion they arrived in, which their credit does not pay for.
 #[test]
 fn tiny_frames_do_not_pin_receive_buffers() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("credit") else { return };
 	let handle = worker.handle();
 	let (server, client, dial) = endpoints(&handle, WINDOW, WINDOW);
 
@@ -343,7 +326,7 @@ fn tiny_frames_do_not_pin_receive_buffers() {
 /// leaves its reliable bytes for a smaller lease.
 #[test]
 fn a_failed_lease_keeps_a_reset_streams_reliable_bytes() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("credit") else { return };
 	let handle = worker.handle();
 	let (server, client, dial) = endpoints(&handle, WINDOW, WINDOW);
 
@@ -399,7 +382,7 @@ fn owns_exactly(bytes: Bytes) -> bool {
 /// other streams keep moving while it is out.
 #[test]
 fn a_held_lease_does_not_stall_the_connection() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("credit") else { return };
 	let handle = worker.handle();
 	let (server, client, dial) = endpoints(&handle, WINDOW, WINDOW);
 
@@ -438,4 +421,39 @@ fn a_held_lease_does_not_stall_the_connection() {
 			lease.release();
 		})
 		.expect("worker");
+}
+
+#[test]
+fn consumed_fin_returns_the_stream_slot() {
+	let Some(mut worker) = worker("credit") else { return };
+	let handle = worker.handle();
+	worker
+		.block_on(async move {
+			for together in [true, false] {
+				let (server, client, dial) =
+					endpoints_with_limits(&handle, WINDOW, WINDOW, std::num::NonZeroU64::new(1));
+				let client = client.connect(&dial, server.local_addr(), "localhost").await.unwrap();
+				let server = server.accept().await.unwrap();
+				let mut send = client.open_uni(Default::default()).await.unwrap();
+				send.write_all(Bytes::from_static(b"abc")).await.unwrap();
+				let mut recv = server.accept_uni().await.unwrap();
+				if together {
+					send.finish().await.unwrap();
+					let mut lease = recv.lease(4).await.unwrap();
+					assert!(lease.is_fin());
+					assert_eq!(lease.copy_to_bytes(3), &b"abc"[..]);
+					lease.release();
+				} else {
+					assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), &b"abc"[..]);
+					send.finish().await.unwrap();
+				}
+				assert!(recv.read_chunk(1).await.unwrap().is_none());
+				let eof = recv.lease(1).await.unwrap();
+				assert!(eof.is_fin() && !eof.has_remaining());
+				eof.release();
+				let next = client.open_uni(Default::default()).await.unwrap();
+				drop((recv, next));
+			}
+		})
+		.unwrap();
 }

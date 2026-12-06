@@ -4,14 +4,12 @@
  * @module
  */
 export {
-	type Bound,
 	type Compression,
 	Consumer,
 	Demand,
 	type FetchGroupOptions,
 	FillGroups,
 	type Finished,
-	type Groups,
 	type Info,
 	type InfoInit,
 	type InfoOptions,

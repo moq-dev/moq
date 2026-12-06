@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Lite from "../lite/index.ts";
-import { createMockTransportPair, type MockTransport } from "../mock.ts";
+import { createMockTransportPair, type MockTransport, manual } from "../mock.ts";
 import { Producer as TrackProducer } from "../track.ts";
 import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Connection, resetShared } from "./pool.ts";
@@ -42,21 +42,39 @@ function stubTransport(stats: { estimatedSendRate?: number }): void {
 	globalThis.WebTransport = stub as unknown as typeof WebTransport;
 }
 
-test("a connection samples the send rate onto the allocator", async () => {
-	stubTransport({ estimatedSendRate: 2_000_000 });
+test("a live reservation follows the transport's send estimate after a null sample", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair(Lite.ALPN_06, {
+		stats: { estimatedSendRate: null, smoothedRtt: 12 },
+	});
+	const stub = function StubWebTransport() {
+		void accept(pair.server, url);
+		return pair.client;
+	};
+	globalThis.WebTransport = stub as unknown as typeof WebTransport;
 
 	const connection = new Connection({ url });
+	const track = new TrackProducer("video", { priority: 60 });
+	const subscriber = track.subscribe();
 	try {
-		await waitUntil(() => connection.status.peek() === "connected");
+		await clock.advance(Duration.ZERO);
+		expect(connection.status.peek()).toBe("connected");
 		const allocator = connection.allocator.peek();
 		if (!allocator) throw new Error("missing allocator");
+		using reservation = allocator.reserve(track.demand(), 4_000_000);
+		await clock.advance(Duration.ZERO);
+		expect(reservation.rate.peek()).toBeUndefined();
 
-		const track = new TrackProducer("video").accept({ priority: 60 });
-		track.subscribe();
-		const reserved = allocator.reserve(track.demand(), 4_000_000);
+		pair.client.stats.estimatedSendRate = 2_000_000;
+		await clock.advance(Duration.millis(100));
+		expect(reservation.rate.peek()).toBe(2_000_000);
 
-		await waitUntil(() => reserved.peek() === 2_000_000);
+		pair.client.stats.estimatedSendRate = 650_000;
+		await clock.advance(Duration.millis(100));
+		expect(reservation.rate.peek()).toBe(650_000);
 	} finally {
+		subscriber.close();
+		track.close();
 		connection.close();
 	}
 });
@@ -74,11 +92,11 @@ test("two publishers on one connection split the estimate by priority", async ()
 		expect(allocator).toBe(second.allocator.peek());
 		if (!allocator) throw new Error("missing allocator");
 
-		const audio = new TrackProducer("audio").accept({ priority: 80 });
+		const audio = new TrackProducer("audio", { priority: 80 });
 		audio.subscribe();
 		const audioShare = allocator.reserve(audio.demand(), 128_000);
 
-		const video = new TrackProducer("video").accept({ priority: 60 });
+		const video = new TrackProducer("video", { priority: 60 });
 		video.subscribe();
 		const videoShare = allocator.reserve(video.demand(), 4_000_000);
 
@@ -102,11 +120,11 @@ test("an idle track on a live connection claims nothing", async () => {
 		const allocator = handle.allocator.peek();
 		if (!allocator) throw new Error("missing allocator");
 
-		const watched = new TrackProducer("watched").accept({ priority: 60 });
+		const watched = new TrackProducer("watched", { priority: 60 });
 		watched.subscribe();
 		const watchedShare = allocator.reserve(watched.demand(), 4_000_000);
 
-		const idle = new TrackProducer("idle").accept({ priority: 60 });
+		const idle = new TrackProducer("idle", { priority: 60 });
 		const idleShare = allocator.reserve(idle.demand(), 4_000_000);
 
 		await waitUntil(() => watchedShare.peek() === 2_000_000);
@@ -148,7 +166,7 @@ for (const kind of silent) {
 			const allocator = connection.allocator.peek();
 			if (!allocator) throw new Error("missing allocator");
 
-			const track = new TrackProducer("video").accept({ priority: 60 });
+			const track = new TrackProducer("video", { priority: 60 });
 			track.subscribe();
 			const reservation = allocator.reserve(track.demand(), 4_000_000);
 			await clock.advance(Duration.millis(350));
@@ -178,7 +196,7 @@ test("a private connection still exposes an allocator", async () => {
 		const allocator = connection.allocator.peek();
 		if (!allocator) throw new Error("missing allocator");
 
-		const track = new TrackProducer("video").accept({ priority: 60 });
+		const track = new TrackProducer("video", { priority: 60 });
 		track.subscribe();
 		const reserved = allocator.reserve(track.demand(), 4_000_000);
 

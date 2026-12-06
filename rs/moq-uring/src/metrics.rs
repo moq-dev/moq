@@ -49,13 +49,13 @@ impl Gauge {
 /// One fixed distribution, updating one bucket per observation.
 #[derive(Default)]
 struct Distribution {
-	buckets: [Counter; 11],
+	buckets: [Counter; BUCKETS],
 	sum: Counter,
 }
 
 impl Distribution {
 	fn record(&self, value: u64) {
-		let bucket = Histogram::BOUNDS
+		let bucket = BOUNDS
 			.iter()
 			.position(|bound| bound.is_none_or(|bound| value <= bound))
 			.unwrap();
@@ -75,36 +75,52 @@ impl Distribution {
 	}
 }
 
+/// How many buckets a [`Histogram`] has, the last one unbounded.
+const BUCKETS: usize = 11;
+
+/// Inclusive bucket bounds, with `None` representing infinity.
+const BOUNDS: [Option<u64>; BUCKETS] = [
+	Some(0),
+	Some(1),
+	Some(2),
+	Some(4),
+	Some(8),
+	Some(16),
+	Some(32),
+	Some(64),
+	Some(128),
+	Some(256),
+	None,
+];
+
 /// Cumulative observations of queue entries per ring enter.
 ///
 /// Like the counters, bucket and sum reads may be a few operations apart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Histogram {
-	/// Cumulative counts at each boundary in [`Self::BOUNDS`].
-	pub buckets: [u64; 11],
-	/// Queue entries across all observations.
-	pub sum: u64,
+	buckets: [u64; BUCKETS],
+	sum: u64,
 }
 
 impl Histogram {
-	/// Inclusive bucket bounds, with `None` representing infinity.
-	pub const BOUNDS: [Option<u64>; 11] = [
-		Some(0),
-		Some(1),
-		Some(2),
-		Some(4),
-		Some(8),
-		Some(16),
-		Some(32),
-		Some(64),
-		Some(128),
-		Some(256),
-		None,
-	];
+	/// Inclusive bucket bounds, with `None` representing infinity, one per bucket.
+	pub fn bounds() -> &'static [Option<u64>] {
+		&BOUNDS
+	}
+
+	/// Cumulative counts at each boundary in [`Self::bounds`].
+	pub fn buckets(&self) -> &[u64] {
+		&self.buckets
+	}
+
+	/// Queue entries across all observations.
+	pub fn sum(&self) -> u64 {
+		self.sum
+	}
 
 	/// The number of enters observed, including those with no entries.
 	pub fn count(&self) -> u64 {
-		self.buckets[10]
+		self.buckets[BUCKETS - 1]
 	}
 }
 
@@ -300,10 +316,10 @@ mod tests {
 		}
 		let snapshot = metrics.snapshot();
 		assert_eq!(snapshot.enters, 9);
-		assert_eq!(snapshot.sqes.buckets, [1, 2, 3, 5, 5, 5, 5, 5, 5, 7, 9]);
+		assert_eq!(snapshot.sqes.buckets(), [1, 2, 3, 5, 5, 5, 5, 5, 5, 7, 9]);
 		assert_eq!(snapshot.sqes.count(), snapshot.enters);
 		assert_eq!(snapshot.cqes.count(), snapshot.enters);
-		assert_eq!(snapshot.sqes.sum, snapshot.submissions);
-		assert_eq!(snapshot.cqes.sum + snapshot.sqes.sum, 9 * 2048);
+		assert_eq!(snapshot.sqes.sum(), snapshot.submissions);
+		assert_eq!(snapshot.cqes.sum() + snapshot.sqes.sum(), 9 * 2048);
 	}
 }

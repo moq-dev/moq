@@ -26,7 +26,3 @@ widen the public API with this re-export. Additive, so it ships in a patch.
 ## Closes
 
 - [#10161](https://github.com/moq-dev/moq/issues/10161)
-
-## Related
-
-- [Text jitter keeps zero](/quest/m3/watch-text-jitter-zero.md) - the other follow-up from the same `toHang` review

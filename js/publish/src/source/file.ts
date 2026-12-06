@@ -1,16 +1,16 @@
+import * as Browser from "@moq/browser";
 import { now } from "@moq/clock";
-import * as Util from "@moq/hang/util";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { InputAudioTrack, InputVideoTrack, VideoSample } from "mediabunny";
 import { hosted } from "../assets.ts";
 import * as MediaClock from "../media-clock.ts";
-import { pace } from "./pace.ts";
+import { decodedStream, pace } from "./pace.ts";
 import { Timeline } from "./timeline.ts";
-import type { Media } from "./types.ts";
+import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the file source reads. */
 export type FileInput = {
-	// Whether to decode the file. Defaults to true. When false the decode stops and `out.source` clears.
+	// Whether to decode the file. Defaults to true. When false the decode stops and `out.state` turns `off`.
 	enabled: Getter<boolean>;
 };
 
@@ -22,7 +22,9 @@ export interface FileProps extends Inputs<FileInput> {
 
 /** Signals the file source derives. */
 export type FileOutput = {
-	// The sources decoded from the file, undefined while disabled or undecodable.
+	// The decode's phase: `prompting` while the file is probed, `ended` with the error if it can't be decoded.
+	state: Getter<State>;
+	// The sources decoded from the file, otherwise undefined.
 	source: Getter<Media | undefined>;
 };
 
@@ -50,8 +52,10 @@ export class File {
 	/** The file to decode. Written by {@link prompt}, or set it directly. */
 	readonly file: Signal<globalThis.File | undefined>;
 
+	readonly #state = new Phase();
 	readonly #out = {
-		source: new Signal<Media | undefined>(undefined),
+		state: this.#state.state,
+		source: this.#state.source,
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<FileOutput> = this.#out;
@@ -69,9 +73,26 @@ export class File {
 			if (!values) return;
 			const [file] = values;
 
-			this.#decode(file, effect).catch((err) => {
+			this.#state.set({ kind: "prompting" });
+			effect.cleanup(() => this.#state.set(OFF));
+			const signal = effect.abort;
+			// The live tracks whose decode failed. One failing ends only itself; the file ends once all have.
+			const failed = new Set<keyof Media>();
+			const onError = (err: unknown, track?: keyof Media) => {
+				if (signal.aborted) return;
 				console.error("Failed to decode file:", err);
-			});
+				const state = this.#state.state.peek();
+				if (state.kind === "live" && track) {
+					failed.add(track);
+					const tracks = (["video", "audio"] as const).filter((kind) => state.media[kind]);
+					if (!tracks.every((kind) => failed.has(kind))) return;
+				}
+				this.#state.set(ended(err));
+			};
+			const decode = file.type.startsWith("image/")
+				? this.#decodeImage(file, effect, onError)
+				: this.#decodeMedia(file, effect, onError);
+			decode.catch(onError);
 		});
 	}
 
@@ -90,17 +111,7 @@ export class File {
 		input.click();
 	}
 
-	async #decode(file: globalThis.File, effect: Effect) {
-		// Only images are routed by MIME type. Everything else goes to the demuxer, which sniffs the
-		// container itself and so still works for the files browsers report with an empty type.
-		if (file.type.startsWith("image/")) {
-			await this.#decodeImage(file, effect);
-		} else {
-			await this.#decodeMedia(file, effect);
-		}
-	}
-
-	async #decodeImage(file: globalThis.File, effect: Effect) {
+	async #decodeImage(file: globalThis.File, effect: Effect, onError: (error: unknown, track?: keyof Media) => void) {
 		const signal = effect.abort;
 
 		const bitmap = await createImageBitmap(file);
@@ -109,7 +120,7 @@ export class File {
 
 		// One frame, then nothing until teardown ends the stream.
 		let sent = false;
-		const frames = new ReadableStream<VideoFrame>(
+		const frames = decodedStream<VideoFrame>(
 			{
 				async pull(controller) {
 					if (sent && !signal.aborted) {
@@ -125,13 +136,13 @@ export class File {
 					controller.enqueue(new VideoFrame(bitmap, { timestamp }));
 				},
 			},
-			{ highWaterMark: 0 },
+			(err) => onError(err, "video"),
 		);
 
-		effect.set(this.#out.source, { video: { frames, frameRate: IMAGE_FRAME_RATE } }, undefined);
+		this.#state.set({ kind: "live", media: { video: { frames, frameRate: IMAGE_FRAME_RATE } } });
 	}
 
-	async #decodeMedia(file: globalThis.File, effect: Effect) {
+	async #decodeMedia(file: globalThis.File, effect: Effect, onError: (error: unknown, track?: keyof Media) => void) {
 		const signal = effect.abort;
 		// Keep the picker and image path available without downloading the media demuxers.
 		const { ALL_FORMATS, AudioSampleSink, BlobSource, Input, VideoSampleSink } = await import("mediabunny");
@@ -151,7 +162,7 @@ export class File {
 		// Install the WebCodecs polyfill before probing: canDecode() reports false when AudioDecoder
 		// is missing rather than throwing, so probing first would drop the audio track on an engine
 		// the polyfill could have covered. A no-op wherever WebCodecs is native.
-		if (audio) await Util.Libav.polyfill(hosted.url);
+		if (audio) await Browser.Libav.polyfill(hosted.url);
 
 		// A codec this browser can't decode drops just its own track: the other one is usually still
 		// publishable, and a video-only publish beats failing outright.
@@ -161,7 +172,11 @@ export class File {
 			throw new Error(`Cannot publish "${file.name}": no decodable audio or video track.`);
 		}
 
-		const duration = await input.computeDuration();
+		// Pace from the first published sample rather than zero: an MPEG-TS PTS, for one, starts
+		// wherever the recording did, and audio priming can start before zero. One origin for both
+		// tracks keeps their offset.
+		const published = [videoOk ? video : null, audioOk ? audio : null].filter((track) => track !== null);
+		const [start, end] = await Promise.all([input.getFirstTimestamp(published), input.computeDuration(published)]);
 
 		// The encoder sizes its bitrate off this, and a file's real cadence beats assuming 30fps.
 		const frameRate =
@@ -176,13 +191,15 @@ export class File {
 		// the first samples already overdue, so playback would open with a catch-up burst.
 		//
 		// One timeline for both tracks, so they restart together and stay in sync across loops.
-		const timeline = new Timeline(now(), duration);
+		const timeline = new Timeline(now(), { start, end });
 
 		const source: Media = {
 			video:
 				video && toFrame
 					? {
-							frames: pace(new VideoSampleSink(video), timeline, toFrame, signal),
+							frames: pace(new VideoSampleSink(video), timeline, toFrame, signal, (err) =>
+								onError(err, "video"),
+							),
 							frameRate,
 						}
 					: undefined,
@@ -194,6 +211,7 @@ export class File {
 								timeline,
 								(sample) => sample.toAudioData(),
 								signal,
+								(err) => onError(err, "audio"),
 							),
 							// A file is whatever the user picked, so it carries no kind and the encoder
 							// leaves the Opus tuning to the browser.
@@ -203,12 +221,13 @@ export class File {
 		};
 
 		if (signal.aborted) return;
-		effect.set(this.#out.source, source, undefined);
+		this.#state.set({ kind: "live", media: source });
 	}
 
 	/** Stop decoding and release the file. */
 	close() {
 		this.#signals.close();
+		this.#state.set(OFF);
 	}
 }
 

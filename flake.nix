@@ -121,6 +121,23 @@
           }
         );
 
+        # rpm 6.1.0 callocs its string pool without constructing the pool's
+        # std::shared_mutex, so on Darwin any query that builds a dependency
+        # set (--provides, -l) aborts with "mutex lock failed". Backport the
+        # upstream fix for 6.1.0 only, so a bump past it drops the patch on its
+        # own; Linux keeps the cached build.
+        rpm = pkgs.rpm.overrideAttrs (
+          old:
+          pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isDarwin && old.version == "6.1.0") {
+            patches = (old.patches or [ ]) ++ [
+              (pkgs.fetchpatch {
+                url = "https://github.com/rpm-software-management/rpm/commit/c1fe256483b4802af27c2fe67a31443ac4045bd4.patch";
+                hash = "sha256-Kb9umLIxIJcp8VTx8+kVPTiHLjCiYWQSSqf4tkI1Cl4=";
+              })
+            ];
+          }
+        );
+
         # Rust dependencies
         rustDeps =
           with pkgs;
@@ -806,6 +823,27 @@
             in
             pkgs.runCommand "package-source-assets" { } ''
                 test -f "${moq-video.src}/src/frame/nv12_resize.ptx"
+              touch "$out"
+            '';
+
+          # nix/target-features.nix matches what the pinned rustc enables.
+          rust-target-features =
+            let
+              table = import ./nix/target-features.nix;
+              lines = pkgs.lib.concatStringsSep "\n" (
+                pkgs.lib.mapAttrsToList (t: fs: "${t} ${pkgs.lib.concatStringsSep "," fs}") table
+              );
+            in
+            pkgs.runCommand "rust-target-features" { nativeBuildInputs = [ rust-stable ]; } ''
+              while read -r target want; do
+                got=$(rustc --print cfg --target "$target" | sed -n 's/^target_feature="\(.*\)"$/\1/p' | sort | paste -sd,)
+                if [ "$got" != "$want" ]; then
+                  echo "nix/target-features.nix: $target lists $want, rustc enables $got" >&2
+                  exit 1
+                fi
+              done <<'EOF'
+              ${lines}
+              EOF
               touch "$out"
             '';
         }

@@ -118,7 +118,7 @@ impl Content {
 		// Retained bytes/frame limits remain per delivery. Combining valid disjoint
 		// ranges must not introduce a stricter aggregate admission policy.
 		if size > MAX_CACHE_BYTES || inflated.is_some_and(|size| size > MAX_CACHE_BYTES) {
-			return Err(Error::FrameTooLarge);
+			return Err(Error::Stream(StreamError::FrameTooLarge));
 		}
 		let shared = match input {
 			Input::Whole(payload) => frame::Shared::from_payload(payload),
@@ -148,12 +148,14 @@ impl Content {
 		self.frame_charge.fetch_add(bytes, Ordering::Relaxed);
 	}
 
-	pub(in crate::model) fn forget_frame(&self, key: Key, address: usize, charge: u64) {
+	/// Release a dropped frame's `charge`, and the row at `key` if `owns` finds the row is
+	/// that frame's rather than a successor's.
+	pub(in crate::model) fn forget_frame(&self, key: Key, owns: impl FnOnce(&frame::SharedWeak) -> bool, charge: u64) {
 		self.frame_charge
 			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| total.checked_sub(charge))
 			.expect("canonical frame charge underflow");
 		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-		if state.get(&key).is_some_and(|row| row.content.address() == address) {
+		if state.get(&key).is_some_and(|row| owns(&row.content)) {
 			remove(&mut state, &key, &self.bill);
 		}
 	}

@@ -15,7 +15,7 @@ use crate::{
 	transport,
 };
 
-pub mod validation_token;
+pub(crate) mod validation_token;
 
 /// Parameters governing incoming connections
 ///
@@ -30,7 +30,7 @@ pub struct Config {
 	pub(crate) crypto: Arc<dyn crypto::ServerConfig>,
 
 	/// Configuration for sending and handling validation tokens
-	pub validation_token: validation_token::Config,
+	pub(crate) validation_token: validation_token::Config,
 
 	/// Duration after a retry token was issued for which it's considered valid, 15 seconds by
 	/// default
@@ -73,7 +73,7 @@ pub struct Config {
 	/// handshake data to be retransmitted.
 	///
 	/// The default value is 10 MiB. Early-data packets are discarded.
-	pub incoming_buffer_size: u64,
+	pub(crate) incoming_buffer_size: u64,
 
 	/// Maximum number of received bytes to buffer collectively for all incoming connection attempts
 	///

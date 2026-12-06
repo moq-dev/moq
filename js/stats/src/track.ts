@@ -47,6 +47,7 @@ export function prefixTrack(path: string): string {
 
 /** The track for one counter run of a bucket: `<bucket>/bucket.<epoch>.json`. */
 export function bucketTrack(bucket: string, epoch: string): string {
+	if (!epoch || epoch.includes("/")) throw new Error("expected a nonempty epoch without slashes");
 	return keyed(bucket, `bucket.${epoch}.json`);
 }
 

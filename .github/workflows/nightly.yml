@@ -25,7 +25,7 @@ name: Nightly
 # nightly it competes with nothing, and a regression surfaces a day late against
 # a budget that still means something. The recorded-trace replays are the
 # exception: deterministic and seconds long, so `just ci` gates every diff that
-# can move them, and audio-quality.yml reruns them here.
+# can move them, and the `gate` job below reruns them over every package.
 #
 # `Mesh replay` runs real relays meshed over shaped links through link reopens, a
 # crash, and a roll between the newest release and this commit, about ten minutes a
@@ -107,9 +107,6 @@ jobs:
 
   cpp:
     uses: ./.github/workflows/cpp.yml
-
-  audio-replay:
-    uses: ./.github/workflows/audio-quality.yml
 
   oss-scanner:
     uses: ./.github/workflows/oss-scanner.yml
@@ -424,7 +421,7 @@ jobs:
     runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
     environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.recipe == 'test steady' && 115 || 90 }}
     strategy:
       fail-fast: false
       matrix:
@@ -438,9 +435,8 @@ jobs:
         # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
         # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.
         # `test route-sweep` checks random lite-07 meshes against the route rules from a fresh seed; PRs run a fixed 8.
-        # It also runs the multicast prototype's and router's ignored sweeps.
-        # `test route-bench` prints the route benchmarks' tables (multicast bake-off and router, warmth, node layers);
-        # the bake-off's growth alone took 15 to 25 minutes on this runner, too long to share route-sweep's hour.
+        # It also runs the multicast router's ignored sweeps.
+        # `test route-bench` prints the route benchmarks' tables (multicast router, warmth) in a job of its own.
         # `test route-race` races a lite-07 relay's session tasks in seeded orders from a fresh seed; PRs run a fixed 16.
         # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
         # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.
@@ -453,8 +449,9 @@ jobs:
         # virtual camera, a module load no pull request job should make.
         # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
         # `rs sweep` runs kio's suite under its adversarial sim schedules with the lost-wakeup probe.
-        # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes and fails on
-        # a heap slope after warm-up, too long for a pull request (see test/steady).
+        # `test steady` runs one passthrough broadcast at 60 groups/s for 15 minutes over lite-07,
+        # then over lite-06, and fails on a heap slope after warm-up, too long for a pull request
+        # (see test/steady).
         recipe: ["gh test-integration", "rs sweep", "rs doctest --workspace", "test drill-sensitivity", "rs uring", "test drain", "test json-properties", "test resume-model", "test route-sweep", "test route-bench", "test route-race", "rs quic-sim", "rs rung-disable", "test drill impaired", "rs cli-export", "rs hls-conformance", "rs quic-stress", "rs audio-devices", "rs multicast", "rs render-sw", "test qmux", "rs v4l2", "js worklet-matrix", "test steady"]
         include:
           # Miri interprets kio's and moq-net's in-memory unsafe and kuic-sock's and moq-uring's
@@ -511,10 +508,11 @@ jobs:
           # The runner user is not in the video group.
           sudo chmod a+rw /dev/video*
       # Inside the job's timeout, so a recipe that overruns fails the job, where the
-      # failure-based triage sees it, instead of cancelling it.
+      # failure-based triage sees it, instead of cancelling it. `test steady` builds, then
+      # samples for about 31 minutes, so it and its job get longer.
       - name: Test
         id: test
-        timeout-minutes: 55
+        timeout-minutes: ${{ matrix.recipe == 'test steady' && 80 || 55 }}
         run: nix develop --command just ${{ matrix.recipe }}
         env:
           NEXTEST_PROFILE: ci
@@ -537,10 +535,13 @@ jobs:
       fail-fast: false
       matrix:
         # The largest model gets a runner of its own, as do the warm model
-        # (its configs take about an hour together) and the credit models
-        # (about 35 minutes); the `rest` leg takes every other config, so a
-        # new one is checked without editing this list. A new leg goes last,
-        # since each leg's cache key holds its index.
+        # (its configs take about an hour together), the credit models
+        # (about 35 minutes), and the four large subscribe configs over two legs
+        # (about 100 minutes each here, past one leg's limit together;
+        # SubscribeDedupThree's estimate is scaled from a local run); the
+        # `rest` leg takes every other config, so a new one is checked without
+        # editing this list. A new leg goes last, since each leg's cache key
+        # holds its index.
         # sh/gh/nightly.test.py fails on a path that no longer exists.
         include:
           - name: resume
@@ -548,9 +549,13 @@ jobs:
           - name: warm
             paths: rs/moq-net/verify/warm
           - name: rest
-            paths: ":!rs/moq-net/verify/resume :!rs/moq-net/verify/warm :!rs/moq-net/verify/credit"
+            paths: ":!rs/moq-net/verify/resume :!rs/moq-net/verify/warm :!rs/moq-net/verify/credit :!rs/moq-net/verify/subscribe/SubscribeAccounting.cfg :!rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg :!rs/moq-net/verify/subscribe/SubscribeDedup.cfg :!rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg"
           - name: credit
             paths: rs/moq-net/verify/credit
+          - name: subscribe
+            paths: rs/moq-net/verify/subscribe/SubscribeAccounting.cfg rs/moq-net/verify/subscribe/SubscribeAccountingPlainReset.cfg rs/moq-net/verify/subscribe/SubscribeDedup.cfg
+          - name: subscribe dedup three
+            paths: rs/moq-net/verify/subscribe/SubscribeDedupThree.cfg
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -933,7 +938,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, fmp4, mkv, ts, flv, cmaf, annexb, catalog, sock_cmsg, uring_cmsg, qmux, token, jwk]
+        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, fmp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc]
         # A whole session runs at 50 to 90 inputs a second, and its coverage still climbs
         # after five minutes, so it gets fifteen.
         include:

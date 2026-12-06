@@ -12,7 +12,7 @@ import { withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { Subscriber as TrackSubscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
-import { ALPN_06, ALPN_07_WIP, Version } from "./version.ts";
+import { ALPN_06, ALPN_07, Version } from "./version.ts";
 
 const url = new URL("https://localhost:4443/test");
 
@@ -31,7 +31,7 @@ async function received(reader: TrackSubscriber, count: number): Promise<bigint[
 // `a_widened_reader_gets_what_was_skipped`.
 for (const [version, alpn] of [
 	[Version.DRAFT_06, ALPN_06],
-	[Version.DRAFT_07, ALPN_07_WIP],
+	[Version.DRAFT_07, ALPN_07],
 ] as const) {
 	test(`a widened reader gets what was skipped on ${alpn}`, async () => {
 		// Staleness also reads the wall clock, so a loaded host stalling past a budget between steps
@@ -51,7 +51,7 @@ for (const [version, alpn] of [
 
 		const [client, server] = await Promise.all([
 			connect({ url, transport: pair.client }),
-			accept({ transport: pair.server, url, version, publish: origin.consume() }),
+			accept({ transport: pair.server, url, publish: origin.consume() }),
 		]);
 		const remote = wireOf(client).consume(Path.from("room"));
 		// Group 5 ends at 6s, a full 3s behind the 9s edge.
@@ -59,10 +59,14 @@ for (const [version, alpn] of [
 		expect(await received(reader, 4)).toEqual([6n, 7n, 8n, 9n]);
 
 		reader.update(withMax({ delay: { max: Duration.millis(6500) } }));
-		// Lite-07 carries the live join, and widening only its max keeps where it started, past the
-		// groups the narrow max expired. A lite-06 hop carries only the max, so the join reaches back
-		// to the oldest group and takes the publisher's re-offer.
-		if (version === Version.DRAFT_06) expect(await received(reader, 4)).toEqual([2n, 3n, 4n, 5n]);
+		// Lite-07 starts the join at the oldest group, naming the groups the narrow max expired old, so
+		// the widened reader asks for them again. A lite-06 hop carries only the max, so the join reaches
+		// back to the oldest group and takes the publisher's re-offer, which the publisher judges.
+		// Lite-07's recovery lands its groups oldest first, and this reader hands out each as it lands,
+		// before the next one bounds its reach, where Rust's takes them together and finds 0 and 1 stale
+		// (https://github.com/moq-dev/moq/issues/10346): asserted, so a fix shows up here.
+		const widened = version === Version.DRAFT_07 ? [0n, 1n, 2n, 3n, 4n, 5n] : [2n, 3n, 4n, 5n];
+		expect(await received(reader, widened.length)).toEqual(widened);
 		// Ending the track flushes anything else the publisher would send: nothing, not even a repeat.
 		producer.finish();
 		producer.close();
@@ -79,7 +83,7 @@ for (const [version, alpn] of [
 
 for (const [version, alpn] of [
 	[Version.DRAFT_06, ALPN_06],
-	[Version.DRAFT_07, ALPN_07_WIP],
+	[Version.DRAFT_07, ALPN_07],
 ] as const) {
 	const recovers = version === Version.DRAFT_07;
 	test(`a widened maxDelay ${recovers ? "recovers" : "keeps dropped"} the groups reported stale on ${alpn}`, async () => {
@@ -101,7 +105,7 @@ for (const [version, alpn] of [
 
 		const [client, server] = await Promise.all([
 			connect({ url, transport: pair.client }),
-			accept({ transport: pair.server, url, version, publish: origin.consume() }),
+			accept({ transport: pair.server, url, publish: origin.consume() }),
 		]);
 		const remote = wireOf(client).consume(Path.from("room"));
 		const reader = remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(1500) } }));
@@ -131,7 +135,7 @@ for (const [version, alpn] of [
 
 test("a widening recovers the stale groups for a bounded lite-07 reader", async () => {
 	using _clock = manual();
-	const pair = createMockTransportPair(ALPN_07_WIP);
+	const pair = createMockTransportPair(ALPN_07);
 	const origin = new OriginProducer();
 	const publication = origin.route(Path.from("room"));
 	const broadcast = publication.broadcast;
@@ -146,7 +150,7 @@ test("a widening recovers the stale groups for a bounded lite-07 reader", async 
 
 	const [client, server] = await Promise.all([
 		connect({ url, transport: pair.client }),
-		accept({ transport: pair.server, url, version: Version.DRAFT_07, publish: origin.consume() }),
+		accept({ transport: pair.server, url, versions: ["moq-lite-07"], publish: origin.consume() }),
 	]);
 	const remote = wireOf(client).consume(Path.from("room"));
 	// A live join reaching back to the oldest group, through group 4: a time start would be history,

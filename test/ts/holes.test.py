@@ -157,6 +157,54 @@ class Cuts(unittest.TestCase):
         self.assertEqual(len(holes.cuts(self.SOURCE, capture, self.FRAME)), 1)
 
 
+class LatestStarts(unittest.TestCase):
+    # The congested path's clip: 25 fps video in 1 s groups from 1.48 s, and MP2 audio of 24 ms
+    # frames from 1.47 s, a frame's fraction ahead of it.
+    VIDEO = [133_200 + i * 3600 for i in range(500)]
+    AUDIO = [132_300 + i * 2160 for i in range(800)]
+
+    @staticmethod
+    def stream(kind: str, pts: list[int]) -> holes.Stream:
+        return holes.Stream(
+            {"codec_type": kind, "time_base": "1/90000"},
+            pts,
+            pts,
+            [True] * len(pts),
+            tuple(Fraction(t, 90_000) for t in (pts[0], pts[-1], pts[-1])),
+        )
+
+    def late(self, video: Fraction, audio: Fraction) -> dict[str, list[str]]:
+        """The reasons for a capture whose video starts at `video` seconds and audio at `audio`."""
+        source = {"0x100": self.stream("video", self.VIDEO), "0x101": self.stream("audio", self.AUDIO)}
+        capture = {"0x100": (video, Fraction(0), Fraction(0)), "0x101": (audio, Fraction(0), Fraction(0))}
+        latest = holes.latest_starts(source, {pid: span[0] for pid, span in capture.items()}, holes.JOIN)
+        found = {pid: holes.late(source[pid].span, capture[pid], latest[pid]) for pid in source}
+        return {pid: reasons for pid, reasons in found.items() if reasons}
+
+    def test_audio_joins_with_the_video(self):
+        # Joined on the keyframe at 4.48 s, 3 s past the video's start: the audio's first frame
+        # from there is at 4.494 s, 3.024 s past its own.
+        self.assertEqual(self.late(Fraction(448, 100), Fraction(4494, 1000)), {})
+
+    def test_a_join_past_its_group_fails(self):
+        self.assertEqual(set(self.late(Fraction(552, 100), Fraction(5502, 1000))), {"0x100", "0x101"})
+
+    def test_audio_a_second_after_the_video_fails(self):
+        # Video joined at 3.48 s, so audio from 4.494 s would leave a second of video without it.
+        self.assertEqual(set(self.late(Fraction(348, 100), Fraction(4494, 1000))), {"0x101"})
+
+    def test_audio_a_frame_after_the_video_join_fails(self):
+        self.assertEqual(set(self.late(Fraction(448, 100), Fraction(4518, 1000))), {"0x101"})
+
+    def test_audio_the_source_starts_late_counts_from_its_own_start(self):
+        source = {
+            "0x100": self.stream("video", self.VIDEO),
+            "0x101": self.stream("audio", [t + 3 * 90_000 for t in self.AUDIO]),
+        }
+        latest = holes.latest_starts(source, {"0x100": Fraction(448, 100)}, holes.JOIN)
+        self.assertEqual(latest["0x101"], Fraction(132_300 + 3 * 90_000, 90_000) + holes.JOIN)
+
+
 class LegacyTimestamps(unittest.TestCase):
     def grade(self, codec, source, capture):
         def stream(pts):

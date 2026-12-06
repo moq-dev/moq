@@ -52,6 +52,8 @@ test("tag runs reach their publishers without workflow_run", async () => {
 	// on `release`, a ref the `publish` Environment admits.
 	const shared = await read("release-shared-ffi");
 	expect(shared.jobs.kotlin.with).toEqual({ "reuse-native": true, publish: "${{ github.event_name == 'push' }}" });
+	// The publish Environment's signing and maven.moq.dev keys reach a called workflow only this way.
+	expect(shared.jobs.kotlin.secrets).toBe("inherit");
 	const ffi = await read("release-kt-ffi");
 	expect(Object.keys(ffi.on).sort()).toEqual(["workflow_call", "workflow_dispatch"]);
 	expect(ffi.jobs.package.environment).toBe("${{ needs.source.outputs.publish == 'true' && 'publish' || '' }}");
