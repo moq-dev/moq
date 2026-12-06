@@ -140,13 +140,19 @@ A missing `.info` is confirmed from a listing of the track directory, as
 key answers a GET of a missing key with 403, which is neither proof of expiry
 nor safe to fail the whole archive on. The listing starts before `.info`, so
 it replaces the GET-first probe at one LIST per unserved track per refresh,
-then one GET once `.info` is listed;
+then one GET once `.info` is listed. A GET that fails after the listing
+showed `.info` (expiry in between) is rechecked with a fresh listing, and the
+track is skipped only when that confirms the key is gone;
 a track already served when its `.info` expires keeps serving from what it
 read, as its objects expire through the existing pruned path.
 
 The producer's resume skips a track directory whose listing holds no `.info`
 and no object (only its `end`, or nothing), as fully expired: it gets no
-recorder state, no finish `end`, and does not hold back `.end`. A track that
+recorder state, no finish `end`, and does not hold back `.end`. Resume still
+notes a surviving `end` there, so a recorder for a returning track deletes it
+before creating `.info`, as it deletes a stored track's `end` today; otherwise
+a returning track that later aborts would replay the stale `end` as its clean
+end. A track that
 left the listing early in a continuous recording otherwise blocks every
 restart once it expires. A directory with objects but no `.info` (the refresh
 gap) keeps failing resume with `Error::NotFound`, since a new recorder would
@@ -172,7 +178,8 @@ On a paused clock in `producer/tests.rs`, using `mock.rs` for PUT counts:
   later refresh finds its `.info` again, including with `Mock::deny_missing`
   so a GET of the missing `.info` would answer 403.
 - Resume and finish on a prefix with one fully expired track directory skip it
-  and write `.end`; one with objects but no `.info` still fails resume.
+  and write `.end`; one with objects but no `.info` still fails resume; a
+  returning track whose directory held only a stale `end` deletes it first.
 - A finish that restarts a producer only to seal a prefix rewrites each stored
   track's `.info` when refresh is on.
 - `producer/backends.rs` runs a refreshing recording on the S3 adapter
