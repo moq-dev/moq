@@ -82,12 +82,14 @@ such as `relay_auth_refresh`, is not attributable this way.
   [perf-recheck.md](https://github.com/moq-dev/moq/blob/ee835bbcde6de70c1da077e6c79134ff5131bce6/quest/m3/release/perf-recheck.md)):
   - Measure the `0.22.0` cut (the cut merge's second parent) against the
     release it replaced (the cut merge's first parent, not `origin/release`
-    after the cut, which is `0.22.0` itself), using `just bench-relay <pre-cut
-    release>` and a two-hop bridge across
+    after the cut, which is `0.22.0` itself). Use `just bench <pre-cut
+    release>` when the pinned `0.22.0` cut commit still uses Criterion so the
+    Rust benchmark comparison is not skipped; use `just bench-relay <pre-cut
+    release>` plus a two-hop bridge across
     [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854)'s parent
-    commit if `swole` has landed. Update `.github/release-perf.md` (last
-    updated 2026-11-17 at `8c9e13577c`), recording each accepted cost with the
-    feature and PR it pays for.
+    commit only if `#9854` landed before the pinned cut commit. Update
+    `.github/release-perf.md` (last updated 2026-11-17 at `8c9e13577c`),
+    recording each accepted cost with the feature and PR it pays for.
   - Triage Nightly
     [45242597151](https://github.com/moq-dev/moq/actions/runs/45242597151)'s
     18 paired regressions (6 relay session benches +12% to +23%, 11 Rust shared
