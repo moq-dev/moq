@@ -41,20 +41,35 @@ Guidance, for the implementer to confirm against the tree:
 - **Count** with [the command](/quest/m3/kuic-perf/compare.md)'s
   instruction half and its bounds, head against the landing's parent
   (`HEAD^` of the squash commit), so the rule, the author's run, and this
-  count agree by construction. No row more than 1% over for a connection
-  that negotiated no extension; control rows unmoved unless the landing
-  touched their code.
+  count agree by construction. No row more than 1% over with every
+  opt-in, off-by-default extension off; control rows unmoved unless the
+  landing touched their code.
 - **Where it runs.** Not a cold build on a hosted runner (landing counts
-  rejected that): run on our own hosts with the shared build caches, so
-  the parent's build is already warm. Measured on the planning host, one
-  side of kuic's counted rows builds in about a minute and counts in about
-  half a minute on 24 threads.
+  rejected that). Instruction builds bypass `mbx`
+  (`sh/rs/instructions.sh`), so the shared build caches cannot serve them;
+  the only warm build is swole's kept worktree on the host that counted the
+  previous landing. So run every landing count serially on one of our own
+  runners, where the parent is usually the last head it built. Measured on
+  the planning host, one side of kuic's counted rows builds in about a
+  minute and counts in about half a minute on 24 threads; a cold side, as
+  after a toolchain or `Cargo.lock` change, is a full fat-LTO build.
 - **A miss** names the PR (from the squash commit's subject), the rows,
   and the functions that moved (Callgrind diff of the symbol builds), and
-  files an m0 quest as [the batch count](/quest/m3/landing-counts/batch-count.md)
-  does, so it holds every release until fixed or accepted by deleting it
-  with the decision recorded. When that batch count later finds the same
-  kuic regression in its range, it is the same quest, not a second one.
+  fails the workflow. Kixel Quest's `quest land` files that red run in
+  m0, the way it files a red release check or Nightly batch suite: today
+  it files only those two, so this quest extends kixel-ai/quest's
+  [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)
+  filer to the landing count (a kixel-ai/quest PR, or an issue there if
+  it cannot land one). The questline's m0 list in `quest/README.md` names
+  the landing count. The quest holds every release until fixed, or until
+  a maintainer accepts it by deleting it with the decision recorded.
+- **One quest per regression.** The batch count later counts the same
+  range. It skips kuic's rows for landings the landing count already
+  judged (passed, filed, or accepted), so an accepted regression whose
+  quest was deleted is never filed again; it still counts kuic for a
+  landing the landing count missed or failed to count.
+  [The batch count](/quest/m3/landing-counts/batch-count.md) carries the
+  same rule.
 - **A failed count** (a bench that won't build, a swole error) is reported
   the same way, naming the landing; it never passes silently.
 - **Hardware stays out.** Byte-identical copies of one bench binary differ

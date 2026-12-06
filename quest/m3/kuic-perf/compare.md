@@ -7,8 +7,8 @@ revision (the head's merge-base with `main` by default), builds both, and
 reports what
 [the rule](/quest/m3/kuic-perf/README.md) asks a PR to record:
 instructions for every counted kuic row, code size, and, when either
-moved, cycles and instruction-cache refills per instruction and paired wall
-clock, with the run's own A/A noise over copies of both sides. It prints the table a PR pastes under `## Validation`, and
+moved, cycles and instruction-cache refills per instruction and paired
+time per iteration, with the run's own A/A noise over copies of both sides. It prints the table a PR pastes under `## Validation`, and
 exits non-zero on a miss. `rs/kuic/AGENTS.md` then names the command where
 it names a procedure today, and `bench/README.md` documents it.
 
@@ -40,13 +40,15 @@ Recommended, for the implementer to confirm:
   always. The hardware pass runs when either moved, or on request, since
   it needs the quiet host and about ten minutes.
 - **It refuses a number it cannot stand behind.** A build that went
-  through `mbx`, a multiplexed event, an A/A outside a sane band (a host
+  through `mbx` or reused a shared target directory, a multiplexed event, an A/A outside a sane band (a host
   that was not quiet), a base that does not build: each is an error naming
   the cause, never a row in the table.
-- **Bounds from the rule, in one place.** No row more than 1% over for a
-  connection that negotiated no extension; the control rows unmoved unless
-  the PR touched their code; cycles and refills per instruction inside the
-  A/A, and wall clock (`task-clock` and the paired relay rounds) too.
+- **Bounds from the rule, in one place.** No row more than 1% over with
+  every opt-in, off-by-default extension off; the control rows unmoved
+  unless the PR touched their code; cycles and refills per instruction
+  inside the A/A, and time per iteration (Criterion's thread-CPU estimate
+  from normal runs, never a fixed-duration run's `task-clock`, and the
+  paired relay rounds) too.
   A miss prints the functions that moved (a Callgrind diff of the
   symbol builds, `cargo bloat`).
 - **Rows a PR adds, and rows only the head can run,** follow the rule in

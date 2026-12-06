@@ -13,7 +13,7 @@ path with no new handshake; a backup path carries traffic only while no
 available path is alive. A connection that did not negotiate multipath
 sends the same bytes as today and runs the one-path route
 ([moq-dev/moq#10049](https://github.com/moq-dev/moq/pull/10049)) with no multipath compiled
-in, within [the epic's baseline](/quest/m3/quic-multipath/README.md) of this
+in, within [the kuic performance rule](/rs/kuic/AGENTS.md) against this
 PR's merge-base: no counted row more than 1% over in instructions, and
 cycles, instruction-cache refills, and timings within noise.
 
@@ -122,7 +122,8 @@ What stays here, already built on the PR and reviewed there:
 
 **The second compiled copy is not free, and this PR is where it arrives.**
 The seam's PR cannot show this cost, so this one gates it, with
-[the epic's baseline](/quest/m3/quic-multipath/README.md) in full:
+[the kuic performance rule](/rs/kuic/AGENTS.md) in full
+([procedure](/quest/m3/kuic-perf/README.md)):
 
 - Each helper the send and receive paths call once gets a second caller
   and LLVM stops inlining it: the one-path route came out 0.5 to 0.8
@@ -172,7 +173,7 @@ the budget from that measurement as a `Maintainer:` decision on this PR,
 write the accepted figure into `rs/kuic/README.md`, and add the rows to the
 counted suites so the series holds it.
 
-**Real crypto.** Hold a connection that did not negotiate to the baseline
+**Real crypto.** Hold a connection that did not negotiate to the rule's bound
 on the `endpoint_tls/*` rows.
 
 Recommended:
@@ -233,7 +234,7 @@ Verify it two ways:
   quest PR 9897 adds, after the driver lands. Extend the frame and
   connection fuzz targets to the new frames.
 
-Measure against [the epic's baseline](/quest/m3/quic-multipath/README.md),
+Measure under [the kuic performance rule](/rs/kuic/AGENTS.md),
 at this PR's merge-base and head: with multipath off, advertised by one
 end only, and negotiated with one path. Off and advertised are the same
 route and both meet the bound; negotiated meets its own budget.

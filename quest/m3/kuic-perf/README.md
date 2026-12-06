@@ -68,8 +68,10 @@ when one attribute moved.
 
 - `sh/rs/instructions.sh compare <base>` counts both sides under Callgrind
   through swole, exactly, from one worktree. The nightly Instructions
-  workflow runs the same script and Kixel Quest files and bisects what it
-  finds (`bench/README.md`).
+  workflow runs the same script and records its counts, but since Kixel
+  Quest's filer and bisector retired on 2026-11-30 nothing files or
+  bisects them until [the batch count](/quest/m3/landing-counts/batch-count.md)
+  lands.
   [Repeatable counts](/quest/m3/repeatable-instruction-counts.md) owns
   determinism.
 - [moq-dev/moq#10025](https://github.com/moq-dev/moq/pull/10025) added
@@ -88,13 +90,16 @@ when one attribute moved.
 **The procedure by hand**, until the command replaces it. Hold the
 benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
 
-1. **Instructions.** From a build that did not go through `mbx`
-   (`MBX_DISABLE=1`), with `VALGRIND_BUG_494162=1` and the `RUSTFLAGS`
-   `sh/rs/instructions.sh` sets:
+1. **Instructions.** With the guards `sh/rs/instructions.sh` sets: no
+   `mbx` and no incremental build, a target directory of its own so no
+   artifact the shim left is reused, and its `RUSTFLAGS`:
 
    ```bash
+   MBX_DISABLE=1 CARGO_INCREMENTAL=0 VALGRIND_BUG_494162=1 \
+   RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
    nix run --inputs-from . swole -- sim "$(git merge-base HEAD origin/main)" -- \
-     --locked -p kuic --features kuic/fuzz \
+     --locked --target-dir "${CARGO_TARGET_DIR:-target}/instructions" \
+     -p kuic --features kuic/fuzz \
      --bench endpoint --bench receive --bench sent_packets --bench streams
    ```
 
@@ -105,23 +110,39 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    head, on its own budget. One side of the 111 rows on `main` (115 with the four that
    #9897's bench-only commits add) builds in a minute
    and counts in half a minute on the measurement host.
-2. **Code size.** `.text` of each kuic bench binary (`size`), and of the
-   send and receive paths' largest functions (`cargo bloat`), both sides.
-3. **Hardware**, when step 1 or 2 moved. Build the benches natively on
-   both sides (`cargo bench --locked -p kuic --features fuzz --no-run`),
-   copy each side's binaries several times for the A/A, and for each of
-   four rows (the large `receive_lease` read, the 16 KiB send, one
-   `connection_blocked` row, `endpoint_handshake`) run every binary under
-   `perf stat` with `--profile-time 2`, ten repetitions, rotating which
-   binary goes first:
-   - Pin every run to one core of one type, the same for all. On the
-     measurement host, `g14` (Ryzen AI 9 HX 370), CPUs 0 to 3 are Zen 5 and
-     4 to 11 are Zen 5c with half the L3.
+2. **Code size.** Build the benches natively, each side from its own
+   worktree into its own target directory and with step 1's `MBX_DISABLE=1`
+   and `CARGO_INCREMENTAL=0`, since two trees sharing one can link each
+   other's library (`cargo bench --locked -p kuic --features fuzz --no-run
+   --target-dir "${CARGO_TARGET_DIR:-target}/kuic-perf-<base|head>"`).
+   Compare `.text` of each kuic bench binary (`size`), and of the send and
+   receive paths' largest functions (`cargo bloat`), both sides.
+3. **Hardware**, when step 1 or 2 moved. Copy step 2's binaries several
+   times a side for the A/A, and for each of four rows (the large
+   `receive_lease` read, `send_write_counted`'s 16 KiB send,
+   `send_write_size/streams_1/bytes_64`, `endpoint_handshake`) run every
+   binary as `perf stat -e <events> -- <binary> --bench --profile-time 2
+   '<row>'` (without `--bench` Criterion runs each row once, in test mode),
+   ten repetitions, rotating which binary goes first.
+   `connection_blocked` is not one of them: it rebuilds a connection and up
+   to 1024 blocked writers every iteration, which `perf stat` counts with
+   the row, so the 64-byte write stands in for the stream calls.
+   - Pin every run to one core of one type, the same for all, with its SMT
+     sibling (`thread_siblings_list` under the CPU's `topology` in sysfs)
+     left idle, since the two share the instruction cache and front end
+     this pass measures. On the measurement host, `g14` (Ryzen AI 9 HX
+     370), CPUs 0 to 3 are Zen 5 and 4 to 11 are Zen 5c with half the L3.
    - No more events a pass than the CPU has counters free: five on `g14`,
      where the NMI watchdog holds the sixth. One more multiplexes them
      all, which `perf stat` shows as a running share under 100%.
-   - Wall clock is each run's `task-clock`, from the same interleaved
-     runs, so base and head alternate and share the A/A.
+   - Time per iteration comes from normal Criterion runs of the same
+     binaries and copies, base and head alternating (`<binary> --bench
+     '<row>'`, no `--profile-time`), compared on Criterion's estimate of
+     thread-CPU time per iteration (the benches measure `ThreadCpu`,
+     `benches/common/mod.rs`). Never the `--profile-time` runs'
+     `task-clock`: Criterion fills that fixed time with fewer iterations of
+     a slower row, so it barely moves. These runs can also time
+     `connection_blocked`, since Criterion times only its routine.
    - Events, user space only: `instructions`, `cycles`, `branch-misses`,
      and for the instruction cache `ic_cache_fill_l2` plus
      `ic_cache_fill_sys`. Two copies of one binary agree on those refills
@@ -139,8 +160,9 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    - Report `stalled-cycles-frontend` (8% between copies) and
      `iTLB-load-misses` (a few per hundred million instructions) without
      judging by them.
-   The four rows took about ten minutes for a base, one copy, and a head;
-   each further copy adds a few minutes.
+   The four rows' counter runs took about ten minutes for a base, one
+   copy, and a head; each further copy, and the timing runs, add a few
+   minutes.
 4. **Relay**, whenever step 3 runs: `just bench-relay <merge-base> quic`,
    the relay workloads over QUIC in paired rounds, one-path traffic on both
    sides, within noise. (`just bench` would also time every workspace
@@ -158,6 +180,6 @@ then [counting each landing against its parent](/quest/m3/kuic-perf/landing.md).
 
 ## Related
 
-- [QUIC multipath](/quest/m3/quic-multipath/README.md) - the first consumer; its plan carries an interim copy of this procedure that the rule replaces
+- [QUIC multipath](/quest/m3/quic-multipath/README.md) - the first consumer; its plan points to `rs/kuic/AGENTS.md` and keeps only its multipath-only notes
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - determinism of the counts the rule relies on
 - [Performance audit](/quest/m3/audit-perf.md) - each release's audit, which reads what this records

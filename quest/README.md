@@ -9,7 +9,8 @@ grouped into milestones ordered by priority.
 
 m0 holds what blocks every release: broken release checks, the regressions
 and flakes a release check or a Nightly batch finds in a suite the release
-checks run (signal-only suites file in m3, below), and any fix that cannot
+checks run, a regression [kuic's landing count](/quest/m3/kuic-perf/landing.md)
+finds (signal-only suites file in m3, below), and any fix that cannot
 wait for its milestone, breaking or not. Porting a fix onto `release` is release work, not a blocker: the fix
 lands on `main` and deletes its m0 quest, and the port's quest goes in m1, so
 it never holds the backport it describes.
