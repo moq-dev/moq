@@ -78,6 +78,93 @@ def _ts_scope_schema_fields(source: str) -> set[str] | None:
     return fields
 
 
+def _dep_tables(manifest: dict) -> dict[str, dict]:
+    """Each dependency table keyed by its target (`""` for plain `[dependencies]`)."""
+    tables = {"": manifest.get("dependencies", {})}
+    for target, spec in manifest.get("target", {}).items():
+        if "dependencies" in spec:
+            tables[target] = spec["dependencies"]
+    return tables
+
+
+def _effective(name: str, spec, workspace_deps: dict) -> dict:
+    """The version, features, and default-features a dependency spec builds with."""
+    spec = {"version": spec} if isinstance(spec, str) else dict(spec)
+    if spec.pop("workspace", False):
+        base = workspace_deps.get(name)
+        base = {"version": base} if isinstance(base, str) else dict(base or {})
+        features = base.get("features", []) + spec.get("features", [])
+        base.update({k: v for k, v in spec.items() if k != "features"})
+        base["features"] = features
+        spec = base
+    return {
+        # A path dependency builds the checked-out crate, so its version requirement never differs.
+        "version": None if "path" in spec else spec.get("version"),
+        "features": sorted(set(spec.get("features", []))),
+        "default-features": spec.get("default-features", True),
+    }
+
+
+def verus_sync(root: Path) -> list[str]:
+    """Verus proof manifests build with their parent crate's non-optional dependencies."""
+    errors: list[str] = []
+    workspace_deps = tomllib.loads((root / "Cargo.toml").read_text()).get("workspace", {}).get("dependencies", {})
+    for main_rel, verus_rel in VERUS_PAIRS:
+        main_path = root / main_rel
+        verus_path = root / verus_rel
+        if not (main_path.is_file() and verus_path.is_file()):
+            errors.append(f"{main_rel} or {verus_rel} is missing; update VERUS_PAIRS")
+            continue
+        main_tables = _dep_tables(tomllib.loads(main_path.read_text()))
+        verus_tables = _dep_tables(tomllib.loads(verus_path.read_text()))
+        for target in sorted(set(main_tables) | set(verus_tables)):
+            where = f" ({target})" if target else ""
+            required = {
+                name: spec
+                for name, spec in main_tables.get(target, {}).items()
+                if not (isinstance(spec, dict) and spec.get("optional"))
+            }
+            actual = {name: spec for name, spec in verus_tables.get(target, {}).items() if name != "vstd"}
+            if missing := sorted(set(required) - set(actual)):
+                errors.append(f"{verus_rel}{where}: missing dependencies from {main_rel}: {', '.join(missing)}")
+            if extra := sorted(set(actual) - set(required)):
+                errors.append(f"{verus_rel}{where}: extra dependencies not in {main_rel}: {', '.join(extra)}")
+            for name in sorted(set(required) & set(actual)):
+                want = _effective(name, required[name], workspace_deps)
+                have = _effective(name, actual[name], workspace_deps)
+                if want != have:
+                    errors.append(f"{verus_rel}{where}: `{name}` builds with {have}, but {main_rel} with {want}")
+    return errors
+
+
+def scope_parity(root: Path) -> list[str]:
+    """Rust moq-auth wire::Scope and JS @moq/auth ScopeSchema expose the same wire JSON fields."""
+    errors: list[str] = []
+    rs_wire = root / "rs/moq-auth/src/wire.rs"
+    js_claims = root / "js/auth/src/claims.ts"
+    rs_fields = _rust_struct_fields(rs_wire.read_text(), "Scope") if rs_wire.is_file() else None
+    js_fields = _ts_scope_schema_fields(js_claims.read_text()) if js_claims.is_file() else None
+    if rs_fields is None:
+        errors.append("rs/moq-auth/src/wire.rs: could not locate `struct Scope` for JS wire parity check")
+    elif js_fields is None:
+        errors.append("js/auth/src/claims.ts: could not locate `ScopeSchema` strictObject for Rust wire parity check")
+    else:
+        rs_only = sorted(rs_fields - js_fields)
+        js_only = sorted(js_fields - rs_fields)
+        if rs_only:
+            errors.append(
+                "moq-auth/js-auth Scope wire drift: Rust wire::Scope has fields missing from "
+                f"js/auth ScopeSchema: {', '.join(rs_only)}"
+            )
+        if js_only:
+            errors.append(
+                "moq-auth/js-auth Scope wire drift: js/auth ScopeSchema has fields missing from "
+                f"Rust wire::Scope: {', '.join(js_only)}"
+            )
+
+    return errors
+
+
 def check(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
 
@@ -134,54 +221,14 @@ def check(root: Path = ROOT) -> list[str]:
                     rel = path.relative_to(root)
                     errors.append(f"{rel}:{lineno}: moq-net library/unit tests must not call `tokio::`; use kio")
 
-    # Verus proof manifests stay in sync with their parent crate's non-optional dependencies.
-    for main_rel, verus_rel in VERUS_PAIRS:
-        main_path = root / main_rel
-        verus_path = root / verus_rel
-        if not (main_path.is_file() and verus_path.is_file()):
-            errors.append(f"{main_rel} or {verus_rel} is missing; update VERUS_PAIRS")
-            continue
-        main_deps = tomllib.loads(main_path.read_text()).get("dependencies", {})
-        verus_deps = tomllib.loads(verus_path.read_text()).get("dependencies", {})
-        required = {
-            dep_name for dep_name, spec in main_deps.items() if not (isinstance(spec, dict) and spec.get("optional"))
-        }
-        actual = set(verus_deps.keys()) - {"vstd"}
-        missing = sorted(required - actual)
-        extra = sorted(actual - required)
-        if missing:
-            errors.append(f"{verus_rel}: missing non-optional dependencies from {main_rel}: {', '.join(missing)}")
-        if extra:
-            errors.append(f"{verus_rel}: extra dependencies not in {main_rel}: {', '.join(extra)}")
-
-    # Rust moq-auth wire::Scope and JS @moq/auth ScopeSchema must expose the same wire JSON fields.
-    rs_wire = root / "rs/moq-auth/src/wire.rs"
-    js_claims = root / "js/auth/src/claims.ts"
-    rs_fields = _rust_struct_fields(rs_wire.read_text(), "Scope") if rs_wire.is_file() else None
-    js_fields = _ts_scope_schema_fields(js_claims.read_text()) if js_claims.is_file() else None
-    if rs_fields is None:
-        errors.append("rs/moq-auth/src/wire.rs: could not locate `struct Scope` for JS wire parity check")
-    elif js_fields is None:
-        errors.append("js/auth/src/claims.ts: could not locate `ScopeSchema` strictObject for Rust wire parity check")
-    else:
-        rs_only = sorted(rs_fields - js_fields)
-        js_only = sorted(js_fields - rs_fields)
-        if rs_only:
-            errors.append(
-                "moq-auth/js-auth Scope wire drift: Rust wire::Scope has fields missing from "
-                f"js/auth ScopeSchema: {', '.join(rs_only)}"
-            )
-        if js_only:
-            errors.append(
-                "moq-auth/js-auth Scope wire drift: js/auth ScopeSchema has fields missing from "
-                f"Rust wire::Scope: {', '.join(js_only)}"
-            )
-
+    errors.extend(verus_sync(root))
+    errors.extend(scope_parity(root))
     return errors
 
 
 def main() -> int:
-    errors = check()
+    # `--scope` runs only the auth Scope parity, for the JS checks that skip the Rust lint.
+    errors = scope_parity(ROOT) if sys.argv[1:] == ["--scope"] else check()
     if errors:
         for err in errors:
             print(f"error: {err}", file=sys.stderr)

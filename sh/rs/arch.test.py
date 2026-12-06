@@ -97,7 +97,7 @@ class ArchLintTest(unittest.TestCase):
             result = self._run(root)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("must not call `tokio::`", result.stderr)
-            self.assertIn("missing non-optional dependencies", result.stderr)
+            self.assertIn("missing dependencies from", result.stderr)
 
     def test_rejects_auth_scope_wire_drift_between_rust_and_js(self):
         scratch = ROOT / ".tmp"

@@ -8,6 +8,18 @@ Repository-specific review rules for `moq`. [RISK.md](RISK.md) defines low, medi
 - **Bounds**: can a peer grow a queue or map here? Hold latest state per key, or bound by credit the peer already spent, never one entry per event.
 - **Models**: when a PR changes a file in a `verify-*` skill's Coverage table (or `js/*/verify/README.md`), run that model and flag unmirrored logic or stale sync commits.
 
+# State
+
+Flag new or changed lifecycle code that breaks these (make bad combinations unrepresentable rather than checking them at runtime):
+
+- **One enum per lifecycle**: phases are one enum/union whose variants carry their data. Flag flags/`Option`/errors beside an enum, duplicated terminal state, `.expect()`/call-order-dependent data, and one-shot handles taken before validation.
+- **Terminal after the work**: mark finished/closed/answered only after fallible work (or record failure as terminal state). Use consuming methods like `finish(self)`. Flag "done" set before a fallible flush/write.
+- **One lock per value**: never guard one value with two locks or split it across atomics. Where a lock-free atomic mirrors locked state to avoid lock nesting, publish it with `Release` before dropping the write guard that wakes waiters, and have paired `poll_*` checks read the same predicate.
+
+# Tests
+
+Flag unit tests waiting on the real clock in any language, including `kio::clock` or `@moq/clock` before a paused, simulated, or `Manual` clock is installed. Only tests driving real sockets, devices, or processes may opt out via `host_time()` / `hostTime()`.
+
 # Not findings
 
 - Detecting a peer's duplicate/reused IDs or a publisher's reused sequences when only the sender's own requests/broadcast suffer.

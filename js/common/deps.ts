@@ -6,7 +6,7 @@
 // the tests pass while a published consumer with a stricter resolver gets `undefined`.
 // Without the preload, a test that waits on the host clock passes silently.
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "@babel/parser";
@@ -69,12 +69,14 @@ function literal(value: unknown): string | undefined {
 	return typeof cooked === "string" ? cooked : undefined;
 }
 
-function visit(value: unknown, found: string[]) {
+function visit(value: unknown, found: string[], types: boolean) {
 	if (Array.isArray(value)) {
-		for (const child of value) visit(child, found);
+		for (const child of value) visit(child, found, types);
 		return;
 	}
 	if (!node(value)) return;
+	// TypeScript erases type-only imports and exports, so they evaluate nothing.
+	if (!types && (value.importKind === "type" || value.exportKind === "type" || value.type === "TSImportType")) return;
 
 	if (
 		value.type === "ImportDeclaration" ||
@@ -101,18 +103,18 @@ function visit(value: unknown, found: string[]) {
 		}
 	}
 
-	for (const child of Object.values(value)) visit(child, found);
+	for (const child of Object.values(value)) visit(child, found, types);
 }
 
-/** The module specifiers referenced by JavaScript or TypeScript source, declarations included. */
-export function specifiers(source: string): string[] {
+/** The module specifiers referenced by JavaScript or TypeScript source, type-only ones unless `types` is false. */
+export function specifiers(source: string, types = true): string[] {
 	const ast = parse(source, {
 		createImportExpressions: true,
 		plugins: ["typescript", "jsx"],
 		sourceType: "unambiguous",
 	});
 	const found: string[] = [];
-	visit(ast, found);
+	visit(ast, found, types);
 	return found;
 }
 
@@ -159,21 +161,22 @@ function resolveLocal(fromFile: string, specifier: string): string | undefined {
 		join(base, "index.ts"),
 		join(base, "index.tsx"),
 	];
-	return candidates.find((candidate) => existsSync(candidate));
+	return candidates.find((candidate) => existsSync(candidate) && statSync(candidate).isFile());
 }
 
 /** Return any side-effectful files reachable from the package's main `.` entry. */
 export function sideEffectLeaks(dir: string, pkg: Manifest): string[] {
 	if (!Array.isArray(pkg.sideEffects) || pkg.sideEffects.length === 0) return [];
-	const mainExport = pkg.exports?.["."];
-	const entryRel = typeof mainExport === "string" ? mainExport : undefined;
-	if (!entryRel) return [];
+	const entryRel = pkg.exports?.["."];
+	if (entryRel === undefined) return [];
+	// The walk needs one source file to start from; fail rather than skip a shape it cannot follow.
+	if (typeof entryRel !== "string") return ['exports["."] is not a single path'];
 
 	const entry = resolve(dir, entryRel);
-	if (!existsSync(entry)) return [];
+	if (!existsSync(entry)) return [`exports["."] names missing ${entryRel}`];
 
 	const forbidden = new Set(pkg.sideEffects.map((file) => resolve(dir, file)));
-	if (forbidden.has(entry)) return [];
+	if (forbidden.has(entry)) return [`. -> ${relative(dir, entry)}`];
 
 	const seen = new Set<string>();
 	const leaks = new Set<string>();
@@ -184,7 +187,7 @@ export function sideEffectLeaks(dir: string, pkg: Manifest): string[] {
 		if (!current || seen.has(current)) continue;
 		seen.add(current);
 
-		for (const specifier of specifiers(readFileSync(current, "utf8"))) {
+		for (const specifier of specifiers(readFileSync(current, "utf8"), false)) {
 			const target = resolveLocal(current, specifier);
 			if (!target) continue;
 			if (forbidden.has(target)) {

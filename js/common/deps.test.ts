@@ -73,6 +73,24 @@ describe("sideEffectLeaks", () => {
 
 			writeFileSync(join(dir, "src/helper.ts"), "export const ok = 1;\n");
 			expect(sideEffectLeaks(dir, pkg)).toEqual([]);
+
+			// Type-only edges are erased, so they evaluate nothing.
+			writeFileSync(
+				join(dir, "src/helper.ts"),
+				'import type { el } from "./element.ts";\nexport type { el } from "./element.ts";\nexport type T = typeof el;\n',
+			);
+			expect(sideEffectLeaks(dir, pkg)).toEqual([]);
+
+			// A directory import resolves to its index file.
+			mkdirSync(join(dir, "src/nested"));
+			writeFileSync(join(dir, "src/nested/index.ts"), 'import "../element.ts";\n');
+			writeFileSync(join(dir, "src/helper.ts"), 'import "./nested";\n');
+			expect(sideEffectLeaks(dir, pkg)).toEqual(["src/nested/index.ts -> src/element.ts"]);
+
+			// The main entry may not be side-effectful itself.
+			expect(sideEffectLeaks(dir, { ...pkg, exports: { ".": "./src/element.ts" } })).toEqual([
+				". -> src/element.ts",
+			]);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
