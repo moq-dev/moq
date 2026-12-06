@@ -8690,6 +8690,18 @@ impl TrackWeak {
 		Some((clamp_combined(subs.terms(), bound)?, subs.len()))
 	}
 
+	/// The widest staleness budget the readers' subscriptions ask (see
+	/// [`subscription::budget`]), bounded by the publisher's max age, without building their
+	/// ranges, or `None` without a subscription. `waiter` wakes once they change.
+	pub(super) fn poll_budget(&self, waiter: &kio::Waiter) -> Option<Duration> {
+		let state = self.state.read();
+		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
+		drop(state);
+		let mut subs = subs.lock();
+		subs.watch(waiter);
+		(subs.len() != 0).then(|| clamp_max_delay(subs.max_delay(), bound))
+	}
+
 	/// The readers' aggregate demand and contribution count, or `None` without one.
 	pub(super) fn subscription(&self) -> Option<(Subscription, usize)> {
 		let state = self.state.read();
@@ -9155,8 +9167,10 @@ impl Consumer {
 		self.with_state(|state| state?.read().owed_from(key, from))
 	}
 
-	/// The newest group this copy holds and how many of its frames it committed: whether it
-	/// moved, for a standby telling a quiet track from a stalled one.
+	/// The newest group this copy holds and how many of its frames it committed, or `None`
+	/// while that group has none: whether it moved, for a standby telling a quiet track from a
+	/// stalled one. A group opened without a frame is no progress, so a route delivering only
+	/// group headers stays stalled.
 	pub(super) fn progress(&self) -> Option<(u64, usize)> {
 		if let Some(serving) = self.serving() {
 			return serving.progress();
@@ -9164,7 +9178,8 @@ impl Consumer {
 		self.with_state(|state| {
 			let state = state?.read();
 			let key = state.latest_group?;
-			Some((key, state.cached_handle(key).map_or(0, |group| group.committed())))
+			let committed = state.cached_handle(key).map_or(0, |group| group.committed());
+			(committed != 0).then_some((key, committed))
 		})
 	}
 

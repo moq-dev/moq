@@ -4545,9 +4545,44 @@ struct TrackIo {
 	held: Option<super::resume::Held>,
 	/// Whether the track had a reader as of the last demand edge.
 	wanted: bool,
-	/// The standby comparing an alternate route with the copy the track reads; see
-	/// [`super::standby`].
+	/// What the front asked the track's standby to watch; see [`super::standby`].
+	watch: Option<Watching>,
+}
+
+/// A track's standby as the front asked for it: on the alternate whose source is `source`
+/// (`None` while its route is still asked), reporting quiet after `patience` doublings.
+struct Watching {
+	source: Option<u64>,
+	patience: u32,
+	/// Open only while the track has a payload subscription: a reader holding the track
+	/// without one, such as a downstream standby's metadata request, subscribes nothing here.
 	standby: Option<super::standby::Standby>,
+}
+
+impl Watching {
+	/// Open the standby on `name`'s metadata copy from `sources` under `budget`.
+	fn open(
+		&self,
+		name: &track::Key,
+		sources: &HashMap<u64, broadcast::Consumer>,
+		budget: Duration,
+		timers: &Deadlines,
+	) -> super::standby::Standby {
+		let meta = track::Key {
+			name: name.name.clone(),
+			meta: true,
+		};
+		// No source yet: the standby reports only quiet, once its patience runs out with the
+		// route still unanswered.
+		let copy = (self.source)
+			.map(|source| {
+				(sources.get(&source))
+					.ok_or(Error::Stream(crate::StreamError::Unroutable))
+					.and_then(|source| source_track(source, &meta))
+			})
+			.transpose();
+		super::standby::Standby::new(copy, budget, self.patience, timers)
+	}
 }
 
 /// The logical track the front answers its readers with.
@@ -5389,13 +5424,24 @@ impl FrontServe {
 					let delivered = copy.latest_key().is_some();
 					return Some(FrontStep::Ended(name.clone(), *source, result, delivered));
 				}
-				if let Some(standby) = &mut io.standby {
+				if let Some(watch) = &mut io.watch {
 					// Judged against the readers' budget as it stands, which their edits move.
-					let budget = super::standby::budget(io.weak.subscription().map(|(demand, _)| demand).as_ref());
-					if let Poll::Ready(verdict) =
-						standby.poll(io.copy.as_ref().map(|(_, copy, _)| copy), budget, waiter)
-					{
-						return Some(FrontStep::Standby(name.clone(), verdict));
+					match io.weak.poll_budget(waiter) {
+						None => watch.standby = None,
+						Some(widest) => {
+							let budget = super::standby::budget(widest);
+							let standby = match &mut watch.standby {
+								Some(standby) => standby,
+								None => watch
+									.standby
+									.insert(watch.open(&name, &self.sources, budget, &self.timers)),
+							};
+							if let Poll::Ready(verdict) =
+								standby.poll(io.copy.as_ref().map(|(_, copy, _)| copy), budget, waiter)
+							{
+								return Some(FrontStep::Standby(name.clone(), verdict));
+							}
+						}
 					}
 				}
 				// Watch the demand edge in whichever direction is unmet (`TrackIo::read`).
@@ -5513,26 +5559,15 @@ impl kio::Task for FrontServe {
 						} => {
 							let Some(io) = self.tracks.get_mut(&name) else { continue };
 							io.ready.wake_by_ref();
-							let budget =
-								super::standby::budget(io.weak.subscription().map(|(demand, _)| demand).as_ref());
-							let meta = track::Key {
-								name: name.name.clone(),
-								meta: true,
-							};
-							// No source yet: the standby reports only quiet, once its patience
-							// runs out with the route still unanswered.
-							let copy = source
-								.map(|source| {
-									(self.sources.get(&source))
-										.ok_or(Error::Stream(crate::StreamError::Unroutable))
-										.and_then(|source| source_track(source, &meta))
-								})
-								.transpose();
-							io.standby = Some(super::standby::Standby::new(copy, budget, patience, &self.timers));
+							io.watch = Some(Watching {
+								source,
+								patience,
+								standby: None,
+							});
 						}
 						Action::Unwatch { track: name } => {
 							if let Some(io) = self.tracks.get_mut(&name) {
-								io.standby = None;
+								io.watch = None;
 							}
 						}
 						Action::Detach { source, drain } => {
@@ -5865,7 +5900,7 @@ impl kio::Task for FrontServe {
 							copy: None,
 							held: None,
 							wanted: false,
-							standby: None,
+							watch: None,
 						},
 					);
 					Event::TrackAssigned {
@@ -9698,7 +9733,7 @@ mod tests {
 				copy: None,
 				held: None,
 				wanted: true,
-				standby: None,
+				watch: None,
 			};
 			let mut subscriber = consumer.subscribe(None).now_or_never().unwrap().unwrap();
 			io.end(Ok(()), None);

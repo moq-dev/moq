@@ -9614,7 +9614,12 @@ fn dial_pinned(url: &str, fingerprint: &str, publish: u32, consume: u32, user_da
 #[test]
 fn announce_route_crosses_a_relay_session() {
 	let source = id(moq_origin_create());
-	let relay = id(unsafe { moq_origin_create_with(&moq_origin_config { proxy: true }) });
+	let relay = id(unsafe {
+		moq_origin_create_with(&moq_origin_config {
+			proxy: true,
+			..Default::default()
+		})
+	});
 	let sink = id(moq_origin_create());
 	let server_cb = Callback::new();
 	let (server, addr, fingerprint) = listen(&server_cb);

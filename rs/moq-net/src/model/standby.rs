@@ -37,13 +37,13 @@ const MAX_OWED: usize = 256;
 /// every header it had ready was read.
 const MAX_GROUPS: usize = 8;
 
-/// The staleness budget a lag is judged against, from the readers' aggregated subscription:
-/// the widest max age they ask, or [`DEFAULT_BUDGET`] for readers asking none or zero.
-pub(super) fn budget(demand: Option<&track::Subscription>) -> Duration {
-	demand
-		.and_then(track::Subscription::max_age)
-		.filter(|max| !max.is_zero())
-		.unwrap_or(DEFAULT_BUDGET)
+/// The staleness budget a lag is judged against, from the widest the readers ask
+/// (`Duration::MAX` for no limit): [`DEFAULT_BUDGET`] for readers asking none or zero.
+pub(super) fn budget(widest: Duration) -> Duration {
+	match widest {
+		Duration::ZERO | Duration::MAX => DEFAULT_BUDGET,
+		widest => widest,
+	}
 }
 
 /// The live edge only, as far back as `budget`: an older frame says nothing of lag.
@@ -617,15 +617,8 @@ mod tests {
 	/// A reader asking no max age, or a zero one, gets the default budget.
 	#[test]
 	fn the_budget_is_the_widest_max_age_or_the_default() {
-		let live = |max| {
-			track::Subscription::default().with_ranges([track::Range::from(track::Start::Live { min: None, max })])
-		};
-		assert_eq!(budget(None), DEFAULT_BUDGET);
-		assert_eq!(budget(Some(&live(None))), DEFAULT_BUDGET);
-		assert_eq!(budget(Some(&live(Some(Duration::ZERO)))), DEFAULT_BUDGET);
-		assert_eq!(
-			budget(Some(&live(Some(Duration::from_secs(5))))),
-			Duration::from_secs(5)
-		);
+		assert_eq!(budget(Duration::MAX), DEFAULT_BUDGET);
+		assert_eq!(budget(Duration::ZERO), DEFAULT_BUDGET);
+		assert_eq!(budget(Duration::from_secs(5)), Duration::from_secs(5));
 	}
 }
