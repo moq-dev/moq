@@ -34,7 +34,6 @@ A `Broadcaster` from `Server::broadcaster` keeps its path followed while it or a
 `Broadcaster::master_playlist` and `Broadcaster::manifest` render the new layout.
 An embedder that answers through `Server::respond` needs no change; one that routes rendition URLs itself must percent-decode the token after splitting the `@{token}` segment from the path.
 Token delimiters such as `/`, `?`, `%`, and `#` are percent-encoded, just like rendition names.
-A session mints a different identity on each server for a publisher that names none, so a fleet of servers behind one name sets `server::Config::named`, which refuses a minted identity with `409 Conflict`, and has publishers name theirs. Enable it only once every relay hop runs moq-lite-07: a moq-lite-06 hop drops the publisher's identity, so the server sees a minted one and refuses the live stream.
 
 ### Segment requests carry a timeline reference
 
