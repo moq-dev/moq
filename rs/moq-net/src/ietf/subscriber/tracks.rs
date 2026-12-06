@@ -961,7 +961,7 @@ impl SubscribeTracks {
 					tracing::debug!(prefix = %crate::path::Rooted(this.origin.root(), prefix), id = %request_id, "subscribe_tracks started");
 					self.state = SubscribeTracksState::Listing {
 						stream,
-						messages: Messages::new(this.session.clone(), this.control.client()),
+						messages: Messages::new(this.session.clone()),
 						established: false,
 						budget: kio::coop::Budget::new(32),
 					};
@@ -1216,7 +1216,7 @@ impl OpenPaused {
 							..TrackState::pending(key.1.to_string(), key.0.clone(), kio::Producer::new(Fill::Done))
 						},
 					);
-					let messages = Messages::new(this.session.clone(), this.control.client());
+					let messages = Messages::new(this.session.clone());
 					let buffered = stream.writer.buffer_message(
 						ietf::Subscribe::ID,
 						&ietf::Subscribe {
@@ -1769,7 +1769,7 @@ impl ServePublish {
 					let upstream = Upstream {
 						token_grant,
 						stream,
-						messages: Messages::new(this.session.clone(), this.control.client()),
+						messages: Messages::new(this.session.clone()),
 						request_id,
 						alias: msg.track_alias,
 						properties: msg.properties,
