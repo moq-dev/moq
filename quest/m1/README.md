@@ -19,10 +19,12 @@ handshake panics below. Decided the same day
 ✅ it adds the additive `moq_mux::Binding::poll_track` and moves every
 first-party holder onto it (rejected: an internal-only fix leaving renditions,
 WHEP, and moq-ffi on a warm path; a lite-07 RESOLVE stream). Refined the same
-day after `/quest-advice` (the PR's `Design change:` comment), still additive
+day after `/quest-advice` (the PR's `Design change:` comments), still additive
 with no wire change: `poll_track` becomes owned, cancel-safe `Binding` openers
-(`subscribe`, `track`, and `open` with an `Opener`) that keep SUBSCRIBE
-pipelined, plus `Binding::poll_closed`. Holders that already follow the path
+(`open` taking a closure returning a `kio::Task` and `subscribe`, with
+`binding::Open` as the only new public type and no `Binding::track`, `Opener`
+trait, or `opener_mut`) that keep SUBSCRIBE pipelined, plus
+`Binding::poll_closed`. Holders that already follow the path
 (`moq play`, the HLS follower and server, moq-ffi requests by identity and
 follows) take `Source::pinned`, so only bare `request(path)` holders hand off.
 

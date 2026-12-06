@@ -397,17 +397,9 @@ impl MoqBroadcastConsumer {
 		start: u64,
 		options: Option<moq_net::group::Fetch>,
 	) -> Result<moq_net::group::Consumer, MoqError> {
-		let fetch = binding.open(
-			name,
-			(
-				move |_: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer| {
-					track.fetch_group(start, options.clone()).into_inner()
-				},
-				|fetching: &mut moq_net::track::Fetching, waiter: &kio::Waiter| {
-					kio::Task::poll(fetching, waiter).map_err(Into::into)
-				},
-			),
-		);
+		let fetch = binding.open(name, move |_, track| {
+			Ok(track.fetch_group(start, options.clone()).into_inner())
+		});
 		self.driver
 			.watch(async {
 				let (_, group) = fetch.await.map_err(map_fetch_mux_error)?;
@@ -506,22 +498,9 @@ impl MoqBroadcastConsumer {
 				let meta = name.clone();
 				let (_, track) = self
 					.binding(None)?
-					.open(
-						&name,
-						(
-							move |broadcast: &moq_net::broadcast::Consumer, _| {
-								broadcast
-									.meta(&meta)
-									.map(|meta| meta.subscribe(subscription.clone()).into_inner())
-							},
-							|subscribing: &mut moq_net::Result<moq_net::meta::Subscribing>, waiter: &kio::Waiter| {
-								match subscribing {
-									Ok(subscribing) => kio::Task::poll(subscribing, waiter).map_err(Into::into),
-									Err(err) => Poll::Ready(Err(err.clone().into())),
-								}
-							},
-						),
-					)
+					.open(&name, move |broadcast, _| {
+						Ok(broadcast.meta(&meta)?.subscribe(subscription.clone()).into_inner())
+					})
 					.await?;
 				Ok(Arc::new(MoqMetaConsumer::new(track, self.driver.clone())))
 			})

@@ -78,6 +78,7 @@
 //! # }
 //! ```
 
+#[cfg(feature = "async")]
 use std::task::{Poll, ready};
 
 use moq_json::Timed;
@@ -374,8 +375,26 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// must skip rather than guess at.
 	#[cfg(feature = "async")]
 	pub async fn from_track(track: moq_net::track::Consumer, config: &JsonConfig) -> crate::Result<Self> {
-		let mut opening = Opening::new(track, config)?;
-		kio::wait(|waiter| opening.poll(waiter)).await
+		let mode = config.mode.clone();
+		let inner = match &mode {
+			Mode::Snapshot => {
+				let resolving = track.info().into_inner();
+				kio::wait(|waiter| resolving.poll_ok(waiter)).await?;
+				Inner::Snapshot(Box::new(moq_json::snapshot::Consumer::new(
+					resolving.track(),
+					Default::default(),
+				)))
+			}
+			Mode::Stream => {
+				let subscriber = track.subscribe(None).await?;
+				Inner::Stream(Box::new(moq_json::stream::Consumer::new(
+					subscriber,
+					Default::default(),
+				)))
+			}
+			other => return Err(crate::Error::UnsupportedMode(other.to_string())),
+		};
+		Ok(Self { inner, mode })
 	}
 
 	/// The mode the publisher chose.
@@ -421,76 +440,30 @@ impl crate::catalog::Entry<'_, JsonConfig> {
 	/// Errors if the entry declares a mode this build doesn't implement.
 	#[cfg(feature = "async")]
 	pub async fn subscribe<T: DeserializeOwned>(&self, source: &crate::Source) -> crate::Result<Consumer<T>> {
-		// A mode this build doesn't read fails here, never as the track failing.
-		if !matches!(self.config().mode, Mode::Snapshot | Mode::Stream) {
-			return Err(crate::Error::UnsupportedMode(self.config().mode.to_string()));
-		}
-		let config = self.config().clone();
-		let (_, consumer) = source
-			.bind(self.config().broadcast.as_ref())?
-			.open(
-				self.config().track(self.name()),
-				(
-					move |_: &moq_net::broadcast::Consumer, track| Opening::<T>::new(track, &config),
-					|opening: &mut crate::Result<Opening<T>>, waiter: &kio::Waiter| match opening {
-						Ok(opening) => opening.poll(waiter),
-						Err(err) => Poll::Ready(Err(err.clone())),
-					},
-				),
-			)
-			.await?;
-		Ok(consumer)
-	}
-}
-
-/// A [`Consumer`] waiting for its subscription: a stream's here, a snapshot's on its first read.
-struct Opening<T> {
-	mode: Mode,
-	state: OpeningState<T>,
-}
-
-enum OpeningState<T> {
-	/// A snapshot reads on demand, so it waits only for the track to answer.
-	Snapshot {
-		resolving: moq_net::track::Resolving,
-		consumer: Option<Box<moq_json::snapshot::Consumer<T>>>,
-	},
-	Stream(Box<moq_net::track::Subscribing>),
-}
-
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-impl<T: DeserializeOwned> Opening<T> {
-	/// Errors if the entry declares a mode this build doesn't implement.
-	fn new(track: moq_net::track::Consumer, config: &JsonConfig) -> crate::Result<Self> {
-		let state = match &config.mode {
-			Mode::Snapshot => OpeningState::Snapshot {
-				resolving: track.info().into_inner(),
-				consumer: Some(Box::new(moq_json::snapshot::Consumer::new(track, Default::default()))),
-			},
-			Mode::Stream => OpeningState::Stream(Box::new(track.subscribe(None).into_inner())),
-			other => return Err(crate::Error::UnsupportedMode(other.to_string())),
-		};
-		Ok(Self {
-			mode: config.mode.clone(),
-			state,
-		})
-	}
-
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Consumer<T>>> {
-		let inner = match &mut self.state {
-			OpeningState::Snapshot { resolving, consumer } => {
-				ready!(resolving.poll_ok(waiter))?;
-				Inner::Snapshot(consumer.take().expect("resolves once"))
+		let binding = source.bind(self.config().broadcast.as_ref())?;
+		let name = self.config().track(self.name());
+		let mode = self.config().mode.clone();
+		let inner = match &mode {
+			Mode::Snapshot => {
+				// A snapshot reads on demand, so it waits only for the track to answer.
+				let (_, track) = binding
+					.open(name, |_, track| {
+						let resolving = track.info().into_inner();
+						Ok(move |waiter: &kio::Waiter| {
+							ready!(resolving.poll_ok(waiter))?;
+							Poll::Ready(moq_net::Result::Ok(resolving.track()))
+						})
+					})
+					.await?;
+				Inner::Snapshot(Box::new(moq_json::snapshot::Consumer::new(track, Default::default())))
 			}
-			OpeningState::Stream(subscribing) => {
-				let track = ready!(subscribing.poll_ok(waiter))?;
+			Mode::Stream => {
+				let (_, track) = binding.subscribe(name, None).await?;
 				Inner::Stream(Box::new(moq_json::stream::Consumer::new(track, Default::default())))
 			}
+			other => return Err(crate::Error::UnsupportedMode(other.to_string())),
 		};
-		Poll::Ready(Ok(Consumer {
-			inner,
-			mode: self.mode.clone(),
-		}))
+		Ok(Consumer { inner, mode })
 	}
 }
 

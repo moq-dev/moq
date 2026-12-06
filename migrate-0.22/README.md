@@ -54,4 +54,4 @@ code block here was compiled; the cut's compile check covers them.
 
 Stubs for the cut's top-level release notes; the maintainer writes the copy.
 
-- Fixed before the cut: first-party `moq_mux::Source` holders (moq-hls, `moq play`, `moq export`, `moq fetch`, WHEP, outbound WHIP, RTMP, moq-ffi) follow a cold on-demand claim onto its job; new `Binding::subscribe`, `track`, and `open`, and `Source::pinned` ([#10521](https://github.com/moq-dev/moq/issues/10521)).
+- Fixed before the cut: first-party `moq_mux::Source` holders (moq-hls, `moq play`, `moq export`, `moq fetch`, WHEP, outbound WHIP, RTMP, moq-ffi) follow a cold on-demand claim onto its job; new `Binding::{open, subscribe, poll_closed}`, `binding::Open`, and `Source::{pinned, settle, closed}` ([#10521](https://github.com/moq-dev/moq/issues/10521)).

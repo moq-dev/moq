@@ -245,7 +245,7 @@ A lazy job's lifecycle, as a viewer of `transcode/alice` sees it through a relay
 So a remote reader of a path a lazy job answers should use `follow(path)`: a
 remote `request(path)` resolves through the claim and is reset once the job's
 own route announces, as in step 2. A holder built on `moq_mux::Source::new` that
-opens tracks through it or its `Binding` (`open`, `subscribe`, or `track`) makes
+opens tracks through it or its `Binding` (`open` or `subscribe`) makes
 that second request itself when its first track fails, as `moq export`,
 `moq fetch`, and the HLS and WebRTC gateways do. A `request(path)` on the worker's own origin
 waits on the claim and resolves onto the job directly.

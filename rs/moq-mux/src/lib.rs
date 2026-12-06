@@ -72,7 +72,7 @@ pub use linger::Linger;
 pub use pace::Pacer;
 pub use source::{Binding, Source};
 
-/// The openers a [`Binding`] hands out, each awaited through [`kio::Pending`].
+/// The track opener a [`Binding`] hands out, awaited through [`kio::Pending`].
 pub mod binding {
-	pub use crate::source::{Open, Opener, Subscribe, Track};
+	pub use crate::source::Open;
 }

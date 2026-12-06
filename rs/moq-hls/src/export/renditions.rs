@@ -196,21 +196,17 @@ impl kio::Task for Hold {
 
 /// Subscribes to a track as demand the export makes for itself rather than for a client, so a
 /// metered source counts no viewer for it.
-struct Unmetered;
+struct Unmetered {
+	track: moq_net::track::Consumer,
+	subscribing: moq_net::track::Subscribing,
+}
 
-impl moq_mux::binding::Opener for Unmetered {
-	type Pending = (moq_net::track::Consumer, moq_net::track::Subscribing);
-	type Output = (moq_net::track::Consumer, moq_net::track::Subscriber);
+impl kio::Task for Unmetered {
+	type Output = moq_net::Result<(moq_net::track::Consumer, moq_net::track::Subscriber)>;
 
-	fn open(&mut self, _: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> Self::Pending {
-		let track = track.unmetered();
-		let subscribing = track.subscribe(moq_net::track::Subscription::default()).into_inner();
-		(track, subscribing)
-	}
-
-	fn poll(&mut self, pending: &mut Self::Pending, waiter: &kio::Waiter) -> Poll<moq_mux::Result<Self::Output>> {
-		let subscriber = std::task::ready!(pending.1.poll_ok(waiter))?;
-		Poll::Ready(Ok((pending.0.clone(), subscriber)))
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		let subscriber = std::task::ready!(self.subscribing.poll_ok(waiter))?;
+		Poll::Ready(Ok((self.track.clone(), subscriber)))
 	}
 }
 
@@ -732,9 +728,15 @@ impl Producer {
 			let Ok(binding) = source.bind(broadcast.as_ref()) else {
 				continue;
 			};
-			let owner = self
-				.fanout
-				.spawn(Hold::Opening(binding.open(track, Unmetered).into_inner()));
+			let owner = self.fanout.spawn(Hold::Opening(
+				binding
+					.open(track, |_, track| {
+						let track = track.unmetered();
+						let subscribing = track.subscribe(moq_net::track::Subscription::default()).into_inner();
+						Ok(Unmetered { track, subscribing })
+					})
+					.into_inner(),
+			));
 			waiting.insert(key, (held, owner));
 		}
 	}

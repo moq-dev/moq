@@ -58,17 +58,7 @@ async fn fetch_group(
 	// Through the binding, which follows a cold claim onto its job.
 	if let Some(start) = start {
 		let (_, group) = binding
-			.open(
-				name,
-				(
-					move |_: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer| {
-						track.fetch_group(start, None).into_inner()
-					},
-					|fetching: &mut moq_net::track::Fetching, waiter: &kio::Waiter| {
-						kio::Task::poll(fetching, waiter).map_err(Into::into)
-					},
-				),
-			)
+			.open(name, move |_, track| Ok(track.fetch_group(start, None).into_inner()))
 			.await?;
 		return Ok((group, None));
 	}

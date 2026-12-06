@@ -154,7 +154,12 @@ enum Capture {
 	/// looks the track up again.
 	Idle,
 	/// The query, through the binding, which follows a cold claim onto its job until it answers.
-	Capturing(moq_mux::binding::Open<Query>),
+	Capturing {
+		opening: moq_mux::binding::Open<Query>,
+		/// The last query that failed, kept since End refuses any later lookup so reads of the
+		/// track still see its failure.
+		failed: Arc<Mutex<Option<(moq_net::broadcast::Consumer, moq_net::track::Resolving)>>>,
+	},
 	/// The query and the broadcast it answered on, pinning that track instance.
 	Ready {
 		broadcast: moq_net::broadcast::Consumer,
@@ -163,30 +168,24 @@ enum Capture {
 }
 
 /// Queries a track's info, answering with the query itself, which pins the instance.
-#[derive(Default)]
 struct Query {
-	/// The last query that failed, and the broadcast it asked, kept since End refuses any later
-	/// lookup: reads of the track go through it and see its failure.
-	failed: Option<(moq_net::broadcast::Consumer, moq_net::track::Resolving)>,
+	broadcast: moq_net::broadcast::Consumer,
+	resolving: Option<moq_net::track::Resolving>,
+	failed: Arc<Mutex<Option<(moq_net::broadcast::Consumer, moq_net::track::Resolving)>>>,
 }
 
-impl moq_mux::binding::Opener for Query {
-	type Pending = Option<(moq_net::broadcast::Consumer, moq_net::track::Resolving)>;
-	type Output = moq_net::track::Resolving;
+impl kio::Task for Query {
+	type Output = moq_net::Result<moq_net::track::Resolving>;
 
-	fn open(&mut self, broadcast: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> Self::Pending {
-		Some((broadcast.clone(), track.info().into_inner()))
-	}
-
-	fn poll(&mut self, pending: &mut Self::Pending, waiter: &kio::Waiter) -> Poll<moq_mux::Result<Self::Output>> {
-		let (_, resolving) = pending.as_ref().expect("answers once");
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		let resolving = self.resolving.as_ref().expect("answers once");
 		let answer = ready!(resolving.poll_ok(waiter));
-		let (broadcast, resolving) = pending.take().expect("answers once");
+		let resolving = self.resolving.take().expect("answers once");
 		Poll::Ready(match answer {
 			Ok(_) => Ok(resolving),
 			Err(err) => {
-				self.failed = Some((broadcast, resolving));
-				Err(err.into())
+				*self.failed.lock().expect("failed lock poisoned") = Some((self.broadcast.clone(), resolving));
+				Err(err)
 			}
 		})
 	}
@@ -200,14 +199,28 @@ impl Handle {
 		loop {
 			match &mut self.capture {
 				Capture::Idle => {
-					self.capture = Capture::Capturing(self.binding.open(name, Query::default()).into_inner());
+					let failed = Arc::new(Mutex::new(None));
+					let slot = failed.clone();
+					let opening = self
+						.binding
+						.open(name, move |broadcast, track| {
+							Ok(Query {
+								broadcast: broadcast.clone(),
+								resolving: Some(track.info().into_inner()),
+								failed: slot.clone(),
+							})
+						})
+						.into_inner();
+					self.capture = Capture::Capturing { opening, failed };
 				}
-				Capture::Capturing(opening) => {
-					self.capture = match ready!(opening.poll_ok(waiter)) {
+				Capture::Capturing { opening, failed } => {
+					let result = ready!(opening.poll_ok(waiter));
+					let failed = failed.lock().expect("failed lock poisoned").take();
+					self.capture = match result {
 						Ok((broadcast, resolving)) => Capture::Ready { broadcast, resolving },
 						// The binding settled on the broadcast the query failed on, so reads go
 						// through that query and see its failure, as any read of the track does.
-						Err(_) => match opening.opener_mut().failed.take() {
+						Err(_) => match failed {
 							Some((broadcast, resolving)) => Capture::Ready { broadcast, resolving },
 							// The lookup itself was refused: the next read tries again.
 							None => {
@@ -1360,7 +1373,7 @@ impl Rendition {
 	pub(crate) fn pinned(&self) -> bool {
 		matches!(
 			self.media.handle.lock().expect("media lock poisoned").capture,
-			Capture::Capturing(_) | Capture::Ready { .. }
+			Capture::Capturing { .. } | Capture::Ready { .. }
 		)
 	}
 

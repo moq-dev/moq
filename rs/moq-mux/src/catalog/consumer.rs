@@ -121,6 +121,14 @@ impl<E: CatalogExt> Subscribing<E> {
 	}
 }
 
+impl<E: CatalogExt> kio::Task for Subscribing<E> {
+	type Output = Result<Consumer<E>, crate::Error>;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		self.poll_ok(waiter)
+	}
+}
+
 impl<E: CatalogExt> Consumer<E> {
 	/// Read `track` as a hang catalog, without waiting for its subscription: a refused
 	/// subscription surfaces on the first read.

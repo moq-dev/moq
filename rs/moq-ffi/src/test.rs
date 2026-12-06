@@ -11695,7 +11695,7 @@ async fn a_lookup_a_read_races_answers_from_where_the_read_moved() {
 		.routed_binding()
 		.unwrap()
 		.expect("a routed broadcast binds its path");
-	let mut read = std::pin::pin!(binding.track("late"));
+	let mut read = std::pin::pin!(binding.subscribe("late", None));
 	let moved = || match binding.poll_broadcast(&kio::Waiter::noop()) {
 		std::task::Poll::Ready(Ok(pin)) => !pin.is_clone(&first),
 		_ => false,

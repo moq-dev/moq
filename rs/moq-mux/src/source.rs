@@ -310,17 +310,9 @@ impl Source {
 		// The catalog track answers through the binding, which settles the broadcast it reads.
 		let (_, catalog) = self
 			.request_catalog()
-			.open(
-				format.track(),
-				(
-					move |_: &moq_net::broadcast::Consumer, track| {
-						crate::catalog::Subscribing::<E>::track(track, format)
-					},
-					|subscribing: &mut crate::catalog::Subscribing<E>, waiter: &kio::Waiter| {
-						subscribing.poll_ok(waiter)
-					},
-				),
-			)
+			.open(format.track(), move |_, track| {
+				Ok(crate::catalog::Subscribing::<E>::track(track, format))
+			})
 			.await?;
 		Ok(catalog)
 	}
@@ -431,8 +423,8 @@ impl Source {
 	/// resolves the catalog broadcast itself; anything else fetches the referenced
 	/// broadcast from the origin, waiting for its first announcement if nothing serves it yet.
 	/// Use it when you need the broadcast handle itself (e.g. to FETCH individual groups) rather
-	/// than a subscription; a reader opening a track on it uses [`Binding::subscribe`],
-	/// [`Binding::track`], or [`Binding::open`] instead, which follow a cold claim onto its job.
+	/// than a subscription; a reader opening a track on it uses [`Binding::subscribe`] or
+	/// [`Binding::open`] instead, which follow a cold claim onto its job.
 	///
 	/// A reference that escapes above the origin root is
 	/// [`Error::EscapingBroadcast`](crate::Error::EscapingBroadcast): the rendition names
@@ -597,8 +589,8 @@ impl Binding {
 		}
 	}
 
-	/// Open track `name` of the bound broadcast with `opener`, answered with the broadcast it
-	/// opened on once the opener's request answers.
+	/// Open track `name` of the bound broadcast with `open`, answered with the broadcast it
+	/// opened on once the returned [`kio::Task`] answers.
 	///
 	/// The first track to answer settles the broadcast: every later read of the binding, and of
 	/// its source, answers that broadcast. Until then, a track failing on a broadcast resolved
@@ -609,15 +601,23 @@ impl Binding {
 	/// again or nothing does, which settles it, the track's own failure is reported. A broadcast
 	/// already settled, or bound with [`Binding::new`], reports its failure at once.
 	///
-	/// The opener starts its request on the track at once, so it is pipelined with the
-	/// broadcast's answer rather than waiting for the track's info. Dropping the returned handle
-	/// drops whatever it has in flight.
-	pub fn open<O: Opener>(&self, name: &str, opener: O) -> kio::Pending<Open<O>> {
+	/// `open` starts its request on the track at once, so it is pipelined with the broadcast's
+	/// answer rather than waiting for the track's info. Dropping the returned handle drops
+	/// whatever it has in flight.
+	pub fn open<P, T, E>(
+		&self,
+		name: &str,
+		open: impl FnMut(&moq_net::broadcast::Consumer, moq_net::track::Consumer) -> crate::Result<P> + Send + 'static,
+	) -> kio::Pending<Open<P>>
+	where
+		P: kio::Task<Output = Result<T, E>>,
+		E: Into<crate::Error>,
+	{
 		kio::Pending::new(Open {
 			binding: self.clone(),
 			name: name.to_string(),
 			lookup: None,
-			opener,
+			open: Box::new(open),
 		})
 	}
 
@@ -627,16 +627,11 @@ impl Binding {
 		&self,
 		name: &str,
 		subscription: impl Into<Option<moq_net::track::Subscription>>,
-	) -> kio::Pending<Open<Subscribe>> {
-		self.open(name, Subscribe(subscription.into()))
-	}
-
-	/// The bound broadcast and its track `name`, once the track's info answers, as
-	/// [`open`](Self::open) does.
-	///
-	/// The track is the instance that answered, whatever its broadcast serves later.
-	pub fn track(&self, name: &str) -> kio::Pending<Open<Track>> {
-		self.open(name, Track)
+	) -> kio::Pending<Open<moq_net::track::Subscribing>> {
+		let subscription = subscription.into();
+		self.open(name, move |_, track| {
+			Ok(track.subscribe(subscription.clone()).into_inner())
+		})
 	}
 
 	/// Ready once the bound broadcast closes for good, or never resolved.
@@ -805,100 +800,37 @@ enum Reasked {
 	Settled,
 }
 
-/// What [`Binding::open`] does with a track: start a request on it, then poll it to an answer.
-///
-/// A pair of closures is one: `(open, poll)`.
-pub trait Opener {
-	/// The request in flight.
-	type Pending;
-	/// What the request answers with.
-	type Output;
-
-	/// Start the request on `track` of `broadcast`.
-	fn open(&mut self, broadcast: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> Self::Pending;
-
-	/// Poll the request until it answers or fails.
-	fn poll(&mut self, pending: &mut Self::Pending, waiter: &kio::Waiter) -> Poll<crate::Result<Self::Output>>;
-}
-
-impl<P, T, F, G> Opener for (F, G)
-where
-	F: FnMut(&moq_net::broadcast::Consumer, moq_net::track::Consumer) -> P,
-	G: FnMut(&mut P, &kio::Waiter) -> Poll<crate::Result<T>>,
-{
-	type Pending = P;
-	type Output = T;
-
-	fn open(&mut self, broadcast: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> P {
-		(self.0)(broadcast, track)
-	}
-
-	fn poll(&mut self, pending: &mut P, waiter: &kio::Waiter) -> Poll<crate::Result<T>> {
-		(self.1)(pending, waiter)
-	}
-}
-
-/// [`Binding::subscribe`]'s opener: a subscription, answered by SUBSCRIBE_OK.
-pub struct Subscribe(Option<moq_net::track::Subscription>);
-
-impl Opener for Subscribe {
-	type Pending = moq_net::track::Subscribing;
-	type Output = moq_net::track::Subscriber;
-
-	fn open(&mut self, _: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> Self::Pending {
-		track.subscribe(self.0.clone()).into_inner()
-	}
-
-	fn poll(&mut self, pending: &mut Self::Pending, waiter: &kio::Waiter) -> Poll<crate::Result<Self::Output>> {
-		pending.poll_ok(waiter).map_err(Into::into)
-	}
-}
-
-/// [`Binding::track`]'s opener: an info query, answered with the track instance that answered.
-pub struct Track;
-
-impl Opener for Track {
-	type Pending = moq_net::track::Resolving;
-	type Output = moq_net::track::Consumer;
-
-	fn open(&mut self, _: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> Self::Pending {
-		track.info().into_inner()
-	}
-
-	fn poll(&mut self, pending: &mut Self::Pending, waiter: &kio::Waiter) -> Poll<crate::Result<Self::Output>> {
-		ready!(pending.poll_ok(waiter))?;
-		Poll::Ready(Ok(pending.track()))
-	}
-}
+/// Starts one request on a track of a broadcast for [`Open`].
+type OpenFn<P> = Box<dyn FnMut(&moq_net::broadcast::Consumer, moq_net::track::Consumer) -> crate::Result<P> + Send>;
 
 /// Opens one track through a [`Binding`]: see [`Binding::open`]. Awaited through
 /// [`kio::Pending`]; dropping it drops the request it has in flight.
-pub struct Open<O: Opener> {
+pub struct Open<P> {
 	binding: Binding,
 	name: String,
-	lookup: Option<Lookup<O::Pending>>,
-	opener: O,
+	lookup: Option<Lookup<P>>,
+	open: OpenFn<P>,
 }
 
-impl<O: Opener> Open<O> {
-	/// The opener, such as to read what it kept from a failed attempt.
-	pub fn opener_mut(&mut self) -> &mut O {
-		&mut self.opener
-	}
-
+impl<P, T, E> Open<P>
+where
+	P: kio::Task<Output = Result<T, E>>,
+	E: Into<crate::Error>,
+{
 	/// The broadcast and the opened value, once the track answers.
-	pub fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<(moq_net::broadcast::Consumer, O::Output)>> {
+	pub fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<(moq_net::broadcast::Consumer, T)>> {
 		loop {
 			let current = match self.lookup.take() {
 				Some(current) => current,
 				None => {
 					let broadcast = ready!(self.binding.poll_broadcast(waiter))?;
-					match broadcast.track(&self.name) {
-						Ok(track) => Lookup::Opening {
-							pending: self.opener.open(&broadcast, track),
-							broadcast,
-						},
-						Err(error) => match self.binding.failed(broadcast, error.into())? {
+					let opened = broadcast
+						.track(&self.name)
+						.map_err(crate::Error::from)
+						.and_then(|track| (self.open)(&broadcast, track));
+					match opened {
+						Ok(pending) => Lookup::Opening { broadcast, pending },
+						Err(error) => match self.binding.failed(broadcast, error)? {
 							Some(asking) => asking,
 							None => continue,
 						},
@@ -906,7 +838,7 @@ impl<O: Opener> Open<O> {
 				}
 			};
 			match current {
-				Lookup::Opening { broadcast, mut pending } => match self.opener.poll(&mut pending, waiter) {
+				Lookup::Opening { broadcast, mut pending } => match pending.poll(waiter) {
 					Poll::Pending => {
 						self.lookup = Some(Lookup::Opening { broadcast, pending });
 						return Poll::Pending;
@@ -918,7 +850,7 @@ impl<O: Opener> Open<O> {
 						// The pin moved while this answered: open on the identity it moved to.
 					}
 					// Poll what follows now, so it registers its wake-up.
-					Poll::Ready(Err(error)) => self.lookup = self.binding.failed(broadcast, error)?,
+					Poll::Ready(Err(error)) => self.lookup = self.binding.failed(broadcast, error.into())?,
 				},
 				Lookup::Asking {
 					from,
@@ -942,8 +874,12 @@ impl<O: Opener> Open<O> {
 	}
 }
 
-impl<O: Opener> kio::Task for Open<O> {
-	type Output = crate::Result<(moq_net::broadcast::Consumer, O::Output)>;
+impl<P, T, E> kio::Task for Open<P>
+where
+	P: kio::Task<Output = Result<T, E>>,
+	E: Into<crate::Error>,
+{
+	type Output = crate::Result<(moq_net::broadcast::Consumer, T)>;
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
 		self.poll_ok(waiter)
@@ -1204,7 +1140,7 @@ mod tests {
 		let source = Source::new(consumer, first.clone());
 		let (broadcast, track) = source
 			.request_catalog()
-			.track("late")
+			.subscribe("late", None)
 			.await
 			.expect("the replacement answers");
 		assert_ne!(
@@ -1354,17 +1290,17 @@ mod tests {
 			.expect("the catalog opens")
 			.expect("the catalog follows onto the job");
 		assert_ne!(source.broadcast().info().identity, claim, "the source holds the job");
-		let (broadcast, track) = source.bind(None).unwrap().track("video").await.unwrap();
+		let (broadcast, mut subscriber) = source.bind(None).unwrap().subscribe("video", None).await.unwrap();
 		assert!(broadcast.is_clone(&source.broadcast()));
-		assert_eq!(first_frame(&mut track.subscribe(None).await.unwrap()).await, "job0");
+		assert_eq!(first_frame(&mut subscriber).await, "job0");
 
 		let sibling = Relative::new("cam").unwrap();
 		let binding = source.bind(Some(&sibling)).unwrap();
-		let (broadcast, track) = kio::clock::timeout(timeout, binding.track("video"))
+		let (broadcast, mut subscriber) = kio::clock::timeout(timeout, binding.subscribe("video", None))
 			.await
 			.expect("the sibling's track opens")
 			.expect("the sibling follows onto its job");
-		assert_eq!(first_frame(&mut track.subscribe(None).await.unwrap()).await, "job1");
+		assert_eq!(first_frame(&mut subscriber).await, "job1");
 		assert!(
 			binding.broadcast().await.unwrap().is_clone(&broadcast),
 			"the binding holds the job"
@@ -1409,7 +1345,7 @@ mod tests {
 		drop(subscribing);
 		wanted(&mut demand, false).await;
 
-		let mut querying = binding.track("audio");
+		let mut querying = binding.open("audio", |_, track| Ok(track.info().into_inner()));
 		assert!(querying.poll_ok(&kio::Waiter::noop()).is_pending());
 		let audio = kio::clock::timeout(timeout, requests.requested_track())
 			.await
@@ -1422,14 +1358,20 @@ mod tests {
 		wanted(&mut demand, false).await;
 	}
 
-	/// The track a binding answers with is the instance that answered, which keeps serving what it
-	/// reached after its broadcast closes and refuses any later lookup.
+	/// A custom opener can answer with the track instance that answered, which keeps serving what
+	/// it reached after its broadcast closes and refuses any later lookup.
 	#[tokio::test(start_paused = true)]
 	async fn a_track_answers_with_its_instance_after_the_broadcast_closes() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let mut requests = broadcast.requests();
 		let source = announced(&broadcast.consume()).await;
-		let mut querying = source.bind(None).unwrap().track("video");
+		let mut querying = source.bind(None).unwrap().open("video", |_, track| {
+			let resolving = track.info().into_inner();
+			Ok(move |waiter: &kio::Waiter| {
+				ready!(resolving.poll_ok(waiter))?;
+				Poll::Ready(moq_net::Result::Ok(resolving.track()))
+			})
+		});
 		assert!(querying.poll_ok(&kio::Waiter::noop()).is_pending());
 
 		let track = requests.requested_track().await.unwrap().accept(None);
@@ -1507,7 +1449,7 @@ mod tests {
 		let source = Source::new(consumer, first.clone());
 		// The read's lookup on the broadcast it leaves starts before the wait, so only the move
 		// can wake it.
-		let mut read = source.request_catalog().track("late");
+		let mut read = source.request_catalog().subscribe("late", None);
 		assert!(futures::poll!(&mut read).is_pending());
 		let closed = tokio::spawn({
 			let source = source.clone();

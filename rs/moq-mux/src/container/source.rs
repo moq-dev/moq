@@ -62,7 +62,7 @@ struct Requesting {
 	binding: crate::Binding,
 	start: Start,
 	/// Opened on the first poll, once the start is configured.
-	subscribing: Option<crate::binding::Open<crate::binding::Subscribe>>,
+	subscribing: Option<crate::binding::Open<moq_net::track::Subscribing>>,
 }
 
 /// A subscription that resolves on first poll, then the live consumer.

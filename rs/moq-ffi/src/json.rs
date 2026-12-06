@@ -285,7 +285,7 @@ pub struct MoqJsonSnapshotConsumer {
 )]
 enum Snapshot {
 	/// Opening through the broadcast's binding, which follows a cold on-demand claim onto its job.
-	Opening(moq_mux::binding::Open<SnapshotOpener>),
+	Opening(moq_mux::binding::Open<SnapshotOpening>),
 	Reading(moq_json::snapshot::Consumer<Value>),
 }
 
@@ -307,19 +307,14 @@ impl Snapshot {
 
 /// Opens a snapshot reader on a track at once, answering when the reader's own subscription
 /// resolves, so it subscribes without first waiting for the track's info.
-struct SnapshotOpener(moq_json::snapshot::consumer::Config);
+struct SnapshotOpening(Option<moq_json::snapshot::Consumer<Value>>);
 
-impl moq_mux::binding::Opener for SnapshotOpener {
-	type Pending = Option<moq_json::snapshot::Consumer<Value>>;
-	type Output = moq_json::snapshot::Consumer<Value>;
+impl kio::Task for SnapshotOpening {
+	type Output = moq_mux::Result<moq_json::snapshot::Consumer<Value>>;
 
-	fn open(&mut self, _: &moq_net::broadcast::Consumer, track: moq_net::track::Consumer) -> Self::Pending {
-		Some(moq_json::snapshot::Consumer::new(track, self.0.clone()))
-	}
-
-	fn poll(&mut self, pending: &mut Self::Pending, waiter: &kio::Waiter) -> Poll<moq_mux::Result<Self::Output>> {
-		ready!(pending.as_mut().expect("answers once").poll_info(waiter))?;
-		Poll::Ready(Ok(pending.take().expect("answers once")))
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		ready!(self.0.as_mut().expect("answers once").poll_info(waiter))?;
+		Poll::Ready(Ok(self.0.take().expect("answers once")))
 	}
 }
 
@@ -341,9 +336,18 @@ impl MoqJsonSnapshotConsumer {
 		config: Option<MoqJsonSnapshotConsumerConfig>,
 	) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
-		let config = config.map(Into::into).unwrap_or_default();
+		let config: moq_json::snapshot::consumer::Config = config.map(Into::into).unwrap_or_default();
 		let snapshot = match broadcast.routed_binding()? {
-			Some(binding) => Snapshot::Opening(binding.open(&name, SnapshotOpener(config)).into_inner()),
+			Some(binding) => Snapshot::Opening(
+				binding
+					.open(&name, move |_, track| {
+						Ok(SnapshotOpening(Some(moq_json::snapshot::Consumer::new(
+							track,
+							config.clone(),
+						))))
+					})
+					.into_inner(),
+			),
 			None => Snapshot::Reading(moq_json::snapshot::Consumer::new(broadcast.inner.track(&name)?, config)),
 		};
 		Ok(Arc::new(Self {

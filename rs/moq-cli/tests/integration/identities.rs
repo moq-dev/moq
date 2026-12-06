@@ -549,12 +549,11 @@ async fn a_player_follows_a_cold_claim_onto_its_jobs() {
 	let snapshot = catalog.next().await.unwrap().unwrap().value;
 	let reference = &snapshot.audio.renditions["audio"];
 	let binding = source.bind(reference.broadcast.as_ref()).unwrap();
-	let (media, track) = kio::clock::timeout(watchdog, binding.track("audio"))
+	let (media, mut subscription) = kio::clock::timeout(watchdog, binding.subscribe("audio", None))
 		.await
 		.expect("the media hung")
 		.expect("the media follows onto its job");
 	assert_ne!(media.info().identity.as_ref(), Some(&routing));
-	let mut subscription = track.subscribe(None).await.unwrap();
 	assert_eq!(read(&mut subscription).await, "job:0");
 	assert_eq!(worker.answered(), ["live/catalog.hang", "live/media"]);
 }

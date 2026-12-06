@@ -1973,19 +1973,13 @@ impl MoqMediaCatalogConsumer {
 				// so a refusal of it fails here.
 				let (_, consumer) = broadcast
 					.binding(None)?
-					.open(
-						hang::catalog::Catalog::DEFAULT_NAME,
-						(
-							move |_: &moq_net::broadcast::Consumer, track| {
-								Some(hang::catalog::Consumer::<hang::catalog::Extra>::new(track, delay))
-							},
-							|consumer: &mut Option<hang::catalog::Consumer<hang::catalog::Extra>>,
-							 waiter: &kio::Waiter| {
-								ready!(consumer.as_mut().expect("answers once").poll_info(waiter))?;
-								Poll::Ready(Ok(consumer.take().expect("answers once")))
-							},
-						),
-					)
+					.open(hang::catalog::Catalog::DEFAULT_NAME, move |_, track| {
+						let mut consumer = Some(hang::catalog::Consumer::<hang::catalog::Extra>::new(track, delay));
+						Ok(move |waiter: &kio::Waiter| {
+							ready!(consumer.as_mut().expect("answers once").poll_info(waiter))?;
+							Poll::Ready(moq_mux::Result::Ok(consumer.take().expect("answers once")))
+						})
+					})
 					.await?;
 				Ok(Arc::new(MoqMediaCatalogConsumer {
 					reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
