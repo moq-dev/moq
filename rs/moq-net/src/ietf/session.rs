@@ -340,6 +340,7 @@ impl Launch {
 			stats.clone(),
 		);
 
+		let linked = publish.link() != origin::Link::Local;
 		let mut publisher = Publisher::new(
 			runtime.clone(),
 			session.clone(),
@@ -357,8 +358,10 @@ impl Launch {
 
 		// Only the dialing side fails loud on a publication outside its grant: a
 		// server's publish origin is everything the peer may read, not what it
-		// intends to push.
-		let enforce = client.then(|| EnforceGrant::new(auth.clone(), publisher.clone(), session.clone()));
+		// intends to push. So is a cluster link's, which serves every broadcast its
+		// origin holds: a grant narrower than that only bounds what crosses.
+		let enforce = (client && !linked)
+			.then(|| EnforceGrant::new(auth.clone(), publisher.clone(), session.clone()));
 
 		let mut subscriber = Subscriber::new(
 			runtime.clone(),
