@@ -153,7 +153,10 @@ impl Sender {
 			Command::Finalize => Message::text(r#"{"type":"Finalize"}"#),
 			Command::Close => Message::text(r#"{"type":"CloseStream"}"#),
 		};
-		self.sink.send(message).await.map_err(|err| Error::Backend(err.to_string()))
+		self.sink
+			.send(message)
+			.await
+			.map_err(|err| Error::Backend(err.to_string()))
 	}
 }
 
@@ -197,8 +200,12 @@ impl Receiver {
 #[serde(tag = "type")]
 enum Incoming {
 	Results(Results),
-	SpeechStarted { timestamp: f64 },
-	UtteranceEnd { last_word_end: f64 },
+	SpeechStarted {
+		timestamp: f64,
+	},
+	UtteranceEnd {
+		last_word_end: f64,
+	},
 	#[serde(other)]
 	Other,
 }

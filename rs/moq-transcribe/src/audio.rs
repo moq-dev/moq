@@ -176,7 +176,9 @@ mod tests {
 	fn stereo_averages_to_mono() {
 		let samples = mono(&[1.0, 0.0, -1.0, -1.0, 2.0, 2.0], 2);
 		let values: Vec<i16> = samples
-			.chunks_exact(2)
+			.as_chunks::<2>()
+			.0
+			.iter()
 			.map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
 			.collect();
 		assert_eq!(values, vec![i16::MAX / 2, -i16::MAX, i16::MAX]);

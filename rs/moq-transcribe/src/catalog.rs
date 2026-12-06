@@ -127,17 +127,32 @@ fn populate(
 
 	// A rendition already referencing another broadcast is skipped: composing relative paths is
 	// a follow-up, as in moq-transcode.
-	for (name, config) in source.video.renditions.iter().filter(|(_, config)| config.broadcast.is_none()) {
+	for (name, config) in source
+		.video
+		.renditions
+		.iter()
+		.filter(|(_, config)| config.broadcast.is_none())
+	{
 		let mut config = config.clone();
 		config.broadcast = Some(rel.clone());
 		out.video.insert(name, config)?;
 	}
-	for (name, config) in source.audio.renditions.iter().filter(|(_, config)| config.broadcast.is_none()) {
+	for (name, config) in source
+		.audio
+		.renditions
+		.iter()
+		.filter(|(_, config)| config.broadcast.is_none())
+	{
 		let mut config = config.clone();
 		config.broadcast = Some(rel.clone());
 		out.audio.insert(name, config)?;
 	}
-	for (name, config) in source.text.renditions.iter().filter(|(_, config)| config.broadcast.is_none()) {
+	for (name, config) in source
+		.text
+		.renditions
+		.iter()
+		.filter(|(_, config)| config.broadcast.is_none())
+	{
 		let mut config = config.clone();
 		config.broadcast = Some(rel.clone());
 		if out.text.insert(name, config).is_err() {

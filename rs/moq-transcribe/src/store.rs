@@ -170,7 +170,11 @@ impl Store {
 	/// into `time` stops there.
 	pub fn ceiling(&self, time: u64) -> Option<u64> {
 		let inner = self.lock();
-		let heard = inner.heard.range(time.saturating_add(1)..).next().map(|(from, _)| *from);
+		let heard = inner
+			.heard
+			.range(time.saturating_add(1)..)
+			.next()
+			.map(|(from, _)| *from);
 		let live = inner.live.filter(|live| *live > time);
 		match (heard, live) {
 			(Some(heard), Some(live)) => Some(heard.min(live)),
@@ -200,7 +204,10 @@ mod tests {
 	use super::*;
 
 	fn kept(end: u64) -> Kept {
-		Kept { end, frames: Vec::new() }
+		Kept {
+			end,
+			frames: Vec::new(),
+		}
 	}
 
 	#[tokio::test(start_paused = true)]

@@ -336,7 +336,11 @@ pub(crate) mod tests {
 	}
 
 	pub(crate) fn heard(final_: bool, words: Vec<Word>) -> Heard {
-		let text = words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" ");
+		let text = words
+			.iter()
+			.map(|word| word.text.as_str())
+			.collect::<Vec<_>>()
+			.join(" ");
 		Heard {
 			start: words.first().map_or(0, |word| word.start),
 			end: words.last().map_or(0, |word| word.end),
@@ -363,7 +367,14 @@ pub(crate) mod tests {
 		first.start = 800_000;
 		let out = recognizer.event(Event::Heard(first));
 		// The onset lies in the result's audio, so the group starts there.
-		assert!(matches!(out[..], [Output::Frame { group: 900_000, timestamp: 900_000, .. }]));
+		assert!(matches!(
+			out[..],
+			[Output::Frame {
+				group: 900_000,
+				timestamp: 900_000,
+				..
+			}]
+		));
 		let segment = json(&out[0]);
 		assert_eq!(segment["id"], 0);
 		assert_eq!(segment["final"], false);
@@ -376,12 +387,22 @@ pub(crate) mod tests {
 			vec![word("hello", 1_000_000, 1_200_000), word("there", 1_300_000, 1_500_000)],
 		)));
 		let segment = json(&out[0]);
-		assert_eq!((segment["id"].as_u64(), segment["final"].as_bool()), (Some(0), Some(true)));
+		assert_eq!(
+			(segment["id"].as_u64(), segment["final"].as_bool()),
+			(Some(0), Some(true))
+		);
 		assert_eq!(segment["end"], 1.5);
 
 		// The next result opens the next segment, at its own start.
 		let out = recognizer.event(Event::Heard(heard(false, vec![word("friend", 1_600_000, 1_900_000)])));
-		assert!(matches!(out[..], [Output::Frame { group: 900_000, timestamp: 1_600_000, .. }]));
+		assert!(matches!(
+			out[..],
+			[Output::Frame {
+				group: 900_000,
+				timestamp: 1_600_000,
+				..
+			}]
+		));
 		assert_eq!(json(&out[0])["id"], 1);
 
 		// The utterance end waits for the open segment's final.
@@ -438,7 +459,10 @@ pub(crate) mod tests {
 		recognizer.event(Event::Heard(heard(false, vec![word("cut", 1_000_000, 1_300_000)])));
 		let out = recognizer.close();
 		let segment = json(&out[0]);
-		assert_eq!((segment["final"].as_bool(), segment["text"].as_str()), (Some(true), Some("cut")));
+		assert_eq!(
+			(segment["final"].as_bool(), segment["text"].as_str()),
+			(Some(true), Some("cut"))
+		);
 		assert_eq!(
 			out[1],
 			Output::Finish {
@@ -455,7 +479,13 @@ pub(crate) mod tests {
 		let mut finalized = heard(true, vec![word("paused", 1_000_000, 1_300_000)]);
 		finalized.finalized = true;
 		let out = recognizer.event(Event::Heard(finalized));
-		assert!(matches!(out[1], Output::Finish { group: 1_000_000, end: 1_300_000 }));
+		assert!(matches!(
+			out[1],
+			Output::Finish {
+				group: 1_000_000,
+				end: 1_300_000
+			}
+		));
 	}
 
 	#[test]
@@ -487,7 +517,14 @@ pub(crate) mod tests {
 		recognizer.event(Event::Heard(heard(true, vec![word("one", 1_000_000, 2_000_000)])));
 		recognizer.event(Event::End(2_000_000));
 		let out = recognizer.event(Event::Heard(heard(false, vec![word("two", 1_900_000, 2_500_000)])));
-		assert!(matches!(out[..], [Output::Frame { group: 2_000_000, timestamp: 2_000_000, .. }]));
+		assert!(matches!(
+			out[..],
+			[Output::Frame {
+				group: 2_000_000,
+				timestamp: 2_000_000,
+				..
+			}]
+		));
 	}
 
 	#[test]

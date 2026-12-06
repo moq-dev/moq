@@ -59,11 +59,16 @@ pub(crate) async fn serve(ctx: Context, request: moq_net::track::Request) -> Res
 	let requests = request.requests();
 	let claims = requests.clone();
 	let producer = request.accept(hang::container::track_info(hang::catalog::PRIORITY.text));
-	// A failed session ends the track, which a subscriber still wanting it asks for again.
-	tokio::select! {
-		result = live(&ctx, &producer, &claims) => result,
-		result = fills(&ctx, requests) => result,
+	// A failed session drops the track, which a subscriber still wanting it asks for again. Only
+	// a source track that finished finishes this one.
+	let finished = tokio::select! {
+		result = live(&ctx, &producer, &claims) => result?,
+		result = fills(&ctx, requests) => result.map(|()| false)?,
+	};
+	if finished {
+		drop(producer.finish()?);
 	}
+	Ok(())
 }
 
 /// Whether `subscription` reaches the live edge: some range follows it or joins at it. A range
@@ -92,19 +97,20 @@ async fn wanted(producer: &moq_net::track::Producer, wanted: bool) -> moq_net::R
 	Ok(())
 }
 
-/// The live path: a session while a subscriber reaches the live edge.
-async fn live(ctx: &Context, producer: &moq_net::track::Producer, claims: &Requests) -> Result<(), Error> {
+/// The live path: a session while a subscriber reaches the live edge, returning whether the
+/// source track finished.
+async fn live(ctx: &Context, producer: &moq_net::track::Producer, claims: &Requests) -> Result<bool, Error> {
 	loop {
 		if wanted(producer, true).await.is_err() {
 			// The track closed: nothing left to serve.
-			return Ok(());
+			return Ok(false);
 		}
 		let mut sources = ctx.source.clone();
 		let source = tokio::select! {
 			source = sources.wait_for(Option::is_some) => match source {
 				Ok(source) => source.clone().expect("waited for a source"),
 				// The transcriber is ending.
-				Err(_) => return Ok(()),
+				Err(_) => return Ok(false),
 			},
 			_ = wanted(producer, false) => continue,
 		};
@@ -112,17 +118,20 @@ async fn live(ctx: &Context, producer: &moq_net::track::Producer, claims: &Reque
 			session = ctx.sessions.acquire() => session,
 			_ = wanted(producer, false) => continue,
 		};
-		session(ctx, &source, producer, claims).await?;
+		if session(ctx, &source, producer, claims).await? {
+			return Ok(true);
+		}
 	}
 }
 
-/// One live session, until no subscriber reaches the live edge or the source ends.
+/// One live session, until no subscriber reaches the live edge or the source ends, returning
+/// whether the source track finished.
 async fn session(
 	ctx: &Context,
 	source: &Source,
 	producer: &moq_net::track::Producer,
 	claims: &Requests,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
 	let mut reader = source.live().await?;
 	let (mut sender, mut receiver) = ctx.backend.open(&Format { rate: reader.rate() }).await?;
 	let mut timeline = Timeline::new(reader.rate());
@@ -130,6 +139,7 @@ async fn session(
 	let mut recognizer = Recognizer::new(ctx.store.end(), None);
 	let mut writer = Writer::new(claims, ctx);
 	let mut start = None;
+	let mut finished = false;
 
 	let result: Result<(), Error> = async {
 		let mut idle = Instant::now() + KEEPALIVE;
@@ -152,6 +162,7 @@ async fn session(
 					}
 					// The source track ended.
 					None => {
+						finished = true;
 						sender.send(Command::Close).await?;
 						closing = Some(Instant::now() + DRAIN);
 					}
@@ -200,7 +211,7 @@ async fn session(
 	if let (Some(start), Some(end)) = (start, heard_to) {
 		ctx.store.hear(start..end);
 	}
-	result
+	result.map(|()| finished)
 }
 
 /// The fetch path: serve each fill as it arrives.

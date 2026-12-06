@@ -71,7 +71,10 @@ impl Source {
 }
 
 /// A transcriber over `source` with the fake backend, its output, and the backend's counters.
-fn transcriber(source: &Source, config: impl FnOnce(&mut Config)) -> (Transcriber, moq_net::broadcast::Producer, fake::Backend) {
+fn transcriber(
+	source: &Source,
+	config: impl FnOnce(&mut Config),
+) -> (Transcriber, moq_net::broadcast::Producer, fake::Backend) {
 	let output = moq_net::broadcast::Info::default().produce();
 	let fake = fake::Backend::default();
 	let mut settings = Config::new(deepgram::Config::new("unused"));
@@ -89,7 +92,10 @@ fn transcriber(source: &Source, config: impl FnOnce(&mut Config)) -> (Transcribe
 /// One transcript frame: its timestamp in microseconds and its segment.
 fn segment(frame: moq_net::frame::Frame) -> (u64, serde_json::Value) {
 	let frame = hang::container::Frame::decode(frame.payload).unwrap();
-	(frame.timestamp.as_micros().unwrap() as u64, serde_json::from_slice(&frame.payload).unwrap())
+	(
+		frame.timestamp.as_micros().unwrap() as u64,
+		serde_json::from_slice(&frame.payload).unwrap(),
+	)
 }
 
 /// Every frame of `group`, until it ends.
@@ -127,7 +133,11 @@ async fn the_catalog_lists_a_generated_caption_rendition_beside_the_source() {
 	assert_eq!(entry.label.as_deref(), Some("Auto-generated"));
 
 	let track = output.consume().track(hang::Catalog::DEFAULT_NAME).unwrap();
-	let snapshot = moq_mux::catalog::Consumer::<()>::hang(track).next().await.unwrap().unwrap();
+	let snapshot = moq_mux::catalog::Consumer::<()>::hang(track)
+		.next()
+		.await
+		.unwrap()
+		.unwrap();
 	let audio = &snapshot.value.audio.renditions["audio"];
 	assert_eq!(audio.broadcast, Some(moq_net::path::Relative::new(".").unwrap()));
 
@@ -143,7 +153,13 @@ async fn a_live_subscriber_gets_one_group_per_utterance_until_it_leaves() {
 	transcript_entry(&output).await;
 	source.publish(5, false);
 
-	let mut subscriber = output.consume().track(catalog::TRACK).unwrap().subscribe(None).await.unwrap();
+	let mut subscriber = output
+		.consume()
+		.track(catalog::TRACK)
+		.unwrap()
+		.subscribe(None)
+		.await
+		.unwrap();
 	// The session opens once a subscriber reaches the live edge; give it the newest group.
 	while fake.opened.load(Ordering::SeqCst) == 0 {
 		tokio::time::sleep(Duration::from_millis(10)).await;
@@ -186,7 +202,13 @@ async fn a_live_subscriber_gets_one_group_per_utterance_until_it_leaves() {
 /// on a track holding none waits for one, as moq-net places a time among the groups held.
 async fn utter_live(source: &mut Source, output: &moq_net::broadcast::Producer, fake: &fake::Backend) {
 	let opened = fake.opened.load(Ordering::SeqCst);
-	let mut subscriber = output.consume().track(catalog::TRACK).unwrap().subscribe(None).await.unwrap();
+	let mut subscriber = output
+		.consume()
+		.track(catalog::TRACK)
+		.unwrap()
+		.subscribe(None)
+		.await
+		.unwrap();
 	while fake.opened.load(Ordering::SeqCst) == opened {
 		tokio::time::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
@@ -264,12 +286,24 @@ async fn a_session_budget_holds_a_second_session_until_the_first_ends() {
 	transcript_entry(&second_output).await;
 	source.publish(5, false);
 
-	let a = first_output.consume().track(catalog::TRACK).unwrap().subscribe(None).await.unwrap();
+	let a = first_output
+		.consume()
+		.track(catalog::TRACK)
+		.unwrap()
+		.subscribe(None)
+		.await
+		.unwrap();
 	while fake.open.load(Ordering::SeqCst) == 0 {
 		tokio::time::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
 	}
-	let b = second_output.consume().track(catalog::TRACK).unwrap().subscribe(None).await.unwrap();
+	let b = second_output
+		.consume()
+		.track(catalog::TRACK)
+		.unwrap()
+		.subscribe(None)
+		.await
+		.unwrap();
 	for _ in 0..20 {
 		tokio::time::sleep(Duration::from_millis(10)).await;
 		source.publish(1, false);
@@ -282,6 +316,38 @@ async fn a_session_budget_holds_a_second_session_until_the_first_ends() {
 		source.publish(1, false);
 	}
 	drop(b);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_source_track_finishes_the_transcript() {
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+	source.publish(5, false);
+
+	let mut subscriber = output
+		.consume()
+		.track(catalog::TRACK)
+		.unwrap()
+		.subscribe(None)
+		.await
+		.unwrap();
+	while fake.opened.load(Ordering::SeqCst) == 0 {
+		tokio::time::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+	source.publish(5, true);
+	source.publish(12, false);
+	source.track.finish().unwrap();
+
+	let mut group = subscriber.recv_group().await.unwrap().expect("the utterance");
+	frames(&mut group).await;
+	assert!(
+		subscriber.recv_group().await.unwrap().is_none(),
+		"the transcript finished"
+	);
+	assert_eq!(fake.open.load(Ordering::SeqCst), 0);
 }
 
 #[test]

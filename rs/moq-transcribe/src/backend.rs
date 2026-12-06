@@ -204,7 +204,7 @@ pub(crate) mod fake {
 			match command {
 				Command::Audio(bytes) => {
 					let block = (self.rate as usize * BLOCK.as_millis() as usize) / 1000;
-					for pair in bytes.chunks_exact(2) {
+					for pair in bytes.as_chunks::<2>().0 {
 						self.block.push(i16::from_le_bytes([pair[0], pair[1]]));
 						if self.block.len() == block {
 							self.heard_block();
@@ -230,9 +230,12 @@ pub(crate) mod fake {
 		fn heard_block(&mut self) {
 			let start = self.samples;
 			self.samples += self.block.len() as u64;
-			let loud = self.block.iter().map(|sample| u64::from(sample.unsigned_abs())).sum::<u64>()
-				/ self.block.len() as u64
-				> 1000;
+			let loud =
+				self.block
+					.iter()
+					.map(|sample| u64::from(sample.unsigned_abs()))
+					.sum::<u64>() / self.block.len() as u64
+					> 1000;
 			if loud {
 				if !self.speaking {
 					self.speaking = true;
@@ -274,7 +277,11 @@ pub(crate) mod fake {
 				true => std::mem::take(&mut self.words),
 				false => self.words.clone(),
 			};
-			let text = words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" ");
+			let text = words
+				.iter()
+				.map(|word| word.text.as_str())
+				.collect::<Vec<_>>()
+				.join(" ");
 			let heard = Heard {
 				start: words.first().map_or(Duration::ZERO, |word| word.start),
 				end: words.last().map_or(Duration::ZERO, |word| word.end),
