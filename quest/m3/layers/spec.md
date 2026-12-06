@@ -16,11 +16,14 @@ draft in [moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)):
 - **Draft (`drafts/draft-lcurley-moq-compose.md`):** standalone `-wip` draft
   (like `moq-mpegts`, `moq-e2ee`, and `moq-flate`) specifying the `compose.json`
   track and its discovery convention (opt-in by caller or `.compose` broadcast
-  suffix; optional fallback `catalog.json` on the same broadcast for
-  non-compositing players, with no pointer in `catalog.json`).
+  suffix on the final path segment; optional fallback `catalog.json` on the
+  same broadcast for non-compositing players, always in hang format since the
+  `.compose` suffix replaces the `.hang`/`.msf` format suffix, with no pointer
+  in `catalog.json`).
 - **Framing & timing:** timed `moq-json` snapshot track (`compose.json`,
   compressed via transport DEFLATE), where frame 0 of each group is a full JSON
-  snapshot and subsequent frames in the group may be RFC 7396 merge patches.
+  snapshot and every later frame in the group is an RFC 7396 merge patch (a
+  new full snapshot always opens a new group).
   Each frame takes effect at its timestamp on the composition broadcast's clock.
   An untimed `compose.json` track or an unsupported `version` fails loudly with
   a typed error.
@@ -33,8 +36,9 @@ draft in [moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)):
   - `sources`: optional map of source ID to `{ broadcast, offset?, priority?,
     toggle?, sound? }`:
     - `broadcast`: required relative broadcast path contained under the
-      consumer's root (`Path::try_resolve`), never escaping above root. No
-      `instance` or `identity` field.
+      consumer's root (`Path::try_resolve`), never escaping above root. The
+      empty path `""` names the composition broadcast itself (`"."` names its
+      parent, per relative resolution). No `instance` or `identity` field.
     - `offset`: optional signed JSON-safe integer microseconds (default `0`)
       added to the source's PTS (after timescale conversion) to obtain
       composition time.
@@ -51,7 +55,8 @@ draft in [moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)):
       subscription.
   - `pictures`: optional back-to-front array of `{ source, rect, visible?,
     crop?, opacity?, keyframes? }` (uniform for all drawn sources, including
-    `"."` when the broadcast's own media is drawn; omitting `canvas` and
+    the broadcast's own media through an ordinary source whose `broadcast` is
+    `""`; omitting `canvas` and
     `pictures` represents an audio-only mix; specifying non-empty `pictures`
     without `canvas` is malformed):
     - `source`: must name a key in `sources`.
@@ -69,7 +74,8 @@ draft in [moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)):
 - **Libraries & parity:** add `hang::compose` in `rs/hang` and
   `@moq/hang/compose` in `js/hang` with typed producer/consumer helpers over
   `moq-json` timed snapshots and shared cross-language parity fixtures covering
-  PiP, split-screen/multiview, repeated source placement, audio-only mix,
+  PiP, split-screen/multiview, repeated source placement, a self source
+  (`broadcast: ""`), audio-only mix,
   RFC 7396 merge-patch updates, and every malformed/refused case (escaping
   paths, missing source, pictures without canvas, untimed track, unknown
   version, duration strings, out-of-range fields). Keep `hang::catalog` and

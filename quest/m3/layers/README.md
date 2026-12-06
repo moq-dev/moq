@@ -27,9 +27,9 @@ inline-catalog plan and closing
   `compose.json` referencing independent broadcasts, with no field added to
   `catalog.json` (rejected: inline `composition` section inside `catalog.json`,
   which violated hang's rare-update catalog rule and forced parser special
-  cases; dropping composition from moq). A composition broadcast can be a child
-  (such as `show/compose` or `show.compose`) without the parent broadcast's
-  `catalog.json` knowing about it.
+  cases; dropping composition from moq). A composition broadcast can sit beside
+  the broadcasts it composes (such as `show.compose` next to `show.hang`)
+  without their `catalog.json` knowing about it.
 - **Spec & packages:** ✅ separate draft
   `drafts/draft-lcurley-moq-compose.md` (mirroring `moq-mpegts`, `moq-e2ee`,
   and `moq-flate`), with Rust and TypeScript types in `hang::compose`
@@ -84,5 +84,12 @@ Retained from earlier settled decisions:
   viewer `toggle`, with both `moq play` and `@moq/watch` implementing them
   independently from the spec and shared fixture (moq never depends on
   `moq-dev/studio`).
+- **Studio ordering:** ✅ moq specifies `compose.json` v1 first and
+  moq-dev/studio migrates to it
+  ([moq-dev/studio#319](https://github.com/moq-dev/studio/issues/319))
+  (rejected: the 2026-11-12 rule that the studio prototypes the format first
+  and the spec waits on its provisional composition).
 
-Milestone: `m3` (same priority horizon; does not block `0.22.0`).
+Milestone: `m3` (does not block `0.22.0`): moq-dev/studio is the named consumer,
+replacing its prototype composition and player with `compose.json` v1
+([moq-dev/studio#319](https://github.com/moq-dev/studio/issues/319)).
