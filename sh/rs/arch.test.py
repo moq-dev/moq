@@ -55,7 +55,8 @@ class ArchLintTest(unittest.TestCase):
             # Path dependencies only, so the lockfile resolves offline and `--locked` succeeds.
             subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root, check=True, capture_output=True)
             result = subprocess.run(["python3", "sh/rs/arch.py"], cwd=root, capture_output=True, text=True)
-            lines = result.stderr.splitlines()
+            # cargo's own warnings pass through on stderr too.
+            lines = [line for line in result.stderr.splitlines() if line.startswith("error: ")]
             self.assertEqual(result.returncode != 0, bool(lines), result.stderr)
             return lines
 

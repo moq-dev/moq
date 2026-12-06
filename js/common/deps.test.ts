@@ -105,7 +105,8 @@ describe("sideEffectLeaks", () => {
 			writeFileSync(join(dir, "src/helper.ts"), helper);
 			writeFileSync(join(dir, "src/element.ts"), "export type T = 1;\nexport const el = 1;\n");
 			writeFileSync(join(dir, "src/data.json"), "{}\n");
-			return sideEffectLeaks(dir, { exports: { ".": "./src/index.ts" }, sideEffects });
+			const exports = { ".": "./src/index.ts", "./element": "./src/element.ts" };
+			return sideEffectLeaks(dir, { name: "@moq/test", exports, sideEffects });
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -128,6 +129,14 @@ describe("sideEffectLeaks", () => {
 
 	test("does not follow lazy dynamic imports or non-script files", () => {
 		expect(leaks('export const load = () => import("./element.ts");\nimport "./data.json";\n')).toEqual([]);
+		expect(leaks('if (globalThis.window) void import("./element.ts");\n')).toEqual([
+			"src/helper.ts -> src/element.ts",
+		]);
+	});
+
+	test("follows imports of the package's own subpaths by name", () => {
+		expect(leaks('import "@moq/test/element";\n')).toEqual(["src/helper.ts -> src/element.ts"]);
+		expect(leaks('import "@moq/test/gone";\n')).toEqual(["src/helper.ts imports unresolved @moq/test/gone"]);
 	});
 
 	test("rejects sideEffects entries naming missing files", () => {

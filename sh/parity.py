@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 RUST = "rs/moq-auth/src/wire.rs"
 JS = "js/auth/src/claims.ts"
 
+RAW = re.compile(r'b?r(#*)"')
+CHAR = re.compile(r"'(\\.[^']*|[^'\\])'")
+
 OPEN = "([{"
 CLOSE = ")]}"
 
@@ -47,16 +50,16 @@ def blank(source: str, quotes: str, rust: bool = False) -> str:
                 raise ValueError("unterminated block comment")
             space(i, end + 2)
             i = end + 2
-        elif rust and not ident(source, i) and (raw := re.match(r'b?r(#*)"', source[i:])):
-            end = source.find('"' + raw.group(1), i + raw.end())
+        elif rust and not ident(source, i) and (raw := RAW.match(source, i)):
+            end = source.find('"' + raw.group(1), raw.end())
             if end < 0:
                 raise ValueError("unterminated raw string literal")
-            space(i + raw.end(), end)
+            space(raw.end(), end)
             i = end + 1 + len(raw.group(1))
-        elif rust and (char := re.match(r"'(\\.[^']*|[^'\\])'", source[i:])):
+        elif rust and (char := CHAR.match(source, i)):
             # A char literal; a lone `'` is a lifetime.
-            space(i + 1, i + char.end() - 1)
-            i += char.end()
+            space(i + 1, char.end() - 1)
+            i = char.end()
         elif c in quotes:
             j = i + 1
             while j < len(source) and source[j] != c:

@@ -34,7 +34,7 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 # Cross-Package Sync
 
 - `moq-ffi` powers every SDK except Rust and JS; when a binding user needs a feature, update every language and wrapper together.
-- In `/py`, `moq-ffi/` (`import moq_ffi`) is the generated UniFFI layer (re-exports only); `moq-rs/` (`import moq`) is the ergonomic wrapper. Each layer above `moq-net` is a submodule (`moq.json`) with its own `__all__`, mirroring the Rust crate name.
+- In `/py`, `moq-ffi/` (`import moq_ffi`) is the generated UniFFI layer (re-exports only); `moq-rs/` (`import moq`) is the ergonomic wrapper. Each layer above `moq-net` is a submodule (`moq.json`) with its own `__all__`, mirroring the Rust crate name. See `rs/moq-ffi/AGENTS.md` and `quest context uniffi`.
 - Wire or API changes with a counterpart across Rust and JS (`moq-net`/`js/net`, `hang`/`js/hang`, `moq-auth`/`js/auth`) update both sides in the same PR, whichever side starts the change. Wire changes update their matching draft in the same PR.
 - Wire, `moq-ffi`, or gateway changes also run `just test interop --all` (plain `interop` is Rust-only).
 

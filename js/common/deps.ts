@@ -15,7 +15,7 @@ import { parse } from "@babel/parser";
 type Manifest = {
 	name?: string;
 	private?: boolean;
-	exports?: Record<string, string | Record<string, string>>;
+	exports?: string | Record<string, string | Record<string, string>>;
 	sideEffects?: boolean | string[];
 	dependencies?: Record<string, string>;
 	peerDependencies?: Record<string, string>;
@@ -81,9 +81,19 @@ function typeOnly(specifiers: unknown): boolean {
 	);
 }
 
-function visit(value: unknown, found: string[], types: boolean) {
+// Function bodies run only when called, not when their module loads.
+const FUNCTIONS = new Set([
+	"FunctionDeclaration",
+	"FunctionExpression",
+	"ArrowFunctionExpression",
+	"ObjectMethod",
+	"ClassMethod",
+	"ClassPrivateMethod",
+]);
+
+function visit(value: unknown, found: string[], types: boolean, lazy = false) {
 	if (Array.isArray(value)) {
-		for (const child of value) visit(child, found, types);
+		for (const child of value) visit(child, found, types, lazy);
 		return;
 	}
 	if (!node(value)) return;
@@ -91,9 +101,9 @@ function visit(value: unknown, found: string[], types: boolean) {
 	if (!types && (value.importKind === "type" || value.exportKind === "type" || value.type === "TSImportType")) return;
 	// Without `verbatimModuleSyntax`, a declaration whose every specifier is `type` is erased too.
 	if (!types && typeOnly(value.specifiers)) return;
-	// A dynamic `import()` loads lazily, so it evaluates nothing when its importer does.
-	if (!types && (value.type === "ImportExpression" || (value.type === "CallExpression" && dynamicImport(value))))
-		return;
+	// A dynamic `import()` inside a function loads lazily, so it evaluates nothing when its importer does.
+	const dynamic = value.type === "ImportExpression" || (value.type === "CallExpression" && dynamicImport(value));
+	if (!types && lazy && dynamic) return;
 
 	if (
 		value.type === "ImportDeclaration" ||
@@ -120,7 +130,8 @@ function visit(value: unknown, found: string[], types: boolean) {
 		}
 	}
 
-	for (const child of Object.values(value)) visit(child, found, types);
+	const inner = lazy || (typeof value.type === "string" && FUNCTIONS.has(value.type));
+	for (const child of Object.values(value)) visit(child, found, types, inner);
 }
 
 /** The module specifiers referenced by JavaScript or TypeScript source, type-only ones unless `types` is false. */
@@ -183,6 +194,17 @@ function resolveLocal(fromFile: string, specifier: string): string | undefined {
 	return candidates.find((candidate) => existsSync(candidate) && statSync(candidate).isFile());
 }
 
+/** The file a relative or self-referencing import names, or null for another package's. */
+function resolveOwn(dir: string, pkg: Manifest, fromFile: string, specifier: string): string | undefined | null {
+	if (specifier.startsWith(".")) return resolveLocal(fromFile, specifier);
+	if (!pkg.name || (specifier !== pkg.name && !specifier.startsWith(`${pkg.name}/`))) return null;
+	const subpath = `.${specifier.slice(pkg.name.length)}`;
+	const exported = typeof pkg.exports === "string" ? { ".": pkg.exports }[subpath] : pkg.exports?.[subpath];
+	if (typeof exported !== "string") return undefined;
+	const file = resolve(dir, exported);
+	return existsSync(file) ? file : undefined;
+}
+
 /** Side-effectful files reachable from the package's main `.` entry, and anything stopping the walk. */
 export function sideEffectLeaks(dir: string, pkg: Manifest): string[] {
 	if (!Array.isArray(pkg.sideEffects) || pkg.sideEffects.length === 0) return [];
@@ -192,7 +214,8 @@ export function sideEffectLeaks(dir: string, pkg: Manifest): string[] {
 	// A stale entry would silently stop guarding the file it once named.
 	const missing = pkg.sideEffects.filter((file) => !existsSync(resolve(dir, file)));
 	if (missing.length > 0) return missing.map((file) => `sideEffects entry ${file} names a missing file`);
-	const entryRel = pkg.exports?.["."];
+	// A string `exports` is shorthand for its `.` entry.
+	const entryRel = typeof pkg.exports === "string" ? pkg.exports : pkg.exports?.["."];
 	if (entryRel === undefined) return [];
 	// The walk needs one source file to start from; fail rather than skip a shape it cannot follow.
 	if (typeof entryRel !== "string") return ['exports["."] is not a single path'];
@@ -213,10 +236,10 @@ export function sideEffectLeaks(dir: string, pkg: Manifest): string[] {
 		seen.add(current);
 
 		for (const specifier of specifiers(readFileSync(current, "utf8"), false)) {
-			// Packages are checked as dependencies; only the package's own files can leak here.
-			if (!specifier.startsWith(".")) continue;
 			const [path, query] = specifier.split("?", 2);
-			const target = resolveLocal(current, path);
+			const target = resolveOwn(dir, pkg, current, path);
+			// Other packages are checked as dependencies; only the package's own files can leak here.
+			if (target === null) continue;
 			if (!target) {
 				leaks.add(`${relative(dir, current)} imports unresolved ${specifier}`);
 			} else if (query !== undefined || !SOURCE.test(target)) {
