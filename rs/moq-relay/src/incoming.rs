@@ -66,7 +66,7 @@ pub(crate) trait Incoming: Sized {
 	fn requests(&mut self) -> moq_net::auth::Requests;
 	fn role(&self) -> Option<moq_net::setup::Role>;
 	/// The identity the peer declared in its SETUP, if any: its Hop ID, or from moq-lite-07 its Node ID.
-	fn peer_node(&self) -> Option<std::num::NonZeroU64>;
+	fn declared_node(&self) -> Option<moq_net::NodeId>;
 	fn with_stats(self, stats: moq_net::stats::Session) -> Self;
 	fn with_limits(self, limits: moq_net::session::Limits) -> Self;
 	fn with_publisher(self, publish: moq_net::origin::Consumer) -> Self;
@@ -128,8 +128,8 @@ impl Incoming for moq_tokio::server::Request {
 		moq_tokio::server::Request::role(self)
 	}
 
-	fn peer_node(&self) -> Option<std::num::NonZeroU64> {
-		moq_tokio::server::Request::peer_node(self)
+	fn declared_node(&self) -> Option<moq_net::NodeId> {
+		moq_tokio::server::Request::declared_node(self)
 	}
 
 	fn with_stats(self, stats: moq_net::stats::Session) -> Self {
@@ -198,8 +198,8 @@ impl Incoming for Accepted {
 		self.handshake.role()
 	}
 
-	fn peer_node(&self) -> Option<std::num::NonZeroU64> {
-		self.handshake.peer_node()
+	fn declared_node(&self) -> Option<moq_net::NodeId> {
+		self.handshake.declared_node()
 	}
 
 	fn with_stats(mut self, stats: moq_net::stats::Session) -> Self {

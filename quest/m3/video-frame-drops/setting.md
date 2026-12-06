@@ -31,7 +31,7 @@ Decided 2026-12-01 (maintainer, /quest-import of
   MediaCodec's and Media Foundation's pending-frame bookkeeping fixed). Skips
   before the encoder already count in `stats().skipped`.
 - ✅ `FrameDrops { Allowed, Never }`, as the issue named it (rejected:
-  `RateControl`, which `moq_vaapi::encode::RateControl` and CBR/VBR already
+  `RateControl`, which `kodecs_vaapi::encode::RateControl` and CBR/VBR already
   use).
 
 Per backend (`rs/moq-video/src/encode/backend/`), checked against `main`:

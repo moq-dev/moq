@@ -7,7 +7,7 @@
  */
 
 import { type Report, Support } from "@moq/ui";
-import { type Full, isSupported, type Level } from "./";
+import { type Full, isSupported, type Level } from "./index.ts";
 
 export { type Report, type Show, type Status, Support } from "@moq/ui";
 

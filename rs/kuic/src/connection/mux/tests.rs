@@ -1,4 +1,4 @@
-use bytes::{BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes};
 
 use super::*;
 use crate::{
@@ -63,21 +63,13 @@ fn config(version: Version) -> Config {
 /// Read every byte currently available on `id`
 fn read_all(conn: &mut Connection, id: StreamId) -> (Vec<u8>, bool) {
 	let mut recv = conn.recv_stream(id);
-	let mut chunks = recv.read().unwrap();
-	let mut data = Vec::new();
-	let mut fin = false;
-	loop {
-		match chunks.try_next(usize::MAX) {
-			Poll::Ready(Ok(Some(chunk))) => data.extend_from_slice(&chunk.bytes),
-			Poll::Ready(Ok(None)) => {
-				fin = true;
-				break;
-			}
-			Poll::Pending => break,
-			Poll::Ready(Err(err)) => panic!("read failed: {err}"),
-		}
-	}
-	chunks.finalize();
+	let mut lease = match recv.try_lease(1) {
+		Poll::Pending => return (Vec::new(), false),
+		Poll::Ready(result) => result.expect("read"),
+	};
+	let fin = lease.is_fin();
+	let data = lease.copy_to_bytes(lease.remaining()).to_vec();
+	recv.release(lease);
 	(data, fin)
 }
 
@@ -218,7 +210,7 @@ fn close_spills_past_the_transport_parameters() {
 	let budget = conn.budget();
 	assert!(conn.fill_into(&mut buf, budget, now).is_some());
 	assert!(matches!(conn.end, End::Closed(_)));
-	let frames: Vec<_> = crate::frame::Iter::new(buf.freeze()).unwrap().collect();
+	let frames: Vec<_> = crate::frame::Iter::new(buf.freeze(), false).unwrap().collect();
 	assert_matches::assert_matches!(
 		&frames[..],
 		[Ok(frame::Frame::Close(Close::Application(close)))] if close.reason == "bye"
@@ -491,19 +483,13 @@ fn reset_stream_at_delivers_the_prefix() {
 
 	let accepted = pair.server.streams().accept(Dir::Uni).unwrap();
 	let mut recv = pair.server.recv_stream(accepted);
-	let mut chunks = recv.read().unwrap();
-	let mut data = Vec::new();
-	let err = loop {
-		match chunks.next(usize::MAX) {
-			Ok(Some(chunk)) => data.extend_from_slice(&chunk.bytes),
-			Ok(None) => panic!("finished instead of reset"),
-			Err(err) => break err,
-		}
-	};
-	chunks.finalize();
-	assert!(data.starts_with(b"header"), "{data:?} {err:?}");
-	assert_eq!(err, recv::Error::Reset);
+	let mut lease = recv.lease(1).unwrap();
+	let data = lease.copy_to_bytes(lease.remaining());
+	recv.release(lease);
+	assert!(data.starts_with(b"header"));
 	assert_eq!(recv.received_reset(), Ok(Some(VarInt::from_u32(9))));
+	assert_eq!(recv.lease(1).unwrap_err(), recv::Error::Reset(VarInt::from_u32(9)));
+	assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
 }
 
 /// On an ordered transport a RESET_STREAM_AT follows the data below its Reliable Size, or the
@@ -546,9 +532,9 @@ fn reset_stream_at_follows_its_prefix() {
 		}
 		if let Some(accepted) = accepted {
 			let mut recv = pair.server.recv_stream(accepted);
-			if let Ok(mut chunks) = recv.read() {
-				while let Ok(Some(_)) = chunks.next(usize::MAX) {}
-				chunks.finalize();
+			if let Poll::Ready(Ok(mut lease)) = recv.try_lease(1) {
+				lease.advance(lease.remaining());
+				recv.release(lease);
 			}
 		}
 		while let Some(record) = pair.server.transmit(pair.now) {
@@ -677,7 +663,7 @@ fn datagrams() {
 		pair.client
 			.datagrams()
 			.send(Bytes::from_static(b"late"), send::Options::default()),
-		Err(send::Error::ConnectionLost)
+		Err(datagram::Error::ConnectionLost)
 	);
 
 	// Draft-00 has none
@@ -686,7 +672,7 @@ fn datagrams() {
 		pair.client
 			.datagrams()
 			.send(Bytes::from_static(b"hello"), send::Options::default()),
-		Err(send::Error::Unsupported)
+		Err(datagram::Error::Unsupported)
 	);
 }
 
@@ -1223,13 +1209,13 @@ fn waits_drain_then_fail() {
 		Poll::Ready(Err(reason))
 	);
 	let mut recv = pair.server.recv_stream(id);
-	let mut chunks = recv.read().unwrap();
+	let Poll::Ready(Ok(mut lease)) = recv.poll_lease(&accept, 1) else {
+		panic!("data arrived before loss")
+	};
+	lease.advance(lease.remaining());
+	recv.release(lease);
 	assert!(matches!(
-		chunks.poll_next(&accept, usize::MAX),
-		Poll::Ready(Ok(Some(_)))
-	));
-	assert_eq!(
-		chunks.poll_next(&accept, usize::MAX),
+		recv.poll_lease(&accept, 1),
 		Poll::Ready(Err(recv::Error::ConnectionLost))
-	);
+	));
 }

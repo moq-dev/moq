@@ -47,6 +47,8 @@ export class Terminal {
 	#preSkipRemaining?: number;
 	#warmup = 0;
 	#prime = true;
+	// Whether anything was read since `clear`: only the first read can be the track's start.
+	#read = false;
 	#before?: number;
 	// The newest frames decoded, back to back and covering the warmup, which re-prime the decoder a
 	// gap restarts. Their output is pre-roll for the warmup to trim instead of the audio after the gap.
@@ -74,6 +76,7 @@ export class Terminal {
 		this.#preSkip = preSkip;
 		this.#warmup = warmup;
 		this.#prime = true;
+		this.#read = false;
 		this.#before = undefined;
 		this.#forget();
 		this.#resetEpoch();
@@ -85,9 +88,14 @@ export class Terminal {
 		return read.kind === "frame" && this.#endGroup !== undefined && read.group > this.#endGroup;
 	}
 
-	/** Apply one ordered consumer read and report whether a codec epoch ended before it. */
-	update(read: Update): boolean {
+	/**
+	 * Apply one ordered consumer read and report whether a codec epoch ended before it. When the
+	 * publisher skipped every group below the first frame's (`track`), that frame is the encoder's
+	 * first packet: the codec's pre-skip is all the priming it owes, so it takes no warmup.
+	 */
+	update(read: Update, track: { isSkipped(start: bigint, end: bigint): boolean }): boolean {
 		if (read.kind === "gap") {
+			this.#read = true;
 			this.#prime = true;
 			this.#before = undefined;
 			this.#preroll = [];
@@ -103,15 +111,18 @@ export class Terminal {
 		// A later group after a declared end comes from a fresh encoder; the end's own group carries
 		// the stopped encoder's final packets.
 		const reset = this.ends(read);
+		const first = !this.#read;
+		this.#read = true;
 		if (reset) this.#restart();
 		this.#started = true;
 		const timestamp = read.frame.timestamp.asMicros();
 		this.#epoch ??= timestamp;
 		if (this.#prime) {
 			const primed = this.#reprime(timestamp);
+			const warmup = first && track.isSkipped(0n, read.group) ? 0 : Math.max(0, this.#warmup - primed);
 			// On the timeline `span` maps output onto, where this frame's output lands: a pre-skip early,
 			// since an Opus packet decodes to the encoder's lookahead before its timestamp.
-			this.#before = timestamp - this.delay + Math.max(0, this.#warmup - primed);
+			this.#before = timestamp - this.delay + warmup;
 			this.#prime = false;
 		}
 		return reset;

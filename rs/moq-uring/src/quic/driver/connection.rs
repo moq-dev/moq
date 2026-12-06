@@ -11,7 +11,7 @@ use kuic::endpoint::ConnectionHandle;
 use kuic::stream::Dir;
 
 use super::super::{Error, VarInt};
-use super::{endpoint, recv, send};
+use super::{datagram, endpoint, recv, send};
 use crate::udp;
 use crate::worker::Owner;
 
@@ -255,17 +255,16 @@ impl Connection {
 	///
 	/// # Panics
 	/// - when `options.group` belongs to another connection
-	pub fn send_datagram(&self, data: impl Buf, options: send::Options<'_>) -> Result<(), send::Error> {
-		if let Some(err) = self.shared.closed() {
-			return Err(send::Error::Connection(err));
-		}
+	pub fn send_datagram(&self, data: impl Buf, options: send::Options<'_>) -> Result<(), datagram::Error> {
 		let sent = self.shared.conn.borrow_mut().datagrams().send(data, options.to_quic());
 		match sent {
-			Ok(()) => {}
-			Err(kuic::send::Error::TooLarge) => return Err(send::Error::TooLarge),
-			Err(_) => return Err(send::Error::Unsupported),
+			Ok(()) => Ok(()),
+			Err(kuic::datagram::Error::TooLarge) => Err(datagram::Error::TooLarge),
+			Err(kuic::datagram::Error::Unsupported) => Err(datagram::Error::Unsupported),
+			Err(kuic::datagram::Error::ConnectionLost) => Err(datagram::Error::Connection(self.shared.lost())),
+			// kuic may add reasons; each must be mapped here explicitly, never folded into another.
+			Err(err) => panic!("unmapped kuic datagram error: {err:?}"),
 		}
-		Ok(())
 	}
 
 	/// The largest datagram [`Self::send_datagram`] takes, or `None` if datagrams are
@@ -354,7 +353,7 @@ impl Connection {
 	/// The receive windows now in force: the connection's, and the most one stream holds.
 	pub(crate) fn receive_window(&self) -> moq_net::transport::ReceiveWindow {
 		let conn = self.shared.conn.borrow();
-		moq_net::transport::ReceiveWindow::new(Some(conn.receive_window()), conn.stream_receive_window())
+		moq_net::transport::ReceiveWindow::new(Some(conn.receive_window()), conn.stream_receive_window().get())
 	}
 }
 
@@ -386,7 +385,7 @@ pub(crate) fn launch(
 	// The handshake's first datagrams arrived before this driver existed.
 	let wire = moq_net::transport::Wire::new();
 	record(&wire, &conn.stats());
-	let probe = conn.congestion_state().probes().then(moq_net::transport::Probe::new);
+	let probe = conn.bandwidth_probes().then(moq_net::transport::Probe::new);
 	let shared = Rc::new(Inner {
 		wire,
 		probe,

@@ -258,6 +258,7 @@ mod tests {
 		let start = Instant::now();
 		let mut state = CidState::new(8, Some(lifetime), start, 2);
 		let cid = |sequence| IssuedCid {
+			path: crate::path::Id::ZERO,
 			sequence,
 			id: ConnectionId::new(&[sequence as u8]),
 			reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),
@@ -297,6 +298,7 @@ mod tests {
 			let now = start.saturating_add(Duration::from_secs(sequence));
 			state.new_cids(
 				&[IssuedCid {
+					path: crate::path::Id::ZERO,
 					sequence,
 					id: ConnectionId::new(&[sequence as u8]),
 					reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),
@@ -335,6 +337,7 @@ mod tests {
 
 		state.new_cids(
 			&[IssuedCid {
+				path: crate::path::Id::ZERO,
 				sequence: 1,
 				id: ConnectionId::new(&[1]),
 				reset_token: [0xab; crate::RESET_TOKEN_SIZE].into(),

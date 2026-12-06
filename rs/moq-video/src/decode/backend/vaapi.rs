@@ -1,7 +1,7 @@
-//! Intel/AMD VAAPI hardware H.264 and H.265 decode via the `moq-vaapi` crate on Linux.
+//! Intel/AMD VAAPI hardware H.264 and H.265 decode via the `kodecs-vaapi` crate on Linux.
 //!
-//! The decode half of [`encode::backend::vaapi`](crate::encode). `moq-vaapi` is a
-//! focused VA-API H.264 and H.265 codec vendored and trimmed from cros-libva +
+//! The decode half of [`encode::backend::vaapi`](crate::encode). `kodecs-vaapi` is a
+//! focused VA-API H.264 and H.265 codec forked and trimmed from cros-libva +
 //! discord/cros-codecs. Its decoder takes one Annex-B access unit with the
 //! parameter sets inline and hands back tightly-packed NV12, which this
 //! deinterleaves to the CPU I420 the rest of the crate speaks.
@@ -26,7 +26,7 @@
 //! cropping are also rejected.
 //!
 //! Output trails the input by the reorder depth the stream declares and no
-//! more: `moq-vaapi` releases a picture as soon as the SPS's reorder limit
+//! more: `kodecs-vaapi` releases a picture as soon as the SPS's reorder limit
 //! allows, so a stream without B-frames, which is what this crate's encoders,
 //! WebRTC, and openh264 emit, comes out as it decodes. A stream with B-frames
 //! keeps pictures in hand, which is why this backend implements
@@ -51,16 +51,16 @@
 //! picture and lets it go gets the surface decoded into again rather than a new
 //! allocation per picture. One that still wants pixels is not stranded:
 //! [`Surface::into_i420`](crate::Surface::into_i420) answers, because
-//! `moq-vaapi` keeps the surface alongside the descriptor and reads it back
+//! `kodecs-vaapi` keeps the surface alongside the descriptor and reads it back
 //! through `vaDeriveImage` rather than trying to read a tiled buffer as rows.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
+use kodecs_vaapi::decode::{Config as VaapiConfig, Decoder, ExportedFrame};
+use kodecs_vaapi::{Display, DrmDeviceIterator, VAEntrypoint, VAProfile};
 use moq_net::Timestamp;
-use moq_vaapi::decode::{Config as VaapiConfig, Decoder, ExportedFrame};
-use moq_vaapi::{Display, DrmDeviceIterator, VAEntrypoint, VAProfile};
 
 use super::submitted::Submitted;
 use super::{Backend, Codec, Config, Stream};
@@ -95,7 +95,7 @@ enum Export {
 }
 
 impl Vaapi {
-	/// VA-API AV1 decode exists but is not wired up in `moq-vaapi`, so this
+	/// VA-API AV1 decode exists but is not wired up in `kodecs-vaapi`, so this
 	/// handles H.264 and H.265. `config` carries no hardware scaler request we can
 	/// honor: VA-API's scaler is a separate VPP pipeline, so callers scale the
 	/// frames themselves.
@@ -103,7 +103,7 @@ impl Vaapi {
 		let (codec, required) = match stream.codec {
 			Codec::H264 => {
 				let required = match stream.h264_profile {
-					// `moq-vaapi` fails a profile it has no mapping for at the first
+					// `kodecs-vaapi` fails a profile it has no mapping for at the first
 					// SPS, whatever the driver offers, so a declared one is refused
 					// here.
 					Some(profile_idc) => match va_profile(profile_idc) {
@@ -116,10 +116,10 @@ impl Vaapi {
 					},
 					None => None,
 				};
-				(moq_vaapi::Codec::H264, required)
+				(kodecs_vaapi::Codec::H264, required)
 			}
 			Codec::H265 => (
-				moq_vaapi::Codec::H265,
+				kodecs_vaapi::Codec::H265,
 				Some((VAProfile::VAProfileHEVCMain, "H.265 Main".to_owned())),
 			),
 			other => return Err(Error::codec(anyhow::anyhow!("VAAPI cannot decode {}", other.label()))),
@@ -266,7 +266,7 @@ impl Backend for Vaapi {
 	}
 }
 
-/// The VA profile an H.264 `profile_idc` decodes under, the mapping `moq-vaapi`
+/// The VA profile an H.264 `profile_idc` decodes under, the mapping `kodecs-vaapi`
 /// opens its config with; `None` for a profile it can't decode, such as High
 /// 4:4:4 Predictive (244), which its SPS parser rejects.
 fn va_profile(profile_idc: u8) -> Option<VAProfile::Type> {
@@ -284,7 +284,7 @@ fn va_profile(profile_idc: u8) -> Option<VAProfile::Type> {
 /// `Some(false)` only when every node answered and none does. A node that can't
 /// be asked, such as one whose VA driver is missing, leaves the answer unknown,
 /// since a missing driver is a fault rather than the device's refusal.
-fn offered(codec: moq_vaapi::Codec, named: Option<&Path>, profile: VAProfile::Type) -> Option<bool> {
+fn offered(codec: kodecs_vaapi::Codec, named: Option<&Path>, profile: VAProfile::Type) -> Option<bool> {
 	let nodes: Vec<PathBuf> = match vaapi::device(codec, named) {
 		Some(node) => vec![node],
 		None => DrmDeviceIterator::default().collect(),
@@ -309,7 +309,7 @@ fn offered(codec: moq_vaapi::Codec, named: Option<&Path>, profile: VAProfile::Ty
 impl Vaapi {
 	/// Deinterleave each decoded picture's NV12 into the CPU I420 the rest of the
 	/// crate speaks, keeping the timestamp the picture was coded with.
-	fn convert(&mut self, decoded: Vec<moq_vaapi::decode::Frame>) -> Result<(), Error> {
+	fn convert(&mut self, decoded: Vec<kodecs_vaapi::decode::Frame>) -> Result<(), Error> {
 		for frame in decoded {
 			let i420 = I420::from_nv12(&frame.data, crate::Size::new(frame.width, frame.height))?;
 			let timestamp = self.submitted.restore(frame.timestamp)?;
@@ -371,7 +371,7 @@ mod tests {
 		assert!(Vaapi::open(&Codec::H264.into(), &decode_config()).is_err());
 	}
 
-	/// A declared profile `moq-vaapi` can't decode, such as High 4:4:4 Predictive,
+	/// A declared profile `kodecs-vaapi` can't decode, such as High 4:4:4 Predictive,
 	/// is refused before any driver is asked, on any host.
 	#[test]
 	fn an_unmapped_profile_is_refused() {
@@ -549,7 +549,7 @@ mod tests {
 	/// The same for GPU-resident output, which drains through `flush_exported`
 	/// rather than `flush`. Without its own case it would be the one path where a
 	/// track's last pictures go missing, since the two drains are separate calls
-	/// into `moq-vaapi` and only one of them is on the default path.
+	/// into `kodecs-vaapi` and only one of them is on the default path.
 	#[test]
 	fn flushing_returns_the_tail_of_a_gpu_stream() {
 		if !hw_available() {

@@ -22,9 +22,9 @@ function state(page: Page) {
 		const publish = document.querySelector("moq-publish") as unknown as {
 			source?: string;
 			muted: boolean;
-			invisible: boolean;
+			visible: "always" | "never";
 		};
-		return { source: publish.source, muted: publish.muted, invisible: publish.invisible };
+		return { source: publish.source, muted: publish.muted, visible: publish.visible };
 	});
 }
 
@@ -44,7 +44,7 @@ test("the publish controls start idle and drive source, mute, and visibility", a
 		await mute.waitFor();
 
 		// Nothing captures until the viewer picks a source.
-		expect(await state(page)).toEqual({ source: undefined, muted: true, invisible: true });
+		expect(await state(page)).toEqual({ source: undefined, muted: true, visible: "never" });
 		expect(await mute.isDisabled()).toBe(true);
 
 		await page.getByRole("button", { name: "Settings", exact: true }).click();
@@ -59,12 +59,12 @@ test("the publish controls start idle and drive source, mute, and visibility", a
 		expect(await page.locator("moq-publish video, moq-publish canvas").count()).toBe(0);
 		const player = await page.locator("moq-publish-ui .player").boundingBox();
 		expect(player?.height).toBeGreaterThan(0);
-		expect(await state(page)).toEqual({ source: "camera", muted: false, invisible: false });
+		expect(await state(page)).toEqual({ source: "camera", muted: false, visible: "always" });
 		expect(await page.locator("moq-publish").getAttribute("source")).toBe("camera");
 
 		await page.getByRole("button", { name: "Hide video", exact: true }).click();
 		await page.getByRole("button", { name: "Mute microphone", exact: true }).click();
-		expect(await state(page)).toEqual({ source: "camera", muted: true, invisible: true });
+		expect(await state(page)).toEqual({ source: "camera", muted: true, visible: "never" });
 		expect(await page.locator("moq-publish").getAttribute("muted")).toBe("");
 		await page.getByRole("button", { name: "Unmute microphone", exact: true }).click();
 		await page.waitForFunction(() => {
@@ -79,7 +79,7 @@ test("the publish controls start idle and drive source, mute, and visibility", a
 		expect((await state(page)).muted).toBe(true);
 
 		await source("Off").click();
-		expect(await state(page)).toEqual({ source: undefined, muted: true, invisible: true });
+		expect(await state(page)).toEqual({ source: undefined, muted: true, visible: "never" });
 	} finally {
 		await browser.close();
 		await server.close();
@@ -204,9 +204,9 @@ test.each(["video", "canvas"] as const)(
 			);
 			const opened = await captured(publication);
 			// Hiding a held camera or just its preview must not reopen either capture device.
-			for (const control of ["invisible", "preview"] as const) {
+			for (const control of ["visible", "preview"] as const) {
 				await publication.evaluate(({ publish }, control) => {
-					if (control === "invisible") publish.invisible = true;
+					if (control === "visible") publish.visible = "never";
 					else publish.preview = "none";
 				}, control);
 				await hidden();
@@ -216,7 +216,7 @@ test.each(["video", "canvas"] as const)(
 					"live",
 				]);
 				await publication.evaluate(({ publish }, control) => {
-					if (control === "invisible") publish.invisible = false;
+					if (control === "visible") publish.visible = "always";
 					else publish.preview = "source";
 				}, control);
 				await shown();
@@ -273,15 +273,15 @@ test.each(["video", "canvas"] as const)(
 			expect((await player.boundingBox())?.height).toBeCloseTo(visible?.height ?? 0, 0);
 			if (tag === "canvas") {
 				// The page owns display even across control changes and while the component hides it.
-				for (const control of ["invisible", "preview", "source"] as const) {
+				for (const control of ["visible", "preview", "source"] as const) {
 					await publication.evaluate(({ publish }, control) => {
-						if (control === "invisible") publish.invisible = true;
+						if (control === "visible") publish.visible = "never";
 						else if (control === "preview") publish.preview = "none";
 						else publish.source = undefined;
 					}, control);
 					await hidden();
 					await publication.evaluate(({ publish }, control) => {
-						if (control === "invisible") publish.invisible = false;
+						if (control === "visible") publish.visible = "always";
 						else if (control === "preview") publish.preview = "source";
 						else publish.source = "camera";
 					}, control);
@@ -319,7 +319,7 @@ test.each(["video", "canvas"] as const)(
 			await player.hover();
 			await page.getByRole("button", { name: "Hide video", exact: true }).click();
 			await page.getByRole("button", { name: "Mute microphone", exact: true }).click();
-			expect(await state(page)).toEqual({ source: "camera", muted: true, invisible: true });
+			expect(await state(page)).toEqual({ source: "camera", muted: true, visible: "never" });
 		} finally {
 			await browser.close();
 			await server.close();
@@ -355,7 +355,7 @@ test.each(["hold", "release"] as const)(
 				publish.append(preview);
 				publish.idle = idle;
 				publish.muted = true;
-				publish.invisible = false;
+				publish.visible = "always";
 				const fixture = { publish, preview, player, observed: -1, metadata: 0, unsized: false };
 				new ResizeObserver(([entry]) => {
 					fixture.observed = entry.contentRect.height;
@@ -388,9 +388,9 @@ test.each(["hold", "release"] as const)(
 				);
 			await shown();
 			const height = await fixture.evaluate(({ player }) => player.getBoundingClientRect().height);
-			for (const control of ["invisible", "preview"] as const) {
+			for (const control of ["visible", "preview"] as const) {
 				await fixture.evaluate(({ publish }, control) => {
-					if (control === "invisible") publish.invisible = true;
+					if (control === "visible") publish.visible = "never";
 					else publish.preview = "none";
 				}, control);
 				await hidden();
@@ -402,12 +402,12 @@ test.each(["hold", "release"] as const)(
 						"loadedmetadata",
 						() => {
 							fixture.metadata++;
-							if (control === "invisible") publish.invisible = true;
+							if (control === "visible") publish.visible = "never";
 							else publish.preview = "none";
 						},
 						{ once: true },
 					);
-					if (control === "invisible") publish.invisible = false;
+					if (control === "visible") publish.visible = "always";
 					else publish.preview = "source";
 				}, control);
 				await page.waitForFunction(({ metadata }) => metadata === 1, fixture);
@@ -418,7 +418,7 @@ test.each(["hold", "release"] as const)(
 				);
 				// A later normal restore must still display the stream after the interrupted binding.
 				await fixture.evaluate(({ publish }, control) => {
-					if (control === "invisible") publish.invisible = false;
+					if (control === "visible") publish.visible = "always";
 					else publish.preview = "source";
 				}, control);
 				await shown();
@@ -468,7 +468,7 @@ test.each(["hold", "release"] as const)(
 				publish.idle = idle;
 				publish.muted = true;
 				publish.backend = "2d";
-				publish.invisible = false;
+				publish.visible = "always";
 				publish.source = "camera";
 				return { publish, preview, canvas, draw, timer };
 			}, idle);
@@ -631,14 +631,14 @@ test("canvas previews wait for dimensions and paint fresh frames under a strict 
 		// Acquisition alone must not expose the default 300x150 canvas before any frame arrives.
 		await hidden();
 		await frame("red");
-		for (const control of ["invisible", "preview"] as const) {
+		for (const control of ["visible", "preview"] as const) {
 			await fixture.evaluate(({ publish }, control) => {
-				if (control === "invisible") publish.invisible = true;
+				if (control === "visible") publish.visible = "never";
 				else publish.preview = "none";
 			}, control);
 			await hidden();
 			await fixture.evaluate(({ publish }, control) => {
-				if (control === "invisible") publish.invisible = false;
+				if (control === "visible") publish.visible = "always";
 				else publish.preview = "source";
 			}, control);
 			// A different picture proves recovery draws new content, not merely a retained bitmap.
@@ -737,7 +737,7 @@ test("a selected camera stays announced while real capture is reopening", async 
 		const calls = await gate.evaluate((gate) => gate.calls);
 		await publication.evaluate(({ publish }) => {
 			publish.muted = true;
-			publish.invisible = true;
+			publish.visible = "never";
 		});
 		await page.waitForFunction(
 			({ publish }) =>
@@ -749,7 +749,7 @@ test("a selected camera stays announced while real capture is reopening", async 
 		expect(await opened.evaluate((tracks) => tracks.map((track) => track?.readyState))).toEqual(["live", "live"]);
 		await publication.evaluate(({ publish }) => {
 			publish.muted = false;
-			publish.invisible = false;
+			publish.visible = "always";
 		});
 		await page.waitForFunction(
 			({ publish }) =>
@@ -834,7 +834,7 @@ test("a camera holds both devices until its source clears or the element detache
 		// Muted and hidden from the start still opens both, since only `source` gates the devices.
 		await publication.evaluate(({ publish }) => {
 			publish.muted = true;
-			publish.invisible = true;
+			publish.visible = "never";
 			publish.source = "camera";
 		});
 		await open();
@@ -897,7 +897,7 @@ test('idle="release" closes each device while it is muted or hidden', async () =
 		// Muted and hidden from the start opens neither device.
 		await publication.evaluate(({ publish }) => {
 			publish.muted = true;
-			publish.invisible = true;
+			publish.visible = "never";
 			publish.source = "camera";
 		});
 		expect(
@@ -908,7 +908,7 @@ test('idle="release" closes each device while it is muted or hidden', async () =
 
 		await publication.evaluate(({ publish }) => {
 			publish.muted = false;
-			publish.invisible = false;
+			publish.visible = "always";
 		});
 		await opened(true, true);
 		const first = await captured(publication);
@@ -928,7 +928,7 @@ test('idle="release" closes each device while it is muted or hidden', async () =
 
 		// Hiding ends only the camera.
 		await publication.evaluate(({ publish }) => {
-			publish.invisible = true;
+			publish.visible = "never";
 		});
 		await page.waitForFunction((tracks) => tracks[1]?.readyState === "ended", second);
 		expect(await second.evaluate((tracks) => tracks[0]?.readyState)).toBe("live");
@@ -950,6 +950,62 @@ test("watch property and UI state reflects without resetting a selected publish 
 	try {
 		const page = await browser.newPage();
 		await page.goto(server.resolvedUrls?.local[0] ?? "");
+		const properties = await page.evaluate(async () => {
+			await customElements.whenDefined("moq-watch-support");
+			const support = document.createElement("moq-watch-support");
+			support.setAttribute("details", "false");
+			const parsed = support.details;
+			support.details = true;
+			const reflected = support.getAttribute("details");
+			support.details = false;
+			support.show = "never";
+
+			const watch = document.createElement("moq-watch");
+			try {
+				await new Promise<void>((resolve) => queueMicrotask(resolve));
+				const defaults = watch.getAttributeNames();
+				await new Promise<void>((resolve) => {
+					const observer = new MutationObserver(() => {
+						observer.disconnect();
+						resolve();
+					});
+					observer.observe(watch, { attributes: true, attributeFilter: ["name"] });
+					watch.name = "detached";
+				});
+				watch.setAttribute("muted", "");
+				watch.muted = false;
+				const clone = watch.cloneNode() as typeof watch;
+				const cloneMuted = clone.muted;
+				const clonedName = clone.name.toString();
+				clone.close();
+				const duration = watch.stretch.mul(1e23);
+				watch.delay = duration;
+				watch.lookahead = duration;
+				watch.stretch = duration;
+				return {
+					parsed,
+					reflected,
+					removed: !support.hasAttribute("details"),
+					show: support.getAttribute("show"),
+					defaults,
+					clonedName,
+					cloneMuted,
+					preserved: [watch.delay, watch.lookahead, watch.stretch].every((value) => value === duration),
+				};
+			} finally {
+				watch.close();
+			}
+		});
+		expect(properties).toEqual({
+			parsed: false,
+			reflected: "",
+			removed: true,
+			show: "never",
+			defaults: [],
+			clonedName: "detached",
+			cloneMuted: false,
+			preserved: true,
+		});
 		await page.evaluate(async () => {
 			await customElements.whenDefined("moq-watch");
 			const watch = document.createElement("moq-watch");
@@ -1019,25 +1075,6 @@ test("invalid markup reports its error and suspends the element until corrected"
 		expect(result.errors.some((error) => error.includes("catalog-format"))).toBe(true);
 		expect(result.enabled).toBe(false);
 		expect(result.raw).toBe("guess");
-
-		const renamed = await page.evaluate(() => {
-			const errors: string[] = [];
-			window.addEventListener("error", (event) => {
-				errors.push(event.message);
-				event.preventDefault();
-			});
-			const watch = document.createElement("moq-watch");
-			watch.setAttribute("announced", "false");
-			document.body.append(watch);
-			const refused =
-				!watch.connection.enabled.peek() && errors.some((error) => error.includes("renamed to `follow`"));
-			watch.removeAttribute("announced");
-			const recovered = watch.connection.enabled.peek();
-			watch.remove();
-			watch.signals.close();
-			return { refused, recovered };
-		});
-		expect(renamed).toEqual({ refused: true, recovered: true });
 	} finally {
 		await browser.close();
 		await server.close();
@@ -1066,7 +1103,7 @@ test("invalid attributes and properties refuse, retain bad markup, and recover",
 			// The page's own Duration, since `lookahead` refuses a plain number.
 			const probe = document.createElement("moq-watch");
 			const lookahead = probe.lookahead;
-			probe.signals.close();
+			probe.close();
 			const cases: readonly (readonly ["moq-watch" | "moq-publish", string, string, string, unknown])[] = [
 				["moq-watch", "url", "http://[", "url", undefined],
 				["moq-publish", "url", "http://[", "url", undefined],
@@ -1102,32 +1139,12 @@ test("invalid attributes and properties refuse, retain bad markup, and recover",
 				Reflect.set(element, property, valid);
 				const recovered = element.connection.enabled.peek();
 				element.remove();
-				element.signals.close();
+				element.close();
 				return { attribute, invalid, refused, threw, recovered };
 			});
 		});
 		for (const result of results)
 			expect(result).toEqual({ ...result, refused: true, threw: true, recovered: true });
-		// `buffer` was renamed to `lookahead`: the old attribute reports the rename until removed.
-		const renamedBuffer = await page.evaluate(() => {
-			const errors: string[] = [];
-			const listener = (event: ErrorEvent) => {
-				errors.push(event.message);
-				event.preventDefault();
-			};
-			window.addEventListener("error", listener);
-			const watch = document.createElement("moq-watch");
-			watch.setAttribute("buffer", "30s");
-			document.body.append(watch);
-			const refused = !watch.connection.enabled.peek() && errors.some((error) => error.includes("lookahead"));
-			watch.removeAttribute("buffer");
-			const recovered = watch.connection.enabled.peek();
-			watch.remove();
-			watch.signals.close();
-			window.removeEventListener("error", listener);
-			return { refused, recovered };
-		});
-		expect(renamedBuffer).toEqual({ refused: true, recovered: true });
 		const blocked = await page.evaluate(() => {
 			const watch = document.createElement("moq-watch");
 			watch.setAttribute("backend", "bad");
@@ -1138,7 +1155,7 @@ test("invalid attributes and properties refuse, retain bad markup, and recover",
 			watch.removeAttribute("catalog-format");
 			const recovered = watch.connection.enabled.peek();
 			watch.remove();
-			watch.signals.close();
+			watch.close();
 			return { stillBlocked, recovered };
 		});
 		expect(blocked).toEqual({ stillBlocked: true, recovered: true });
@@ -1164,7 +1181,7 @@ test("invalid attributes and properties refuse, retain bad markup, and recover",
 				await settle();
 				const resumed = element.connection.enabled.peek();
 				element.remove();
-				element.signals.close();
+				element.close();
 				results.push({ tag, kept, resumed });
 			}
 			return results;
@@ -1202,7 +1219,7 @@ test("version lists keep their defaults and explicit false booleans round-trip",
 			}
 			watch.setAttribute("follow", "false");
 			const follow = watch.follow;
-			watch.signals.close();
+			watch.close();
 			return { versions, follow };
 		});
 		expect(result).toEqual({
@@ -1264,7 +1281,7 @@ test("version lists refuse unsupported, duplicate, and empty lists and snapshot 
 				await new Promise((resolve) => setTimeout(resolve, 0));
 				const reflected = element.getAttribute("versions");
 				element.remove();
-				element.signals.close();
+				element.close();
 				results.push({ tag, markup, thrown, snapshot, reflected });
 			}
 			return results;
@@ -1320,6 +1337,57 @@ test("the watch volume slider corrects a refused volume attribute", async () => 
 			{ timeout: 5000 },
 		);
 		expect(await page.evaluate(() => document.querySelector("moq-watch")?.connection.enabled.peek())).toBe(true);
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
+
+test("upgraded markup keeps every attribute and cancelled writes reflect the final value", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/publish-ui`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const page = await browser.newPage();
+		await page.goto(server.resolvedUrls?.local[0] ?? "");
+		const state = await page.evaluate(async () => {
+			await customElements.whenDefined("moq-publish");
+			await customElements.whenDefined("moq-watch");
+			// innerHTML on a detached host leaves the elements undefined until `upgrade` queues one
+			// attribute callback per attribute, as parsing existing markup does.
+			const host = document.createElement("div");
+			host.innerHTML =
+				'<moq-publish url="https://relay.example" name="studio" source="camera"></moq-publish>' +
+				'<moq-watch url="https://relay.example" name="show" muted></moq-watch>';
+			customElements.upgrade(host);
+			const publish = host.children[0] as MoqPublish;
+			const watch = host.children[1] as HTMLElementTagNameMap["moq-watch"];
+
+			const fresh = document.createElement("moq-publish");
+			fresh.setAttribute("muted", "");
+			fresh.controls.audio.muted.set(false);
+			watch.setAttribute("paused", "");
+			watch.controls.paused.set(false);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			const result = {
+				publish: [publish.getAttribute("url"), publish.name.toString(), publish.source],
+				watch: [watch.getAttribute("url"), watch.name.toString(), watch.muted],
+				cancelled: [fresh.hasAttribute("muted"), watch.hasAttribute("paused")],
+			};
+			for (const element of [publish, watch, fresh]) element.close();
+			return result;
+		});
+		expect(state).toEqual({
+			publish: ["https://relay.example/", "studio", "camera"],
+			watch: ["https://relay.example/", "show", true],
+			cancelled: [false, false],
+		});
 	} finally {
 		await browser.close();
 		await server.close();

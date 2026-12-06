@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import type { AudioFrame } from "./capture";
-import { Gain } from "./gain";
+import type { AudioFrame } from "./capture.ts";
+import { Gain } from "./gain.ts";
 
 const RATE = 48_000;
 const FADE = Duration.millis(50);

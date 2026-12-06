@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Effect } from "@moq/signals";
-import { Fanout } from "./fanout";
+import { Fanout } from "./fanout.ts";
 
 // A stream we can feed by hand, so a test controls exactly when values arrive.
 function pushable<T>(): { stream: ReadableStream<T>; push: (value: T) => void; close: () => void } {

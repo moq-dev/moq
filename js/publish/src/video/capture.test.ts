@@ -3,16 +3,16 @@ import { Duration, Instant } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import { Order } from "../order";
-import type { StreamTrack } from "./types";
+import { Order } from "../order.ts";
+import type { StreamTrack } from "./types.ts";
 
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.
 const ANNEX_B = { byteLength: 4, copyTo: (dest: Uint8Array) => dest.set([0, 0, 0, 1]) };
 
 mock.module("./capture-worker.ts?worklet", () => ({ default: async () => "blob:fake-worker" }));
-const { Capture } = await import("./capture");
-const { Encoder } = await import("./encoder");
-const { Renderer } = await import("../preview");
+const { Capture } = await import("./capture.ts");
+const { Encoder } = await import("./encoder.ts");
+const { Renderer } = await import("../preview.ts");
 
 /** Install a Manual clock reading `ms`, set forward the way a mocked `performance.now()` was. */
 function manualAt(ms: number) {
@@ -492,7 +492,7 @@ test("an encoder resuming on a still source encodes a keyframe of the current pi
 	});
 
 	const capture = new Capture({ source: input.source });
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MILLI });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MILLI });
 	// No subscriber yet, so the encoder idles while the source sends its only frame.
 	const live = new Signal<Moq.Track.Producer | undefined>(undefined);
 	const rendition = {
@@ -607,7 +607,7 @@ test("an encoder torn down while a frame is in flight closes that frame", async 
 	Object.defineProperty(globalThis, "VideoEncoder", { configurable: true, value: NullVideoEncoder, writable: true });
 
 	const capture = new Capture({ source: input.source });
-	const track = new Moq.Track.Producer("video").accept({ timescale: Moq.Time.Timescale.MILLI });
+	const track = new Moq.Track.Producer("video", { timescale: Moq.Time.Timescale.MILLI });
 	const live = new Signal<Moq.Track.Producer | undefined>(undefined);
 	const rendition = {
 		slot: new Signal(undefined),

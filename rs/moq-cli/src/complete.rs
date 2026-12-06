@@ -448,12 +448,25 @@ mod tests {
 		let origin = moq_tokio::origin::spawn();
 		let _alpha = origin.route("alpha", Default::default()).expect("alpha");
 
-		let mut config = moq_tokio::listen::Config::default();
-		config.bind = Some("127.0.0.1:0".parse().unwrap());
-		config.tls.generate = vec!["localhost".to_string()];
-		let server = config.init(Default::default()).expect("failed to bind listener");
+		let mut listen = moq_tokio::listen::Config::default();
+		listen.bind = Some("127.0.0.1:0".parse().unwrap());
+		listen.tls.generate = vec!["localhost".to_string()];
+		let mut config = moq_tokio::server::Config::default();
+		config.listen = listen;
+		config.publisher = Some(origin.consume());
+		let server = config.init().expect("failed to bind listener");
 		let port = server.local_addr().expect("no local addr").port();
-		tokio::spawn(server.serve_publish(origin.consume()));
+		let mut listener = server.listen().await.expect("listen");
+		// Serve every session a completion might open, so one that dialed would see `alpha`.
+		tokio::spawn(async move {
+			while let Ok(request) = listener.accept().await {
+				tokio::spawn(async move {
+					if let Ok(session) = request.ok().await {
+						let _ = session.closed().await;
+					}
+				});
+			}
+		});
 		let connect = format!("--connect moqt://127.0.0.1:{port} --connect-tls-insecure");
 
 		for line in [

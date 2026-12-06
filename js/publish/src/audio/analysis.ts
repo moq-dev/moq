@@ -21,9 +21,9 @@
  * OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-import type { AudioFrame } from "./capture";
-import { Mlp } from "./mlp";
-import { Resampler } from "./resampler";
+import type { AudioFrame } from "./capture.ts";
+import { Mlp } from "./mlp.ts";
+import { Resampler } from "./resampler.ts";
 
 // The analysis runs at 24 kHz on 20 ms windows, advancing 20 ms at a time over a 30 ms buffer.
 const N = 480;

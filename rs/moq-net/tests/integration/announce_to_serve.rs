@@ -57,7 +57,7 @@ fn drain(announced: &mut moq_net::origin::Routes) -> Vec<String> {
 /// How a request for the path answers.
 async fn request(consumer: &origin::Consumer) -> Result<moq_net::broadcast::Consumer, String> {
 	consumer.request(PATH, None).await.map_err(|err| match err {
-		Error::Unroutable => "unroutable".to_string(),
+		Error::Stream(moq_net::StreamError::Unroutable) => "unroutable".to_string(),
 		err => err.to_string(),
 	})
 }
@@ -223,7 +223,7 @@ async fn local_consumer_sees_only_announced_broadcasts() {
 
 #[kio::test]
 async fn remote_lite_consumer_sees_what_a_local_one_does() {
-	assert_eq!(lifecycle(Observer::Remote("moq-lite-07-wip")).await, EXPECTED);
+	assert_eq!(lifecycle(Observer::Remote("moq-lite-07")).await, EXPECTED);
 }
 
 #[kio::test]

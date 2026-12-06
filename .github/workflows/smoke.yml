@@ -116,7 +116,7 @@ jobs:
           sudo apt-get update
           # gcc (cc) for the C client is already on the runner, but g++ isn't:
           # libmoq.a bundles openh264, so static consumers need libstdc++ to link.
-          # libva-dev is not a real dependency (moq-vaapi dlopen's libva and
+          # libva-dev is not a real dependency (kodecs-vaapi dlopen's libva and
           # libmoq.a has no libva symbols); it's here only because libmoq's
           # published moq.pc and CMake package still advertise -lva/-lva-drm, so
           # the c-pkgconfig and c-cmake variants pass them to the linker. Drop it

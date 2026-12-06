@@ -24,7 +24,7 @@ mod init;
 pub mod track;
 
 pub use container::Demuxer;
-pub use format::{AudioFormat, ContainerFormat, Format, Kind, VideoFormat};
+pub use format::{AudioFormat, ContainerFormat, Format, Kind, StreamFormat, VideoFormat};
 pub use init::{AudioInit, ContainerInit, VideoInit};
 pub use track::{Track, TrackStream};
 
@@ -128,7 +128,7 @@ mod tests {
 		// Two access units in one write, so the splitter holds the whole write.
 		let stream = [h264_keyframe(), h264_keyframe()].concat();
 		assert_released("avc3 stream", &|broadcast, catalog| {
-			let init = VideoInit::new(VideoFormat::H264, Bytes::new());
+			let init = VideoInit::new(StreamFormat::H264, Bytes::new());
 			let mut track = TrackStream::video(avc3(broadcast), catalog.reserve(), init).unwrap();
 			track.decode(&stream).unwrap();
 			Box::new(track.finish().unwrap())

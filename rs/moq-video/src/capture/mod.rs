@@ -784,9 +784,26 @@ where
 	F: FnOnce() -> Result<T, Error> + Send + 'static,
 	T: Send + 'static,
 {
-	tokio::task::spawn_blocking(f)
-		.await
-		.map_err(|err| Error::codec(anyhow::anyhow!("capture enumeration thread failed: {err}")))?
+	#[cfg(target_os = "linux")]
+	{
+		tokio::task::spawn_blocking(f)
+			.await
+			.map_err(|err| Error::codec(anyhow::anyhow!("capture enumeration thread failed: {err}")))?
+	}
+	#[cfg(target_os = "windows")]
+	{
+		// WASAPI can leave a shared blocking worker in STA. A fresh thread
+		// lets Media Foundation open its MTA, while Win32 listings need no COM.
+		let (tx, rx) = tokio::sync::oneshot::channel();
+		std::thread::Builder::new()
+			.name("moq-video-enumeration".into())
+			.spawn(move || {
+				let _ = tx.send(f());
+			})
+			.map_err(|err| Error::codec(anyhow::anyhow!("spawn capture enumeration thread: {err}")))?;
+		rx.await
+			.map_err(|_| Error::codec(anyhow::anyhow!("capture enumeration thread exited without a result")))?
+	}
 }
 
 #[cfg(test)]

@@ -125,8 +125,8 @@ fn convertible(device: &Device) -> Result<bool, Error> {
 	})
 }
 
-// Read one entry at a time, like `frame_sizes`: kodecs-v4l's `enum_formats` treats
-// every error as end-of-list.
+// Read one entry at a time, like `frame_sizes`: discovery stops at the first
+// convertible format instead of listing them all.
 fn convertible_with(mut format: impl FnMut(u32) -> Result<Option<FourCC>, Error>) -> Result<bool, Error> {
 	for index in 0..=u32::MAX {
 		match format(index)? {
@@ -221,8 +221,8 @@ pub(super) fn bounds(min: u32, max: u32, step: u32) -> Option<(u32, u32)> {
 	(first <= last).then_some((first, last))
 }
 
-// Read one entry at a time: kodecs-v4l's collection helpers treat every error after
-// the first entry as end-of-list, hiding device failures and malformed replies.
+// Read one entry at a time through the raw ioctls: kodecs-v4l has no size or
+// interval enumeration, and this separates end-of-list from a device failure.
 fn frame_sizes(device: &Device, fourcc: FourCC) -> Result<Vec<FrameSizeEnum>, Error> {
 	let mut sizes = Vec::new();
 	for index in 0..=u32::MAX {

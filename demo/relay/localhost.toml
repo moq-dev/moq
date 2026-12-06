@@ -15,9 +15,9 @@ bind = "[::]:4443"
 # This is used for local development, in conjunction with a fingerprint, or with TLS verification disabled.
 tls.generate = ["localhost"]
 
-# Every version, plus the opt-in moq-lite-07-wip that CARLA's sockets need.
+# Every default version, including the moq-lite-07 that CARLA's sockets need.
 version = [
-    "moq-lite-07-wip",
+    "moq-lite-07",
     "moq-lite-06",
     "moq-lite-05",
     "moq-lite-04",

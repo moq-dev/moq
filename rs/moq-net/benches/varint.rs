@@ -12,7 +12,7 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use moq_net::{Version, fuzz::LiteSample};
 
 fn versions() -> [(&'static str, Version); 2] {
-	["moq-lite-06", "moq-lite-07-wip"].map(|name| (name, name.parse().unwrap()))
+	["moq-lite-06", "moq-lite-07"].map(|name| (name, name.parse().unwrap()))
 }
 
 fn bench(c: &mut Criterion) {

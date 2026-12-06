@@ -1,11 +1,12 @@
 //! Replays `tests/corpus.json`, which `js/auth/src/corpus.test.ts` replays too, so the
-//! two parsers cannot disagree on a token, key, key set, grant, or signable root without
-//! both failing.
+//! two parsers cannot disagree on a token, key, key set, grant, signable root, or scope
+//! field without both failing.
 
 use crate::{Claims, Grant, Key, KeySet};
 use kio::clock::Wall;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
@@ -18,6 +19,14 @@ struct Corpus {
 	sets: Vec<Case>,
 	grants: Vec<Case>,
 	roots: Vec<RootCase>,
+	fields: Fields,
+}
+
+/// The wire keys of each struct both languages parse, sorted.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fields {
+	scope: Vec<String>,
 }
 
 /// A root, and whether a token or key scope may be minted for it: exactly when
@@ -95,7 +104,7 @@ fn tokens() {
 		let token = match (case.token, case.payload) {
 			(Some(token), None) => token,
 			(None, Some(payload)) => {
-				let mut header = jsonwebtoken::Header::new(key.algorithm.into());
+				let mut header = jsonwebtoken::Header::new(key.algorithm.jwt());
 				header.kid = key.kid.as_ref().map(ToString::to_string);
 				jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap()
 			}
@@ -162,4 +171,47 @@ fn roots() {
 		let scoped = key.clone().with_scope(scope).is_ok();
 		assert_eq!((signed, scoped), (case.signable, case.signable), "{:?}", case.root);
 	}
+}
+
+/// Records the field names a derived `Deserialize` passes to `deserialize_struct`, then
+/// stops it: every other request, and the struct request itself, fails.
+struct Capture<'a>(&'a Cell<&'static [&'static str]>);
+
+impl<'de> serde::Deserializer<'de> for Capture<'_> {
+	type Error = serde::de::value::Error;
+
+	fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+		Err(serde::de::Error::custom("not a struct"))
+	}
+
+	fn deserialize_struct<V: serde::de::Visitor<'de>>(
+		self,
+		_: &'static str,
+		fields: &'static [&'static str],
+		_: V,
+	) -> Result<V::Value, Self::Error> {
+		self.0.set(fields);
+		Err(serde::de::Error::custom("captured"))
+	}
+
+	serde::forward_to_deserialize_any! {
+		bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+		option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier
+		ignored_any
+	}
+}
+
+/// The field names `T`'s derived `Deserialize` accepts, sorted.
+fn fields<T: for<'de> Deserialize<'de>>() -> Vec<&'static str> {
+	let captured = Cell::new(&[][..]);
+	// Always an error: `Capture` answers no request. The names come from `captured`.
+	let _ = T::deserialize(Capture(&captured));
+	let mut fields = captured.get().to_vec();
+	fields.sort_unstable();
+	fields
+}
+
+#[test]
+fn scope_fields() {
+	assert_eq!(fields::<crate::wire::Scope>(), corpus().fields.scope);
 }

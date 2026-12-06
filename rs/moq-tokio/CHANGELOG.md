@@ -13,6 +13,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `server::Request::poll_expired` and `expired` resolve once the handshake deadline passes, having closed the session with the timeout code, so a caller races admission against them.
 
+## [0.19.38](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.37...moq-tokio-v0.19.38) - 2026-11-23
+
+### Fixed
+
+- *(moq-net)* bounce a route renamed in place, and say a front serves one source
+
+## [0.19.37](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.36...moq-tokio-v0.19.37) - 2026-11-15
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.19.36](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.35...moq-tokio-v0.19.36) - 2026-11-11
+
+### Fixed
+
+- *(net)* GOAWAY local check decodes every IPv4 spelling (backport)
+
+## [0.19.35](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.34...moq-tokio-v0.19.35) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.19.34](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.33...moq-tokio-v0.19.34) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.19.33](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.32...moq-tokio-v0.19.33) - 2026-11-03
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.19.32](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.31...moq-tokio-v0.19.32) - 2026-11-03
+
+### Fixed
+
+- *(tokio)* refuse SETUP paths on URI bindings and keep iroh keys private on release
+
+### Other
+
+- format the release backport
+
+## [0.19.31](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.30...moq-tokio-v0.19.31) - 2026-10-30
+
+### Fixed
+
+- *(relay)* keep cluster peers on a draining relay until it closes (backport #6423)
+
+## [0.19.30](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.29...moq-tokio-v0.19.30) - 2026-10-28
+
+### Fixed
+
+- *(moq-tokio)* grant qmux sessions the QUIC stream limit
+
+## [0.19.29](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.28...moq-tokio-v0.19.29) - 2026-10-22
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.19.28](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.27...moq-tokio-v0.19.28) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.19.27](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.26...moq-tokio-v0.19.27) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.19.26](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.25...moq-tokio-v0.19.26) - 2026-10-14
+
+### Other
+
+- Merge branch 'release' into quest/m0/release-22/fetch
+
+## [0.19.25](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.24...moq-tokio-v0.19.25) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.19.24](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.23...moq-tokio-v0.19.24) - 2026-10-11
+
+### Fixed
+
+- *(tokio)* keep a deferred FIN when a send stream drops mid-watch
+- *(net)* keep IETF subscriptions alive after a request FIN (backport #4658)
+
+### Other
+
+- Merge pull request #5126 from moq-dev/backport/anonymous-dial-hop
+
 ## [0.19.23](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.22...moq-tokio-v0.19.23) - 2026-10-06
 
 ### Fixed
@@ -238,31 +337,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - *(tokio)* a 403 on the WebSocket fallback no longer fails a connect whose QUIC arm is still in flight
-
-## [0.19.12](https://github.com/moq-dev/moq/compare/moq-native-v0.19.11...moq-native-v0.19.12) - 2026-08-20
-
-### Added
-
-- *(moq-native)* size the UDP socket buffers, warning when the kernel clamps ([#2940](https://github.com/moq-dev/moq/pull/2940))
-- *(video)* render PipeWire DMA-BUF frames ([#2839](https://github.com/moq-dev/moq/pull/2839))
-
-### Fixed
-
-- *(native)* restore nightly checks ([#2954](https://github.com/moq-dev/moq/pull/2954))
-
-### Other
-
-- *(deps)* bump the cargo group with 7 updates ([#2888](https://github.com/moq-dev/moq/pull/2888))
-
-## [0.19.11](https://github.com/moq-dev/moq/compare/moq-native-v0.19.10...moq-native-v0.19.11) - 2026-08-14
-
-### Added
-
-- *(cli)* run multiple import/export stages over one connection ([#2809](https://github.com/moq-dev/moq/pull/2809))
-
-### Other
-
-- reload custom root CAs without restart ([#2863](https://github.com/moq-dev/moq/pull/2863))
 
 ## [0.19.10](https://github.com/moq-dev/moq/compare/moq-native-v0.19.9...moq-native-v0.19.10) - 2026-08-13
 

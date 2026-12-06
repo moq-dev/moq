@@ -456,7 +456,7 @@ async fn churn(version: &str) {
 /// Routes carry the publisher's identity, so subscriptions resume across them.
 #[kio::test]
 async fn catalog_churn_lite_07() {
-	churn("moq-lite-07-wip").await;
+	churn("moq-lite-07").await;
 }
 
 /// No identity on the wire: a route change ends subscriptions, which must fail loudly.

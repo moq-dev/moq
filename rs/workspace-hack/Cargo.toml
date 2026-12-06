@@ -76,6 +76,7 @@ proptest = { version = "1", default-features = false, features = ["handle-panics
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "json", "rustls-no-provider", "stream"] }
+rind = { version = "0.5", default-features = false, features = ["ml-dsa"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
@@ -167,6 +168,7 @@ proptest = { version = "1", default-features = false, features = ["handle-panics
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "json", "rustls-no-provider", "stream"] }
+rind = { version = "0.5", default-features = false, features = ["ml-dsa"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }

@@ -43,8 +43,8 @@ An agent that enqueues carries that approval in its own task; one relayed to it 
 Local checks and the merge queue select only what the diff touches, so a break can reach `main`; `just gate` runs the full suite, and it, the feature matrix, optimized binding builds, macOS, Windows, and the other optional workflows run nightly on `main`.
 Repository tooling tests run whole files in `just gh test`, listed explicitly in
 `.github/justfile`; the merge gate runs them only when a path they read changes (the `tooling` module in `sh/dispatch.sh`), and `just gate` runs them always. Slow fixtures live in separate `*.slow.test.py` files;
-`just gh test-integration` runs those files and selector timing nightly.
-The merge gate lints cfg-gated macOS and Windows Rust from Linux (`just rs cross-lint-changed`), and builds rustdoc with warnings denied; a local `just check` cross-lints only the crates that name a platform and skips rustdoc, so run `just ci` when a change could break either. To run the Rust tests on macOS or Windows before merging, dispatch `platform.yml` on the branch, never the full Nightly.
+`just gh test-integration` runs those files nightly.
+The merge gate lints cfg-gated macOS and Windows library, binary, and example Rust from Linux (`just rs cross-lint-changed`; the Nightly native lanes run their tests), and builds rustdoc with warnings denied; a local `just check` cross-lints only the crates that name a platform and skips rustdoc, so run `just ci` when a change could break either. To run the Rust tests on macOS or Windows before merging, dispatch `platform.yml` on the branch, never the full Nightly.
 
 `quest review` records each PR's risk tier, which [RISK.md](RISK.md) sets from its diff, in the body's `## Review` section.
 

@@ -347,6 +347,7 @@ impl<T: Transport> Run<T> {
 			self.phase = Phase::Flushing(now.saturating_add(CLOSE_TIMEOUT));
 		}
 		let drained = state.conn.is_drained();
+		waiter.register(&mut state.deadline_changed);
 		let deadline = state.conn.poll_timeout();
 		let credit = state.conn.send_credit_stats();
 		let held = state.conn.credit_stats().held;

@@ -25,7 +25,7 @@
 //! reader may request any stats label's `<label>/presence.json` track and any
 //! broadcast prefix's `<path>/prefix.json` track of [`Prefix`] counters. Each
 //! is a compressed [`moq_json::snapshot`] track; compute names with
-//! [`totals_track`], [`presence_track`], and [`prefix_track`].
+//! [`TOTALS_TRACK`], [`presence_track`], and [`prefix_track`].
 //! Every track is keyed by wall-clock milliseconds since the MoQ epoch: a group starts at
 //! the time of the publish that opened it, so a presence or prefix track held again keeps its
 //! name and opens past every group an earlier hold wrote. A hold drops the keys below its first
@@ -205,8 +205,8 @@ pub struct Bucket {
 	pub labels: BTreeMap<String, Presence>,
 }
 
-/// The totals track's name.
-pub(crate) const TOTALS: &str = "totals.json";
+/// The totals track name.
+pub const TOTALS_TRACK: &str = "totals.json";
 
 /// The last segment of a presence track's name.
 const PRESENCE: &str = "presence.json";
@@ -217,11 +217,6 @@ const PREFIX: &str = "prefix.json";
 /// The last segment of a bucket track's name is `bucket.<epoch>.json`.
 const BUCKET_PREFIX: &str = "bucket.";
 const BUCKET_SUFFIX: &str = ".json";
-
-/// The totals track name: `totals.json`.
-pub const fn totals_track() -> &'static str {
-	TOTALS
-}
 
 /// The presence track name for a stats label: `<label>/presence.json`, or
 /// `presence.json` for the empty label. Served only while requested, and keyed by
@@ -381,6 +376,10 @@ pub enum Error {
 	#[error("publish interval must be at least 1 ms")]
 	ShortInterval,
 
+	/// A [`Producer`]'s prefix is empty, which would leave every path unmetered.
+	#[error("stats prefix must not be empty")]
+	EmptyPrefix,
+
 	/// A [`Producer`]'s prefix is not a valid broadcast path, such as one too long.
 	#[error("invalid stats prefix: {0}")]
 	InvalidPrefix(moq_net::path::Error),
@@ -446,7 +445,7 @@ mod tests {
 
 	#[test]
 	fn track_names() {
-		assert_eq!(totals_track(), "totals.json");
+		assert_eq!(TOTALS_TRACK, "totals.json");
 		assert_eq!(
 			presence_track(moq_net::Path::from_static("acme/live")),
 			"acme/live/presence.json"

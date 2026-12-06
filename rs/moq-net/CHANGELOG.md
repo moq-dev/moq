@@ -14,6 +14,168 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `transport::SETUP_RECEIVE_WINDOW`, the connection credit a server offers before it admits a session: enough for the SETUP and one in-band AUTH.
 - `Server::with_allocator`, the accepting mirror of `Client::with_allocator`: every session the server accepts reserves into one `bandwidth::Allocator` and probes for the sum, instead of each starting an empty registry.
 
+## [0.3.24](https://github.com/moq-dev/moq/compare/moq-net-v0.3.23...moq-net-v0.3.24) - 2026-11-23
+
+### Fixed
+
+- *(net)* a stalled subscriber holds one parked group per subscription (backport #6140)
+- *(net)* a far-ahead group sequence costs a relay nothing extra (backport #9044)
+- *(moq-net)* bounce a route renamed in place, and say a front serves one source
+- *(moq-net)* a peer's copy dying mid-serve ends its track
+- *(moq-net)* an ended front bounces its path's announce
+- *(moq-net)* a request joins a front only through its own route
+- *(moq-net)* never stitch two broadcasts on release
+
+### Other
+
+- *(net)* drop the removed offset from the datagram cursor comment
+- *(moq-net)* a relay restarting under its old hop id strands nothing
+- *(moq-net)* request_broadcast's body says a front serves one source
+
+## [0.3.23](https://github.com/moq-dev/moq/compare/moq-net-v0.3.22...moq-net-v0.3.23) - 2026-11-11
+
+### Fixed
+
+- *(net)* a refused replacement never ends a track a withdrawn copy still feeds
+
+### Other
+
+- *(net)* cover a refused replacement attached over a live serving copy
+
+## [0.3.22](https://github.com/moq-dev/moq/compare/moq-net-v0.3.21...moq-net-v0.3.22) - 2026-11-08
+
+### Fixed
+
+- *(net)* backport reading a 64-bit Hop ID as unknown to release
+
+## [0.3.21](https://github.com/moq-dev/moq/compare/moq-net-v0.3.20...moq-net-v0.3.21) - 2026-11-05
+
+### Fixed
+
+- *(net)* withdraw IETF advertisements without send credit on release
+- *(net)* wait for the joined group head before fetching a cache miss
+- *(net)* keep cache-miss fetches moving through the PUBLISH_DONE grace
+
+## [0.3.20](https://github.com/moq-dev/moq/compare/moq-net-v0.3.19...moq-net-v0.3.20) - 2026-11-03
+
+### Other
+
+- *(net)* backport session_fanout_threads to release
+- Merge remote-tracking branch 'origin/release' into iter/log-secrets-release
+- Merge remote-tracking branch 'origin/release' into iter/log-secrets-release
+
+## [0.3.19](https://github.com/moq-dev/moq/compare/moq-net-v0.3.18...moq-net-v0.3.19) - 2026-11-03
+
+### Other
+
+- backport main's benchmark cases to release for the pre-cut pairing
+
+## [0.3.18](https://github.com/moq-dev/moq/compare/moq-net-v0.3.17...moq-net-v0.3.18) - 2026-10-30
+
+### Added
+
+- *(relay)* bound advertised hop paths with a cluster setting (backport #6427)
+- *(relay)* expose control byte counters (backport #6235)
+
+### Fixed
+
+- *(net)* count draft 14 SUBSCRIBE_ERROR as subscribe traffic
+
+### Other
+
+- *(net)* keep announce cursors linear under churn (backport #6422)
+
+## [0.3.17](https://github.com/moq-dev/moq/compare/moq-net-v0.3.16...moq-net-v0.3.17) - 2026-10-28
+
+### Fixed
+
+- *(net)* a restarted publisher wins over its lingering session on release
+
+## [0.3.16](https://github.com/moq-dev/moq/compare/moq-net-v0.3.15...moq-net-v0.3.16) - 2026-10-22
+
+### Fixed
+
+- *(bench)* restore release Lite subscription churn cases
+
+### Other
+
+- backport main's benchmarks to release for before/after runs
+
+## [0.3.15](https://github.com/moq-dev/moq/compare/moq-net-v0.3.14...moq-net-v0.3.15) - 2026-10-16
+
+### Fixed
+
+- *(net)* reject invalid Lite SETUP on release
+
+### Other
+
+- Merge pull request #5661 from moq-dev/quest/m1/lite-setup-backport
+- *(net)* cover a repeated SETUP parameter on the session path
+
+## [0.3.14](https://github.com/moq-dev/moq/compare/moq-net-v0.3.13...moq-net-v0.3.14) - 2026-10-16
+
+### Fixed
+
+- *(net)* backport FETCH end-location correctness
+
+## [0.3.13](https://github.com/moq-dev/moq/compare/moq-net-v0.3.12...moq-net-v0.3.13) - 2026-10-14
+
+### Fixed
+
+- *(net)* a parked warm cache is not a live feed
+- *(net)* keep a quiet track's latest group past rejoin and takeover ([#5430](https://github.com/moq-dev/moq/pull/5430))
+
+### Other
+
+- Merge branch 'release' into quest/m0/release-22/fetch
+
+## [0.3.12](https://github.com/moq-dev/moq/compare/moq-net-v0.3.11...moq-net-v0.3.12) - 2026-10-13
+
+### Fixed
+
+- *(net)* backport anonymous retraction queue deduplication
+- *(net)* queue a prefix retracted again at one clock reading once
+- *(net)* settle retraction quarantines in clock order
+- *(net)* hold back a stale path to a prefix a cursor just retracted
+
+### Other
+
+- Merge pull request #5403 from moq-dev/codex/release-idle-poll-counting
+- Merge pull request #5399 from moq-dev/codex/release-quarantine-churn
+- Merge remote-tracking branch 'origin/release' into backport/retract-quarantine
+
+## [0.3.11](https://github.com/moq-dev/moq/compare/moq-net-v0.3.10...moq-net-v0.3.11) - 2026-10-11
+
+### Fixed
+
+- *(net)* backport legacy request parameter decoding ([#5224](https://github.com/moq-dev/moq/pull/5224))
+- *(net)* backport repeated unknown SETUP option handling ([#5222](https://github.com/moq-dev/moq/pull/5222))
+- *(net)* re-pin an empty pre-06 track to the next group
+- *(net)* re-pin a pre-06 cursor when an update drops its floor
+- *(net)* backport an explicit group 0 floor on pre-06 wires ([#5000](https://github.com/moq-dev/moq/pull/5000))
+- *(net)* a duplicate group stream still counts toward the end
+- *(net)* count a group stream whose group a fetch cached
+- *(net)* a feed fetch waits out a reordered group
+- *(net)* hold a fetch for a feed that opens alongside it
+- *(net)* drop a feed-held fetch its caller abandoned
+- *(hls)* a recorder cursor records a publisher without FETCH (backport #5209)
+- *(net)* move open IETF group streams on a priority update
+- *(net)* read each IETF uni stream's type in its own task (backport #5086)
+- *(net)* an ended track expires a shared group unless it is a live edge
+- *(net)* a warm copy's expiry no longer aborts the relay's latest group
+- *(net)* accept a clear FIRST_OBJECT that starts at object 0 (backport #5027) ([#5069](https://github.com/moq-dev/moq/pull/5069))
+
+### Other
+
+- Merge remote-tracking branch 'origin/release' into iterate/backport-5300
+- Merge pull request #5164 from moq-dev/backport/ietf-fin-review-followups
+- *(net)* an unacknowledged FIN follows priority updates
+- Merge pull request #5126 from moq-dev/backport/anonymous-dial-hop
+- Merge pull request #5133 from moq-dev/backport/ietf-fin-keeps-subscription
+- Merge pull request #5127 from moq-dev/backport/end-of-group-status
+- Merge pull request #5094 from moq-dev/quest/m0/release-22/location-filter
+- *(net)* pin when ended tracks sharing a group release it
+
 ## [0.3.10](https://github.com/moq-dev/moq/compare/moq-net-v0.3.9...moq-net-v0.3.10) - 2026-10-05
 
 ### Fixed

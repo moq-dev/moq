@@ -239,7 +239,7 @@ fn publish(
 	connect.tls.fingerprint = fingerprints.to_vec();
 	let mut config = moq_tokio::client::Config::default();
 	config.connect = connect;
-	config.sim = Some(network.host(CLIENT));
+	config.sim = Some(moq_tokio::client::Sim::Host(network.host(CLIENT)));
 	paths(SocketAddr::new(CLIENT, 4433));
 
 	let origin = moq_tokio::origin::spawn();
@@ -436,7 +436,7 @@ fn redialer(
 	connect.backoff = backoff;
 	let mut config = moq_tokio::client::Config::default();
 	config.connect = connect;
-	config.sim = Some(network.host(CLIENT));
+	config.sim = Some(moq_tokio::client::Sim::Host(network.host(CLIENT)));
 	let url: url::Url = format!("moqt://{server}/").parse().unwrap();
 	config.init().expect("init client").connect(url)
 }

@@ -10,14 +10,6 @@ const platform = await workflow("platform");
 const dart = await workflow("release-dart-ffi");
 const nightly = await workflow("nightly");
 
-function condition(expression: string, event: string, selected: boolean): unknown {
-	const source = expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "");
-	const outputs = Object.fromEntries(
-		["needed", "rs", "swift", "cpp", "obs", "moq_sh"].map((key) => [key, String(selected)]),
-	);
-	return new Function("github", "needs", `return (${source});`)({ event_name: event }, { scope: { outputs } });
-}
-
 // No workflow lands around the merge queue.
 assert.equal(
 	await Bun.file(".github/workflows/land.yml").exists(),
@@ -255,18 +247,12 @@ assert.ok(!enqueue.run.includes("quest land"), "Dependabot must not run the land
 assert.ok(!JSON.stringify(request).includes("gh pr merge"));
 
 // Platform runs its native suites over every package, and Nightly runs it on main.
-assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "scope", "windows"]);
-// The selector runs before any toolchain, through the same query as the merge queue.
-assert.equal(platform.jobs.scope.steps.at(-1).run, 'just ci-select-platform --all >> "$GITHUB_OUTPUT"');
-for (const job of [platform.jobs.macos, platform.jobs.windows]) {
-	assert.equal(condition(job.if, "schedule", false), false);
-	assert.equal(condition(job.if, "schedule", true), true);
-}
+assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
 assert.equal(nightly.jobs.platform.uses, "./.github/workflows/platform.yml");
 assert.deepEqual(platform.on.push.branches, ["release"]);
 
 // Nightly covers what the merge queue skips.
-for (const name of ["x11", "android", "cpp", "audio-quality", "oss-scanner", "runner-vm", "features"]) {
+for (const name of ["x11", "android", "cpp", "oss-scanner", "runner-vm", "features"]) {
 	assert.ok(
 		Object.values(nightly.jobs).some(
 			(job) => (job as { uses?: string }).uses === `./.github/workflows/${name}.yml`,
@@ -282,14 +268,20 @@ for (const job of ["release-swift-lib", "release-shared-ffi", "release-dart", "r
 assert.deepEqual((await workflow("obs")).on.push.branches, ["release"]);
 
 // Release Dart FFI only runs nightly and on tags, so it packages every platform.
-const targets = JSON.parse(dart.jobs.plan.steps[0].env.ALL);
+const targets = JSON.parse(dart.jobs.ffi.with.targets);
 assert.ok(targets.some((target: string) => target.includes("-apple-")));
 assert.ok(targets.some((target: string) => target.includes("-windows-")));
 
 // The feature matrix shares none of the queue's default-feature test artifacts, so
 // it runs nightly.
 const features = await workflow("features");
-assert.deepEqual(features.jobs.features.strategy.matrix.recipe, ["rs features"]);
+// One job per shard of `just rs features`, so none is left out of CI.
+const shards = /^\s*all=\(([^)]*)\)$/m.exec(readFileSync("rs/justfile", "utf8"))?.[1].split(" ");
+assert.ok(shards, "rs/justfile's features recipe must list its shards as all=(...)");
+assert.deepEqual(
+	features.jobs.features.strategy.matrix.recipe,
+	shards.map((shard) => `rs features ${shard}`),
+);
 // Nightly runs the whole gate over every package on a GitHub-hosted runner.
 // The exact command: `just gate -rs` would skip a module.
 assert.match(nightly.jobs.gate.steps.at(-1).run, /^exec nix develop --command just gate$/m);
