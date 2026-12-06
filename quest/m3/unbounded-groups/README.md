@@ -69,7 +69,7 @@ Decided 2026-10-28 (maintainer, after an audit of the plan and
   (Superseded 2026-12-06 by [dynamic-tail](/quest/m3/unbounded-groups/dynamic-tail.md),
   which adds an evictable ~1 MiB warm-start `Head` on reflyable uncompressed
   `offset == 0` `latest_group` copies, ordered Tier 1b refresh-eligible before
-  Tier 1a non-refreshing with non-latest live groups demoted to Tier 3, and
+  Tier 1a non-refreshing with superseded still-open groups moving to Tier 4, and
   allows replacing `kio::log` if a unified store benchmarks as fast.)
 - With [fastest-reader pacing](https://github.com/moq-dev/moq/pull/7664),
   the 32 MB is one budget split between "ahead" (bytes the fastest reader has
