@@ -73,7 +73,7 @@ Decisions (maintainer, 2026-10-13):
   CI host should run mostly sandboxed through kernel primitives (namespaces,
   cgroups and slices, seccomp), which the container already uses, so a VM is
   not needed for isolation. The `nix/runner` VM module is not the deployment
-  target.
+  target. Superseded 2026-12-06: the queue runs on the generic `public` pool.
 - Decided 2026-12-06 (maintainer), superseding the per-repository queue runner:
   no per-repository runners. Every job runs on a generic runner class whose
   org-level group admits allowlisted workflows, so the queue build runs on the

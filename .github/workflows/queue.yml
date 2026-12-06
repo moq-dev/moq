@@ -30,4 +30,4 @@ jobs:
   # only after it lands.
   build:
     name: Merge queue
-    uses: moq-dev/moq/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses] this repository's own main, the one ref the `public` runner group admits
+    uses: moq-dev/moq/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses] this repository's own main, the only ref the `public` runner group admits for this repository's queue-build.yml
