@@ -76,7 +76,7 @@ such as `relay_auth_refresh`, is not attributable this way.
   `moq-archive` `Object::encode`, `moq_mux::container::loc::encode`, `h264/h265/av1` keyframe
   copies, `js/hang/src/cmaf/decode.ts`, `js/qmux` `TransformStream` and
   `Array.shift()`, and `js/signals` `useValue` mount re-render. The release
-  re-measurement, dropped from the 0.22 cut (maintainer, 2026-12-05), is tracked in ISSUE_LINK.
+  re-measurement, dropped from the 0.22 cut (maintainer, 2026-12-05), is tracked in [moq-dev/moq#10768](https://github.com/moq-dev/moq/issues/10768).
 - Unbenchmarked paths, by impact: HLS request fan-out; LOC and CMAF in
   moq-mux's benches, which only use `Container::Legacy`; browser media
   copies; kuic loss recovery and real congestion controllers; HTTP
