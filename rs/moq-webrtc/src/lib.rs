@@ -543,7 +543,7 @@ mod tests {
 		let config = server::Config {
 			ice_candidates: vec!["127.0.0.1:0".parse().unwrap()],
 		};
-		let server = Server::feed(demux.webrtc(), config).unwrap();
+		let server = Server::feed(demux.webrtc().unwrap(), config).unwrap();
 		assert_eq!(server.local_addr().port(), port);
 
 		let (url, http, mut sessions) = serve_whep_on(server, &origin).await;

@@ -70,20 +70,25 @@ impl Demux {
 		&self.shared.counters
 	}
 
-	/// Start diverting the WebRTC media path to a feed.
+	/// Start diverting the WebRTC media path to a feed, or `None` while another
+	/// feed from this demux is alive.
 	///
-	/// Until a feed exists, and again once every feed is dropped, that traffic is
-	/// dropped as [`Discard::Unclaimed`]. Feeds share one queue.
-	pub fn webrtc(&self) -> WebRtc {
-		// The first feed starts clean rather than reading what a previous one left.
-		if !self.live.wanted() {
-			self.shared.queue.lock().clear();
+	/// A demux has one reader, since a feed sees only the datagrams it pops and
+	/// two would steal each other's. Until a feed exists, and again once it is
+	/// dropped, that traffic is dropped as [`Discard::Unclaimed`].
+	pub fn webrtc(&self) -> Option<WebRtc> {
+		// The queue's lock serializes takers, so two can't both see no reader.
+		let mut queue = self.shared.queue.lock();
+		if self.live.wanted() {
+			return None;
 		}
-		WebRtc {
+		// A new feed starts clean rather than reading what a previous one left.
+		queue.clear();
+		Some(WebRtc {
 			live: self.live.consume(),
 			shared: self.shared.clone(),
 			sockets: self.sockets.clone(),
-		}
+		})
 	}
 
 	/// The receive half a listening socket runs, which keeps the feed open until the
@@ -139,7 +144,8 @@ pub struct Datagram {
 /// The WebRTC media path of a [`Demux`]: ICE, DTLS, and RTP from its
 /// socket, and a way to answer through it.
 ///
-/// Diverting runs while any feed is alive; drop it to stop.
+/// Diverting runs while it is alive; drop it to stop, or to let
+/// [`Demux::webrtc`] hand out another.
 #[derive(Debug)]
 pub struct WebRtc {
 	live: kio::Consumer<()>,
@@ -380,7 +386,7 @@ mod tests {
 	#[test]
 	fn each_class_reaches_its_stack() {
 		let demux = Demux::default();
-		let feed = demux.webrtc();
+		let feed = demux.webrtc().unwrap();
 		let kept = split(
 			&demux.divert(),
 			&[
@@ -411,7 +417,7 @@ mod tests {
 	#[test]
 	fn a_mixed_batch_keeps_its_stride() {
 		let demux = Demux::default();
-		let feed = demux.webrtc();
+		let feed = demux.webrtc().unwrap();
 		let kept = split(
 			&demux.divert(),
 			&[(remote(1), &[&[0x40, 1, 1], &[0x80, 2, 2], &[0x41, 3, 3], &[0x42, 4]])],
@@ -424,7 +430,7 @@ mod tests {
 	#[test]
 	fn a_pinned_remote_reaches_webrtc_whatever_it_sends() {
 		let demux = Demux::default();
-		let feed = demux.webrtc();
+		let feed = demux.webrtc().unwrap();
 		let pin = feed.pin(remote(1));
 		let kept = split(
 			&demux.divert(),
@@ -439,6 +445,20 @@ mod tests {
 	}
 
 	#[test]
+	fn a_demux_has_one_feed_at_a_time() {
+		let demux = Demux::default();
+		let feed = demux.webrtc().unwrap();
+		assert!(demux.webrtc().is_none());
+		assert!(demux.clone().webrtc().is_none(), "clones share the reader");
+
+		// Dropping the reader frees the slot, and the next one reads what arrives.
+		drop(feed);
+		let feed = demux.webrtc().unwrap();
+		split(&demux.divert(), &[(remote(1), &[&[0x80, 1]])]);
+		assert_eq!(drain(&feed), [(remote(1), vec![0x80, 1])]);
+	}
+
+	#[test]
 	fn webrtc_traffic_waits_for_a_feed() {
 		let demux = Demux::default();
 		let divert = demux.divert();
@@ -448,21 +468,21 @@ mod tests {
 		assert!(split(&divert, rtp).is_empty());
 		assert_eq!(demux.counters().get(Discard::Unclaimed), 1);
 
-		let feed = demux.webrtc();
+		let feed = demux.webrtc().unwrap();
 		split(&divert, rtp);
 		drop(feed);
 		split(&divert, rtp);
 		assert_eq!(demux.counters().get(Discard::Unclaimed), 2);
 
 		// A new feed starts clean, without the datagram the dropped one left.
-		let feed = demux.webrtc();
+		let feed = demux.webrtc().unwrap();
 		assert!(drain(&feed).is_empty());
 	}
 
 	#[test]
 	fn a_flooding_source_overflows_alone() {
 		let demux = Demux::default();
-		let feed = demux.webrtc();
+		let feed = demux.webrtc().unwrap();
 		let divert = demux.divert();
 		let big = [0x80; 1024];
 		// Flood from one source until it is refused, which must happen before the queue fills.
@@ -483,7 +503,7 @@ mod tests {
 	#[test]
 	fn the_feed_ends_with_the_listener() {
 		let demux = Demux::default();
-		let feed = demux.webrtc();
+		let feed = demux.webrtc().unwrap();
 		let divert = demux.divert();
 		split(&divert, &[(remote(1), &[&[0x80, 0]])]);
 		drop(demux);
