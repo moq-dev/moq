@@ -453,6 +453,7 @@ enum Read {
 /// Shared program state needed while reading one track.
 struct Input<'a> {
 	waiting_for_header: bool,
+	/// Trim on read only after video starts. Earlier audio can anchor the jitter clock.
 	video_start: Option<Timestamp>,
 	jitter: &'a mut jitter::Buffer<TrackKey, Queued>,
 	/// Counts the frames dropped ahead of the tune-in point or their codec config.
@@ -1988,7 +1989,6 @@ where
 			if self.program.queue.is_empty() && !self.jitter.is_committed() {
 				// Releasing a due frame opens room in its source. Read it before parking:
 				// a zero-delay slot may need another frame to prove the slot is complete.
-				let video_start = self.audio_alignment();
 				let track = self.program.tracks.get_mut(&name).expect("the released frame's track");
 				let live = track.read == Read::Live;
 				let filled = track.fill(
@@ -1996,7 +1996,7 @@ where
 					waiter,
 					&mut Input {
 						waiting_for_header: false,
-						video_start,
+						video_start: self.program.video_out.and(self.program.video_start),
 						jitter: &mut self.jitter,
 						trimmed: &mut self.program.trimmed,
 					},
@@ -2437,7 +2437,7 @@ where
 	fn fill(&mut self, waiter: &kio::Waiter) -> crate::Result<()> {
 		let mut input = Input {
 			waiting_for_header: self.program.psi.is_none(),
-			video_start: self.audio_alignment(),
+			video_start: self.program.video_out.and(self.program.video_start),
 			jitter: &mut self.jitter,
 			trimmed: &mut self.program.trimmed,
 		};
@@ -3296,12 +3296,6 @@ where
 				matches!(track.kind, Kind::Video(_))
 					&& (track.read == Read::Live || track.pending.is_some() || self.jitter.holds(&track.key))
 			})
-	}
-
-	fn audio_alignment(&self) -> Option<Timestamp> {
-		self.program
-			.video_start
-			.filter(|_| self.program.video_out.is_some() || self.waiting_for_video(&self.program))
 	}
 
 	/// Whether a frame of `kind` released now presents ahead of the video keyframe the stream
