@@ -8691,15 +8691,20 @@ impl TrackWeak {
 	}
 
 	/// The widest staleness budget the readers' subscriptions ask (see
-	/// [`subscription::budget`]), bounded by the publisher's max age, without building their
-	/// ranges, or `None` without a subscription. `waiter` wakes once they change.
+	/// [`subscription::budget`]), a limited one bounded by the publisher's max age, without
+	/// building their ranges, or `None` without a subscription. `waiter` wakes once they change.
 	pub(super) fn poll_budget(&self, waiter: &kio::Waiter) -> Option<Duration> {
 		let state = self.state.read();
 		let (subs, bound) = (state.subscriptions.clone(), state.demand_bound());
 		drop(state);
 		let mut subs = subs.lock();
 		subs.watch(waiter);
-		(subs.len() != 0).then(|| clamp_max_delay(subs.max_delay(), bound))
+		// A history range or an unlimited live one asks no limit, which the bound would mistake
+		// for one as wide as the cache.
+		(subs.len() != 0).then(|| match subs.max_delay() {
+			Duration::MAX => Duration::MAX,
+			widest => clamp_max_delay(widest, bound),
+		})
 	}
 
 	/// The readers' aggregate demand and contribution count, or `None` without one.

@@ -4554,8 +4554,9 @@ struct TrackIo {
 struct Watching {
 	source: Option<u64>,
 	patience: u32,
-	/// Open only while the track has a payload subscription: a reader holding the track
-	/// without one, such as a downstream standby's metadata request, subscribes nothing here.
+	/// Open only while the track has a payload subscription or no copy yet: a reader holding
+	/// the track for its info alone, such as a downstream standby's metadata request,
+	/// subscribes nothing here once the first copy answers it.
 	standby: Option<super::standby::Standby>,
 }
 
@@ -5425,8 +5426,16 @@ impl FrontServe {
 					return Some(FrontStep::Ended(name.clone(), *source, result, delivered));
 				}
 				if let Some(watch) = &mut io.watch {
-					// Judged against the readers' budget as it stands, which their edits move.
-					match io.weak.poll_budget(waiter) {
+					// Judged against the readers' budget as it stands, which their edits move. A
+					// reader without a subscription, such as a fetch, still waits on the track's
+					// first copy, whose query the standby can move; one holding the track for its
+					// info alone is answered by that copy, and holds no standby past it.
+					let widest = match io.weak.poll_budget(waiter) {
+						Some(widest) => Some(widest),
+						None if io.copy.is_none() => Some(Duration::MAX),
+						None => None,
+					};
+					match widest {
 						None => watch.standby = None,
 						Some(widest) => {
 							let budget = super::standby::budget(widest);
