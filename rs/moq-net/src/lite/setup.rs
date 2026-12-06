@@ -202,7 +202,7 @@ pub struct Setup {
 	/// This endpoint's Node ID (lite-07+): it forwards, and trusts the peer with the
 	/// whole tree. Two endpoints that both declare one exchange routes; any other pair
 	/// exchanges claims alone.
-	pub node: Option<crate::route::NodeId>,
+	pub node: Option<crate::route::NodeName>,
 	/// The connection credential (lite-07+), which the empty-token Auth Stream names.
 	/// Sent only by the client. The parameter carries no Token Type, so it is always
 	/// [`Token::OUT_OF_BAND`](crate::setup::Token::OUT_OF_BAND).
@@ -357,7 +357,7 @@ impl<'a> Message<'a> for ReceivedSetup {
 					if relay == 0 || marked || !body.is_empty() {
 						return Err(DecodeError::InvalidValue);
 					}
-					(None, Some(crate::route::NodeId::new(relay)))
+					(None, Some(crate::route::NodeName::new(relay)))
 				}
 			},
 			false => {
@@ -484,7 +484,7 @@ impl PeerSetup {
 	}
 
 	/// Poll for the Node ID the peer's SETUP declared (lite-07), waiting until it arrives.
-	pub fn poll_node(&self, waiter: &kio::Waiter) -> std::task::Poll<Option<crate::route::NodeId>> {
+	pub fn poll_node(&self, waiter: &kio::Waiter) -> std::task::Poll<Option<crate::route::NodeName>> {
 		self.poll_get(waiter, |setup| setup.node)
 	}
 
@@ -604,10 +604,64 @@ mod tests {
 		got
 	}
 
+	/// Each field survives a round trip. A zero cost is a meaningful price before lite-07 (a
+	/// free same-datacenter link), so it must survive as `Some(0)` rather than collapse into
+	/// "unpriced"; an empty path is distinct from absent only on the wire, both meaning the root.
 	#[test]
-	fn empty_round_trip() {
-		let msg = Setup::default();
-		assert_eq!(round_trip(&msg), msg);
+	fn fields_round_trip() {
+		let path = || Some("/room/123".to_string());
+		let mut cases = vec![
+			Setup::default(),
+			Setup {
+				probe: ProbeLevel::Report,
+				path: path(),
+				..Default::default()
+			},
+			Setup {
+				path: Some(String::new()),
+				..Default::default()
+			},
+			Setup {
+				hop: Some(crate::Hop::new(42).unwrap()),
+				..Default::default()
+			},
+		];
+		cases.extend(
+			[ProbeLevel::None, ProbeLevel::Report, ProbeLevel::Increase].map(|probe| Setup {
+				probe,
+				..Default::default()
+			}),
+		);
+		cases.extend([Some(0), Some(1), Some(7)].map(|cost| Setup {
+			cost,
+			..Default::default()
+		}));
+		cases.extend([Some(Role::Publisher), Some(Role::Subscriber)].map(|role| Setup {
+			path: path(),
+			role,
+			..Default::default()
+		}));
+		for msg in &cases {
+			assert_eq!(&round_trip(msg), msg);
+		}
+
+		// Lite-07 also carries the implementation, but refuses a zero cost.
+		let implementation = Some("moq-ffi/0.4.12 moq-net-rs/0.3.10".to_string());
+		let cases = [
+			Setup::default(),
+			Setup {
+				cost: Some(7),
+				..Default::default()
+			},
+			Setup {
+				implementation,
+				..Default::default()
+			},
+		];
+		for msg in cases {
+			let buf = msg.encode_bytes(Version::Lite07).unwrap();
+			assert_eq!(Setup::decode_slice(&buf, Version::Lite07).unwrap().0, msg);
+		}
 	}
 
 	/// A transport exposing neither metric can't honour a `Report` claim, and the
@@ -659,34 +713,6 @@ mod tests {
 			ProbeLevel::detect(&crate::driver::Transport::new(session.clone())),
 			ProbeLevel::Increase
 		);
-	}
-
-	#[test]
-	fn probe_levels_round_trip() {
-		for probe in [ProbeLevel::None, ProbeLevel::Report, ProbeLevel::Increase] {
-			let msg = Setup {
-				probe,
-				..Default::default()
-			};
-			assert_eq!(round_trip(&msg), msg);
-		}
-	}
-
-	#[test]
-	fn cost_round_trip() {
-		// Zero is a meaningful price before lite-07 (a free same-datacenter link), so it
-		// must survive the round trip as `Some(0)` rather than collapsing into "unpriced".
-		for cost in [None, Some(0), Some(1), Some(7)] {
-			let msg = Setup {
-				cost,
-				..Default::default()
-			};
-			assert_eq!(round_trip(&msg), msg);
-			if cost != Some(0) {
-				let buf = msg.encode_bytes(Version::Lite07).unwrap();
-				assert_eq!(Setup::decode_slice(&buf, Version::Lite07).unwrap().0, msg);
-			}
-		}
 	}
 
 	/// Lite-07 refuses a free link both ways: selection converges only because every
@@ -848,28 +874,6 @@ mod tests {
 		assert!(buf.is_empty());
 	}
 
-	#[test]
-	fn path_round_trip() {
-		let msg = Setup {
-			probe: ProbeLevel::Report,
-			path: Some("/room/123".to_string()),
-			..Default::default()
-		};
-		assert_eq!(round_trip(&msg), msg);
-	}
-
-	#[test]
-	fn implementation_round_trip() {
-		for implementation in [None, Some("moq-ffi/0.4.12 moq-net-rs/0.3.10".to_string())] {
-			let msg = Setup {
-				implementation,
-				..Default::default()
-			};
-			let buf = msg.encode_bytes(Version::Lite07).unwrap();
-			assert_eq!(Setup::decode_slice(&buf, Version::Lite07).unwrap().0, msg);
-		}
-	}
-
 	/// The value is UTF-8, so bytes that are not refuse the whole SETUP.
 	#[test]
 	fn implementation_must_be_utf8() {
@@ -902,15 +906,6 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn hop_round_trip() {
-		let msg = Setup {
-			hop: Some(crate::Hop::new(42).unwrap()),
-			..Default::default()
-		};
-		assert_eq!(round_trip(&msg), msg);
-	}
-
 	// A hop past 2^62 - 1 travels as 0 on a QUIC-varint version, which reads as undeclared.
 	#[test]
 	fn wide_hop_reads_as_undeclared_on_lite06() {
@@ -928,7 +923,7 @@ mod tests {
 		let version = Version::Lite07;
 		let msg = Setup {
 			hop: Some(crate::Hop::new(42).unwrap()),
-			node: Some(crate::route::NodeId::new(7)),
+			node: Some(crate::route::NodeName::new(7)),
 			..Default::default()
 		};
 		let got = Setup::decode_slice(&msg.encode_bytes(version).unwrap(), version)
@@ -977,29 +972,6 @@ mod tests {
 		let mut slice = &buf[..];
 		let got = crate::coding::decode_buf(&mut slice, version, |r, v| Setup::decode(r, v)).unwrap();
 		assert_eq!(got.hop, None);
-	}
-
-	#[test]
-	fn empty_path_round_trips() {
-		// An empty path is valid and distinct from absent only on the wire; both mean
-		// the root, so a client doesn't have to special-case it.
-		let msg = Setup {
-			path: Some(String::new()),
-			..Default::default()
-		};
-		assert_eq!(round_trip(&msg), msg);
-	}
-
-	#[test]
-	fn roles_round_trip() {
-		for role in [Some(Role::Publisher), Some(Role::Subscriber), None] {
-			let msg = Setup {
-				path: Some("/room/123".to_string()),
-				role,
-				..Default::default()
-			};
-			assert_eq!(round_trip(&msg), msg);
-		}
 	}
 
 	#[test]

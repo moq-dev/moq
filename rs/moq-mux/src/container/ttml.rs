@@ -10,6 +10,8 @@ use std::ops::Range;
 /// The TTML namespace, which a sample entry must list and a document's root must use.
 pub(super) const NAMESPACE: &str = "http://www.w3.org/ns/ttml";
 const PARAMETER: &str = "http://www.w3.org/ns/ttml#parameter";
+const STYLING: &str = "http://www.w3.org/ns/ttml#styling";
+const XML: &str = "http://www.w3.org/XML/1998/namespace";
 
 const NANOS: u128 = 1_000_000_000;
 
@@ -69,6 +71,60 @@ pub(super) fn rewrite(document: &[u8], source: Timestamp, sample: Range<Timestam
 		};
 	}
 	Ok(edit.apply())
+}
+
+/// Whether a TTML `document` may present anything. Only ffmpeg's empty documents don't: a `body`,
+/// if any, holding only empty `div`s, with no style and no region that sets a style or background.
+///
+/// One that can't be parsed counts, so [`rewrite`] refuses it. A `body` or `div` with any
+/// attribute but `xml:*` and timing counts too, since a region or style can draw it.
+pub(super) fn cues(document: &[u8]) -> bool {
+	let Ok(document) = std::str::from_utf8(document) else {
+		return true;
+	};
+	let Ok(tree) = roxmltree::Document::parse(document) else {
+		return true;
+	};
+	let root = tree.root_element();
+	if !is(root, "tt") || root.descendants().any(styled) {
+		return true;
+	}
+	let Some(body) = root.children().find(|node| is(*node, "body")) else {
+		return false;
+	};
+	drawable(body)
+		|| body.descendants().skip(1).any(|node| {
+			if node.is_text() {
+				return !node.text().unwrap_or_default().trim().is_empty();
+			}
+			node.is_element() && (!is(node, "div") || drawable(node))
+		})
+}
+
+/// Whether `node` is the TTML element `name`.
+fn is(node: roxmltree::Node, name: &str) -> bool {
+	node.tag_name().namespace() == Some(NAMESPACE) && node.tag_name().name() == name
+}
+
+/// Whether `node` defines a style, or is a region that may draw while empty.
+fn styled(node: roxmltree::Node) -> bool {
+	is(node, "style")
+		|| is(node, "initial")
+		|| (is(node, "region")
+			&& (node.attribute("style").is_some()
+				|| node.children().any(|child| child.is_element())
+				|| node.attributes().any(|attribute| {
+					attribute.namespace() == Some(STYLING) && attribute.name().starts_with("background")
+				})))
+}
+
+/// Whether an element carries an attribute other than `xml:*` and timing.
+fn drawable(node: roxmltree::Node) -> bool {
+	node.attributes().any(|attribute| {
+		attribute.namespace() != Some(XML)
+			&& (attribute.namespace().is_some()
+				|| !matches!(attribute.name(), "begin" | "end" | "dur" | "timeContainer"))
+	})
 }
 
 /// Splices replacement text into the original document, keeping every other byte verbatim.
@@ -401,6 +457,32 @@ mod tests {
 	}
 
 	const ROOT: &str = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttp="http://www.w3.org/ns/ttml#parameter""#;
+
+	/// ffmpeg's empty documents present nothing, but any other shape, such as a styled region,
+	/// counts as a cue.
+	#[test]
+	fn cue_free_documents() {
+		let document = |head: &str, body: &str| {
+			format!(
+				r#"{ROOT} xmlns:tts="http://www.w3.org/ns/ttml#styling"><head><layout>{head}</layout></head>{body}</tt>"#
+			)
+		};
+		let ffmpeg = r#"<region xml:id="Default" tts:origin="3% 0%" tts:extent="97% 97%" tts:overflow="visible"/>"#;
+		for (head, body, presents) in [
+			(
+				ffmpeg,
+				"<body><div>
+</div></body>",
+				false,
+			),
+			(ffmpeg, "", false),
+			(r#"<region xml:id="r" tts:backgroundColor="black"/>"#, "", true),
+			(ffmpeg, r#"<body><div region="Default"/></body>"#, true),
+			(ffmpeg, "<body><div><p>Hi</p></div></body>", true),
+		] {
+			assert_eq!(cues(document(head, body).as_bytes()), presents, "{head} {body}");
+		}
+	}
 
 	/// Nested times are relative to their parent's begin, so only the outermost move with the clock,
 	/// while content outside the sample is clipped to it.

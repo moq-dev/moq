@@ -86,7 +86,6 @@ pub fn ingest(data: &[u8]) -> bool {
 	};
 	let timed = settings & 0x1 != 0;
 	let compress = settings & 0x2 != 0;
-	let draft = super::IETF_VERSIONS.get(((settings >> 2) & 0x3) as usize).copied();
 	let chunk = (*chunk as usize).max(1);
 
 	let (session, info, body) = match selector % 2 {
@@ -96,7 +95,10 @@ pub fn ingest(data: &[u8]) -> bool {
 			// lite-07. Lite05/06 stamp every frame, but a copy drops them and stays scale-less.
 			let timed = timed && version.has_group_end();
 			// Only the `ietf` extension carries a Version, and only on a track that has one.
-			let draft = draft.filter(|_| settings & 0x10 != 0 && version.has_ietf());
+			let draft = super::LEGACY_IETF_VERSIONS
+				.get(((settings >> 2) & 0x3) as usize)
+				.copied()
+				.filter(|_| settings & 0x10 != 0 && version.has_ietf());
 			let session = Session::Lite {
 				version,
 				records: draft.is_some(),
@@ -107,7 +109,7 @@ pub fn ingest(data: &[u8]) -> bool {
 			(session, track_info(timed, compress, draft), rest)
 		}
 		_ => {
-			let version = super::IETF_VERSIONS[(*selector as usize / 2) % super::IETF_VERSIONS.len()];
+			let version = super::ietf_version(*selector / 2);
 			// A moq-transport track was always published over moq-transport.
 			(
 				Session::Ietf { version },
@@ -433,11 +435,11 @@ pub(super) fn seeds() -> Vec<super::Seed> {
 	push(data);
 
 	// moq-transport: a subgroup header, then objects, each ID delta, size, payload.
-	for (index, version) in super::IETF_VERSIONS.iter().enumerate() {
-		let Some(encoded) = subgroup(*version, false) else {
+	for (selector, version) in super::ietf_versions() {
+		let Some(encoded) = subgroup(version, false) else {
 			continue;
 		};
-		let mut data = vec![(index * 2 + 1) as u8, 0, 3];
+		let mut data = vec![selector * 2 + 1, 0, 3];
 		data.extend_from_slice(&encoded);
 		// Object 0, then a zero delta to object 1.
 		for payload in [&b"abc"[..], b"de"] {
@@ -466,28 +468,28 @@ pub(super) fn limit_seeds() -> Vec<super::Seed> {
 		})
 	};
 
-	for (index, version) in super::IETF_VERSIONS.iter().enumerate() {
-		let Some(encoded) = subgroup(*version, false) else {
+	for (selector, version) in super::ietf_versions() {
+		let Some(encoded) = subgroup(version, false) else {
 			continue;
 		};
 		let varint = |value: u64| {
 			let mut out = Vec::new();
-			coding::Encoder::new(&mut out, (*version).into()).varint(value).unwrap();
+			coding::Encoder::new(&mut out, version.into()).varint(value).unwrap();
 			out
 		};
 		for size in super::limits(&[group::MAX_CACHE_BYTES]) {
-			let mut data = vec![(index * 2 + 1) as u8, 0, 3];
+			let mut data = vec![selector * 2 + 1, 0, 3];
 			data.extend_from_slice(&encoded);
 			data.push(0);
 			data.extend(varint(size));
 			data.extend_from_slice(&[0; 4]);
 			push(data);
 		}
-		let Some(encoded) = subgroup(*version, true) else {
+		let Some(encoded) = subgroup(version, true) else {
 			continue;
 		};
 		for size in super::limits(&[ietf::MAX_OBJECT_EXTENSIONS as u64]) {
-			let mut data = vec![(index * 2 + 1) as u8, 0, 3];
+			let mut data = vec![selector * 2 + 1, 0, 3];
 			data.extend_from_slice(&encoded);
 			data.push(0);
 			data.extend(varint(size));

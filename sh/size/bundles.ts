@@ -12,7 +12,7 @@ mkdirSync(out, { recursive: true });
 const sizes: Record<string, number> = {};
 for (const [name, code] of Object.entries({
 	net: 'export * from "@moq/net";',
-	hang: 'export * from "@moq/hang"; export * from "@moq/hang/catalog"; export * from "@moq/hang/container"; export * from "@moq/hang/util";',
+	hang: 'export * from "@moq/hang"; export * from "@moq/hang/catalog"; export * from "@moq/hang/container";',
 	watch: 'import "@moq/watch/element";',
 	"watch-ui": 'import "@moq/watch/element"; import "@moq/watch/ui";',
 	publish: 'import "@moq/publish/element";',

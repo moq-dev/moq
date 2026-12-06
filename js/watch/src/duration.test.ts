@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { Duration } from "@moq/clock";
-import { formatDuration, parseDuration } from "./duration";
+import { formatDuration, parseDuration } from "./duration.ts";
 
 const ms = (value: number) => Duration.millis(value);
 
@@ -42,6 +42,8 @@ describe("parseDuration", () => {
 
 describe("formatDuration", () => {
 	it("round-trips through parseDuration, which is what keeps attribute reflection settled", () => {
+		expect(parseDuration(formatDuration(Duration.secs(1e25)))).toEqual(Duration.secs(1e25));
+		expect(parseDuration(formatDuration(Duration.secs(Number.MAX_VALUE)))).toEqual(Duration.secs(Number.MAX_VALUE));
 		expect(parseDuration(formatDuration(ms(300)))).toEqual(ms(300));
 		expect(parseDuration(formatDuration(ms(30_000)))).toEqual(ms(30_000));
 		expect(parseDuration(formatDuration(ms(0)))).toEqual(ms(0));

@@ -16,5 +16,5 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Every release candidate runs moq's release checks](/quest/m0/release-checks.md) - creates `release-checks.yml`, which calls this suite
+- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - creates `release-checks.yml`, which calls this suite
 - [Nightly batches count each range and bisect a regression to its landing](/quest/m3/landing-counts/batch-count.md) - the suite it calls

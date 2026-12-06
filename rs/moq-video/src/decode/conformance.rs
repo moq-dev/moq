@@ -36,7 +36,7 @@
 //! | `seq_100x66_pattern_5f.h264` | Constrained Baseline | 5 (I P P P I) | 100x66 | Non-square and not macroblock-aligned, so the SPS crops 112x80 down and a decoder that ignores that returns the wrong picture |
 //!
 //! `main_poc0_64x64_pattern_5f.h264` is no conformance fixture: the openh264
-//! backend's output-order tests use it. It is moq-vaapi's encoder output rather
+//! backend's output-order tests use it. It is kodecs-vaapi's encoder output rather
 //! than libx264's, captured from a VA-API encode of a 64x64 test pattern, and
 //! it is the one fixture whose SPS rules reordering out with picture order
 //! count type 0 and a VUI `max_num_reorder_frames` of 0 rather than with type 2.

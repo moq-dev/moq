@@ -83,8 +83,7 @@ impl Transfer {
 			match stream.try_write(&mut payload(key, self.written..target)) {
 				Poll::Ready(Ok(written)) => self.written += written,
 				Poll::Pending => return Ok(()),
-				Poll::Ready(Err(send::Error::Stopped)) if matches!(self.end, End::Stop) => {
-					let code = stream.stopped().unwrap().expect("stopped with a code");
+				Poll::Ready(Err(send::Error::Stopped(code))) if matches!(self.end, End::Stop) => {
 					prop_assert_eq!(code, CODE);
 					stream.reset(code).unwrap();
 					self.sent = true;
@@ -110,12 +109,12 @@ impl Transfer {
 	fn receive(&mut self, conn: &mut Connection, id: StreamId, key: usize) -> TestCaseResult {
 		if self.received {
 			if matches!(self.end, End::Stop) {
-				prop_assert!(matches!(conn.recv_stream(id).read(), Err(recv::Error::Closed)));
+				prop_assert!(matches!(conn.recv_stream(id).lease(1), Err(recv::Error::Closed)));
 			}
 			return Ok(());
 		}
 		let mut stream = conn.recv_stream(id);
-		let mut chunks = stream.read().unwrap();
+		let mut chunks = stream.test_reader();
 		let mut reset = false;
 		loop {
 			// Stop inside a chunk too, so a fully buffered stream cannot skip the stop path.
@@ -125,9 +124,9 @@ impl Transfer {
 			};
 			match chunks.try_next(max) {
 				Poll::Ready(Ok(Some(chunk))) => {
-					let end = self.read + chunk.bytes.len();
+					let end = self.read + chunk.len();
 					prop_assert!(end <= self.len);
-					prop_assert_eq!(chunk.bytes.as_ref(), payload(key, self.read..end));
+					prop_assert_eq!(chunk.as_ref(), payload(key, self.read..end));
 					self.read = end;
 					if matches!(self.end, End::Stop) && self.read == self.cut {
 						break;
@@ -140,16 +139,18 @@ impl Transfer {
 					break;
 				}
 				Poll::Pending => break,
-				Poll::Ready(Err(recv::Error::Reset)) => {
+				Poll::Ready(Err(recv::Error::Reset(code))) => {
+					prop_assert_eq!(code, CODE);
 					reset = true;
 					break;
 				}
 				Poll::Ready(Err(error)) => return Err(TestCaseError::fail(format!("{id} read: {error}"))),
 			}
 		}
-		chunks.finalize();
+
 		if reset {
-			prop_assert_eq!(stream.received_reset(), Ok(Some(CODE)));
+			// The read that reached the reset freed the stream.
+			prop_assert_eq!(stream.received_reset(), Err(recv::Error::Closed));
 			prop_assert!(matches!(self.end, End::Reset | End::ReliableReset));
 			prop_assert!(self.read <= self.cut);
 			if matches!(self.end, End::ReliableReset) {

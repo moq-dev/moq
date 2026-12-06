@@ -35,7 +35,7 @@ async fn upstream(version: Version, publisher: &origin::Producer, subscriber: &o
 
 #[kio::test]
 async fn an_open_group_past_the_ceiling_reaches_an_oldest_reader() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = produce_origin(1, Some(CEILING));
 	let relay = produce_origin(2, None);
 	let reader = produce_origin(3, None);

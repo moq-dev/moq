@@ -26,6 +26,10 @@
 		//   - crate2nix's hash cache, which `just rs cargo-nix` writes.
 		"includes": [
 			"**",
+			// Keep the project scanner out of build output and other checkouts.
+			"!!**/target",
+			"!!**/.worktrees",
+			"!!**/.claude/worktrees",
 			"!rs/moq-mux/src/container/ts/test_data",
 			"!rs/moq-audio/src/decode/test_data/*.ts",
 			"!**/*.svg",

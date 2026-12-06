@@ -27,7 +27,7 @@ Zero 2 W without crypto extensions), and armv7 are supported.
 ## Run
 
 ```bash
-cargo install moq-relay          # or brew, apt, dnf, winget, docker; see Install
+cargo install moq-relay          # or crabx, brew, apt, dnf, winget, docker; see Install
 moq-relay relay.toml
 ```
 

@@ -216,10 +216,10 @@ public final class TrackDemand: Sendable {
         ffi.wanted()
     }
 
-    /// Suspend until `wanted` changes and return it. The first call returns at once.
-    /// End a track nobody wants by dropping every reference to its producer once this returns
-    /// false: a reader that joined since is served by the next request for the track while a
-    /// request handler is live.
+    /// Suspend until `wanted` changes and return it. The first call returns at once. End a track
+    /// nobody wants by dropping every reference to its producer once this returns false: a reader
+    /// that joined since reads `Dropped`, unless the producer served a track request and a request
+    /// handler is live, which the next request for the track then serves.
     public func wantedChanged() async throws -> Bool {
         try await ffi.wantedChanged()
     }
@@ -230,6 +230,11 @@ public final class TrackDemand: Sendable {
     /// here, then write a group that starts with a keyframe or a snapshot.
     public func refresh() async throws {
         try await ffi.refresh()
+    }
+
+    /// Cancel all current and future `wantedChanged()` and `refresh()` calls. Terminal.
+    public func cancel() {
+        ffi.cancel()
     }
 }
 
@@ -277,18 +282,22 @@ public final class TrackProducer: Sendable {
         try ffi.largest()
     }
 
-    /// Abort the track with an application error code, failing active consumers.
-    public func abort(errorCode: UInt16) throws {
-        try ffi.abort(errorCode: errorCode)
+    /// Release the track without finishing it, as releasing the last reference does: a track nobody
+    /// wants ends cleanly, and a reader that still does reads `Dropped` unless this track served a
+    /// request, which the broadcast's next request for it then serves while a request handler is
+    /// live. Later calls throw `Closed`; closing again is a no-op.
+    public func close() {
+        ffi.close()
     }
 
-    /// Finish the track. No more groups can be appended.
+    /// Finish the track at the live edge, or past the highest group a requests drop gave up
+    /// above it. No more groups can be appended.
     public func finish() throws {
         try ffi.finish()
     }
 
-    /// Declare the exclusive final group start ahead of the live edge.
-    /// The producer remains open for groups below the boundary.
+    /// Declare the exclusive final group start ahead of the live edge, failing at or below a
+    /// group a requests drop gave up. The producer remains open for groups below the boundary.
     public func finish(at finalStart: UInt64) throws {
         try ffi.finishAt(finalStart: finalStart)
     }

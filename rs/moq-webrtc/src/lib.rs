@@ -81,7 +81,8 @@ mod tests {
 	use bytes::Bytes;
 
 	use crate::codec::{Bridge, Frame, Track};
-	use crate::{Client, Server, client, server};
+	use crate::{Client, Server, server};
+	use moq_mux::catalog::Stream as _;
 
 	const TIMEOUT: Duration = Duration::from_secs(10);
 	const OPUS_PACKET: &[u8] = &[0xfc, 0xff, 0xfe];
@@ -100,10 +101,9 @@ mod tests {
 
 	/// Subscribe to the first Opus rendition in `broadcast`'s catalog.
 	async fn opus_output(broadcast: &moq_net::broadcast::Consumer) -> Track {
-		let catalog_track = broadcast
-			.track(hang::Catalog::DEFAULT_NAME)
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::new(broadcast, moq_mux::catalog::CatalogFormat::Hang)
+			.await
 			.expect("output catalog track");
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog_track);
 		let catalog = kio::clock::timeout(TIMEOUT, catalogs.next())
 			.await
 			.expect("output catalog timed out")
@@ -165,9 +165,8 @@ mod tests {
 
 	/// Kill an identity the way a dropped publisher session does.
 	fn kill((route, bridge, catalog): Opus) {
-		let err = moq_net::Error::Transport("connection lost".into());
-		bridge.abort(err.clone());
-		catalog.abort(err);
+		drop(bridge);
+		drop(catalog);
 		drop(route);
 	}
 
@@ -221,7 +220,7 @@ mod tests {
 			.route("output", moq_net::origin::RouteOptions::hidden())
 			.expect("create output broadcast");
 		let output_consumer = output.broadcast().consume();
-		let client = Client::new(client::Config::default()).unwrap();
+		let client = Client::new().unwrap();
 		let mut fill = output.broadcast().clone();
 		let catalog = moq_mux::catalog::Producer::new(&mut fill, Default::default()).unwrap();
 		let viewer = tokio::spawn(async move {
@@ -233,8 +232,8 @@ mod tests {
 
 	/// A bare str0m WHEP viewer of `url`, an audio line alone: the task driving it, which ends
 	/// with the server's close, and each payload it receives, until the channel closes with that
-	/// task. Unlike [`Client::pull`], which aborts its output when the session ends, it keeps
-	/// everything that arrived.
+	/// task. Unlike [`Client::pull`], which drops its output tracks when the session ends, it
+	/// keeps everything that arrived.
 	async fn raw_view(
 		url: url::Url,
 	) -> (
@@ -264,7 +263,7 @@ mod tests {
 		let mut api = rtc.sdp_api();
 		api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
 		let (offer, pending) = api.apply().unwrap();
-		let client = Client::new(client::Config::default()).unwrap();
+		let client = Client::new().unwrap();
 		let answer = (client.http().post(url))
 			.header(reqwest::header::CONTENT_TYPE, "application/sdp")
 			.body(offer.to_sdp_string())
@@ -593,7 +592,7 @@ mod tests {
 		);
 		let (address, http) = serve(app).await;
 
-		let client = Client::new(client::Config::default()).unwrap();
+		let client = Client::new().unwrap();
 		let url = format!("http://{address}/whip/ingested").parse().expect("WHIP URL");
 		let source = origin.consume();
 		let broadcast = source.request("source", None).await.unwrap();
@@ -647,7 +646,7 @@ mod tests {
 				async move {
 					let mut request =
 						server::whip::Request::new(&origin, moq_net::Path::from_static("ingested"), &offer);
-					request.ingest.rate = Some(rate);
+					request.rate = Some(rate);
 					let response = server::whip::accept(&server, request).await.unwrap();
 					let answer = response.answer.clone();
 					sessions.send(tokio::spawn(response.run())).await.unwrap();
@@ -664,7 +663,7 @@ mod tests {
 		origin: &moq_net::origin::Producer,
 		address: std::net::SocketAddr,
 	) -> tokio::task::JoinHandle<crate::Result<()>> {
-		let client = Client::new(client::Config::default()).unwrap();
+		let client = Client::new().unwrap();
 		let url = format!("http://{address}/whip/ingested").parse().expect("WHIP URL");
 		let source = origin.consume();
 		let broadcast = source.request("source", None).await.unwrap();
@@ -829,7 +828,7 @@ mod tests {
 			);
 		let (address, http) = serve(app).await;
 
-		let client = Client::new(client::Config::default()).unwrap();
+		let client = Client::new().unwrap();
 		// Credentials in the dialed URLs must never reach the client's connect logs.
 		let whip = format!("http://user:pass@{address}/whip/ingested?jwt=canary-7f3e")
 			.parse()

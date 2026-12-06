@@ -45,5 +45,6 @@ Safari cannot reach OBS from an HTTPS page: it blocks `ws://` to loopback as mix
 
 `configure` refuses while any OBS output runs, and keeps the user's other profiles as they were.
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
-and `addSource` need the [MoQ plugin](https://doc.moq.dev/bin/obs).
+and `addSource` need the [MoQ plugin](https://doc.moq.dev/bin/obs). `addSource` passes `token` through the
+source's bearer-token setting, so it stays out of the visible source URL.
 Whoever holds the password controls that OBS, so keep it only as long as the page needs it.

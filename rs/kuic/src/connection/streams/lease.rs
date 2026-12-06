@@ -10,6 +10,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use super::StreamId;
 use super::recv::{Error, Reader, Stream};
 use super::{StreamsState, state::Holder, state::get_or_insert_recv};
+use crate::VarInt;
 use crate::connection::ConnectionTag;
 use crate::connection::assembler::Assembler;
 use crate::connection::waits::Wait;
@@ -64,19 +65,14 @@ fn unlooked(unread: u64, lease: &Leased) -> bool {
 #[derive(Debug, Clone, Copy)]
 enum End {
 	Fin,
-	Reset,
+	/// The peer's reset, with its code
+	Reset(VarInt),
 }
 
 impl Leased {
 	/// Whether the peer finished the stream right after the leased bytes.
 	pub(super) fn is_fin(&self) -> bool {
 		matches!(self.end, Some(End::Fin))
-	}
-
-	/// Whether the reader leased bytes it has not read: they sit here, or are out in a
-	/// [`Lease`] that may hand some back.
-	pub(super) fn has_unread(&self) -> bool {
-		self.len > 0 || self.out
 	}
 
 	/// The number of leased bytes not out in a [`Lease`].
@@ -170,7 +166,7 @@ impl Leased {
 	/// Mark a leased stream ranked, returning its rank if it was not already.
 	///
 	/// A stream never leased is never a candidate: data its reader has not looked at holds
-	/// eviction off, and without any it holds no credit. So plain reads pay nothing here.
+	/// eviction off, and without any it holds no credit.
 	fn rank_once(&mut self, id: StreamId) -> Option<Rank> {
 		(self.filled && !std::mem::replace(&mut self.ranked, true)).then(|| self.rank(id))
 	}
@@ -182,7 +178,7 @@ impl Leased {
 		self.filled = true;
 		let mut read = Vec::new();
 		while let Some(chunk) = assembler.read(usize::MAX) {
-			read.push(chunk.bytes);
+			read.push(chunk);
 		}
 		let len = self.len;
 		self.extend(&read);
@@ -239,6 +235,9 @@ pub struct Lease {
 
 impl Lease {
 	/// Whether the peer finished the stream right after the leased bytes.
+	///
+	/// Once this is true, the stream ends at EOF even if the peer resets it before release
+	/// ([RFC 9000 §3.2](https://www.rfc-editor.org/rfc/rfc9000#section-3.2), Data Recvd).
 	pub fn is_fin(&self) -> bool {
 		self.fin
 	}
@@ -310,8 +309,9 @@ impl Stream<'_> {
 	/// an eviction fails it. Recording the `want` lets a connection window every reader is
 	/// waiting on be recovered by evicting the stream ranked lowest by [`Self::set_priority()`].
 	/// Bytes that arrived stay leasable after the connection is lost, and only then does this fail
-	/// with [`Error::ConnectionLost`]. Fails with [`Error::Reset`] once the stream was reset and
-	/// fewer than `want` bytes are left.
+	/// with [`Error::ConnectionLost`]. Fails with the peer's [`Error::Reset`] once the stream was
+	/// reset and fewer than `want` bytes are left before it; a failure with none left frees the
+	/// stream, as releasing a consumed FIN lease does.
 	///
 	/// Nothing is evicted while the peer has connection credit left, so while the leased and
 	/// unread bytes of every stream together stay below the connection receive window. A receiver
@@ -323,10 +323,9 @@ impl Stream<'_> {
 	/// retransmission fills without new credit, and for every lease not handed back yet. A
 	/// reader that gives up on a stream must stop it rather than leave it unpolled.
 	///
-	/// A leased stream keeps its state, and its stream ID, until it is stopped, even once it
-	/// ended, so stop it when done.
-	///
-	/// Do not mix with [`Self::read()`] on one stream: a read skips the leased bytes.
+	/// Releasing a fully consumed FIN lease frees the stream. Use `&kio::Waiter::noop()` to
+	/// poll without waiting. A pending poll still records the want, queues stream credit
+	/// and runs stuck-window eviction.
 	///
 	/// # Panics
 	/// - when the last lease of the stream was not handed back
@@ -402,9 +401,21 @@ impl Stream<'_> {
 		}
 		match lease.end {
 			Some(End::Fin) => unreachable!("handed out above"),
-			Some(End::Reset) => {
+			Some(End::Reset(code)) => {
 				debug_assert!(!transmit, "a reset stream takes no credit");
-				(Some(Err(Error::Reset)), transmit)
+				// With nothing left to read, the stream is done: free it, returning the credit of
+				// bytes taken and not released. A read wanting more than is left frees nothing, so
+				// a smaller one can still take the rest.
+				if lease.len > 0 {
+					return (Some(Err(Error::Reset(code))), false);
+				}
+				let recv = self.state.recv.remove(&self.id).flatten().expect("filled above");
+				let credit = self.state.stream_recv_freed(self.id, recv);
+				self.pending.max_data |= credit;
+				let ids = self.state.queue_max_stream_id(self.pending);
+				// The credit returned may only have paid a shrunk window's debt.
+				let evicted = self.unstick();
+				(Some(Err(Error::Reset(code))), credit || ids || evicted)
 			}
 			None => {
 				lease.want = Some(want);
@@ -438,12 +449,20 @@ impl Stream<'_> {
 	}
 
 	/// Hand a lease back, returning the connection credit of every byte read from it or from an
-	/// earlier one, once the units they belong to are complete
+	/// earlier one. Releasing a consumed FIN frees the receive half and its stream slot.
 	///
 	/// # Panics
 	/// - when `lease` came from another stream or connection
 	pub fn release(&mut self, lease: Lease) {
+		let finished = lease.is_fin() && !lease.has_remaining();
 		let credit = self.put_back(lease);
+		if finished && let Some(recv) = self.state.recv.remove(&self.id).flatten() {
+			self.pending.max_data |= self.state.stream_recv_freed(self.id, recv);
+			self.state.queue_max_stream_id(self.pending);
+			self.unstick();
+			self.state.waits.wake_transmit();
+			return;
+		}
 		let transmit = self.release_credit();
 		self.transmit(credit || transmit);
 	}
@@ -598,8 +617,8 @@ impl Stream<'_> {
 			self.state.ranks.extend(recv.lease.rank_once(self.id));
 		}
 		if recv.lease.end.is_none() {
-			recv.lease.end = if recv.reset_code().is_some() {
-				Some(End::Reset)
+			recv.lease.end = if let Some(code) = recv.reset_at(recv.assembler.bytes_read()) {
+				Some(End::Reset(code))
 			} else if recv.is_read() {
 				Some(End::Fin)
 			} else {
@@ -713,8 +732,7 @@ impl StreamsState {
 	///
 	/// Waiting for a stream to be read cannot free the window then, and neither can the peer. A
 	/// reader that leased and then parked, without waiting, cannot free it either, so it is a
-	/// candidate too. A stream never leased is not: its reader may not have run yet, and a
-	/// stream read without leases returns its credit as it reads.
+	/// candidate too. A stream never leased is not: its reader may not have run yet.
 	///
 	/// Credit freed while a shrunk window is in debt pays that first and may advertise nothing,
 	/// so eviction continues until the peer has credit again or no candidate is left. It pauses
