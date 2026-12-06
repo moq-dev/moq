@@ -168,7 +168,7 @@ that audit found. Fifteen reviewers judged about 480 work lines for a
 long-term purpose and a caller, against moq.pro's and Kixel's roadmaps; the
 maintainer decided each finding in a 15-round interview, and each quest's
 Plan records its decision with what was rejected. The audit reopened the 50
-work lines the 2026-11-14 [feature review](/quest/m3/release/feature-review.md)
+work lines the 2026-11-14 [feature review](https://github.com/moq-dev/moq/pull/8764)
 judged "ship as is". Everything below is breaking by this milestone's rule: a
 removal, a rename, or a wire, catalog, or format change that is free until
 0.22 publishes it.

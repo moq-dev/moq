@@ -316,7 +316,7 @@ they were owned by the JS route port, which landed as
 
 - Datagram tracks: `datagram_tracks_javascript` times out in its first case
   (relay false, JS publishes false). It fails every time on main's content
-  (`just test datagram-tracks`), not under load.
+  (`just test js-peers`), not under load.
 - Media output and lifecycle: chromium's `replacement` case crashes both
   moq-lite-07-wip pages with `page crashed`. It fails every time on main's
   content (`just test media --media-cases replacement`), though it passed on an

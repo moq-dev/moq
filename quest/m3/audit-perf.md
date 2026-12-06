@@ -75,8 +75,8 @@ such as `relay_auth_refresh`, is not attributable this way.
   gone. Still open at `890ea4e531`: `Lines::make_room`, `Catalog::from_slice`,
   `moq-archive` `Object::encode`, `moq_mux::container::loc::encode`, `h264/h265/av1` keyframe
   copies, `js/hang/src/cmaf/decode.ts`, `js/qmux` `TransformStream` and
-  `Array.shift()`, and `js/signals` `useValue` mount re-render. Pre-0.22 release
-  re-measurement is tracked in [perf-recheck](/quest/m3/release/perf-recheck.md).
+  `Array.shift()`, and `js/signals` `useValue` mount re-render. The release
+  re-measurement, dropped from the 0.22 cut (maintainer, 2026-12-05), is tracked in ISSUE_LINK.
 - Unbenchmarked paths, by impact: HLS request fan-out; LOC and CMAF in
   moq-mux's benches, which only use `Container::Legacy`; browser media
   copies; kuic loss recovery and real congestion controllers; HTTP

@@ -252,7 +252,7 @@ exports [moq-dev/moq#9359](https://github.com/moq-dev/moq/pull/9359) added, whil
 shipped library stayed under the 5% bound. Already owned: `Tests (rs quic-sim)`'s
 `many_groups_carry_bulk_transfers_losslessly` by
 [moq-dev/moq#9439](https://github.com/moq-dev/moq/pull/9439), and the paired benchmark
-regressions by [perf-recheck](/quest/m3/release/perf-recheck.md).
+regressions by ISSUE_LINK.
 
 Triaged 2026-11-26 (maintainer, /quest-plan), from Nightly runs
 [45667362304](https://github.com/moq-dev/moq/actions/runs/45667362304) (`420b8dcb0d`) and
