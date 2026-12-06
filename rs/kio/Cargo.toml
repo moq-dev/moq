@@ -68,9 +68,9 @@ libc = { workspace = true }
 # Bench-only: the FuturesUnordered comparison in benches/tasks.rs.
 criterion = { package = "bench-harness", path = "../bench-harness" }
 futures = { workspace = true }
-# Enable the async wrappers, the simulator, and the installed manual clock so the
-# tests that await them run in the merge gate.
-kio = { path = ".", features = ["async", "manual", "sim", "serde"] }
+# Enable the async wrappers, the simulator, the installed manual clock, and the model
+# checker so the tests that use them run in the merge gate.
+kio = { path = ".", features = ["async", "manual", "model", "sim", "serde"] }
 serde_json = { workspace = true }
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }

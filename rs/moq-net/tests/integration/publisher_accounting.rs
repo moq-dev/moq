@@ -1185,7 +1185,12 @@ mod parity {
 					.last()
 					.expect("the empty history reads nothing")
 					.state;
-				panic!("{:?}: {:#?}", history.events, history.differing());
+				panic!(
+					"{} after {:?}: {:#?}",
+					violation.rule,
+					history.events,
+					history.differing()
+				);
 			}
 			Err(err) => panic!("{err:?}"),
 		}

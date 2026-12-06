@@ -14,9 +14,8 @@ so the code is its own model.
 
 Decided 2026-12-01 (maintainer, /quest-import of
 [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ the checker is
-`kla`, published from kixel-ai/rust2, where
-[moq's model checks run on kla](https://github.com/moq-dev/moq/pull/10047) moved
-every `kio::model` check (dropping `kio`'s `model` feature moved to
+`kla`, published from kixel-ai/rust2, which every `kio::model` check here
+moved to in [moq's model checks run on kla](https://github.com/moq-dev/moq/pull/10047) (dropping `kio`'s `model` feature moved to
 [kio-drop-model](/quest/m3/kio-drop-model.md) on 2026-12-04); `kla::live`
 checks `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five
 `SendCredit*.cfg` configs (rejected: a liveness checker built into
