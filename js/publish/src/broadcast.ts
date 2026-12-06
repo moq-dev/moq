@@ -560,8 +560,8 @@ export class Broadcast {
 				// A replacement registration is a new producer, so the last one's failure no longer holds.
 				if (entry.owner && entry.owner !== rendition) entry.slot.error.set(undefined);
 				const cause = inner.get(entry.slot.error);
-				// Including an idle track, which no producer holds to abort.
-				if (entry.track && cause) entry.track.abort(cause);
+				// Including an idle track, which no producer holds to close.
+				if (entry.track && cause) entry.track.close();
 				if (entry.track && entry.track.name !== entry.name) {
 					// The catalog moved this rendition to a new name for new media. End the old track
 					// cleanly on its last identity, so its subscribers follow the catalog.
@@ -592,7 +592,7 @@ export class Broadcast {
 				inner.run((gate) => {
 					const closed = gate.get(served.closed);
 					if (closed !== undefined) {
-						// A producer aborting its track directly fails the rendition the same way.
+						// A producer closing its track unfinished fails the rendition the same way.
 						if (closed && !entry.slot.error.peek()) entry.slot.error.set(closed);
 						handle.track.set(undefined);
 						return;

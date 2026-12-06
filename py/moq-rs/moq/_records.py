@@ -38,13 +38,14 @@ from moq_ffi import (
 _MICROSECOND = timedelta(microseconds=1)
 
 
-def _implementation() -> str:
-    """This package's product token, which its sessions advertise ahead of moq-ffi's."""
+def _implementation(prefix: str | None) -> str:
+    """The caller's product tokens, if any, then this package's, which moq-ffi advertises ahead of its own."""
     try:
-        return f"moq-py/{metadata.version('moq-rs')}"
+        own = f"moq-py/{metadata.version('moq-rs')}"
     except metadata.PackageNotFoundError:
         # Imported from a source tree rather than an installed distribution.
-        return "moq-py/dev"
+        own = "moq-py/dev"
+    return own if prefix is None else f"{prefix} {own}"
 
 
 def _strs(value: Sequence[str], name: str) -> list[str]:

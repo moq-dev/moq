@@ -327,6 +327,6 @@ These are outside what the tests above establish:
   harness round trip.
 - **Programs carried separately in passthrough.** Each is an ordinary SPTS
   import; no test combines them.
-- **Random datagram loss.** `just test ts --loss` exists but no CI step runs
-  it; the congested paths above grade realistic loss instead.
+- **Random datagram loss.** Not tested; the congested paths above grade
+  realistic loss instead.
 - **Physical-layer TR 101 290 items**, which a file cannot show.

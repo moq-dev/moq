@@ -200,8 +200,8 @@ impl Release {
 	/// Each object is written `delay` after its PCR time; late objects are dropped.
 	#[cfg(feature = "async")]
 	pub async fn new(source: crate::Source, catalog_format: CatalogFormat, delay: Duration) -> crate::Result<Self> {
-		let mut subscribing = crate::catalog::Subscribing::new(&source.broadcast(), catalog_format);
-		let catalog = kio::wait(|waiter| subscribing.poll_ok(waiter)).await?;
+		// The catalog answering settles the broadcast the release reads, which a cold claim moves.
+		let catalog = source.catalog(catalog_format).await?;
 		let mut jitter = jitter::Buffer::new(delay);
 		jitter.expect([()]);
 		let release = Self {

@@ -92,6 +92,11 @@ impl Vaapi {
 			Codec::H264 => kodecs_vaapi::Codec::H264,
 			Codec::H265 => kodecs_vaapi::Codec::H265,
 		};
+		let (min_qp, max_qp) = config.qp.resolve(kodecs_vaapi::encode::DEFAULT_MIN_QP);
+		if max_qp == 0 {
+			// libva reads a zero ceiling as none at all.
+			return Err(Error::UnsupportedConfig("VA-API cannot hold a QP ceiling of 0".into()));
+		}
 		let mut vaapi = VaapiConfig::new(
 			config.width,
 			config.height,
@@ -102,6 +107,7 @@ impl Vaapi {
 		vaapi.codec = codec;
 		vaapi.device = vaapi::device(codec, config.device.render());
 		vaapi.color = vaapi::color(color)?;
+		vaapi.qp = min_qp..=max_qp;
 		let encoder = Encoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI encoder init: {e:?}")))?;
 
 		tracing::info!(
@@ -225,9 +231,14 @@ impl Backend for Vaapi {
 			RateControl::Variable => "VBR",
 			RateControl::Constant => "CBR",
 		};
+		let qp = &self.encoder.config().qp;
 		Applied::new(
 			Preset::LowLatency,
-			format!("IDR/P only, one frame in flight, {rate} with a QP floor, {HRD_FRAMES}-frame HRD"),
+			format!(
+				"IDR/P only, one frame in flight, {rate} within QP {}-{}, {HRD_FRAMES}-frame HRD",
+				qp.start(),
+				qp.end()
+			),
 		)
 	}
 }
@@ -257,7 +268,7 @@ mod tests {
 	use super::*;
 	use crate::decode::backend as decode_backend;
 	use crate::decode::{Backend as DecodeBackend, Codec as DecodeCodec, Config as DecodeConfig};
-	use crate::encode::{Backend as EncodeBackend, Encoder as CrateEncoder};
+	use crate::encode::{Backend as EncodeBackend, Encoder as CrateEncoder, Qp};
 	use crate::{FrameRate, Output, Size};
 
 	const WIDTH: u32 = 320;
@@ -647,6 +658,93 @@ mod tests {
 		}
 	}
 
+	/// The configured bounds reach kodecs-vaapi's config, which every picture's
+	/// rate control parameters read, and [`Applied`] names them: unset keeps
+	/// kodecs-vaapi's 24-51, and a ceiling below that floor pulls it down. Skips
+	/// without a VA-API H.264 encoder.
+	#[test]
+	fn the_qp_bounds_reach_the_encoder() {
+		for (qp, expected) in [
+			(Qp::default(), "QP 24-51"),
+			(Qp::default().with_min(30), "QP 30-51"),
+			(Qp::default().with_max(34), "QP 24-34"),
+			(Qp::default().with_max(20), "QP 20-20"),
+			(Qp::default().with_min(10).with_max(40), "QP 10-40"),
+		] {
+			let backend = match Vaapi::new(&Config { qp, ..config() }) {
+				Ok(backend) => backend,
+				Err(err) => {
+					eprintln!("skipping: no VA-API H.264 encoder: {err}");
+					return;
+				}
+			};
+			let controls = backend.applied().controls;
+			assert!(controls.contains(expected), "{qp:?}: {controls}");
+		}
+	}
+
+	/// A ceiling of 0, which libva would read as none, is refused before any
+	/// device opens.
+	#[test]
+	fn a_zero_qp_ceiling_is_refused() {
+		let qp = Qp::default().with_max(0);
+		let err = Vaapi::new(&Config { qp, ..config() }).err().expect("refused");
+		assert!(matches!(err, Error::UnsupportedConfig(_)), "{err:?}");
+	}
+
+	/// A still, detailed picture's periodic keyframe is held to the HRD, a few
+	/// frames of the bitrate; a ceiling keeps it sharp by spending past the
+	/// bitrate instead. Skips a codec without a VA-API encoder.
+	#[test]
+	fn a_qp_ceiling_keeps_a_still_keyframe_sharp() {
+		use super::super::test_util::still_keyframe;
+
+		for codec in [Codec::H264, Codec::H265] {
+			let at = |qp| Config {
+				codec,
+				qp,
+				..config_at(Size::new(640, 360))
+			};
+			let Some((held, _)) = still_keyframe(&at(Qp::default())) else {
+				eprintln!("skipping: no VA-API {codec:?} encoder");
+				continue;
+			};
+			let (sharp, _) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
+			eprintln!("{codec:?} second keyframe: {held} bytes without a ceiling, {sharp} with QP 34");
+			assert!(
+				sharp > 2 * held,
+				"{codec:?}: the ceiling did not sharpen the keyframe: {held} -> {sharp}"
+			);
+		}
+	}
+
+	/// The floor still holds a calm scene under a generous bitrate when a
+	/// ceiling is set too. Skips a codec without a VA-API encoder.
+	#[test]
+	fn the_qp_floor_holds_under_a_ceiling() {
+		use super::super::test_util::{Scene, spend};
+
+		for codec in [Codec::H264, Codec::H265] {
+			let at = |qp| Config {
+				bitrate: Some(moq_net::bandwidth::Rate::from_bps(8_000_000)),
+				codec,
+				join: std::time::Duration::from_secs(10),
+				qp,
+				..config_at(Size::new(640, 360))
+			};
+			let Some(floored) = spend(&at(Qp::default().with_min(36).with_max(40)), Scene::Calm, None) else {
+				eprintln!("skipping: no VA-API {codec:?} encoder");
+				continue;
+			};
+			let unfloored = spend(&at(Qp::default().with_min(10).with_max(40)), Scene::Calm, None).unwrap();
+			eprintln!("{codec:?} calm scene: {floored:?} with a floor of 36, {unfloored:?} with 10");
+			assert!(
+				unfloored.mean > floored.mean * 3 / 2,
+				"{codec:?}: a floor of 36 {floored:?} against 10 {unfloored:?}"
+			);
+		}
+	}
+
 	/// A buffer the driver cannot import is encoded through the CPU, and its
 	/// layout is not tried on the GPU again.
 	#[test]
@@ -739,7 +837,7 @@ mod hardware_tests {
 		let mut source = encode::Encoder::new(&config).expect("hardware source encoder");
 		assert_eq!(source.name(), NAME, "run on a VA-API host without NVIDIA");
 		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x4d,
 			constraints: 0,
 			level: 40,

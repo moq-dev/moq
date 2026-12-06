@@ -243,15 +243,16 @@ fn session_tokens_and_grants() {
 		0
 	);
 
-	// The grant is delivered at once; the default protocol carries no AUTH, so it stays absent.
+	// The grant is delivered at once: lite-07's AUTH_OK lets the client subscribe to what the
+	// server serves and publish nothing.
 	let grants = Callback::new();
 	let watcher = id(unsafe { moq_session_grants(client, Some(channel_callback), grants.ptr) });
 	let grant = id(grants.recv());
 	let mut info: moq_grant = unsafe { std::mem::zeroed() };
 	info.present = true;
 	assert_eq!(unsafe { moq_grant_info(grant, &mut info) }, 0);
-	assert!(!info.present);
-	assert_eq!((info.publish_len, info.subscribe_len), (0, 0));
+	assert!(info.present);
+	assert_eq!((info.publish_len, info.subscribe_len), (0, 1));
 	assert_eq!(moq_grant_free(grant), 0);
 	assert!(moq_grant_free(grant) < 0);
 	assert_eq!(moq_session_grants_cancel(watcher), 0);
@@ -288,12 +289,25 @@ fn session_tokens_and_grants() {
 	assert_eq!(moq_origin_close(received), 0);
 }
 
+/// A rate Opus doesn't take snaps up to one it does, as for a producer's input.
+#[test]
+fn audio_encoder_snaps_an_opus_rate() {
+	let output = moq_audio_encoder_output {
+		codec: moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32,
+		sample_rate: 44_100,
+		channels: 1,
+		bitrate: 0,
+		frame_duration_us: 0,
+	};
+	let encoder = id(unsafe { moq_audio_encoder_create(&output) });
+	assert_eq!(moq_audio_encoder_frame_size(encoder), 960, "20 ms at 48 kHz");
+	assert_eq!(moq_audio_encoder_free(encoder), 0);
+}
+
 #[test]
 fn audio_encoder_without_a_broadcast() {
-	let codec = b"opus";
 	let output = moq_audio_encoder_output {
-		codec: codec.as_ptr().cast(),
-		codec_len: codec.len(),
+		codec: moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32,
 		sample_rate: 0,
 		channels: 0,
 		bitrate: 0,

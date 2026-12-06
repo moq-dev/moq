@@ -311,15 +311,6 @@ pub(crate) struct VideoEncoder {
 	children: crate::publish::Children,
 }
 
-impl crate::publish::Abort for Shared<VideoEncoder> {
-	fn abort(self, err: moq_net::Error) {
-		// The encoder and the bandwidth claim close with the producer.
-		if let Some(encoder) = self.take() {
-			encoder.producer.abort(err);
-		}
-	}
-}
-
 /// A delivered frame: the decoded picture, retained until its id is freed, and
 /// the packed pixels [`moq_decode_video_read`] produces from it on first use.
 ///
@@ -391,7 +382,7 @@ const HAS_SURFACE: bool = cfg!(any(target_os = "macos", target_os = "ios"));
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn surface(frame: &moq_video::Frame) -> *const c_void {
 	match &frame.surface {
-		moq_video::Surface::PixelBuffer(pixels) => std::ptr::from_ref(pixels.buffer()).cast(),
+		moq_video::Surface::PixelBuffer(pixels) => pixels.buffer().as_ptr().cast_const(),
 		_ => std::ptr::null(),
 	}
 }
@@ -428,8 +419,8 @@ impl VideoEncoder {
 
 	/// Drain and finish the encoder behind handle `id`.
 	///
-	/// A drain that fails ends the track with an error instead, since a clean finish promises
-	/// the subscriber everything the publisher produced.
+	/// A drain that fails drops the track unfinished instead, so subscribers see it end with
+	/// `Dropped`, since a clean finish promises everything the publisher produced.
 	fn publish_finish(self, id: Id) -> Result<(), Error> {
 		let child = crate::publish::Child::Video(id);
 		match block_on(self.producer.finish()) {
@@ -537,8 +528,8 @@ impl Video {
 						// The rendition may live in a sibling broadcast that is never announced, and
 						// SUBSCRIBE_OK may never come, so the close races both steps.
 						let setup = async {
-							let broadcast = crate::consume::Rendition::resolve(broadcast, origin, &catalog).await?;
-							Ok(moq_video::decode::Consumer::new(&broadcast, &catalog, name, options).await?)
+							let binding = crate::consume::Rendition::resolve(broadcast, origin, &catalog)?;
+							Ok(moq_video::decode::Consumer::from_binding(&binding, &catalog, name, options).await?)
 						};
 						let Some(consumer) = crate::consume::Consume::until_closed(&mut close, setup).await? else {
 							return Ok(());
@@ -714,14 +705,15 @@ pub(crate) unsafe fn encoder_config(
 /// Open a video track on a broadcast, encoding the raw frames you publish to it.
 ///
 /// The encoder is opened here, so an unsupported codec, resolution, or backend
-/// fails now rather than on the first frame. The track is named after the codec
-/// (`.avc3` / `.hev1`) and its catalog rendition is published immediately, read
-/// out of the encoder rather than guessed, so a subscriber can find the track
+/// fails now rather than on the first frame. A NULL or empty `name` names the track
+/// after the codec (`.avc3` / `.hev1`). Its catalog rendition is published immediately,
+/// read out of the encoder rather than guessed, so a subscriber can find the track
 /// before a frame is written to it.
 ///
 /// Returns a non-zero handle on success or a negative error code.
 ///
 /// # Safety
+/// - `name` must be NULL or point to `name_len` bytes of UTF-8.
 /// - `input` / `output` must point to fully populated structs.
 /// - `output->encoder` must point to `output->encoder_len` bytes of UTF-8 when
 ///   `output->backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
@@ -729,13 +721,17 @@ pub(crate) unsafe fn encoder_config(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_encode_video(
 	broadcast: u32,
+	name: *const c_char,
+	name_len: usize,
 	input: *const moq_video_encoder_input,
 	output: *const moq_video_encoder_output,
 	options: *const moq_video_encode_options,
 ) -> i32 {
 	ffi::enter(move || {
 		let broadcast = ffi::parse_id(broadcast)?;
-		let encode = unsafe { Encode::parse(input, output, options)? };
+		let name = unsafe { ffi::parse_str_optional(name, name_len)? }.map(str::to_string);
+		let mut encode = unsafe { Encode::parse(input, output, options)? };
+		encode.options.track = name;
 
 		// Everything the producer needs from the global state, taken out of it: bringing up a
 		// hardware encoder is slow enough that every other call would wait behind it.

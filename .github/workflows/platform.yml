@@ -46,32 +46,8 @@ env:
   NEXTEST_PROFILE: ci
 
 jobs:
-  scope:
-    name: Platform scope
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
-    outputs:
-      needed: ${{ steps.scope.outputs.needed }}
-      rs: ${{ steps.scope.outputs.rs }}
-      swift: ${{ steps.scope.outputs.swift }}
-      c: ${{ steps.scope.outputs.c }}
-      cpp: ${{ steps.scope.outputs.cpp }}
-      obs: ${{ steps.scope.outputs.obs_compile }}
-      moq_sh: ${{ steps.scope.outputs.moq_sh }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: ./.github/actions/just
-      - name: Select platform checks
-        id: scope
-        run: just ci-select-platform --all >> "$GITHUB_OUTPUT"
-
   windows:
     name: Windows
-    needs: scope
-    if: needs.scope.outputs.rs == 'true' || needs.scope.outputs.c == 'true' || needs.scope.outputs.cpp == 'true' || needs.scope.outputs.obs == 'true'
     # OBS uses the Visual Studio 17 2022 CMake generator.
     runs-on: windows-2022
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
@@ -88,7 +64,6 @@ jobs:
       - uses: ./.github/actions/nasm
       - uses: ./.github/actions/just
       - name: Install nextest
-        if: needs.scope.outputs.rs == 'true'
         uses: ./.github/actions/nextest
       # Nightly writes these platforms; pushes to `release` read.
       - name: Rust cache
@@ -97,7 +72,6 @@ jobs:
           access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       - uses: ./.github/actions/uniffi-bindgen
-        if: needs.scope.outputs.c == 'true' || needs.scope.outputs.cpp == 'true' || needs.scope.outputs.obs == 'true'
         with:
           generator: cpp
       # Later suites are independent once tool and generator setup succeeds.
@@ -106,7 +80,7 @@ jobs:
         run: echo "Platform tools ready"
       - name: Rust compile
         id: compile
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.rs == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: just rs windows --all
       # Windows misses most cache lookups that macOS hits; mbx analyze reads the
@@ -118,26 +92,24 @@ jobs:
         shell: bash
         run: mbx analyze
       - name: Rust tests
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.rs == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: just rs windows-test
       - name: C
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.c == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: just c check
       - name: C++
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.cpp == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: just cpp check
       - name: OBS
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.obs == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: just obs package --target x86_64-pc-windows-msvc --output "$RUNNER_TEMP/obs"
 
   macos:
     name: macOS
-    needs: scope
-    if: needs.scope.outputs.rs == 'true' || needs.scope.outputs.swift == 'true' || needs.scope.outputs.obs == 'true' || needs.scope.outputs.moq_sh == 'true'
     runs-on: macos-latest
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
     environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
@@ -151,7 +123,6 @@ jobs:
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
       - uses: ./.github/actions/just
       - name: Install nextest
-        if: needs.scope.outputs.rs == 'true'
         uses: ./.github/actions/nextest
       - name: Rust cache
         uses: ./.github/actions/rust-cache
@@ -159,7 +130,6 @@ jobs:
           access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
       - uses: ./.github/actions/uniffi-bindgen
-        if: needs.scope.outputs.obs == 'true'
         with:
           generator: cpp
       # Later suites are independent once tool and generator setup succeeds.
@@ -167,16 +137,16 @@ jobs:
         id: setup
         run: echo "Platform tools ready"
       - name: Rust compile
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.rs == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just rs macos --all
       - name: Rust tests
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.rs == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just rs macos-test
       - name: Swift simulator check
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.swift == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just swift simulator
       - name: Swift
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.swift == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just swift check
       # At a token budget, so the runner keeps working at this commit; rust2's
       # `just bench-ffi` measures it at its pinned moq revision.
@@ -188,13 +158,13 @@ jobs:
           just swift bench
           test -s target/bench/ffi/swift.json
       - name: OBS
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.obs == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just obs package --target aarch64-apple-darwin --output "$RUNNER_TEMP/obs"
       - name: Installer fixtures
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.moq_sh == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: just infra moq-sh test
       - name: Installer smoke
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && (needs.scope.outputs.moq_sh == 'true') }}
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: just infra moq-sh smoke

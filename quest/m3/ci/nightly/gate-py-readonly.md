@@ -47,6 +47,9 @@ Steps:
 3. Bumping mbx to 2.x for `MBX_STORE_HARDLINK=0` is a third option, but it is a
    breaking upgrade that touches every job's cache, so ask before taking it.
 
+Scheduled Interop's Python cells failed on the same rmeta error on 12-04 and 12-05
+(`python client unavailable: wheel build failed`), so the fix must clear those too.
+
 The same prebuild pattern serves Dart (`target/ffi-testing` is shared); check
 that `check dart` cannot hit the same rebuild.
 

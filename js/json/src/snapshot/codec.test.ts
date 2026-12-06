@@ -327,7 +327,7 @@ test("update after finish reports the closed track", async () => {
 	const { Track } = await import("@moq/net");
 	const { Producer } = await import("./producer.ts");
 
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Doc>({ track, deltas: true });
 	producer.update({ a: 1 }, key());
 	producer.update({ a: 2 }, key()); // a delta, so a group is open

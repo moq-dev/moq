@@ -91,14 +91,6 @@ export class Producer {
 		});
 	}
 
-	/** Abort the track and its open groups at once, rejecting pending writes. Idempotent. */
-	abort(error: Error): void {
-		if (this.#writer.closed) return;
-		this.#writer.closed = true;
-		this.#writer.aborted = error;
-		this.#inner.abort(error);
-	}
-
 	/** Release this producer: drain a declared end, or cancel when nothing finished it. Idempotent. */
 	close(): void {
 		if (this.#writer.closed) return;

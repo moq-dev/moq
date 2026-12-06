@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
+import { waitFor } from "../../wait-for.test-util.ts";
 import { unsupportedIndicator } from "./unsupported-indicator.ts";
 
 const unsupported = () => new DOMException("no supported renditions", "NotSupportedError");
@@ -33,27 +34,40 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 	const effect = new Effect();
 	try {
 		unsupportedIndicator(effect, watch);
-		await yieldNow();
+		await waitFor(
+			() => container.style.display === "none",
+			(value) => value,
+		);
 		expect(container.style.display).toBe("none");
 
 		audio.error.set(unsupported());
-		await yieldNow();
+		await waitFor(
+			() => text.textContent === "This audio codec is not supported by your browser: opus",
+			(value) => value,
+		);
 		expect(container.style.display).toBe("");
 		expect(text.textContent).toBe("This audio codec is not supported by your browser: opus");
 
 		// A video section the reachability filter emptied is no video, so audio still reports.
 		video.catalog.set({ renditions: {} });
+		// An empty video catalog should leave the audio warning visible.
 		await yieldNow();
 		expect(container.style.display).toBe("");
 		expect(text.textContent).toBe("This audio codec is not supported by your browser: opus");
 
 		// Playable video carries the broadcast, so unsupported audio alone is not reported.
 		video.catalog.set({ renditions: { hd: { codec: "avc1.640028" } } });
-		await yieldNow();
+		await waitFor(
+			() => container.style.display === "none",
+			(value) => value,
+		);
 		expect(container.style.display).toBe("none");
 
 		video.error.set(unsupported());
-		await yieldNow();
+		await waitFor(
+			() => text.textContent === "This video codec is not supported by your browser: avc1.640028",
+			(value) => value,
+		);
 		expect(container.style.display).toBe("");
 		expect(text.textContent).toBe("This video codec is not supported by your browser: avc1.640028");
 	} finally {

@@ -240,6 +240,16 @@ pub enum Error {
 	#[error("text sample of {0} bytes is more than the {MAX_HELD_BYTES} an importer holds")]
 	TextSampleTooLarge(usize),
 
+	/// A text sample with no duration is ended by its track's next fragment, which never came:
+	/// the input ended or a discontinuity moved to another timeline first.
+	#[error("text sample has no duration and no later fragment on its timeline ends it")]
+	UnendedTextSample,
+
+	/// A text sample with no duration is held until its track's next fragment, so it is bounded
+	/// to keep every track's held sample within the importer's bound.
+	#[error("text sample of {0} bytes has no duration and is too large to hold for one")]
+	UnendedTextSampleTooLarge(usize),
+
 	/// A fragment declaring more than 131,072 samples, or more than one sample per byte
 	/// of its metadata past a small base, is refused before parsing. A `trun` without per-sample
 	/// fields declares its count in four bytes, so the byte bound alone does not limit it.
@@ -1053,7 +1063,7 @@ pub(crate) fn synthesize_video_trak(
 			// samples, so it stays avc1.
 			let catalog_record = config.description.as_ref().is_some_and(|d| !d.is_empty());
 			let empty = avcc.sequence_parameter_sets.is_empty() && avcc.picture_parameter_sets.is_empty();
-			if h264.inline && (catalog_record || empty) {
+			if h264.in_band && (catalog_record || empty) {
 				mp4_atom::Codec::from(mp4_atom::Avc3 {
 					visual,
 					avcc,

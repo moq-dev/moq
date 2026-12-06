@@ -41,9 +41,10 @@ pub(super) struct SubscriberConfig {
 	/// Shared slot for the peer's SETUP (lite-05+). Written when the peer's Setup
 	/// stream is read; the probe stream waits on it before opening.
 	pub peer_setup: super::PeerSetup,
-	/// The origin (hop) id assigned to the peer, used whenever the peer doesn't
-	/// declare one itself. See `Client::with_peer_node`.
-	pub peer_node: Option<crate::Hop>,
+	/// The node id this end assigned the peer, which `Session::peer_node` reports: every
+	/// route the session lands is attributed to it, and it stands in for split horizon
+	/// wherever the peer declares no id of its own. See `Client::with_peer_node`.
+	pub peer_node: crate::NodeId,
 	/// Local policy for what pulling from this peer costs, overriding whatever it
 	/// declared in its SETUP. `None` charges the peer's declared price.
 	pub cost: Option<u64>,
@@ -97,12 +98,14 @@ pub(super) struct Shared {
 	// carry real hop ids on the wire (Lite01/02/03), and for a peer that reports
 	// 0 in AnnounceOk. Lite03 placeholders stay 0 and count as anonymous.
 	//
-	// This is the peer's assigned identity (`peer_node`): a fresh id per dialed or
-	// accepted session, so its routes are distinguishable from another session's,
-	// unless the caller pinned a stable one with `with_peer_node`. Without one it is
-	// `Hop::UNKNOWN` (0), the reserved "no identity" value. The assigned id stays
-	// local and is never written into a hop chain.
-	session_origin: crate::Hop,
+	// This is the peer's assigned node id: a fresh id per dialed or accepted session, so
+	// its routes are distinguishable from another session's, unless the caller pinned a
+	// stable one with `with_peer_node`. It stays local and is never written into a hop
+	// chain.
+	//
+	// Every route this session lands is attributed to it (`RouteInfo::peer_node`),
+	// whatever the peer declares, so the answer is the same on every version.
+	peer_node: crate::NodeId,
 	subscribes: Lock<HashMap<u64, TrackEntry>>,
 	/// The datagram tracks subscribed upstream, by Subscribe ID, once their datagrams can be
 	/// read.
@@ -693,7 +696,7 @@ impl Subscriber {
 			origin: config.origin,
 			recv_bandwidth: config.recv_bandwidth,
 			self_origin,
-			session_origin: config.peer_node.unwrap_or(crate::Hop::UNKNOWN),
+			peer_node: config.peer_node,
 			subscribes: Default::default(),
 			datagrams: Default::default(),
 			legacy_datagrams: Default::default(),
@@ -926,7 +929,8 @@ impl Subscriber {
 		}
 		.with_hops(hops)
 		.with_cost(cost.charged(link_cost))
-		.with_via(self.via(responder));
+		.with_via(self.via(responder))
+		.with_peer_node(self.peer_node);
 
 		route.draining = announced.draining;
 		route
@@ -939,7 +943,7 @@ impl Subscriber {
 	fn via(&self, responder: Option<crate::Hop>) -> crate::Hop {
 		responder
 			.filter(|hop| *hop != crate::Hop::UNKNOWN)
-			.unwrap_or(self.session_origin)
+			.unwrap_or(self.peer_node.into())
 	}
 
 	/// Handle an ANNOUNCE_UPDATE (an explicit update status, or a duplicate ANNOUNCE on
@@ -2821,7 +2825,7 @@ struct MintedSource {
 	/// The identity the route announced, asked for on every request.
 	identity: Option<crate::Identity>,
 	/// The node every request names (lite-07), or none to let the peer select.
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 	source: crate::model::broadcast::SourceGuard,
 	/// The source's handlers, registered before its requester could ask it for anything.
 	handlers: crate::model::broadcast::SourceHandlers,
@@ -2839,7 +2843,7 @@ struct SourceServe {
 	subscriber: Subscriber,
 	path: Path,
 	identity: Option<crate::Identity>,
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 	source: crate::model::broadcast::SourceGuard,
 	dynamic: crate::broadcast::Requests,
 	route: kio::Consumer<()>,
@@ -3028,7 +3032,7 @@ impl SourceServe {
 					}
 					if !self.subscriber.version.has_tracks() {
 						// An empty answer would claim the peer lists nothing.
-						self.lister.abort(Error::Unsupported);
+						self.lister.abort(Error::Stream(crate::StreamError::NotSupported));
 						continue;
 					}
 					listing = Some(TracksRecv {
@@ -3170,7 +3174,7 @@ struct DatagramServe {
 	subscriber: Subscriber,
 	path: Path,
 	identity: Option<crate::Identity>,
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 	validity: crate::model::broadcast::RequestValidity,
 	// A dedicated close-watch handle.
 	closed: Transport,
@@ -3233,7 +3237,7 @@ impl DatagramServe {
 	fn new(
 		subscriber: Subscriber,
 		path: Path,
-		(identity, node): (Option<crate::Identity>, Option<crate::route::NodeId>),
+		(identity, node): (Option<crate::Identity>, Option<crate::route::NodeName>),
 		validity: crate::model::broadcast::RequestValidity,
 		source: crate::broadcast::Consumer,
 		request: datagram::Request,
@@ -3317,7 +3321,7 @@ impl DatagramServe {
 				DatagramState::Open { request } => {
 					self.validity.check(waiter)?;
 					if !version.has_datagrams() || !version.has_track_stream() || self.closed.max_datagram_size() == 0 {
-						return Poll::Ready(Err(Error::Unsupported));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
 					let priority = request.priority().unwrap_or_default();
 					if !version.has_datagram_tracks() {
@@ -3707,7 +3711,12 @@ mod tests {
 		track.received();
 		let dynamic = track.requests();
 		let fetching = track.consume().fetch_group(key, None);
-		let req = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let req = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 		(track, fetching, req)
 	}
 
@@ -3796,7 +3805,12 @@ mod tests {
 				..Default::default()
 			},
 		);
-		let second = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let second = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 
 		let mut fetches = FeedFetches::new(&clock);
 		fetches.push(first, &track.consume());
@@ -4254,7 +4268,14 @@ mod tests {
 		let mut requests = Vec::new();
 		for key in keys {
 			callers.push(track.consume().fetch_group(key, None));
-			requests.push(dynamic.requested_fill().now_or_never().expect("queued").unwrap());
+			requests.push(
+				dynamic
+					.requested_fill()
+					.now_or_never()
+					.expect("queued")
+					.unwrap()
+					.expect("a live track"),
+			);
 		}
 		(track, callers, requests)
 	}
@@ -4478,7 +4499,12 @@ mod tests {
 		let waiter = kio::Waiter::noop();
 		// Reading judges the reader's misses.
 		let _ = reader.poll_recv_group(&waiter);
-		let fill = dynamic.requested_fill().now_or_never().expect("queued").unwrap();
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("queued")
+			.unwrap()
+			.expect("a live track");
 		assert_eq!((fill.start().group, fill.end()), (0, WIDE));
 
 		let mut fetches = FeedFetches::new(&clock);
@@ -4546,7 +4572,8 @@ mod tests {
 			.requested_fill()
 			.now_or_never()
 			.expect("replacement queued")
-			.unwrap();
+			.unwrap()
+			.expect("a live track");
 		fetches.push(req, &track.consume());
 		fetches.poll(&sub, start, &kio::Waiter::noop());
 		assert_eq!(fetches.held.len(), 1);
@@ -4559,128 +4586,50 @@ mod tests {
 	#[kio::test]
 	#[ignore = "release benchmark, run by nightly"]
 	async fn benchmark_feed_fetch_wakes() {
-		struct ScanFetches {
-			held: Vec<(track::GroupFill, track::Consumer)>,
-			/// Armed at the earliest instant the feed's ledger gives up on a held group, so one
-			/// that never arrives still fails.
-			fold: crate::clock::Deadline,
-		}
-
-		impl ScanFetches {
-			fn new(clock: &crate::clock::Deadlines) -> Self {
-				Self {
-					held: Vec::new(),
-					fold: crate::clock::Deadline::new(clock),
-				}
-			}
-
-			/// Settle the held fetches against `sub`, the feed. A group it will not deliver is a
-			/// miss, the same answer as an evicted one: with no feed open, once the feed starts past
-			/// it or ends before it, or once its ledger settles it without the group (dropped, or
-			/// still missing a grace after a later group arrived). A newer group alone settles
-			/// nothing, since QUIC does not order streams. A fetch nobody waits on any more is
-			/// dropped, so a far-future one isn't held forever.
-			fn poll(&mut self, sub: &Sub, now: crate::clock::Instant, waiter: &kio::Waiter) {
-				let Sub::Active(active) = sub else {
-					for (req, _) in self.held.drain(..) {
-						req.reject(Error::Stream(crate::StreamError::NotFound));
-					}
-					self.fold.set(None);
-					return;
-				};
-				let tail = active.tail.read();
-				let mut fold: Option<crate::clock::Instant> = None;
-				for (req, feed) in std::mem::take(&mut self.held) {
-					if req.poll_unwanted(waiter).is_ready() {
-						continue;
-					}
-					let key = req.key();
-					// The ledger before the cache: a group it accounts for by arrival is cached first.
-					let missing = !tail.covers(key..key.saturating_add(1));
-					let folds = tail.folds_at(key);
-					// Every held key is ahead of the measured arrivals, so the
-					// newer-group check is inert. Keep the scanner on the model's global
-					// wake channel rather than giving it the new per-group index.
-					match feed.poll_group(key, waiter) {
-						Poll::Ready(Ok(Some(_))) => drop(req),
-						Poll::Ready(Ok(None)) => req.reject(Error::Stream(crate::StreamError::NotFound)),
-						Poll::Ready(Err(err)) => req.reject(err),
-						Poll::Pending if !missing || folds.is_some_and(|at| at <= now) => {
-							req.reject(Error::Stream(crate::StreamError::NotFound))
-						}
-						Poll::Pending => {
-							fold = fold.into_iter().chain(folds).min();
-							self.held.push((req, feed));
-						}
-					}
-				}
-				drop(tail);
-				self.fold.set(fold);
-				let _ = self.fold.poll(waiter);
-			}
-		}
-
 		const EVENTS: u64 = 128;
-		println!("held,tracks,runs,scan_ns,indexed_ns");
+		println!("held,tracks,runs,indexed_ns");
 		for held in [1, 64, 1024] {
 			for (tracks, runs) in [(1, 1), (8, 1), (32, 1), (1, 64), (1, 1024)] {
-				let mut medians = Vec::new();
-				for indexed in [false, true] {
-					let mut samples = Vec::new();
-					for _ in 0..5 {
-						let start = crate::clock::Instant::now();
-						let clock = crate::clock::Deadlines::new(start);
-						let waiter = kio::Waiter::noop();
-						let mut fixtures = Vec::new();
-						for _ in 0..tracks {
-							// The sim counts ready polls per task poll to catch spinning loops, so
-							// give each track's setup, and the timed loop below, a poll of its own.
-							kio::clock::sim::yield_now().await;
-							let (track, callers, requests) = feed_batch(1_000_000..1_000_000 + held);
-							let tail = kio::Producer::new(Tail::default());
-							let sub = feed_sub(&tail).await;
-							for key in 0..runs {
-								arrive(&track, &tail, key * 2, start);
-							}
-							let mut scan = ScanFetches::new(&clock);
-							let mut fetches = FeedFetches::new(&clock);
-							for req in requests {
-								if indexed {
-									fetches.push(req, &track.consume());
-								} else {
-									scan.held.push((req.group(req.start().group), track.consume()));
-								}
-							}
-							if indexed {
-								fetches.poll(&sub, start, &waiter);
-							} else {
-								scan.poll(&sub, start, &waiter);
-							}
-							fixtures.push((track, callers, tail, sub, scan, fetches));
-						}
-						let (track, _callers, tail, sub, scan, fetches) = &mut fixtures[0];
+				let mut samples = Vec::new();
+				for _ in 0..5 {
+					let start = crate::clock::Instant::now();
+					let clock = crate::clock::Deadlines::new(start);
+					let waiter = kio::Waiter::noop();
+					let mut fixtures = Vec::new();
+					for _ in 0..tracks {
+						// The sim counts ready polls per task poll to catch spinning loops, so
+						// give each track's setup, and the timed loop below, a poll of its own.
 						kio::clock::sim::yield_now().await;
-						#[expect(
-							clippy::disallowed_methods,
-							clippy::disallowed_types,
-							reason = "the scan cost is real elapsed time"
-						)]
-						let began = std::time::Instant::now();
-						for key in runs * 2..runs * 2 + EVENTS {
-							arrive(track, tail, key, start);
-							if indexed {
-								fetches.poll(sub, start, &waiter);
-							} else {
-								scan.poll(sub, start, &waiter);
-							}
+						let (track, callers, requests) = feed_batch(1_000_000..1_000_000 + held);
+						let tail = kio::Producer::new(Tail::default());
+						let sub = feed_sub(&tail).await;
+						for key in 0..runs {
+							arrive(&track, &tail, key * 2, start);
 						}
-						#[expect(clippy::disallowed_methods, reason = "the scan cost is real elapsed time")]
-						samples.push(began.elapsed().as_nanos() / u128::from(EVENTS));
+						let mut fetches = FeedFetches::new(&clock);
+						for req in requests {
+							fetches.push(req, &track.consume());
+						}
+						fetches.poll(&sub, start, &waiter);
+						fixtures.push((track, callers, tail, sub, fetches));
 					}
-					samples.sort_unstable();
-					medians.push(samples[2]);
+					let (track, _callers, tail, sub, fetches) = &mut fixtures[0];
+					kio::clock::sim::yield_now().await;
+					#[expect(
+						clippy::disallowed_methods,
+						clippy::disallowed_types,
+						reason = "the scan cost is real elapsed time"
+					)]
+					let began = std::time::Instant::now();
+					for key in runs * 2..runs * 2 + EVENTS {
+						arrive(track, tail, key, start);
+						fetches.poll(sub, start, &waiter);
+					}
+					#[expect(clippy::disallowed_methods, reason = "the scan cost is real elapsed time")]
+					samples.push(began.elapsed().as_nanos() / u128::from(EVENTS));
 				}
-				println!("{held},{tracks},{runs},{},{}", medians[0], medians[1]);
+				samples.sort_unstable();
+				println!("{held},{tracks},{runs},{}", samples[2]);
 			}
 		}
 	}
@@ -5182,7 +5131,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5217,7 +5166,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5255,7 +5204,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5319,7 +5268,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5406,7 +5355,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -5482,7 +5431,7 @@ mod tests {
 					recv_bandwidth: None,
 					version,
 					peer_setup: peer_setup.clone(),
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					cost: None,
 					going_away: Default::default(),
 					auth: crate::auth::Link::new(false),
@@ -5590,7 +5539,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5650,7 +5599,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -5783,7 +5732,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -6074,7 +6023,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -6138,7 +6087,10 @@ mod tests {
 	async fn a_lite07_rewind_is_refused() {
 		// Frame 0 at group 5's start, 5ms, before group 4's 1000ms.
 		let (res, _track) = receive_group(Version::Lite07, &[5]).await;
-		assert!(matches!(res, Err(Error::TimestampMismatch)), "{res:?}");
+		assert!(
+			matches!(res, Err(Error::Stream(crate::StreamError::TimestampMismatch))),
+			"{res:?}"
+		);
 	}
 
 	/// A received lite-07 timestamp past 2^61 - 1 is refused, so a relay never holds one that
@@ -6229,7 +6181,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -6301,7 +6253,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -6393,7 +6345,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -6527,7 +6479,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -6602,7 +6554,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -6740,7 +6692,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -6804,13 +6756,19 @@ mod tests {
 	async fn an_answer_read_after_a_replacement_is_refused() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
 			let res = answer_after(version, |selection| selection.replace()).await;
-			assert!(matches!(res, Some(Err(Error::Unroutable))), "{version:?}: {res:?}");
+			assert!(
+				matches!(res, Some(Err(Error::Stream(crate::StreamError::Unroutable)))),
+				"{version:?}: {res:?}"
+			);
 			let res = answer_after(version, |selection| {
 				selection.withdraw();
 				selection.replace();
 			})
 			.await;
-			assert!(matches!(res, Some(Err(Error::Unroutable))), "{version:?}: {res:?}");
+			assert!(
+				matches!(res, Some(Err(Error::Stream(crate::StreamError::Unroutable)))),
+				"{version:?}: {res:?}"
+			);
 		}
 	}
 
@@ -6857,7 +6815,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -6955,7 +6913,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -7109,7 +7067,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_max(None).with_range(0..4))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "groups 0..4 are owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("groups 0..4 are a miss");
 		};
 		let mut fills = fills::RangeFills::default();
@@ -7160,7 +7118,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_range(0..1))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "group 0 is owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("group 0 is a miss");
 		};
 		let mut fills = fills::RangeFills::default();
@@ -7217,7 +7175,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_range(0..1))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "group 0 is owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("group 0 is a miss");
 		};
 		if lands {
@@ -7315,7 +7273,7 @@ mod tests {
 			.subscribe(crate::track::Subscription::default().with_range(0..2))
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "groups 0 and 1 are owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("a miss");
 		};
 		let mut fills = fills::RangeFills::default();
@@ -7371,7 +7329,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -7446,7 +7404,7 @@ mod tests {
 			)
 			.ordered();
 		assert!(reader.poll_next_group(&waiter).is_pending(), "the read is owed");
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("the read is a miss");
 		};
 		let mut fills = fills::RangeFills::new(version);
@@ -7666,6 +7624,70 @@ mod tests {
 
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 		assert!(fills.recovering(), "group 3 may still land");
+	}
+
+	/// A publisher holding its drops until a recovery's SUBSCRIBE_START names the groups below that
+	/// start dropped right after it. Before lite-07 a drop reads as stale, but the START already
+	/// answered them: the reader gets NotFound, not Old.
+	#[kio::test]
+	async fn a_recovery_drop_below_its_start_leaves_the_start_answer() {
+		for version in [Version::Lite05, Version::Lite06] {
+			let responses = encode_responses(
+				version,
+				[
+					lite::SubscribeResponse::Start(lite::SubscribeStart {
+						id: 0,
+						start: Some(4),
+						largest: lite::Edge::Unknown,
+					}),
+					lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: 2..4 }),
+				],
+			);
+			let session = crate::lite::test_transport::ScriptedSession::new(responses);
+			let serve = serve_over(session.clone(), version);
+			let waiter = kio::Waiter::noop();
+			let copy = crate::track::Producer::new(
+				std::sync::Arc::new(crate::broadcast::Info::default()),
+				"video",
+				crate::track::Info::default()
+					.with_timescale(crate::Timescale::MILLI)
+					.with_max_age(None),
+			);
+			let requests = copy.requests();
+			// Groups 0..6 written and 2..4 evicted again, which the reader reads.
+			for key in 0..6 {
+				let mut group = copy.create_empty(group::Info { start: key }).unwrap();
+				group
+					.write_frame(Frame::new(
+						crate::Timestamp::from_millis(key * 1000).unwrap(),
+						b"x".as_slice(),
+					))
+					.unwrap();
+				group.finish().unwrap();
+			}
+			for key in 2..4 {
+				copy.evict(key);
+			}
+			let mut reader = copy
+				.subscribe(crate::track::Subscription::default().with_range(2..4))
+				.ordered();
+			assert!(reader.poll_next_group(&waiter).is_pending(), "the read is owed");
+			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+				panic!("the read is a miss");
+			};
+			let mut fills = fills::RangeFills::new(version);
+			fills.push(fill);
+			// The recovery opens, reads both responses, and the next poll answers the fill.
+			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+			let next = reader
+				.poll_next_group(&waiter)
+				.map(|next| next.map(|group| group.is_some()));
+			assert!(
+				matches!(next, Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))),
+				"{version:?}: {next:?}"
+			);
+		}
 	}
 
 	/// A lite-07 recovery whose proven tail forgot its lowest run still waits, after the publisher's
@@ -8027,6 +8049,73 @@ mod tests {
 		assert_eq!(group.start, 5, "the group that arrived is kept");
 	}
 
+	/// Before lite-07 a SUBSCRIBE_DROP reads as stale, but from lite-05 a group a whole-group fill
+	/// still owes is left to the fill's recovery, which asks with no max delay: the publisher
+	/// answers both, and which lands first must not decide what the reader gets. The rest of the
+	/// run is given up. That includes a whole-group fill split off a partial one already covering
+	/// the group, even once that one is abandoned. Before lite-05 nothing recovers a fill, so the drop is recorded for it too.
+	#[kio::test]
+	#[expect(clippy::single_range_in_vec_init, reason = "the owed runs are a list, here one")]
+	async fn a_fill_recovery_answers_a_group_the_subscription_drops() {
+		for version in [Version::Lite03, Version::Lite04, Version::Lite05, Version::Lite06] {
+			// A partial fetch first, and whether it is abandoned before the drop.
+			for (partial_first, abandoned) in [(false, false), (true, false), (true, true)] {
+				let budget = Duration::from_millis(500);
+				let (serve, mut serving, tail, _broadcast) = serving_at(version, budget).await;
+				let lag = Some(Duration::from_secs(10));
+				let mut reader = serving
+					.serving
+					.subscribe(
+						crate::track::Subscription::default().with_ranges([crate::track::Range::from(
+							crate::track::Start::Live {
+								min: lag,
+								max: Some(budget),
+							},
+						)]),
+					);
+				serving.serving.answer_join(lag, None, Some(0), Duration::MAX);
+				let _requests = serving.serving.requests();
+				let mut partial = partial_first.then(|| {
+					serving.serving.consume().fetch_group(
+						1,
+						group::Fetch {
+							frame_start: 5,
+							..Default::default()
+						},
+					)
+				});
+				let fetch = serving.serving.consume().fetch_group(1, None);
+				if abandoned {
+					partial = None;
+				}
+				assert_eq!(
+					serving.serving.fills_owe(0..4).iter().cloned().collect::<Vec<_>>(),
+					[1..2],
+					"{version:?}, partial first {partial_first}, abandoned {abandoned}: the whole fetch's fill owes group 1"
+				);
+
+				serving
+					.apply_response(
+						&serve,
+						lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: 1..3 }),
+					)
+					.unwrap();
+				assert!(tail.read().covers(1..3), "{version:?}: accounted for");
+				let given = match version.has_track_stream() {
+					true => 2..3,
+					false => 1..3,
+				};
+				let waiter = kio::Waiter::noop();
+				assert_eq!(
+					reader.poll_drop(&waiter),
+					Poll::Ready((given, track::Hole::superseded())),
+					"{version:?}, partial first {partial_first}, abandoned {abandoned}"
+				);
+				drop((fetch, partial));
+			}
+		}
+	}
+
 	/// A late DROP ends only the group being written by its own subscription.
 	#[kio::test]
 	async fn a_late_drop_leaves_an_independent_recovery_arriving() {
@@ -8092,7 +8181,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -8190,7 +8279,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -8285,7 +8374,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: auth.clone(),
@@ -8369,7 +8458,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -8446,7 +8535,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -8565,7 +8654,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -8639,7 +8728,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -8736,7 +8825,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -8808,7 +8897,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -8866,7 +8955,7 @@ mod tests {
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 				cost: Some(1),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
 				announces: Default::default(),
@@ -8907,7 +8996,7 @@ mod tests {
 				recv_bandwidth: None,
 				version: VERSION,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -8964,7 +9053,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -9093,7 +9182,10 @@ mod tests {
 				session.push(&info);
 				let result = fetch.poll_fetch(&run.serve, true, &waiter);
 				if replace {
-					assert!(matches!(result, Poll::Ready(Err(Error::Unroutable))), "{version}");
+					assert!(
+						matches!(result, Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)))),
+						"{version}"
+					);
 				} else {
 					assert!(matches!(result, Poll::Ready(Ok(_))), "{version}");
 				}
@@ -9605,7 +9697,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth,
@@ -9672,7 +9764,10 @@ mod tests {
 		drop(selected);
 		drop(token);
 		assert!(kio::Task::poll(&mut serve, &kio::Waiter::noop()).is_ready());
-		assert!(matches!(tracks.next().now_or_never(), Some(Err(Error::Unroutable))));
+		assert!(matches!(
+			tracks.next().now_or_never(),
+			Some(Err(Error::Stream(crate::StreamError::Unroutable)))
+		));
 		assert_eq!(session.log.bi_opens(), 0);
 	}
 
@@ -9693,7 +9788,10 @@ mod tests {
 
 		selection.replace();
 		let _ = kio::Task::poll(&mut serve, &kio::Waiter::noop());
-		assert!(matches!(tracks.next().now_or_never(), Some(Err(Error::Unroutable))));
+		assert!(matches!(
+			tracks.next().now_or_never(),
+			Some(Err(Error::Stream(crate::StreamError::Unroutable)))
+		));
 		assert_eq!(session.log.resets(), vec![crate::StreamError::Unroutable.to_code()]);
 	}
 
@@ -9752,7 +9850,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth,
@@ -9816,7 +9914,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -9841,7 +9939,8 @@ mod tests {
 			.create_track("catalog.json", crate::track::Info::timed())
 			.unwrap();
 		let mut sub = Sub::None;
-		let mut establish = std::pin::pin!(serve.establish(&mut producer, &mut sub, Subscription::default()));
+		let mut establish =
+			std::pin::pin!(serve.handle_subscription(&mut producer, &mut sub, Some(Subscription::default()), true));
 
 		// Parked on the first write: the stream is open and nothing has been sent yet.
 		assert!(futures::poll!(establish.as_mut()).is_pending());
@@ -9888,7 +9987,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: auth.clone(),
@@ -9960,7 +10059,7 @@ mod tests {
 				recv_bandwidth: None,
 				version: Version::Lite07,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10062,7 +10161,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -10131,7 +10230,7 @@ mod tests {
 				recv_bandwidth: None,
 				version: Version::Lite07,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10252,7 +10351,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10340,7 +10439,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10558,7 +10657,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10637,7 +10736,7 @@ mod tests {
 				recv_bandwidth: None,
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10731,7 +10830,7 @@ mod tests {
 					recv_bandwidth: None,
 					version,
 					peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					cost: None,
 					going_away: Default::default(),
 					auth: crate::auth::Link::new(false),
@@ -10856,7 +10955,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -10928,7 +11027,7 @@ mod tests {
 				recv_bandwidth: Some(producer),
 				version,
 				peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				going_away: Default::default(),
 				auth: crate::auth::Link::new(false),
@@ -10995,7 +11094,7 @@ mod tests {
 			recv_bandwidth: Some(producer),
 			version,
 			peer_setup,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -11392,7 +11491,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11487,7 +11586,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(crate::Hop::new(777).unwrap()),
+			peer_node: crate::NodeId::new(777).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11543,7 +11642,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(crate::Hop::new(777).unwrap()),
+			peer_node: crate::NodeId::new(777).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11614,7 +11713,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(crate::Hop::new(777).unwrap()),
+			peer_node: crate::NodeId::new(777).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11667,7 +11766,7 @@ mod tests {
 			version: Version::Lite07,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(crate::Hop::new(777).unwrap()),
+			peer_node: crate::NodeId::new(777).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11726,7 +11825,7 @@ mod tests {
 			version: Version::Lite03,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11787,7 +11886,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11848,7 +11947,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11924,7 +12023,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -11987,7 +12086,7 @@ mod tests {
 			recv_bandwidth: None,
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -12037,7 +12136,7 @@ mod tests {
 			version: Version::Lite03,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: Some(assigned),
+			peer_node: crate::NodeId::new(assigned.id()).unwrap(),
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -12124,7 +12223,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -12152,7 +12251,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -12257,7 +12356,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: Some(1),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -12398,7 +12497,7 @@ mod tests {
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: Some(1),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -12546,7 +12645,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: Some(1),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -12798,7 +12897,7 @@ mod tests {
 	/// its label as a close for its role.
 	#[kio::test]
 	async fn a_route_from_a_peer_without_a_node_counts_its_close() {
-		let node = crate::route::NodeId::new(7);
+		let node = crate::route::NodeName::new(7);
 		let offer = crate::route::relay::Offer {
 			path: vec![crate::route::relay::Hop { node, session: 0 }].into(),
 			draining: false,
@@ -12911,8 +13010,8 @@ mod tests {
 	/// route, its end, a floor, a dead hop, or a drain closes the session.
 	#[kio::test]
 	async fn a_peer_that_declared_no_node_sends_no_routes() {
-		use crate::route::relay::{Hop, NodeId, Offer};
-		let node = NodeId {
+		use crate::route::relay::{Hop, NodeName, Offer};
+		let node = NodeName {
 			relay: 7,
 			marked: false,
 		};
@@ -12942,45 +13041,36 @@ mod tests {
 		}
 	}
 
+	/// A duplicate SYNCED, or anything but a start inside the counted initial set (another
+	/// message, or the stream ending), is a protocol violation.
 	#[kio::test]
-	async fn a_duplicate_synced_is_refused() {
-		const VERSION: Version = Version::Lite07;
+	async fn an_initial_set_cut_short_is_refused() {
+		use crate::lite::test_transport::{Close, ScriptedSession};
+		let (lite06, lite07) = (Version::Lite06, Version::Lite07);
 		let synced = |w: &mut crate::coding::Encoder<'_>| {
-			lite::AnnounceBroadcast::Synced { prefix: 0 }
-				.encode(w, VERSION)
-				.unwrap()
+			lite::AnnounceBroadcast::Synced { prefix: 0 }.encode(w, lite07).unwrap()
 		};
-		let script = announce_script(VERSION, &[&announce_ok(VERSION, 0), &synced, &synced]);
-		let (mut prefix, _consumer) = root_prefix(VERSION, crate::lite::test_transport::ScriptedSession::new(script));
-		let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-		assert!(matches!(err, Error::ProtocolViolation));
-	}
-
-	/// Anything but a start inside the counted set cuts it short: a protocol violation.
-	#[kio::test]
-	async fn an_end_inside_the_initial_set_is_refused() {
-		const VERSION: Version = Version::Lite06;
 		let end =
-			|w: &mut crate::coding::Encoder<'_>| lite::AnnounceBroadcast::EndedId { id: 0 }.encode(w, VERSION).unwrap();
-		let script = announce_script(
-			VERSION,
-			&[&announce_ok(VERSION, 2), &announce_start(VERSION, "a"), &end],
-		);
-		let (mut prefix, _consumer) = root_prefix(VERSION, crate::lite::test_transport::ScriptedSession::new(script));
-		let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-		assert!(matches!(err, Error::ProtocolViolation), "{err}");
-	}
-
-	/// The stream ending inside the counted set cuts it short too.
-	#[kio::test]
-	async fn a_fin_inside_the_initial_set_is_refused() {
-		const VERSION: Version = Version::Lite06;
-		let script = announce_script(VERSION, &[&announce_ok(VERSION, 2), &announce_start(VERSION, "a")]);
-		let session = crate::lite::test_transport::ScriptedSession::new(script);
-		session.close(crate::lite::test_transport::Close::Fin);
-		let (mut prefix, _consumer) = root_prefix(VERSION, session);
-		let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
-		assert!(matches!(err, Error::ProtocolViolation), "{err}");
+			|w: &mut crate::coding::Encoder<'_>| lite::AnnounceBroadcast::EndedId { id: 0 }.encode(w, lite06).unwrap();
+		let (ok, start) = (announce_ok(lite06, 2), announce_start(lite06, "a"));
+		for (what, version, script, fin) in [
+			(
+				"a duplicate SYNCED",
+				lite07,
+				announce_script(lite07, &[&announce_ok(lite07, 0), &synced, &synced]),
+				false,
+			),
+			("an end", lite06, announce_script(lite06, &[&ok, &start, &end]), false),
+			("a FIN", lite06, announce_script(lite06, &[&ok, &start]), true),
+		] {
+			let session = ScriptedSession::new(script);
+			if fin {
+				session.close(Close::Fin);
+			}
+			let (mut prefix, _consumer) = root_prefix(version, session);
+			let err = kio::wait(|waiter| prefix.poll_run(waiter)).await.unwrap_err();
+			assert!(matches!(err, Error::ProtocolViolation), "{what}: {err}");
+		}
 	}
 
 	/// Lite03/04 mark no initial set: synced, best effort, once the request is sent.
@@ -13052,7 +13142,7 @@ mod tests {
 			version: VERSION,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
 			cost: Some(1),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
 			announces: Default::default(),
@@ -13091,7 +13181,7 @@ mod tests {
 			recv_bandwidth: None,
 			version,
 			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			going_away: Default::default(),
 			auth: crate::auth::Link::new(false),
@@ -13837,7 +13927,7 @@ fn wire_join(range: &lite::Range) -> Option<(Option<Duration>, Option<u64>)> {
 /// this route cannot prove the track's end, so another one is asked, and the session stays up.
 fn lost_proof(serve: &TrackServe) -> Error {
 	tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription tail forgot runs it still owes");
-	Error::Unroutable
+	Error::Stream(crate::StreamError::Unroutable)
 }
 
 /// The narrowest max age among the live joins of `live`, `Duration::MAX` for none: the budget
@@ -14154,7 +14244,7 @@ impl Announced {
 fn mint_sources<K: Clone + Send + Sync + 'static>(
 	subscriber: &Subscriber,
 	entry: &mut AnnouncedRoute<K>,
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 ) {
 	let root = subscriber.origin.root();
 	// Cleared before polling, so a request landing mid-pass queues the route again.
@@ -14283,7 +14373,7 @@ struct TrackServe {
 	/// The identity to ask for; the peer refuses a request for another.
 	identity: Option<crate::Identity>,
 	/// The node to ask for (lite-07), or none to let the peer select.
-	node: Option<crate::route::NodeId>,
+	node: Option<crate::route::NodeName>,
 	name: String,
 	/// Whether this serves the track's metadata copy, asking with a metadata subscription
 	/// (lite-07 `Meta`) for each frame's header alone.
@@ -14772,45 +14862,7 @@ impl TrackServe {
 		}
 	}
 
-	/// Test shim: drive the upstream SUBSCRIBE open like the old `establish`.
-	#[cfg(test)]
-	async fn establish(
-		&self,
-		producer: &mut track::Producer,
-		sub: &mut Sub,
-		subscription: Subscription,
-	) -> Result<(), Error> {
-		let Request {
-			subscription,
-			ranges,
-			max_age,
-		} = self
-			.wire_request(Some(subscription), None)
-			.expect("a non-empty subscription");
-		let wire = Wire {
-			max_age,
-			subscription: subscription.clone(),
-			demand: Some(subscription),
-			demand_ranges: ranges.clone(),
-			probes: 0,
-			reasked: Default::default(),
-			ranges,
-		};
-		let mut est = Box::new(self.prepare_establish(producer, wire, &Default::default()));
-		let id = est.id;
-		match kio::wait(move |waiter| est.poll(waiter)).await {
-			Ok(active) => {
-				*sub = Sub::Active(active);
-				Ok(())
-			}
-			Err(err) => {
-				self.subscriber.remove_subscribe(id);
-				Err(err)
-			}
-		}
-	}
-
-	/// Test shim: apply one demand change like the old `handle_subscription`,
+	/// Test shim: apply one demand change,
 	/// driving the establish (or the update flush) to completion inline.
 	#[cfg(test)]
 	async fn handle_subscription(
@@ -15210,7 +15262,7 @@ impl FinishedServe {
 			let info = FetchInfo::Known(serving.info().clone());
 			self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
 		} else {
-			fill.refuse(Error::Unsupported);
+			fill.refuse(Error::Stream(crate::StreamError::NotSupported));
 		}
 	}
 
@@ -15221,12 +15273,12 @@ impl FinishedServe {
 				return Poll::Ready(());
 			};
 			match self.dynamic.poll_requested_fill(waiter) {
-				Poll::Ready(Ok(fill)) => {
+				Poll::Ready(Ok(Some(fill))) => {
 					self.take_fill(serve, fill);
 					continue;
 				}
-				// Aborted through another handle: nothing is left to serve.
-				Poll::Ready(Err(_)) => {
+				// Ended or aborted through another handle: nothing is left to serve.
+				Poll::Ready(Ok(None) | Err(_)) => {
 					self.serving = None;
 					return Poll::Ready(());
 				}
@@ -15606,7 +15658,7 @@ impl TrackServeRun {
 					// SUBSCRIBE via RangeFills once TRACK_INFO lands) and single whole-group fills
 					// when a pipelined SUBSCRIBE is already opening (so they deduplicate onto it).
 					// An older wire's fills wait for the copy, which routes each.
-					while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(waiter) {
+					while let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(waiter) {
 						let ranged = self.serve.subscriber.version.has_ranges();
 						if !ranged || (whole_groups(&fill) && (spans_groups(&fill) || pipelined.is_some())) {
 							pending_fills.push(fill);
@@ -15667,7 +15719,7 @@ impl TrackServeRun {
 							let broadcast = self.serve.subscriber.log_path(&self.serve.path);
 							match &err {
 								// A request racing the route's removal: a normal outcome.
-								Error::Unroutable | Error::Stream(crate::StreamError::Unroutable) => {
+								Error::Stream(crate::StreamError::Unroutable) => {
 									tracing::debug!(%broadcast, track = %self.serve.name, %err, "track info failed")
 								}
 								err => tracing::warn!(%broadcast, track = %self.serve.name, %err, "track info failed"),
@@ -15916,7 +15968,7 @@ impl TrackInfoFetch {
 		} else {
 			self.validity.check(waiter)?;
 			if withdrawn(serve, waiter) {
-				return Poll::Ready(Err(Error::Unroutable));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)));
 			}
 		}
 
@@ -15959,8 +16011,8 @@ impl TrackInfoFetch {
 			stream.reader.poll_decode::<lite::ietf::TrackProperties>(waiter)
 		})?;
 		// Refused as moq-transport ingress refuses it.
-		if let Some(err) = properties.0.as_ref().and_then(|properties| properties.refused(&info)) {
-			return Poll::Ready(Err(err));
+		if let Some(refusal) = properties.0.as_ref().and_then(|properties| properties.refused(&info)) {
+			return Poll::Ready(Err(refusal.into()));
 		}
 		info.properties = properties.0;
 		Poll::Ready(Ok((info, HeldTrack(stream))))
@@ -16052,8 +16104,7 @@ struct ServeLoop {
 enum ServeMode {
 	/// Selecting the next event.
 	Select,
-	/// Driving an upstream SUBSCRIBE open. The demand arms wait meanwhile,
-	/// exactly like the old inline await.
+	/// Driving an upstream SUBSCRIBE open. The demand arms wait meanwhile.
 	Establish(Establish),
 	/// The publisher FINned once the track ended, as before lite-07, but QUIC does not order
 	/// streams: keep the subscription routable until every owed group is accounted for. The
@@ -16143,6 +16194,24 @@ impl FeedFetches {
 			self.arrivals = Some(arrivals);
 		}
 		self.hold(fill, true);
+	}
+
+	/// Before lite-07 the subscription gave up `groups` as stale without the track recording
+	/// it, as a whole-group fill's recovery answers them: each fill waiting on the feed for
+	/// one of them, a frame slice that recovery does not serve, moves past it with Old.
+	fn give_up_stale(&mut self, groups: &rangemap::RangeSet<u64>) {
+		let keys: Vec<u64> = groups
+			.iter()
+			.flat_map(|run| self.held.range(run.clone()).map(|(key, _)| *key))
+			.collect();
+		for key in keys {
+			for held in self.held.remove(&key).into_iter().flatten() {
+				if held.fill.wanted() == Some(key) {
+					held.fill.group(key).reject(Error::Stream(crate::StreamError::Old));
+				}
+				self.hold(held.fill, false);
+			}
+		}
 	}
 
 	/// Wait on the next group `fill` still owes, if any.
@@ -16681,7 +16750,9 @@ impl ServeLoop {
 			// A lite-07 drop is this subscription's alone: it ends the copy it was delivering, and
 			// a reader still owed the group asks for it afresh. Before lite-07 a drop carries no
 			// code and only ever names staleness, judged under no budget this side can see:
-			// superseded, as it always read.
+			// superseded, as it always read. A group a fill still owes is left to the fill's
+			// recovery, which asks with no max delay: the publisher answers both, and which lands
+			// first must not decide what the reader gets.
 			lite::SubscribeResponse::Drop(dropped) => {
 				let groups = dropped.groups.clone();
 				if groups.is_empty() {
@@ -16702,7 +16773,21 @@ impl ServeLoop {
 						if let Ok(mut tail) = active.tail.write() {
 							tail.account(groups.clone(), now);
 						}
-						self.serving.give_up(groups.clone(), track::Hole::superseded());
+						// Before lite-05 nothing recovers a fill: it waits on this feed, so the
+						// drop is recorded for it too.
+						let owed = match serve.subscriber.version.has_track_stream() {
+							true => self.serving.fills_owe(groups.clone()),
+							false => rangemap::RangeSet::new(),
+						};
+						let mut given = rangemap::RangeSet::new();
+						given.insert(groups.clone());
+						for owed in owed.iter() {
+							given.remove(owed.clone());
+						}
+						for given in given.iter() {
+							self.serving.give_up(given.clone(), track::Hole::superseded());
+						}
+						self.feed_fetches.give_up_stale(&owed);
 						self.range_fills.refuse(groups, Refusal::Stale);
 					}
 				}
@@ -16914,11 +16999,12 @@ impl ServeLoop {
 					// which the publisher already ended, so it waits for the finished copy.
 					if !serve.subscriber.version.has_ranges() {
 						match self.dynamic.poll_requested_fill(waiter) {
-							Poll::Ready(Ok(fill)) => {
+							Poll::Ready(Ok(Some(fill))) => {
 								self.take_fill(serve, fill);
 								continue;
 							}
 							Poll::Ready(Err(err)) => return Poll::Ready(ServeEnd::GiveBack(err)),
+							Poll::Ready(Ok(None)) => return Poll::Ready(ServeEnd::GiveBack(Error::Dropped)),
 							Poll::Pending => {}
 						}
 					}
@@ -17039,12 +17125,13 @@ impl ServeLoop {
 					// A fill is bounded and serves readers already waiting, so serve it ahead of
 					// subscription churn.
 					match self.dynamic.poll_requested_fill(waiter) {
-						Poll::Ready(Ok(fill)) => {
+						Poll::Ready(Ok(Some(fill))) => {
 							self.take_fill(serve, fill);
 							continue;
 						}
 						// A live clone can abort the producer with a specific cause.
 						Poll::Ready(Err(err)) => return Poll::Ready(ServeEnd::GiveBack(err)),
+						Poll::Ready(Ok(None)) => return Poll::Ready(ServeEnd::GiveBack(Error::Dropped)),
 						Poll::Pending => {}
 					}
 					match self.serving.poll_subscription_changed(waiter) {

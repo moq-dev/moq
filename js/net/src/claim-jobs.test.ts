@@ -7,7 +7,7 @@ import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error.ts";
 import * as Lite from "./lite/index.ts";
-import { createMockTransportPair, manual, textFrame } from "./mock.ts";
+import { createMockTransportPair, frameText, manual, textFrame } from "./mock.ts";
 import { Producer as OriginProducer, type Route } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Timescale, Timestamp } from "./time.ts";
@@ -23,7 +23,7 @@ function after(clock: Manual, lengths: number): Promise<void> {
 
 /** Have `to` pull everything `from` publishes over a lite-07 link with {@link LATENCY}. */
 async function link(clock: Manual, from: OriginProducer, to: OriginProducer): Promise<() => void> {
-	const pair = createMockTransportPair(Lite.ALPN_07_WIP, { latency: LATENCY });
+	const pair = createMockTransportPair(Lite.ALPN_07, { latency: LATENCY });
 	const sessions = Promise.all([
 		connect({ url, transport: pair.client, consume: to }),
 		accept({ transport: pair.server, url, publish: from.consume() }),
@@ -89,7 +89,7 @@ test.each(["refusal", "announcement"] as const)(
 		const broadcast = request.active.peek();
 		if (!broadcast) throw new Error("the claim did not resolve the path");
 		const track = broadcast.track("video").subscribe().ordered();
-		const read = outcome(track.readString());
+		const read = outcome(track.readFrame().then(frameText));
 		// The subscription reaches the node after one latency and its refusal the viewer after two,
 		// so an announcement made half a latency after the refusal left lands after it.
 		await after(clock, first === "refusal" ? 1.5 : 0.5);
@@ -108,7 +108,7 @@ test.each(["refusal", "announcement"] as const)(
 		const winner = again.active.peek();
 		expect(winner?.identity).toBe(exact.identity);
 		const reader = winner?.track("video").subscribe().ordered();
-		const value = outcome(reader?.readString() ?? Promise.resolve(undefined));
+		const value = outcome(reader?.readFrame().then(frameText) ?? Promise.resolve(undefined));
 		await after(clock, 5);
 		expect(await value).toEqual({ value: "x" });
 
@@ -170,7 +170,7 @@ test("a sibling request survives a job's end on its way to the worker", async ()
 	const resolved = sibling.active.peek();
 	expect(resolved?.identity).toBe(routing);
 	const track = resolved?.track("video").subscribe().ordered();
-	const read = outcome(track?.readString() ?? Promise.resolve(undefined));
+	const read = outcome(track?.readFrame().then(frameText) ?? Promise.resolve(undefined));
 	await after(clock, 0.5);
 	defined(jobs.get(Path.from("pool/a"))).close();
 	local.close();
@@ -185,7 +185,7 @@ test("a sibling request survives a job's end on its way to the worker", async ()
 	await after(clock, 3);
 	expect(again.active.peek()?.identity).toBe(defined(jobs.get(Path.from("pool/b"))).identity);
 	const reader = again.active.peek()?.track("video").subscribe().ordered();
-	const value = outcome(reader?.readString() ?? Promise.resolve(undefined));
+	const value = outcome(reader?.readFrame().then(frameText) ?? Promise.resolve(undefined));
 	await after(clock, 5);
 	expect(await value).toEqual({ value: "pool/b" });
 	expect(asked).toHaveLength(2);

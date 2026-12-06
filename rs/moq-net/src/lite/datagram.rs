@@ -106,7 +106,7 @@ pub struct Datagrams<'a> {
 	pub identity: Option<crate::Identity>,
 	/// The forwarding node whose claim the request follows, or `None` for whichever the
 	/// publisher selects. Lite07+ only.
-	pub node: Option<crate::route::NodeId>,
+	pub node: Option<crate::route::NodeName>,
 	pub track: Cow<'a, str>,
 	/// The subscriber's priority.
 	pub priority: i8,
@@ -349,7 +349,7 @@ mod test {
 			id: 7,
 			broadcast: Path::from_static("room/alice"),
 			identity: None,
-			node: Some(crate::route::NodeId {
+			node: Some(crate::route::NodeName {
 				relay: 0x7a3f,
 				marked: false,
 			}),
@@ -362,7 +362,7 @@ mod test {
 		assert_eq!(decoded.broadcast, request.broadcast);
 		assert_eq!(
 			decoded.node,
-			Some(crate::route::NodeId {
+			Some(crate::route::NodeName {
 				relay: 0x7a3f,
 				marked: false,
 			})

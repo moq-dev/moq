@@ -171,7 +171,7 @@ async fn available(origin: &moq_net::origin::Producer) -> moq_net::broadcast::Co
 /// The version [`warmed`] runs on: the one whose subscriptions carry ranges, which a copy
 /// changes with SUBSCRIBE_UPDATE as its readers come and go.
 fn lite07() -> moq_net::Version {
-	"moq-lite-07-wip".parse().unwrap()
+	"moq-lite-07".parse().unwrap()
 }
 
 /// Relay B on its own host, dialing `a` as its cluster peer over a lossy path, speaking only
@@ -189,7 +189,7 @@ async fn peered(
 	// Past what the pool counts in milliseconds, so it never expires idle groups.
 	cache.duration = Some(Duration::MAX.into());
 	// And no governor, whose timer would never let the simulation settle.
-	cache.headroom = Some("0".to_string());
+	cache.headroom = Some(moq_relay::Size::NONE);
 	let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
 	options.sim = Some(moq_tokio::client::Sim::Host(network.host(b.ip())));
 	// A fixed port, which the static peer dials share, so the test can impair that path.

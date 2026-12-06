@@ -153,9 +153,10 @@ export class Producer {
 		hooks.onDatagramsEnd = (producer, listener) => producer.#state.onEnd.push(listener);
 		hooks.closeUnusedDatagrams = (producer) => {
 			if (producer.#state.consumers.size > 0) return false;
-			producer.abort(new StreamError(StreamCode.Cancel));
+			producer.close();
 			return true;
 		};
+		hooks.abortDatagrams = (producer, error) => producer.#state.end(error);
 	}
 
 	// Commit the immutable publisher properties, returning this producer.
@@ -168,7 +169,8 @@ export class Producer {
 			state.info.set(Object.freeze({ timescale, priority: priority(properties.priority ?? 0) }));
 			return this;
 		} catch (error) {
-			this.abort(error instanceof Error ? error : new Error(String(error)));
+			// Waiting consumers learn why, as a refused request tells them.
+			this.#state.end(error instanceof Error ? error : new Error(String(error)));
 			throw error;
 		}
 	}
@@ -210,9 +212,14 @@ export class Producer {
 		this.#state.end();
 	}
 
-	/** Abort immediately, discarding buffered datagrams. */
-	abort(error: Error): void {
-		this.#state.end(error);
+	/**
+	 * Release this producer, discarding buffered datagrams unless it finished: consumers then end
+	 * with a `Cancel` {@link StreamError}. Idempotent. Mirrors a dropped Rust `datagram::Producer`.
+	 */
+	close(): void {
+		this.#state.end(
+			new StreamError(StreamCode.Cancel, { message: `datagram track ${this.name} closed without finish` }),
+		);
 	}
 }
 
@@ -251,7 +258,7 @@ export class Request {
 	/** Refuse the request with the error its consumers receive. */
 	reject(error: Error): void {
 		this.#pending.delete(this);
-		this.#producer.abort(error);
+		hooks.abortDatagrams(this.#producer, error);
 	}
 }
 

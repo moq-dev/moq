@@ -39,7 +39,7 @@ harness_ready "$URL/certificate.sha256" 30 "$HARNESS_PID"
 publish_vr() {
     ffmpeg -hide_banner -loglevel error -re -stream_loop -1 -i "$HARNESS_RUN/vr180.mp4" -c copy -strict unofficial \
         -movflags cmaf+frag_keyframe+empty_moov+default_base_moof -f mp4 - |
-        "$HARNESS_RUN/bin/moq" --connect "$URL" --connect-version moq-lite-07-wip --broadcast vr.hang import fmp4
+        "$HARNESS_RUN/bin/moq" --connect "$URL" --connect-version moq-lite-07 --broadcast vr.hang import fmp4
 }
 harness_spawn publisher "$HARNESS_RUN/publisher.log" publish_vr
 cd test/interop/clients/js

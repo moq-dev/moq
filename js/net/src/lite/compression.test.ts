@@ -10,9 +10,9 @@ import { Producer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
-import { ALPN_06, ALPN_07_WIP } from "./version.ts";
+import { ALPN_06, ALPN_07 } from "./version.ts";
 
-for (const downstream of [ALPN_06, ALPN_07_WIP]) {
+for (const downstream of [ALPN_06, ALPN_07]) {
 	test(`compressed publishing on ${downstream}, FETCH and independent datagrams`, async () => {
 		const clock = new Manual();
 		const installed = clock.install();
@@ -45,7 +45,7 @@ for (const downstream of [ALPN_06, ALPN_07_WIP]) {
 			const request = destination.request(Path.from("compressed"));
 			const active = await request.broadcast();
 			const remote = active.track("data");
-			expect((await remote.info()).compression).toBe(downstream === ALPN_07_WIP ? "deflate" : "none");
+			expect((await remote.info()).compression).toBe(downstream === ALPN_07 ? "deflate" : "none");
 			const reader = remote.subscribe(withMax({ delay: { max: Duration.millis(1000) } }));
 			const group = hooks.appendNext(track);
 			const payloads = [new Uint8Array(4096).fill(7), new Uint8Array(), new Uint8Array(4096).fill(7)];

@@ -67,8 +67,9 @@ pub enum Start {
 	/// Decode every cached group.
 	#[default]
 	Oldest,
-	/// Start at the newest group, skipping whatever is already cached. Opening waits for
-	/// the track's live edge, or its end.
+	/// Start at the group covering the live edge less the playout delay and the catalog's
+	/// warmup, skipping the older cached groups. Opening waits for the track's live edge, or
+	/// its end.
 	Latest,
 }
 
@@ -263,6 +264,17 @@ impl Consumer {
 		name: impl Into<String>,
 		options: Options,
 	) -> Result<Self, Error> {
+		Self::from_binding(&moq_mux::Binding::new(broadcast.clone()), catalog, name, options).await
+	}
+
+	/// [`new`](Self::new), subscribing through `binding`, which follows a cold on-demand claim
+	/// onto its job (see [`moq_mux::Binding::subscribe`]).
+	pub async fn from_binding(
+		binding: &moq_mux::Binding,
+		catalog: &hang::catalog::AudioConfig,
+		name: impl Into<String>,
+		options: Options,
+	) -> Result<Self, Error> {
 		// Only a codec, layout, or description the decoder refuses is a capability refusal.
 		// Codec faults and conditions learned from the subscription, such as retention,
 		// keep their original errors.
@@ -289,28 +301,23 @@ impl Consumer {
 		// start included, so a live join reaches back by it (see `next`).
 		let stated = from_millis(target.millis());
 		let playout = moq_mux::container::Playout::new(subscribed(&options, stated), warmup);
-		let track = broadcast.track(hang::catalog::Reference::track(catalog, &name))?;
 		// The whole delay from the start, as the container keeps it: the transport enforces the
 		// max too, so a narrower one while joining would drop the groups queued behind a reader
 		// slow to take its first, and the publisher should never see a stated zero min first.
-		let mut subscriber = track
+		let (_, mut subscriber) = binding
 			.subscribe(
+				hang::catalog::Reference::track(catalog, &name),
 				playout.subscription(
 					moq_net::track::Subscription::default()
 						.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)]),
 				),
 			)
-			.await?;
-		// Latest skips cached history; a warmup is primed by trimming the newest group's
-		// start, like any other join. Move the local cursor, not Subscription::ranges: the
-		// latter is aggregated across subscribers and can ask the publisher to rewind for
-		// everyone. The live edge is known only once the feed is live, so wait for it rather
-		// than read the backlog of a warm copy still waiting on its source; the wait ends
-		// with the track.
-		if options.start == Start::Latest
-			&& let Some(live_edge) = subscriber.largest().await
-		{
-			subscriber = subscriber.with_range(live_edge.group..);
+			.await
+			.map_err(Error::from_mux)?;
+		// The live edge is known only once the feed is live, so wait for it rather than read the
+		// backlog of a warm copy still waiting on its source; the wait ends with the track.
+		if options.start == Start::Latest {
+			subscriber.largest().await;
 		}
 		let control = subscriber.control();
 		let track = subscriber;
@@ -831,7 +838,9 @@ impl Consumer {
 			match read {
 				// A scale-less track carries group keys, not times, so there is nothing to place.
 				Some(Ok(Some(Encoded::Frame { frame, .. }))) if frame.timestamp.scale().is_none() => {
-					self.ended = Some(Some(moq_net::Error::TimestampMismatch.into()));
+					self.ended = Some(Some(
+						moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into(),
+					));
 				}
 				Some(Ok(Some(read))) => {
 					// The estimator times arrivals, so it learns of a declared silence as the
@@ -1407,13 +1416,7 @@ mod tests {
 		assert_eq!(consumer.stats(), Stats::default());
 		let mut write = |timestamp: Timestamp, bytes: usize| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp,
-					decode: None,
-					duration: None,
-					payload: vec![0; bytes].into(),
-					keyframe: true,
-				})
+				.write(moq_mux::container::Frame::new(timestamp, vec![0; bytes]).with_keyframe(true))
 				.unwrap();
 		};
 		// Not a whole sample frame, so the decoder refuses it.
@@ -1460,24 +1463,12 @@ mod tests {
 			.await
 			.unwrap();
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::ZERO,
-					decode: None,
-					duration: None,
-					payload: vec![0; 4].into(),
-					keyframe: true,
-				})
+				.write(moq_mux::container::Frame::new(Timestamp::ZERO, vec![0; 4]).with_keyframe(true))
 				.unwrap();
 			assert!(matches!(consumer.read().await, Err(Error::Misaligned { .. })));
 			assert!(consumer.resampler.is_none(), "a refused packet allocated the resampler");
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::ZERO,
-					decode: None,
-					duration: None,
-					payload: vec![0; 960 * 8 * 4].into(),
-					keyframe: true,
-				})
+				.write(moq_mux::container::Frame::new(Timestamp::ZERO, vec![0; 960 * 8 * 4]).with_keyframe(true))
 				.unwrap();
 			let (read, stats) = crate::allocation::measure(|| {
 				let mut read = std::pin::pin!(consumer.read());
@@ -1548,13 +1539,7 @@ mod tests {
 					continue;
 				}
 				producer
-					.write(moq_mux::container::Frame {
-						timestamp,
-						decode: None,
-						duration: None,
-						payload: payload.clone(),
-						keyframe: true,
-					})
+					.write(moq_mux::container::Frame::new(timestamp, payload.clone()).with_keyframe(true))
 					.unwrap();
 				producer.cut(None).unwrap();
 			}
@@ -1590,7 +1575,7 @@ mod tests {
 		let from = track.largest().map_or(0, |largest| largest.group + 1);
 		let writer = track.requests();
 		let group = writer.create_group(legacy(timestamp, payload)).unwrap();
-		writer.drop_groups(from..group.start);
+		writer.drop_groups(from..group.start).unwrap();
 		group.finish().unwrap();
 	}
 
@@ -1603,7 +1588,7 @@ mod tests {
 		let lost = writer
 			.create_group(moq_net::frame::Frame::new(lost, Bytes::new()))
 			.unwrap();
-		writer.drop_groups(lost.start..lost.start + 1);
+		writer.drop_groups(lost.start..lost.start + 1).unwrap();
 		writer
 			.create_group(legacy(timestamp, payload))
 			.unwrap()
@@ -1648,7 +1633,7 @@ mod tests {
 	) -> (moq_net::Session, moq_net::Session) {
 		use moq_net::transport::memory;
 
-		let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let mut config = memory::Config::default();
 		config.protocol = Some(version.alpn().to_string());
 		let (client_transport, server_transport) = memory::pair(config);
@@ -1679,8 +1664,8 @@ mod tests {
 	}
 
 	/// A relay copy whose upstream subscription went idle keeps the groups it cached. A
-	/// latest start waits for the copy to go live and joins at its live edge, rather than
-	/// replaying that backlog.
+	/// latest start waits for the copy to go live and joins at its live edge less the playout
+	/// delay, rather than replaying that backlog.
 	#[tokio::test(start_paused = true)]
 	async fn latest_skips_a_warm_copys_backlog() {
 		let publisher = origin();
@@ -1699,13 +1684,13 @@ mod tests {
 		);
 		let mut write = |packet: u64| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(packet * 20_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: vec![0; 960 * size_of::<f32>()].into(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(packet * 20_000).unwrap(),
+						vec![0; 960 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		};
@@ -1754,6 +1739,8 @@ mod tests {
 					max: Some(Duration::from_secs(10)),
 					..Delay::default()
 				},
+				// No playout delay to reach back by, so the start is the live edge's group.
+				estimate: false,
 				..Options::new()
 			},
 		)
@@ -1761,6 +1748,135 @@ mod tests {
 		.unwrap();
 		let frame = next_frame(&mut consumer).await.unwrap().unwrap();
 		assert_eq!(frame.timestamp.as_micros().unwrap(), 80_000, "the backlog was replayed");
+	}
+
+	/// A latest join on a paused track reads its end and none of the stopped encoder's media,
+	/// though the reach covers it in media time.
+	#[tokio::test(start_paused = true)]
+	async fn latest_on_a_paused_track_replays_nothing_before_the_end() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut producer = moq_mux::container::Producer::new(
+			track.clone(),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		for packet in 0..10u64 {
+			producer
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(1_000_000 + packet * 20_000).unwrap(),
+						vec![0; 960 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
+				.unwrap();
+			producer.cut(None).unwrap();
+		}
+		// Paused a minute ago.
+		producer.discontinuity().unwrap();
+		kio::clock::sleep(Duration::from_secs(60)).await;
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(80));
+		let options = Options {
+			start: Start::Latest,
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "audio", options)
+			.await
+			.unwrap();
+		let read = kio::clock::timeout(Duration::from_secs(1), consumer.read()).await;
+		assert!(
+			matches!(read, Ok(Ok(Some(Read::End { .. })))),
+			"expected the end, got {read:?}"
+		);
+		let read = kio::clock::timeout(Duration::from_secs(1), consumer.read()).await;
+		assert!(read.is_err(), "nothing plays until media resumes, got {read:?}");
+	}
+
+	/// A cold latest join over the network starts at the group covering the live edge less the
+	/// playout delay and the warmup, two groups back here, and decodes from there with the warmup
+	/// trimmed. With neither, it starts at the live edge's group.
+	#[tokio::test(start_paused = true)]
+	async fn latest_reaches_back_by_the_min_delay_plus_the_warmup() {
+		for (min, warmup, first) in [
+			(Duration::from_millis(150), Duration::from_millis(80), 1_380_000),
+			(Duration::ZERO, Duration::ZERO, 1_500_000),
+		] {
+			let publisher = origin();
+			let broadcast = publisher
+				.route("bcast", moq_net::origin::RouteOptions::hidden())
+				.unwrap();
+			let track = broadcast
+				.broadcast()
+				.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+				.unwrap();
+			broadcast.announce().unwrap();
+			let mut producer = moq_mux::container::Producer::new(
+				track.clone(),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+			);
+			// Six groups of five contiguous 20 ms packets, 100 ms each, from a second in. The live
+			// edge is the newest packet at 1.58 s, so a 230 ms reach lands in the group starting at
+			// 1.3 s, and the warmup trims its first 80 ms.
+			for group in 0..6u64 {
+				for packet in 0..5u64 {
+					producer
+						.write(
+							moq_mux::container::Frame::new(
+								Timestamp::from_micros(1_000_000 + group * 100_000 + packet * 20_000).unwrap(),
+								vec![0; 960 * size_of::<f32>()],
+							)
+							.with_keyframe(packet == 0),
+						)
+						.unwrap();
+				}
+				producer.cut(None).unwrap();
+			}
+
+			let subscriber = origin();
+			let _link = link(&publisher, &subscriber).await;
+			let remote = subscriber
+				.consume()
+				.follow("bcast", None)
+				.unwrap()
+				.available()
+				.await
+				.unwrap()
+				.unwrap();
+
+			let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+			catalog.warmup = Some(warmup);
+			let mut consumer = Consumer::new(
+				&remote,
+				&catalog,
+				"audio",
+				Options {
+					start: Start::Latest,
+					delay: Delay {
+						min: Some(min),
+						max: Some(Duration::from_secs(1)),
+					},
+					estimate: false,
+					..Options::new()
+				},
+			)
+			.await
+			.unwrap();
+			let _finished = producer.finish().unwrap();
+
+			let mut stamps = Vec::new();
+			while let Some(read) = consumer.read().await.unwrap() {
+				match read {
+					Read::Frame(frame) => stamps.push(frame.timestamp.as_micros().unwrap()),
+					Read::Gap { timestamp, duration } => panic!("a gap of {duration:?} after {timestamp:?}"),
+					Read::End { .. } => {}
+				}
+			}
+			let expected: Vec<u128> = (first..1_600_000).step_by(20_000).collect();
+			assert_eq!(stamps, expected, "min {min:?}, warmup {warmup:?}");
+		}
 	}
 
 	/// A latest join with a warmup loses no group the publisher bursts before its first
@@ -1790,13 +1906,7 @@ mod tests {
 		create_packet(&track, at(0), payload.clone());
 		let mut write = |packet: u64| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: at(packet),
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(moq_mux::container::Frame::new(at(packet), payload.clone()).with_keyframe(true))
 				.unwrap();
 			producer.cut(None).unwrap();
 		};
@@ -1866,13 +1976,13 @@ mod tests {
 		create_after_loss(&track, Timestamp::from_micros(1_000_000).unwrap(), payload.clone());
 		for micros in (20_000..=ceiling).step_by(20_000) {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(1_000_000 + micros).unwrap(),
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(1_000_000 + micros).unwrap(),
+						payload.clone(),
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -1942,8 +2052,8 @@ mod tests {
 		}
 	}
 
-	/// A latest join skips the cached backlog and primes the decoder on the live edge's own
-	/// group, as any other join does, while asking the publisher for its whole budget: the
+	/// A latest join skips the cached backlog its reach leaves out and primes the decoder on the
+	/// live edge's own group here, as any other join does, while asking the publisher for its whole budget: the
 	/// transport enforces it too, so a narrower one would drop the groups queued behind a
 	/// reader slow to take its first.
 	#[tokio::test(start_paused = true)]
@@ -1959,13 +2069,13 @@ mod tests {
 		for (start, packets) in [(0, 5), (1_000_000, 6)] {
 			for packet in 0..packets {
 				producer
-					.write(moq_mux::container::Frame {
-						timestamp: Timestamp::from_micros(start + packet * 20_000).unwrap(),
-						decode: None,
-						duration: None,
-						payload: vec![0; 960 * size_of::<f32>()].into(),
-						keyframe: packet == 0,
-					})
+					.write(
+						moq_mux::container::Frame::new(
+							Timestamp::from_micros(start + packet * 20_000).unwrap(),
+							vec![0; 960 * size_of::<f32>()],
+						)
+						.with_keyframe(packet == 0),
+					)
 					.unwrap();
 			}
 			producer.cut(None).unwrap();
@@ -2076,7 +2186,7 @@ mod tests {
 							let group = writer
 								.create_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
 								.unwrap();
-							writer.drop_groups(0..group.start);
+							writer.drop_groups(0..group.start).unwrap();
 							group
 						}
 						false => track
@@ -2181,13 +2291,10 @@ mod tests {
 				continue;
 			}
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_scale(packet * frames, 48_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_scale(packet * frames, 48_000).unwrap(), payload)
+						.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -2376,13 +2483,10 @@ mod tests {
 				vec![0; 960 * size_of::<f32>()]
 			};
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(packet * 20_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: payload.into(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_micros(packet * 20_000).unwrap(), payload)
+						.with_keyframe(true),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -2445,13 +2549,13 @@ mod tests {
 				producer.discontinuity().unwrap();
 			}
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(index * 1_000_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: vec![0u8; 1024 * size_of::<f32>()].into(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(index * 1_000_000).unwrap(),
+						vec![0u8; 1024 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -2482,7 +2586,7 @@ mod tests {
 			config: EncodeConfig::new(48_000, Layout::Mono),
 			..EncodeOptions::default()
 		};
-		let mut producer = Producer::new(&mut broadcast, catalog, input.clone(), &options).unwrap();
+		let mut producer = Producer::new(&broadcast, catalog, input.clone(), &options).unwrap();
 		let mut catalog = Encoder::new(&EncodeConfig::new(input.sample_rate, input.layout))
 			.unwrap()
 			.catalog();
@@ -2543,13 +2647,10 @@ mod tests {
 
 		for (packet, payload) in opus_packets(3).into_iter().enumerate() {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(packet as u64 * 20_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload,
-					keyframe: packet == 0,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_micros(packet as u64 * 20_000).unwrap(), payload)
+						.with_keyframe(packet == 0),
+				)
 				.unwrap();
 		}
 
@@ -2586,13 +2687,14 @@ mod tests {
 		// Contiguous groups, so the container sees no gap: only the stamps jump.
 		for micros in [0, 20_000, 500_000] {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(micros).unwrap(),
-					decode: None,
-					duration: Some(Timestamp::from_micros(20_000).unwrap()),
-					keyframe: true,
-					payload: (0..960).flat_map(|_| 0.25f32.to_le_bytes()).collect::<Vec<_>>().into(),
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(micros).unwrap(),
+						(0..960).flat_map(|_| 0.25f32.to_le_bytes()).collect::<Vec<_>>(),
+					)
+					.with_keyframe(true)
+					.with_duration(Some(Timestamp::from_micros(20_000).unwrap())),
+				)
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -2643,13 +2745,14 @@ mod tests {
 		.unwrap();
 		for (micros, sample) in [(0, 0.25f32), (30_000, 0.5)] {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(micros).unwrap(),
-					decode: None,
-					duration: Some(Timestamp::from_scale(1024, 44_100).unwrap()),
-					keyframe: true,
-					payload: (0..1024).flat_map(|_| sample.to_le_bytes()).collect::<Vec<_>>().into(),
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(micros).unwrap(),
+						(0..1024).flat_map(|_| sample.to_le_bytes()).collect::<Vec<_>>(),
+					)
+					.with_keyframe(true)
+					.with_duration(Some(Timestamp::from_scale(1024, 44_100).unwrap())),
+				)
 				.unwrap();
 			if micros == 0 {
 				producer.discontinuity().unwrap();
@@ -2725,13 +2828,13 @@ mod tests {
 		let payload: Bytes = vec![0u8; FRAMES as usize * size_of::<f32>()].into();
 		for packet in 0..2 {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_scale(packet * FRAMES, 44_100).unwrap(),
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_scale(packet * FRAMES, 44_100).unwrap(),
+						payload.clone(),
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		}
 
@@ -2786,13 +2889,7 @@ mod tests {
 		const FRAMES: usize = 1024;
 		let payload: Bytes = vec![0u8; FRAMES * size_of::<f32>()].into();
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: moq_net::Timestamp::ZERO,
-				decode: None,
-				duration: None,
-				payload,
-				keyframe: true,
-			})
+			.write(moq_mux::container::Frame::new(moq_net::Timestamp::ZERO, payload).with_keyframe(true))
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 
@@ -2869,13 +2966,7 @@ mod tests {
 				first_dtx = Some(timestamp);
 			}
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp,
-					decode: None,
-					payload: packet.payload,
-					keyframe: true,
-					duration: None,
-				})
+				.write(moq_mux::container::Frame::new(timestamp, packet.payload).with_keyframe(true))
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -2949,13 +3040,7 @@ mod tests {
 		let payload: Bytes = vec![0u8; frames * size_of::<f32>()].into();
 		for stamp in stamps {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: *stamp,
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(moq_mux::container::Frame::new(*stamp, payload.clone()).with_keyframe(true))
 				.unwrap();
 		}
 		let _finished = producer.finish().unwrap();
@@ -3006,13 +3091,10 @@ mod tests {
 		let payload: Bytes = vec![0u8; 960 * size_of::<f32>()].into();
 		let mut write = |index: u32| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::try_from(PACKET * index).unwrap(),
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::try_from(PACKET * index).unwrap(), payload.clone())
+						.with_keyframe(true),
+				)
 				.unwrap();
 		};
 		let read = async |consumer: &mut Consumer, wait: Duration| {
@@ -3192,13 +3274,10 @@ mod tests {
 		// so it doesn't fill the 960-frame chunk and is held whole.
 		let write = |producer: &mut moq_mux::container::Producer<_>, frames: u64, payload: Bytes, keyframe: bool| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_scale(frames, 48_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload,
-					keyframe,
-				})
+				.write(
+					moq_mux::container::Frame::new(Timestamp::from_scale(frames, 48_000).unwrap(), payload)
+						.with_keyframe(keyframe),
+				)
 				.unwrap();
 		};
 		write(&mut producer, 0, active.payload, true);
@@ -3307,13 +3386,10 @@ mod tests {
 			Timestamp::from_micros(42_500).unwrap(),
 		] {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp,
-					decode: None,
-					duration: None,
-					payload: crate::single(encoder.encode_all(&pcm).unwrap()).payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(timestamp, crate::single(encoder.encode_all(&pcm).unwrap()).payload)
+						.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -3389,13 +3465,13 @@ mod tests {
 		let pcm = vec![0.25f32; encoder.frame_size()];
 		for packet in 0..2 {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(packet * 20_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: crate::single(encoder.encode_all(&pcm).unwrap()).payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(packet * 20_000).unwrap(),
+						crate::single(encoder.encode_all(&pcm).unwrap()).payload,
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -3506,13 +3582,7 @@ mod tests {
 				create_packet(&track, timestamp, payload.clone());
 			} else {
 				producer
-					.write(moq_mux::container::Frame {
-						timestamp,
-						decode: None,
-						duration: None,
-						payload: payload.clone(),
-						keyframe: true,
-					})
+					.write(moq_mux::container::Frame::new(timestamp, payload.clone()).with_keyframe(true))
 					.unwrap();
 				producer.cut(None).unwrap();
 			}
@@ -3614,13 +3684,9 @@ mod tests {
 					break;
 				}
 				let mut group = None;
-				let frame = moq_mux::container::Frame {
-					timestamp: Timestamp::from_micros(media * 1000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: payload.clone(),
-					keyframe: true,
-				};
+				let frame =
+					moq_mux::container::Frame::new(Timestamp::from_micros(media * 1000).unwrap(), payload.clone())
+						.with_keyframe(true);
 				container
 					.write(&mut moq_mux::container::Writer::new(&track, &mut group), &[frame])
 					.unwrap();
@@ -3701,7 +3767,7 @@ mod tests {
 		let writer = track.requests();
 		let handler = writer.clone();
 		tokio::spawn(async move {
-			while let Ok(fill) = handler.requested_fill().await {
+			while let Ok(Some(fill)) = handler.requested_fill().await {
 				fill.drop_groups(fill.start().group..fill.end());
 			}
 		});
@@ -3886,13 +3952,13 @@ mod tests {
 			.unwrap();
 
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::from_micros(0).unwrap(),
-				decode: None,
-				duration: None,
-				payload: crate::single(encoder.encode_all(&vec![0.25f32; encoder.frame_size()]).unwrap()).payload,
-				keyframe: true,
-			})
+			.write(
+				moq_mux::container::Frame::new(
+					Timestamp::from_micros(0).unwrap(),
+					crate::single(encoder.encode_all(&vec![0.25f32; encoder.frame_size()]).unwrap()).payload,
+				)
+				.with_keyframe(true),
+			)
 			.unwrap();
 		producer.cut(None).unwrap();
 
@@ -4003,13 +4069,13 @@ mod tests {
 		let pcm = vec![0.25f32; encoder.frame_size()];
 		for packet in 0..2 {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_scale(packet * encoder.frame_size() as u64, 48_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload: crate::single(encoder.encode_all(&pcm).unwrap()).payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_scale(packet * encoder.frame_size() as u64, 48_000).unwrap(),
+						crate::single(encoder.encode_all(&pcm).unwrap()).payload,
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		}
@@ -4061,13 +4127,13 @@ mod tests {
 		let pcm = vec![0.25f32; frame_size];
 		let write = |producer: &mut moq_mux::container::Producer<_>, packet: u64, payload: bytes::Bytes| {
 			producer
-				.write(moq_mux::container::Frame {
-					timestamp: Timestamp::from_scale(packet * frame_size as u64, 48_000).unwrap(),
-					decode: None,
-					duration: None,
-					payload,
-					keyframe: true,
-				})
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_scale(packet * frame_size as u64, 48_000).unwrap(),
+						payload,
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 			producer.cut(None).unwrap();
 		};
@@ -4137,13 +4203,7 @@ mod tests {
 		let samples = [0.25f32, -0.5, 0.75, -1.0];
 		let payload: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::ZERO,
-				decode: None,
-				duration: None,
-				payload: payload.into(),
-				keyframe: true,
-			})
+			.write(moq_mux::container::Frame::new(Timestamp::ZERO, payload).with_keyframe(true))
 			.unwrap();
 
 		let frame = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
@@ -4191,13 +4251,7 @@ mod tests {
 			.unwrap();
 
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::ZERO,
-				decode: None,
-				payload: packet.payload,
-				keyframe: true,
-				duration: None,
-			})
+			.write(moq_mux::container::Frame::new(Timestamp::ZERO, packet.payload).with_keyframe(true))
 			.unwrap();
 		producer.cut(None).unwrap();
 

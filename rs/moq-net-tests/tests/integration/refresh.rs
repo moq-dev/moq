@@ -23,7 +23,7 @@ async fn json_snapshot_refresh_crosses_a_two_relay_cluster() {
 	use serde_json::{Value, json};
 
 	for ratio in [1, 2] {
-		let version = "moq-lite-07-wip".parse().unwrap();
+		let version = "moq-lite-07".parse().unwrap();
 		let source = origin(1);
 		let a = origin(2);
 		let b = origin(3);
@@ -166,7 +166,7 @@ async fn json_snapshot_refresh_crosses_a_two_relay_cluster() {
 
 #[kio::test]
 async fn ratio_joins_cross_two_relays() {
-	for name in ["moq-lite-06", "moq-lite-07-wip"] {
+	for name in ["moq-lite-06", "moq-lite-07"] {
 		let version: Version = name.parse().unwrap();
 		let source = origin(1);
 		let a = origin(2);
@@ -199,7 +199,7 @@ async fn ratio_joins_cross_two_relays() {
 		let mut baseline = remote.subscribe(None).await.unwrap();
 		assert_eq!(
 			baseline.info().refresh,
-			moq_net::track::Refresh::default().with_ratio((name == "moq-lite-07-wip").then_some(1))
+			moq_net::track::Refresh::default().with_ratio((name == "moq-lite-07").then_some(1))
 		);
 		crate::support::harness::subscribed(&producer).await;
 		let mut group = producer
@@ -227,7 +227,7 @@ async fn ratio_joins_cross_two_relays() {
 			let _group = join.recv_group().await.unwrap().unwrap();
 			joins.push(join);
 		}
-		if name == "moq-lite-07-wip" {
+		if name == "moq-lite-07" {
 			let demand = producer.demand();
 			kio::clock::timeout(Duration::from_secs(1), demand.refresh())
 				.await
@@ -248,7 +248,7 @@ async fn ratio_joins_cross_two_relays() {
 async fn interval_caps_refreshes_across_two_relays() {
 	use moq_net::Timestamp;
 
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let interval = Duration::from_secs(5);
 	let source = origin(1);
 	let a = origin(2);

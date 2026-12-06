@@ -173,7 +173,7 @@ impl Live {
 		// The archive can't serve the group, though it may have had it.
 		let drop = || -> Result<()> {
 			let end = sequence.checked_add(1).ok_or(Error::Overflow)?;
-			requests.drop_groups(sequence..end);
+			requests.drop_groups(sequence..end)?;
 			Ok(())
 		};
 		// The group stays in `open` while it is written, so a failure aborts it with the track
@@ -253,15 +253,6 @@ impl Live {
 			}
 		}
 		Ok(())
-	}
-
-	/// End the feed with `err` when serving the archive failed, the open group included, so
-	/// readers see why rather than a dropped producer.
-	pub fn abort(self, err: moq_net::Error) {
-		// Held through the track's abort, which ends the open group with `err` too.
-		let group = self.open.and_then(|mut open| open.feed.take());
-		let _ = self.producer.abort(err);
-		drop(group);
 	}
 
 	/// End the feed as the archive recorded: at its clean end, or for a track that stopped without
@@ -733,19 +724,28 @@ async fn serve_stored<S: ObjectStore>(
 		};
 		if *index == 0 && timestamp.value() != sequence {
 			tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
-			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+			fill.refuse_groups(
+				key..key + 1,
+				moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+			);
 			return true;
 		}
 		if decreases(timestamp, latest) {
 			tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
-			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+			fill.refuse_groups(
+				key..key + 1,
+				moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+			);
 			return true;
 		}
 		latest = Some(timestamp);
 	}
 	if latest.zip(end).is_some_and(|(timestamp, end)| timestamp.value() > end) {
 		tracing::warn!(sequence, "archived group ends before its last frame, refusing it");
-		fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+		fill.refuse_groups(
+			key..key + 1,
+			moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+		);
 		return true;
 	}
 	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {
