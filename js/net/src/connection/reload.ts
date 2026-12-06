@@ -111,8 +111,8 @@ export type Backoff = {
  * @internal
  */
 export type ReloadProps = Omit<
-	ConnectProps,
-	"url" | "signal" | "transport" | "implementation" | "tokens" | "viewers"
+	Extract<ConnectProps, { transport?: undefined }>,
+	"url" | "signal" | "implementation" | "tokens" | "viewers"
 > & {
 	/**
 	 * See {@link ConnectProps.tokens}; pass a `Signal` to replace them before they expire, or
@@ -122,9 +122,6 @@ export type ReloadProps = Omit<
 
 	/** A reload owns the abort signal for each connection attempt. */
 	signal?: never;
-
-	/** A one-shot transport cannot be reused by the reconnect loop. */
-	transport?: never;
 
 	/** A reload owns its {@link Reload.viewers}, fed by its own sessions' estimates. */
 	viewers?: never;

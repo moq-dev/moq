@@ -2,6 +2,28 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22 -> 0.23
+
+### A supplied `transport` takes none of the dial's options
+
+`ConnectProps` is now a union: pass either a dial's options (`versions`, `webtransport`, `websocket`, `urlAuth`) or a supplied `transport`, never both.
+`versions` and `urlAuth` used to reject at runtime beside a `transport`, and `webtransport` and `websocket` were silently ignored; all four are now type errors.
+Drop them when you hand over a session you opened yourself, which already negotiated its subprotocol.
+
+```ts
+// Before
+await Connection.connect({ url, transport, websocket: { enabled: false } });
+
+// After
+await Connection.connect({ url, transport });
+```
+
+A helper typed `Omit<ConnectProps, "url">` merges the two branches; omit per branch instead (`ConnectProps extends infer P ? (P extends unknown ? Omit<P, "url"> : never) : never`).
+
+### `CertificateHash.algorithm` is gone
+
+SHA-256 was its only value, so `serverCertificateHashes` entries are just `{ value }`. Delete `algorithm: "sha-256"`.
+
 ## 0.4 -> 0.22
 
 ### One `Origin.Route` handle owns what you publish ([#7806](https://github.com/moq-dev/moq/pull/7806), [#8292](https://github.com/moq-dev/moq/pull/8292))
