@@ -153,8 +153,12 @@ const DATAGRAM_TYS: RangeInclusive<u64> = RangeInclusive::new(0x30, 0x31);
 
 /// A decoded frame
 ///
-/// `Conn::process_payload` moves out of every variant that owns heap memory, as its last arm
-/// explains: give a new one an arm that does too.
+/// `Conn::process_payload` moves out of each variant that needs dropping (one holding `Bytes`, a
+/// `String`, ...) in an arm of its own, unconditionally. Left unmoved, or moved only behind a
+/// match guard, in part (`Close::Connection(_)`), or through a binding of the whole frame, one
+/// such variant makes rustc drop `frame` at the end of every loop: each frame that no arm moves
+/// out of then calls this drop glue, and STREAM and ACK pay a discriminant check. `just rs
+/// frame-drop` checks it.
 #[derive(Debug)]
 pub(crate) enum Frame {
 	Padding,

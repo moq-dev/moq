@@ -85,6 +85,8 @@ select_packages() {
         sed -n 's/ library$//p' <<<"$readers"
         # The gate's Send-depth proof of moq-net's session driver is this script.
         sed -n 's|^sh/rs/send-depth\.sh$|moq-net|p' "$list"
+        # So is its proof that kuic's receive loop drops no decoded frame whole.
+        sed -n 's|^sh/rs/frame-drop\.sh$|kuic|p' "$list"
         # The gate compiles the C fixtures and doc samples against libmoq's header.
         sed -nE 's#^(sh/rs/c-tests\.sh|doc/lib/c/.*|doc/lib/samples\.sh)$#libmoq#p' "$list"
         jq -r --rawfile list "$list" '
@@ -311,6 +313,9 @@ case "$action" in
         if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs no-async || fail=1; fi
         # moq-net's `fuzz` module without the `test-support` other builds unify in.
         if [[ "$fail" -eq 0 ]] && wants moq-net; then just rs net-fuzz || fail=1; fi
+        # kuic's receive loop drops no decoded `Frame` outside unwinding, a MIR
+        # property that its dependencies can change too (a field gaining drop glue).
+        if [[ "$fail" -eq 0 && "$action" == lint ]] && wants kuic; then just rs frame-drop || fail=1; fi
         # Every C caller still matches libmoq's generated header. rs/libmoq/build.rs
         # generates moq.h from rs/libmoq/src alone, so transitive upstream edits
         # cannot alter the header (and `test rs` still compiles libmoq against them).

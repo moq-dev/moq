@@ -3971,12 +3971,8 @@ impl<R: Route> Conn<R> {
 					trace!("handshake confirmed");
 				}
 				// `frame::Iter` refuses RFC 10069's frames without multipath, which nothing
-				// negotiates yet.
-				//
-				// PATH_ACK is moved out, not just matched. Unless an arm moves out of every variant
-				// that owns heap memory, rustc drops `frame` at the end of each loop through `Frame`'s
-				// out-of-line drop glue, a call that every frame no arm moves out of pays (RESET_STREAM,
-				// MAX_DATA, ...).
+				// negotiates yet. PATH_ACK needs dropping, so its arm moves it out rather than
+				// matching it (see `Frame`).
 				Frame::PathAck(ack) => return Err(multipath_frame(ack.ty())),
 				Frame::PathAbandon(_)
 				| Frame::PathStatus(_)
