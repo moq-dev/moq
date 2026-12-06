@@ -198,7 +198,7 @@ A `datagram::Consumer` is live from when it is created, has a priority (`set_pri
 ### `group::on_track` is `track::Info::rescale` ([#7702](https://github.com/moq-dev/moq/pull/7702))
 
 The free function `moq_net::group::on_track(timestamp, timescale)` is removed.
-Call `rescale(timestamp)` on the track's `Info` instead (`track.info().rescale(timestamp)` on a producer); it returns the same result and the same `Error::Stream(StreamError::TimestampMismatch)`.
+Call `rescale(timestamp)` on the track's `Info` instead (`track.info().rescale(timestamp)` on a producer); it returns the same result and the same `Error::TimestampMismatch`.
 
 ### `Subscription::max_delay` is `delay: track::Delay` ([#7597](https://github.com/moq-dev/moq/pull/7597))
 
@@ -359,7 +359,7 @@ Replace `moq_net::time::now()` with `moq_net::time::Instant::now()`, the one way
 
 Broadcast creation and route publication now refuse literal `.` and `..` segments, including segments in the producer's root.
 Resolve relative references before publishing, or rename broadcasts that used these segments.
-Rust reports `Error::Path(path::Error::Navigation)`; the existing protocol error codes carry the refusal to a peer.
+Rust reports `Error::NavigationSegment`; the existing protocol error codes carry the refusal to a peer.
 Path normalization, relative references, and subscription paths retain their semantics.
 
 ### A listing says whether a removed track finished (#6399)
@@ -505,12 +505,12 @@ Only `publish` announces it: `prepared.broadcast().announce(..)` fails with `Err
 `Dynamic::update` is gone: drop the claim and claim again to change it, and close an answer's producer to end that output.
 `Producer::requests_route` and `Requests::update_route` remain crate-private (#6496).
 `Request::serve(consumer)` additively exposes the former private `accept`: answer with a held broadcast without announcing an exact route. The prefix route promises the same bytes and continuous sequences at each served path; start a new prefix route for different content, or prepare and publish an independent job.
-Dropping a `Prepared` unpublished refuses the request, as dropping a `Request` does, and `publish` fails with `Error::Stream(StreamError::Unroutable)` once the claim went away.
+Dropping a `Prepared` unpublished refuses the request, as dropping a `Request` does, and `publish` fails with `Error::Unroutable` once the claim went away.
 
 ### Anchors can name a time (#6074)
 
 `track::Anchor` gains `Time(Timestamp)`, the group containing a presentation time, so exhaustive matches need an arm for it.
-Subscribing or updating with one on an untimed track fails with `Error::Stream(StreamError::TimestampMismatch)`.
+Subscribing or updating with one on an untimed track fails with `Error::TimestampMismatch`.
 
 ### Each group has one writer (#6020)
 
@@ -722,7 +722,7 @@ A session of moq-lite 06 or older, or moq-transport, mints an instance starting 
 | `origin::Consumer::routed(path)`, then `request_broadcast(path)` | `follow(path, None)?.available().await` |
 | `origin::Consumer::routed(path)` to read the `Route` | `announced()` on a consumer `scope`d to the path with `Pattern::literal` |
 
-`request(path, instance)` resolves one publisher instance. It owns the discovery of its path and retries as the routes covering the path change, so it no longer fails at once when no route covers the path yet: it fails with `Error::Stream(StreamError::Unroutable)` only once discovery has synced with no covering route.
+`request(path, instance)` resolves one publisher instance. It owns the discovery of its path and retries as the routes covering the path change, so it no longer fails at once when no route covers the path yet: it fails with `Error::Unroutable` only once discovery has synced with no covering route.
 Drop a `routed` wait or an `announced()` stream held only so a request could resolve.
 A selected handler's explicit refusal, including a dropped `Prepared`, is final; a request no longer waits for the routes to move after one.
 `follow(path, instance)` returns an `origin::Following`, whose `available()` yields the broadcast each instance serving the path in turn.

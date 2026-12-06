@@ -290,6 +290,7 @@ Baseline checked against `origin/release:js/net` (0.4.8, `api/index.api.md` ther
 - "Route cost is a `bigint` (#4661)": `Route` is now `RouteInfo`/`RouteOptions`, and `Cost.zero` is gone. Replace with:
   > `Origin.Cost` is one `bigint` instead of separate `warm` and `cold` numbers, read from `RouteInfo.cost` and set with `RouteOptions.cost` or `setCost`. Pass one value, such as `cost: 10n`, and `0n` for `Cost.zero`.
 - "Datagrams outside the group range are skipped (#4982)": drop. Datagram consumers have no range since [#7846](https://github.com/moq-dev/moq/pull/7846); folded into "Datagrams are their own track kind".
+- [#10682](https://github.com/moq-dev/moq/pull/10682) made `withRange` and `Track.Bound` internal and removed `@moq/net/zod`. In the `## Unreleased` text: drop `Track.Bound` from the `bigint` group-sequence list; replace "`withRange` only narrows them; widen with `update({ ranges })`." with "Change them with `update({ ranges })`."; drop the sentence "A `withRange` cap holding a group back keeps the read open, since the cap may rise."; and drop ", and `@moq/net/zod` drops `write`".
 
 ### Missing notes
 

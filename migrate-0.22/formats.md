@@ -147,6 +147,8 @@ Baseline: `origin/release` source (moq-mux 0.10.25). Many PRs dated before the m
 
 - "FLV export takes a catalog stream (#4987)": the type became generic. Prepend "`flv::Export` is `flv::Export<S: catalog::Stream>`." to the first line.
 
+- `moq_net::Error::TimestampMismatch` is `moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch)` since [#10682](https://github.com/moq-dev/moq/pull/10682): rewrite it in the `json_snapshot`/`json_stream` timescale note and the passthrough `container::fmp4::Import` rewind note.
+
 ### Missing notes
 
 #### Container reads yield `container::Read` ([#5288](https://github.com/moq-dev/moq/pull/5288))

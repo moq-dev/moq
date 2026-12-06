@@ -468,6 +468,8 @@ Rewrites:
 
 - "Broadcast `abort` is removed (#4152)": `broadcast::Dynamic` is `broadcast::Requests` ([#6752](https://github.com/moq-dev/moq/pull/6752)). Replace "`closed()` on `Consumer` and `Dynamic` returns `()`" with "`closed()` on `broadcast::Consumer` and `broadcast::Requests` (was `Dynamic`) returns `()`".
 
+- Error variants [#10682](https://github.com/moq-dev/moq/pull/10682) folded: in the `## Unreleased` text, write `Error::TimestampMismatch` as `Error::Stream(StreamError::TimestampMismatch)` (the `rescale` note and the untimed-track subscribe note), `Error::Unroutable` as `Error::Stream(StreamError::Unroutable)` (the `Prepared` publish note and the `request(path, instance)` note), and `Error::NavigationSegment` as `Error::Path(path::Error::Navigation)`.
+
 ### Missing notes
 
 #### Groups are keyed by their start and created from their first frame ([#8638](https://github.com/moq-dev/moq/pull/8638), [#9848](https://github.com/moq-dev/moq/pull/9848), [#9967](https://github.com/moq-dev/moq/pull/9967))
