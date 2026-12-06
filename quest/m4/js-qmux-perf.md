@@ -16,5 +16,12 @@ Work items (report before/after `js/qmux/bench/` numbers):
 2. **Cut per-frame allocations and copies (`frame.ts:305-493, 698`)**: Encode each queued record into one allocation it owns (header plus payload) instead of a fresh `ArrayBuffer` + 4 `DataView`s per `STREAM` frame; a shared scratch buffer would overwrite frames the scheduler and `BacklogSink` still hold, so any pool takes a buffer back only after its write settles, tested with several streams queuing at once (found re-reviewing [moq-dev/moq#9730](https://github.com/moq-dev/moq/pull/9730)); and skip unconditional `own()` payload copies on inbound frames when a slice does not pin a large backing buffer.
 3. **O(1) scheduling and datagrams (`scheduler.ts`)**: Replace the O(N) ready-stream scan in `#pickStream` and `Array.shift()` on `#datagrams` with O(1) structures (priority bucket/heap or queue + ring buffer).
 4. **Drop redundant native `WebSocketStream` receive `TransformStream`**: Remove the `event.readable.pipeThrough(new TransformStream(...))` wrapper in `web-socket-stream.ts:365-371` by using an internal transport type for `Session` (keeping exported `WebSocketStreamLike` / `WebSocketStreamOpenEvent` types unchanged) and relying on the `ArrayBuffer` normalization already performed in `js/qmux/src/session.ts` (noted in `audit-perf.md:113`).
+5. **Credit replenishment threshold & upload send-buffer cap** (added 2026-12-06, maintainer, `/quest-plan` of the latency audit: ✅ tune WS fallback and fix `js/qmux` credit and `sendBufferSize`, rejected: skipping QMux credit/buffer tuning):
+   - Lower `MAX_DATA` and `MAX_STREAM_DATA` replenishment threshold in `js/qmux/src/credit.ts:16-20, 259` from `window / 2` to `window / 8` (matching `kuic`), so high-BDP paths do not stall once half the window is in flight.
+   - Raise `DEFAULT_SEND_BUFFER_SIZE` in `js/qmux/src/session.ts:544` from `64 KiB` (which caps Safari/WebSocket uploads at ~5.2 Mbps on a 100 ms RTT link) to `256 KiB` to `1 MiB` (or expose/pass a tuned default from `js/net/src/connection/connect.ts:631-643`), benchmarking throughput vs `sendOrder` preemption latency under bufferbloat.
 
-Public API: none. Wire: none (multi-frame records are standard `qmux-01/02`).
+Public API: none. Wire: none (multi-frame records and credit cadence are standard `qmux-01/02`).
+
+## Related
+
+- [Cut JS WebSocket fallback delay, serialized getStats(), and uncoalesced stream writes](/quest/m4/js-connect-and-write-latency.md) - companion JS connection startup and stream write latency work
