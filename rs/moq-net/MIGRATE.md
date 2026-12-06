@@ -685,13 +685,18 @@ moq-lite before 07 and moq-transport still carry one priority, order, and max ag
 
 <!-- pending #10682 -->
 
-`track::Subscriber::set_groups` and `track::Ordered::set_groups` have no replacement. To change what is requested, set the subscription's ranges with `update`; to skip groups already seen, filter `group.start` in the read loop.
+`track::Subscriber::set_groups` and `track::Ordered::set_groups` have no replacement: nothing public narrows a reader in place. To skip groups below a floor, filter `group.start` in the read loop, which keeps the subscription's live range and age budget; set the subscription's ranges with `update` only to change what is requested, such as asking for history.
 
 ```rust
 // Before
 subscriber.set_groups(5..);
 // After
-subscriber.update(Subscription::default().with_ranges([Range::from(Start::Time(5))]))?;
+while let Some(group) = subscriber.recv_group().await? {
+    if group.start < 5 {
+        continue;
+    }
+    // ...
+}
 ```
 
 <!-- /pending -->
