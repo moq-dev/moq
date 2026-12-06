@@ -50,8 +50,9 @@ Steps:
 Scheduled Interop's Python cells failed on the same rmeta error on 12-04 and 12-05
 (`python client unavailable: wheel build failed`), so the fix must clear those too.
 
-The same prebuild pattern serves Dart (`target/ffi-testing` is shared); check
-that `check dart` cannot hit the same rebuild.
+Dart runs its own `uniffi_bindgen_dart` rather than maturin, but shares the
+`moq-ffi` build in `target/ffi-testing`; if the fix changes that shared build
+or target directory, recheck `check dart`.
 
 Public API: none. Wire: none.
 

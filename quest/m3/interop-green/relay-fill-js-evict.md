@@ -2,7 +2,7 @@
 
 ## Goal
 
-Interop's `Relay fills` step passes `relay_fill::relay_fill_javascript` on
+Interop's `JavaScript peers` step (`just test js-peers`) passes `relay_fill::relay_fill_javascript` on
 lite-07 again: after the JS relay's `evict`, a new subscription asking for every
 group gets groups 0 to 2 from upstream, not only the groups at or after the
 copy's feed start. A cache answers only what it can prove upstream would answer
@@ -20,7 +20,7 @@ moq-lite-07-wip evicted by the copy: got {3000: "group 3", 4000: "group 4"}, wan
 
 The `narrow` and `below the start` cases passed. The 12-02 run
 [46817302001](https://github.com/moq-dev/moq/actions/runs/46817302001)
-(`caebaed0d3`) passed `Relay fills`, so the break is in
+(`caebaed0d3`) passed what was then the `Relay fills` step, so the break is in
 `caebaed0d3..848dc39221` (71 commits). Earlier relay-fill failures were
 different cases (11-29's `lite-05 narrow`, fixed; 11-28's one-off
 `below the start`).
@@ -35,7 +35,8 @@ under the resume point), [moq-dev/moq#10307](https://github.com/moq-dev/moq/pull
 [moq-dev/moq#10366](https://github.com/moq-dev/moq/pull/10366), and
 [moq-dev/moq#10178](https://github.com/moq-dev/moq/pull/10178).
 
-Reproduce with `just test relay-fill`, bisect over the `js/net` commits in the
+Reproduce with `just test js-peers` (it runs `relay_fill::`; revisions in the
+bisect window still name the recipe `just test relay-fill`), bisect over the `js/net` commits in the
 window, and fix the JS copy so evicted groups below the feed start are filled
 from upstream rather than counted as accounted. If the Rust relay shares the
 rule, keep `rs/moq-net` in step (Cross-Package Sync). If the cause turns out to
