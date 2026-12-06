@@ -102,6 +102,8 @@ pub(crate) struct Mux {
 	/// ICE host candidates to advertise: the configured addresses (or the
 	/// bound address if none).
 	candidates: Vec<SocketAddr>,
+	/// The feed a fed mux reads, whose listening socket can go away and come back.
+	feed: Option<Arc<dyn Feed>>,
 	/// The task reading the socket or feed, which holds it open until aborted.
 	demux: tokio::task::JoinHandle<()>,
 }
@@ -309,6 +311,7 @@ impl Mux {
 			local,
 			registry,
 			candidates,
+			feed: None,
 			demux,
 		})
 	}
@@ -326,17 +329,18 @@ impl Mux {
 	}
 
 	/// Serve the datagrams `feed` delivers, sending through it, on a port bound at `local`.
-	fn fed<F: Feed>(feed: Arc<F>, local: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
+	fn fed<F: Feed + 'static>(feed: Arc<F>, local: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
 		let candidates = advertised_candidates(ice_candidates, local)?;
 		let registry = Arc::new(Mutex::new(Registry::new()));
 		let demux = tokio::spawn(follow(feed.clone(), registry.clone()));
 
 		tracing::info!(?candidates, shared = %local, "webrtc media mux fed from a shared port");
 		Ok(Self {
-			transmit: feed,
+			transmit: feed.clone(),
 			local,
 			registry,
 			candidates,
+			feed: Some(feed),
 			demux,
 		})
 	}
@@ -350,8 +354,12 @@ impl Mux {
 	/// the credentials (set on the session's [`Rtc`](str0m::Rtc) so the demux's
 	/// ufrag lookup matches), the inbox receiver the session reads from, and a
 	/// [`Registration`] guard the session task must hold for its lifetime. Fails
-	/// once the feed ended.
+	/// once the feed ended, or while it has no listening socket, since ICE could
+	/// not reach the port the answer advertises.
 	pub(crate) fn register(&self) -> Result<(IceCreds, Inbound, Registration)> {
+		if self.feed.as_ref().is_some_and(|feed| !feed.listening()) {
+			return Err(io::Error::new(io::ErrorKind::NotConnected, "the webrtc feed has no listening socket").into());
+		}
 		let creds = IceCreds::new();
 		let (tx, rx) = mpsc::channel(crate::ice::INBOX);
 		let entry = Arc::new(Entry {
@@ -403,11 +411,18 @@ trait Feed: Transmit {
 	/// The next datagram and its source, in [`crate::ice::canonical`] form, or `None`
 	/// once nothing more will arrive.
 	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<(Bytes, SocketAddr)>>;
+
+	/// Whether a listening socket is attached, so a new session's ICE can reach the port.
+	fn listening(&self) -> bool;
 }
 
 impl Feed for WebRtc {
 	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<(Bytes, SocketAddr)>> {
 		WebRtc::poll_recv(self, waiter).map(|datagram| datagram.map(|datagram| (datagram.data, datagram.remote)))
+	}
+
+	fn listening(&self) -> bool {
+		self.local_addr().is_some()
 	}
 }
 
@@ -488,6 +503,8 @@ mod tests {
 	use std::time::Duration;
 
 	use str0m::ice::{StunMessage, TransId};
+
+	use std::sync::atomic::{AtomicBool, Ordering};
 
 	use super::*;
 
@@ -918,6 +935,7 @@ mod tests {
 		inbox: Mutex<mpsc::UnboundedReceiver<(Bytes, SocketAddr)>>,
 		peer: mpsc::Sender<Packet>,
 		pins: Arc<Mutex<Vec<SocketAddr>>>,
+		listening: Arc<AtomicBool>,
 	}
 
 	/// Unpins its remote when dropped.
@@ -951,6 +969,10 @@ mod tests {
 		fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<(Bytes, SocketAddr)>> {
 			self.inbox.lock().unwrap().poll_recv(&mut waiter.context())
 		}
+
+		fn listening(&self) -> bool {
+			self.listening.load(Ordering::Relaxed)
+		}
 	}
 
 	/// The peer end of an in-memory port, sending to the server's.
@@ -983,6 +1005,7 @@ mod tests {
 		peer: crate::ice::Agent,
 		pins: Arc<Mutex<Vec<SocketAddr>>>,
 		feed: mpsc::UnboundedSender<(Bytes, SocketAddr)>,
+		listening: Arc<AtomicBool>,
 	}
 
 	const SHARED: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
@@ -996,11 +1019,13 @@ mod tests {
 		let (feed, inbox) = mpsc::unbounded_channel();
 		let (to_peer, peer_packets) = mpsc::channel(crate::ice::INBOX);
 		let pins = Arc::new(Mutex::new(Vec::new()));
+		let listening = Arc::new(AtomicBool::new(true));
 		let shared = Arc::new(Shared {
 			local: SHARED,
 			inbox: Mutex::new(inbox),
 			peer: to_peer,
 			pins: pins.clone(),
+			listening: listening.clone(),
 		});
 		let mux = Mux::fed(shared, SHARED, &[]).unwrap();
 		assert_eq!(mux.candidates(), [SHARED]);
@@ -1043,6 +1068,7 @@ mod tests {
 			peer,
 			pins,
 			feed,
+			listening,
 		}
 	}
 
@@ -1072,6 +1098,7 @@ mod tests {
 			mut peer,
 			pins,
 			feed: _feed,
+			..
 		} = fed();
 		connect(&mut session, &mut peer).await;
 		assert_eq!(*pins.lock().unwrap(), [PEER]);
@@ -1090,6 +1117,7 @@ mod tests {
 			mut peer,
 			pins,
 			feed,
+			..
 		} = fed();
 		connect(&mut session, &mut peer).await;
 
@@ -1107,5 +1135,27 @@ mod tests {
 		assert!(matches!(ended, crate::ice::Error::Closed), "{ended:?}");
 		assert!(pins.lock().unwrap().is_empty(), "the closed session kept its pin");
 		assert!(mux.register().is_err(), "an ended feed took a session");
+	}
+
+	/// A feed with no listening socket refuses new sessions and keeps the live
+	/// ones, then takes sessions again once a listener returns.
+	#[tokio::test(start_paused = true)]
+	async fn a_feed_without_a_listener_refuses_new_sessions() {
+		let Fed {
+			mux,
+			registration: _registration,
+			listening,
+			..
+		} = fed();
+
+		listening.store(false, Ordering::Relaxed);
+		assert!(mux.register().is_err(), "a feed with no listener took a session");
+		assert!(
+			mux.registry.lock().unwrap().by_ufrag.len() == 1,
+			"the refused session registered"
+		);
+
+		listening.store(true, Ordering::Relaxed);
+		mux.register().expect("a replacement listener takes sessions again");
 	}
 }
