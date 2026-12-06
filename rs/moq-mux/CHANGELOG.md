@@ -46,6 +46,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `container::Consumer` no longer plays a backlog that landed before its first read from the oldest group: until the first item, the start moves past each group whose first frame trails the newest content by more than the max delay plus the warmup, as `@moq/hang`'s consumer does, keeping the group covering the live edge less `Delay::min` and the warmup. A join starts at the same group in Rust and the browser. Once reading begins, only a blocking group is skipped, as before.
 - fMP4 import applies each track's edit list to its frame timestamps and drops the samples before the edit, such as AAC priming, along with the video samples decoding from a dropped sync sample, and a passthrough init no longer carries the `edts`. A consumer that offsets AAC priming itself must stop, or it shifts the track twice. An edit list it can't reduce to one shift (several media edits, or a rate other than 1) is refused with `Error::UnsupportedEditList`.
 
+## [0.10.25](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.24...moq-mux-v0.10.25) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-msf, moq-json, moq-binary, moq-loc
+
+## [0.10.24](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.23...moq-mux-v0.10.24) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.23](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.22...moq-mux-v0.10.23) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.22](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.21...moq-mux-v0.10.22) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.21](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.20...moq-mux-v0.10.21) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.20](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.19...moq-mux-v0.10.20) - 2026-11-03
+
+### Other
+
+- backport main's benchmark cases to release for the pre-cut pairing
+
+## [0.10.19](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.18...moq-mux-v0.10.19) - 2026-10-30
+
+### Fixed
+
+- *(mux)* preserve Opus timing in fMP4 exports (backport #7118)
+
+## [0.10.18](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.17...moq-mux-v0.10.18) - 2026-10-28
+
+### Fixed
+
+- *(mux)* backport malformed container import checks
+- *(moq-mux)* send the H.265 picture aspect, not the pixel aspect (backport #5574)
+
+### Fixed
+
+- Refuse malformed MKV hierarchy, incomplete elements, zero timestamp scales, duplicate or zero track numbers, and block timestamp overflow.
+- MKV audio/video tracks and FLV tags with unsupported codecs now fail the import instead of being silently dropped. Transcode or remove unsupported tracks before importing.
+- Preserve VP9 keyframe dimensions up to 65536 instead of wrapping them to zero.
+
+## [0.10.17](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.16...moq-mux-v0.10.17) - 2026-10-22
+
+### Other
+
+- backport main's benchmarks to release for before/after runs
+
+## [0.10.16](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.15...moq-mux-v0.10.16) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.15](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.14...moq-mux-v0.10.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.14](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.13...moq-mux-v0.10.14) - 2026-10-14
+
+### Fixed
+
+- *(mux)* an unset host clock publishes without a wall mapping ([#5448](https://github.com/moq-dev/moq/pull/5448))
+
+## [0.10.13](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.12...moq-mux-v0.10.13) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-binary, moq-loc
+
+## [0.10.12](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.11...moq-mux-v0.10.12) - 2026-10-11
+
+### Fixed
+
+- *(mux)* keep the last good parameter sets when refusing a TS access unit
+- *(mux)* refuse damaged TS units without ending ingest (backport #4733)
+
+### Other
+
+- Merge pull request #5124 from moq-dev/backport/ts-damaged-units
+- *(mux)* note the per-PES parameter set rollback, and drop 'refused whole'
+
 ## [0.10.11](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.10...moq-mux-v0.10.11) - 2026-10-05
 
 ### Other

@@ -11,6 +11,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The first master playlist request on a cold on-demand path serves the job the claim started instead of failing on the claim's broadcast. A `named` server refuses the job's minted identity without asking it for its catalog.
 
+## [0.5.25](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.24...moq-hls-v0.5.25) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.5.24](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.23...moq-hls-v0.5.24) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.5.23](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.22...moq-hls-v0.5.23) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.5.22](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.21...moq-hls-v0.5.22) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.5.21](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.20...moq-hls-v0.5.21) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.5.20](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.19...moq-hls-v0.5.20) - 2026-11-03
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-mux, hang
+
+## [0.5.19](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.18...moq-hls-v0.5.19) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.5.18](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.17...moq-hls-v0.5.18) - 2026-10-28
+
+### Fixed
+
+- *(hls)* hold import resources and redirects to the playlist origin (backport #6374)
+
+## [0.5.17](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.16...moq-hls-v0.5.17) - 2026-10-22
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-mux, hang
+
+## [0.5.16](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.15...moq-hls-v0.5.16) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.5.15](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.14...moq-hls-v0.5.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.5.14](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.13...moq-hls-v0.5.14) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.5.13](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.12...moq-hls-v0.5.13) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.5.12](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.11...moq-hls-v0.5.12) - 2026-10-11
+
+### Fixed
+
+- *(hls)* a recorder cursor records a publisher without FETCH (backport #5209)
+- *(hls)* retain init decoded from completed segments ([#4840](https://github.com/moq-dev/moq/pull/4840))
+
 ## [0.5.11](https://github.com/moq-dev/moq/compare/moq-hls-v0.5.10...moq-hls-v0.5.11) - 2026-10-05
 
 ### Other
