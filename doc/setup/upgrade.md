@@ -157,7 +157,9 @@ mostly be upgraded in any order, apart from these:
   with its timestamp value as the moq-lite sequence or moq-transport Group ID;
   a relayed one keeps the sequence it arrived with. So a subscriber of a name
   with both kinds can see a datagram and a group with the same sequence, and
-  datagram sequences are sparse. A subscriber's group range bounds the stream
+  datagram sequences are sparse. Over moq-transport, a 0.22 publisher holding
+  both kinds of one name answers with the stream track alone, so give a
+  datagram track its own name when moq-transport readers need it. A subscriber's group range bounds the stream
   groups only, so a peer needing the same bounds on datagrams filters them
   itself. A FETCH never returns a datagram, and moq-lite 01 to 04 refuse
   datagram requests.

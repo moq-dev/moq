@@ -21,7 +21,7 @@ let track = broadcast.unique_track(".avc3", reserved.track_info(hang::catalog::P
 let publisher = moq_video::encode::Publisher::new(track, reserved, rendition)?;
 ```
 
-If you ran an `Encoder` or `Sink` by hand and fed its output to the old producer, replace the loop with the new raw-frame producer: `let mut producer = encode::Producer::new(&broadcast, catalog, encode::Options::new(config)).await?;`, then `producer.write(frame).await?` per frame and `let finished = producer.finish().await?;`, holding `finished` while the track should stay published. It follows the bandwidth grant, opens its own encoder, and its `cut`, `set_bitrate`, and `discontinuity` are `async`.
+If you ran an `Encoder` or `Sink` by hand and fed its output to the old producer, replace the loop with the new raw-frame producer: `let mut producer = encode::Producer::new(&broadcast, catalog, encode::Options::new(config)).await?;`, then `producer.write(frame).await?` per frame and `let finished = producer.finish().await?;`, holding `finished` while the track should stay published. It opens its own encoder and follows the grant of `Options::bandwidth`, which `Options::new` leaves unlimited, holding the bitrate: set it to the connection's shared allocator to adapt. Its `cut`, `set_bitrate`, and `discontinuity` are `async`.
 
 ### Capture takes one `encode::Capture`, and returns a `Publication` and a `Driver` ([#6517](https://github.com/moq-dev/moq/pull/6517), [#7164](https://github.com/moq-dev/moq/pull/7164), [#8269](https://github.com/moq-dev/moq/pull/8269), [#9923](https://github.com/moq-dev/moq/pull/9923))
 
