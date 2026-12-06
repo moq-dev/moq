@@ -4,7 +4,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use hang::catalog::{AudioCodec, AudioConfig, Catalog, Container, VideoCodec, VideoConfig};
+use hang::catalog::{AudioCodec, AudioConfig, Catalog, Container, TextConfig, TextFormat, VideoCodec, VideoConfig};
 use webm_iterable::matroska_spec::{Master, MatroskaSpec};
 use webm_iterable::{WebmWriter, WriteOptions};
 
@@ -15,6 +15,7 @@ use crate::container::Frame;
 use crate::container::consumer::Event;
 use crate::container::decode::{DecodeClock, Settle};
 use crate::container::mkv::Error;
+use crate::container::text::{Cue, Decoder};
 
 /// Matroska TimestampScale: 1 ms (in nanoseconds).
 const TIMESTAMP_SCALE_NS: u64 = 1_000_000;
@@ -23,7 +24,7 @@ const TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 ///
 /// Built from a [`Source`](crate::Source), `Export` subscribes to the hang catalog,
 /// (un)subscribes per-rendition tracks, decodes them via a per-track source, and
-/// re-encodes everything as EBML + Segment + Tracks + Cluster/SimpleBlock tags ready
+/// re-encodes everything as EBML + Segment + Tracks + Cluster/SimpleBlock (BlockGroup for text) tags ready
 /// for any Matroska-aware consumer (ffplay, libwebm, browser MSE for WebM).
 ///
 /// Use [`poll_next`](Self::poll_next) to pull byte chunks. The first chunk is the file
@@ -54,13 +55,23 @@ const TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 /// a rendition of its kind that joins after the header continues it the same way: a publisher
 /// that loses a source, such as a microphone, lists a replacement under a new name. One that
 /// joins while a track of its kind still reads waits to continue that one should it fail.
+///
+/// ## Text
+///
+/// Every text rendition whose format has cues ([`Decoder::supports`]) becomes a subtitle track:
+/// `utf8` as `S_TEXT/UTF8` (SubRip text), and `vtt`, `ttml`, and `transcript` as `S_TEXT/WEBVTT`.
+/// Each cue is a BlockGroup with its duration, written once every cue starting before it is
+/// final, before the first media frame it does not follow. Text never holds media back: a cue
+/// that becomes final after media past its start went out joins the open cluster, starting before
+/// it, and is dropped with a warning once that is further back than a block timestamp reaches.
 pub struct Export<S: Stream> {
 	source: crate::Source,
 	catalog: Option<S>,
 	delay: crate::container::Delay,
 	jitter: crate::jitter::Buffer<String, Frame>,
-	/// An already released frame waiting for the previous cluster to be returned.
-	held: Option<(String, Frame)>,
+	/// A released frame or cue waiting for the previous cluster to be returned, or a frame
+	/// waiting for the cues that start before it.
+	held: Option<Block>,
 	fragment_duration: Option<Duration>,
 
 	tracks: HashMap<String, MkvTrack>,
@@ -79,6 +90,67 @@ pub struct Export<S: Stream> {
 
 	/// Currently-open cluster, accumulating frames until it's time to flush.
 	cluster: Option<ClusterBuilder>,
+	/// The timestamp of the latest cluster opened, which a late cue's cluster never precedes.
+	cluster_start: Option<u64>,
+}
+
+/// What goes into a cluster next.
+enum Block {
+	/// A media frame the jitter buffer released, for the track keyed by the name.
+	Frame(String, Frame),
+	/// A final text cue of the track keyed by the name.
+	Cue(String, Cue),
+}
+
+/// A text track's cues on their way to the clusters.
+struct Cues {
+	format: TextFormat,
+	decoder: Decoder,
+	/// Cues decoded but not yet written, in start order.
+	queue: std::collections::VecDeque<Cue>,
+	/// What `queue` holds, which stops reading the source once it reaches [`crate::jitter::MAX_BYTES`].
+	bytes: usize,
+	/// The latest frame timestamp read, which a moved rendition's new source resumes past.
+	playhead: Option<moq_net::Timestamp>,
+}
+
+impl Cues {
+	fn new(format: &TextFormat) -> Result<Self> {
+		Ok(Self {
+			format: format.clone(),
+			decoder: Decoder::new(format)?,
+			queue: Default::default(),
+			bytes: 0,
+			playhead: None,
+		})
+	}
+
+	/// Queue cues in start order.
+	fn queue(&mut self, cues: impl IntoIterator<Item = Cue>) {
+		for cue in cues {
+			self.bytes += cue_bytes(&cue);
+			let at = self.queue.partition_point(|queued| queued.start <= cue.start);
+			self.queue.insert(at, cue);
+		}
+	}
+
+	/// The first queued cue, once nothing earlier can still arrive: the source `ended`, or a later
+	/// frame settled it.
+	fn first(&self, ended: bool) -> Option<&Cue> {
+		let first = self.queue.front()?;
+		let settled = ended || self.decoder.settled().is_some_and(|settled| first.start < settled);
+		settled.then_some(first)
+	}
+
+	fn pop(&mut self) -> Option<Cue> {
+		let cue = self.queue.pop_front()?;
+		self.bytes -= cue_bytes(&cue);
+		Some(cue)
+	}
+}
+
+fn cue_bytes(cue: &Cue) -> usize {
+	cue.text.len() + cue.id.len() + cue.settings.len() + std::mem::size_of::<Cue>()
 }
 
 struct MkvTrack {
@@ -106,6 +178,8 @@ struct MkvTrack {
 	/// The source replaced the one the header was built from, so its frames wait until it
 	/// can be checked against `entry`.
 	moved: bool,
+	/// A text track's cues.
+	cues: Option<Cues>,
 }
 
 /// Whether a track still reads its source.
@@ -141,7 +215,15 @@ impl MkvTrack {
 			kind,
 			entry: None,
 			moved: false,
+			cues: None,
 		}
+	}
+
+	/// A text track numbered `track_number` reading rendition `name` in `format` from `source`.
+	fn text(name: &str, source: ExportSource, format: &TextFormat, track_number: u64) -> Result<Self> {
+		let mut track = Self::new(name, source, TrackKind::Text, None, track_number);
+		track.cues = Some(Cues::new(format)?);
+		Ok(track)
 	}
 
 	/// Read `source`, the track the catalog moved this rendition to, after releasing the
@@ -161,6 +243,55 @@ impl MkvTrack {
 		self.subscribed = kio::clock::now();
 		self.moved = true;
 		Ok(())
+	}
+
+	/// Read a text track's source into its cues until it would block, ends, or holds its fill.
+	/// Returns the error it was lost to, which the caller ends it on as [`Export::survive`] says.
+	fn read_cues(
+		&mut self,
+		catalog: Option<&Catalog>,
+		name: &str,
+		waiter: &kio::Waiter,
+	) -> Result<Option<crate::Error>> {
+		if self.moved
+			&& let Some(catalog) = catalog
+		{
+			if Some(self.track_entry(catalog, &self.rendition)?) != self.entry {
+				return Err(Error::TrackChanged(name.to_string()).into());
+			}
+			self.moved = false;
+		}
+		let Some(cues) = self.cues.as_mut() else {
+			return Ok(None);
+		};
+		while self.read == Read::Live && cues.bytes < crate::jitter::MAX_BYTES {
+			let event = match self.source.poll_event(waiter) {
+				Poll::Ready(Err(err)) if self.source.lost() => {
+					self.read = Read::Lost;
+					return Ok(Some(err));
+				}
+				event => event?,
+			};
+			match event {
+				Poll::Ready(Some(Event::Frame { frame, .. })) => {
+					// A moved rendition's new source starts where the previous one left off.
+					if cues.playhead.is_some_and(|playhead| frame.timestamp < playhead) {
+						continue;
+					}
+					cues.playhead = Some(frame.timestamp);
+					let decoded = cues.decoder.decode(&frame)?;
+					cues.queue(decoded);
+				}
+				Poll::Ready(Some(Event::FrameEnd { end, .. })) => {
+					let cue = cues.decoder.end(end);
+					cues.queue(cue);
+				}
+				Poll::Ready(Some(Event::GroupEnd | Event::Cut { .. })) => cues.decoder.group_end(),
+				Poll::Ready(None) => self.read = Read::Finished,
+				Poll::Pending => break,
+			}
+		}
+		Ok(None)
 	}
 
 	/// Nothing more is read: the track ended or failed.
@@ -187,6 +318,10 @@ impl MkvTrack {
 					.get(name)
 					.ok_or_else(|| Error::MissingAudioTrack(name.to_string()))?;
 				build_audio_track_entry(self.track_number, config)
+			}
+			TrackKind::Text => {
+				let config = catalog.text.renditions.get(name).ok_or(Error::MissingTrack)?;
+				Ok(build_text_track_entry(self.track_number, config))
 			}
 		}
 	}
@@ -298,14 +433,13 @@ fn declarable(catalog: &Catalog, name: &str, track: &MkvTrack) -> bool {
 enum TrackKind {
 	Video,
 	Audio,
+	Text,
 }
 
 struct ClusterBuilder {
 	/// Cluster.Timestamp in ticks (ms).
 	start_ticks: u64,
 	body: BytesMut,
-	/// Highest frame timestamp seen in this cluster.
-	max_ticks: u64,
 	/// Whether the cluster has at least one video frame appended. Audio-only
 	/// content shouldn't trigger a GOP-boundary rollover on the first video
 	/// keyframe (audio that arrived ahead of the keyframe gets folded into
@@ -324,7 +458,6 @@ impl ClusterBuilder {
 		Self {
 			start_ticks,
 			body,
-			max_ticks: start_ticks,
 			has_video: false,
 		}
 	}
@@ -337,32 +470,58 @@ impl ClusterBuilder {
 		payload: &[u8],
 		is_video: bool,
 	) -> Result<()> {
-		let rel = (frame_ticks as i64)
-			.checked_sub(self.start_ticks as i64)
-			.ok_or(Error::ClusterUnderflow)?;
-		let rel: i16 = rel.try_into().map_err(|_| Error::BlockTimestampOverflow)?;
-
+		let rel = self.relative(frame_ticks)?;
 		let sb_body = encode_simple_block_body(track_number, rel, keyframe, payload);
-		write_tag_id(&mut self.body, ID_SIMPLEBLOCK as u32);
-		write_vint(&mut self.body, sb_body.len() as u64);
-		self.body.extend_from_slice(&sb_body);
-
-		if frame_ticks > self.max_ticks {
-			self.max_ticks = frame_ticks;
-		}
+		write_element(&mut self.body, ID_SIMPLEBLOCK as u32, &sb_body);
 		if is_video {
 			self.has_video = true;
 		}
 		Ok(())
 	}
 
+	/// Append a BlockGroup: a Block with its duration, and a BlockAdditional with BlockAddID 1
+	/// when `additional` is set.
+	fn append_group(
+		&mut self,
+		track_number: u64,
+		ticks: u64,
+		duration: u64,
+		payload: &[u8],
+		additional: Option<&[u8]>,
+	) -> Result<()> {
+		let rel = self.relative(ticks)?;
+		let mut group = BytesMut::with_capacity(payload.len() + 32);
+		// A Block is laid out as a SimpleBlock is, its flags carrying neither keyframe nor lacing.
+		write_element(
+			&mut group,
+			ID_BLOCK,
+			&encode_simple_block_body(track_number, rel, false, payload),
+		);
+		write_element(&mut group, ID_BLOCKDURATION, &encode_uint(duration));
+		if let Some(additional) = additional {
+			let mut more = BytesMut::with_capacity(additional.len() + 8);
+			write_element(&mut more, ID_BLOCKADDID, &encode_uint(1));
+			write_element(&mut more, ID_BLOCKADDITIONAL, additional);
+			let mut additions = BytesMut::with_capacity(more.len() + 4);
+			write_element(&mut additions, ID_BLOCKMORE, &more);
+			write_element(&mut group, ID_BLOCKADDITIONS, &additions);
+		}
+		write_element(&mut self.body, ID_BLOCKGROUP, &group);
+		Ok(())
+	}
+
+	/// A block's timestamp relative to the cluster's.
+	fn relative(&self, ticks: u64) -> Result<i16> {
+		let rel = (ticks as i64)
+			.checked_sub(self.start_ticks as i64)
+			.ok_or(Error::ClusterUnderflow)?;
+		Ok(rel.try_into().map_err(|_| Error::BlockTimestampOverflow)?)
+	}
+
 	/// Returns true if a frame at the given timestamp can still fit in this cluster
 	/// without overflowing the i16 block-relative-timestamp field.
 	fn fits(&self, frame_ticks: u64) -> bool {
-		match (frame_ticks as i64).checked_sub(self.start_ticks as i64) {
-			Some(rel) => i16::try_from(rel).is_ok(),
-			None => false,
-		}
+		self.relative(frame_ticks).is_ok()
 	}
 
 	/// Build the full Cluster element bytes.
@@ -396,6 +555,7 @@ impl<S: Stream> Export<S> {
 			catalog_snapshot: None,
 			header_emitted: false,
 			cluster: None,
+			cluster_start: None,
 		}
 	}
 
@@ -470,19 +630,39 @@ impl<S: Stream> Export<S> {
 		// from reading on: read again, since a track whose end already arrived wakes nothing.
 		let mut released = false;
 		loop {
-			let (name, frame) = match self.held.take() {
+			let block = match self.held.take() {
 				Some(held) => held,
 				None => match self.jitter.poll_next(waiter) {
-					Poll::Ready(ready) => (ready.track, ready.item),
+					Poll::Ready(ready) => Block::Frame(ready.track, ready.item),
 					Poll::Pending if std::mem::take(&mut released) => {
 						self.fill(waiter)?;
 						continue;
 					}
+					// With no media left to come, a final cue waits for nothing.
+					Poll::Pending if self.jitter.is_empty() && self.media_finished() => match self.next_cue(None)? {
+						Some(cue) => cue,
+						None => break,
+					},
 					Poll::Pending => break,
 				},
 			};
+			// The final cues starting before a frame go before it.
+			let block = match block {
+				Block::Frame(name, frame) => match self.next_cue(Some(ticks(&frame)?))? {
+					Some(cue) => {
+						self.held = Some(Block::Frame(name, frame));
+						cue
+					}
+					None => Block::Frame(name, frame),
+				},
+				cue => cue,
+			};
 			released = true;
-			if let Some(chunk) = self.feed_frame(&name, frame)? {
+			let chunk = match block {
+				Block::Frame(name, frame) => self.feed_frame(&name, frame)?,
+				Block::Cue(name, cue) => self.feed_cue(name, cue)?,
+			};
+			if let Some(chunk) = chunk {
 				return Poll::Ready(Ok(Some(chunk)));
 			}
 		}
@@ -541,6 +721,15 @@ impl<S: Stream> Export<S> {
 	fn fill(&mut self, waiter: &kio::Waiter) -> Result<()> {
 		let mut lost = Vec::new();
 		for (name, track) in &mut self.tracks {
+			if track.kind == TrackKind::Text {
+				// Cues go out only after the header, so nothing is read for them before it.
+				if self.header_emitted
+					&& let Some(err) = track.read_cues(self.catalog_snapshot.as_ref(), name, waiter)?
+				{
+					lost.push((name.clone(), err));
+				}
+				continue;
+			}
 			loop {
 				if self.header_emitted && self.jitter.full(name, waiter) {
 					let _ = track.source.poll_received(waiter);
@@ -706,6 +895,7 @@ impl<S: Stream> Export<S> {
 				TrackKind::Audio => {
 					ExportSource::for_audio(&self.source, &name, &catalog.audio.renditions[&name], self.delay)?
 				}
+				TrackKind::Text => unreachable!("spares are video or audio"),
 			};
 			let Some(source) = source else {
 				continue;
@@ -791,6 +981,24 @@ impl<S: Stream> Export<S> {
 					track.config = Some(config.clone());
 				}
 			}
+			for (name, config) in &catalog.text.renditions {
+				if let Some((key, track)) = self
+					.tracks
+					.iter_mut()
+					.find(|(_, track)| track.kind == TrackKind::Text && track.rendition == *name)
+					&& Decoder::supports(&config.format)
+					&& !track.source.reads(&self.source, name, config)
+					&& let Some(source) = ExportSource::for_text(&self.source, name, config, self.delay)?
+				{
+					track.rebind(key, source, &mut self.jitter)?;
+					if let Some(cues) = track.cues.as_mut()
+						&& cues.format != config.format
+					{
+						cues.decoder = Decoder::new(&config.format)?;
+						cues.format = config.format.clone();
+					}
+				}
+			}
 			self.catalog_snapshot = Some(catalog);
 			return self.settle_spares().map(|_| ());
 		}
@@ -801,7 +1009,10 @@ impl<S: Stream> Export<S> {
 			match (catalog.video.renditions.get(name), catalog.audio.renditions.get(name)) {
 				(Some(config), _) => track.source.reads(&self.source, name, config),
 				(None, Some(config)) => track.source.reads(&self.source, name, config),
-				(None, None) => false,
+				(None, None) => catalog.text.renditions.get(name).is_some_and(|config| {
+					track.cues.as_ref().is_some_and(|cues| cues.format == config.format)
+						&& track.source.reads(&self.source, name, config)
+				}),
 			}
 		});
 		let mut next_track_number: u64 = self.tracks.values().map(|t| t.track_number).max().unwrap_or(0) + 1;
@@ -830,8 +1041,26 @@ impl<S: Stream> Export<S> {
 			next_track_number += 1;
 		}
 
-		// Tracks change only before the header, so the clock waits on this set from here on.
-		self.jitter.expect(self.tracks.keys().cloned());
+		for (name, config) in catalog.text.renditions.iter() {
+			if self.tracks.contains_key(name) || !Decoder::supports(&config.format) {
+				continue;
+			}
+			let Some(source) = ExportSource::for_text(&self.source, name, config, self.delay)? else {
+				continue;
+			};
+			let track = MkvTrack::text(name, source, &config.format, next_track_number)?;
+			self.tracks.insert(name.clone(), track);
+			next_track_number += 1;
+		}
+
+		// Tracks change only before the header, so the clock waits on this set from here on. Text
+		// never goes through it: sparse, it would hold every acquisition for its longest.
+		self.jitter.expect(
+			self.tracks
+				.iter()
+				.filter(|(_, track)| track.kind != TrackKind::Text)
+				.map(|(name, _)| name.clone()),
+		);
 		self.catalog_snapshot = Some(catalog);
 		Ok(())
 	}
@@ -873,13 +1102,23 @@ impl<S: Stream> Export<S> {
 				.audio
 				.renditions
 				.values()
-				.all(|c| matches!(c.codec, AudioCodec::Opus));
+				.all(|c| matches!(c.codec, AudioCodec::Opus))
+			// WebM spells WebVTT `D_WEBVTT/*`, and has no SubRip.
+			&& self.tracks.values().all(|track| track.kind != TrackKind::Text);
 		let doc_type = if webm_only { "webm" } else { "matroska" };
 
 		let mut entries: Vec<MatroskaSpec> = Vec::new();
 		let video = catalog.video.renditions.keys().map(|name| (name, TrackKind::Video));
 		let audio = catalog.audio.renditions.keys().map(|name| (name, TrackKind::Audio));
-		for (name, kind) in video.chain(audio) {
+		// Only the renditions whose cues the export reads have a text track.
+		let text: Vec<_> = catalog
+			.text
+			.renditions
+			.keys()
+			.filter(|name| self.tracks.contains_key(*name))
+			.map(|name| (name, TrackKind::Text))
+			.collect();
+		for (name, kind) in video.chain(audio).chain(text) {
 			if let Some(track) = self.tracks.get_mut(name)
 				&& track.finished()
 				&& !declarable(catalog, name, track)
@@ -890,6 +1129,7 @@ impl<S: Stream> Export<S> {
 			let track = self.tracks.get_mut(name).ok_or_else(|| match kind {
 				TrackKind::Video => Error::MissingVideoTrack(name.clone()),
 				TrackKind::Audio => Error::MissingAudioTrack(name.clone()),
+				TrackKind::Text => Error::MissingTrack,
 			})?;
 			let entry = track.track_entry(catalog, name)?;
 			track.entry = Some(entry.clone());
@@ -928,6 +1168,110 @@ impl<S: Stream> Export<S> {
 		Ok(Bytes::from(dest.into_inner()))
 	}
 
+	/// Whether every media track has stopped reading, so no frame can come that a cue should wait
+	/// for. Vacuously so for an export of text alone.
+	fn media_finished(&self) -> bool {
+		self.tracks
+			.values()
+			.all(|track| track.kind == TrackKind::Text || track.finished())
+	}
+
+	/// Take the earliest final cue of any text track, when it starts no later than `before`.
+	fn next_cue(&mut self, before: Option<u64>) -> Result<Option<Block>> {
+		let earliest = self
+			.tracks
+			.iter()
+			.filter_map(|(name, track)| {
+				let cue = track.cues.as_ref()?.first(track.finished())?;
+				Some((cue.start, track.track_number, name))
+			})
+			.min_by(|a, b| {
+				a.0.partial_cmp(&b.0)
+					.unwrap_or(std::cmp::Ordering::Equal)
+					.then(a.1.cmp(&b.1))
+			});
+		let Some((start, _, name)) = earliest else {
+			return Ok(None);
+		};
+		if let Some(before) = before
+			&& start.as_millis()? > u128::from(before)
+		{
+			return Ok(None);
+		}
+		let name = name.clone();
+		let cue = self.tracks.get_mut(&name).and_then(|track| track.cues.as_mut()?.pop());
+		Ok(cue.map(|cue| Block::Cue(name, cue)))
+	}
+
+	/// Open a cluster at `ticks`, returning the one it closes.
+	fn open_cluster(&mut self, ticks: u64) -> Option<Bytes> {
+		self.cluster_start = Some(ticks);
+		self.cluster
+			.replace(ClusterBuilder::new(ticks))
+			.map(ClusterBuilder::finish)
+	}
+
+	/// Write a cue as a BlockGroup, rolling the cluster over as [`Self::feed_frame`] does but never
+	/// for a GOP. A cue that starts before the open cluster joins it, or is dropped when its block
+	/// timestamp can't reach back that far.
+	fn feed_cue(&mut self, name: String, cue: Cue) -> Result<Option<Bytes>> {
+		let track = self.tracks.get(&name).ok_or(Error::MissingTrack)?;
+		let track_number = track.track_number;
+		let format = &track.cues.as_ref().ok_or(Error::MissingTrack)?.format;
+		let (payload, additional) = match cue_block(format, &cue) {
+			Ok(block) => block,
+			Err(err) => {
+				tracing::warn!(track = %track.rendition, %err, "dropping a cue Matroska can't carry");
+				return Ok(None);
+			}
+		};
+		let start = u64::try_from(cue.start.as_micros()? / 1000).map_err(|_| Error::TimestampU64)?;
+		let end = u64::try_from(cue.end.as_micros()?.div_ceil(1000)).map_err(|_| Error::TimestampU64)?;
+		let duration = end.saturating_sub(start).max(1);
+
+		let zero = self.fragment_duration == Some(Duration::ZERO);
+		if zero && let Some(open) = self.cluster.take() {
+			self.held = Some(Block::Cue(name, cue));
+			return Ok(Some(open.finish()));
+		}
+		let roll_over = match &self.cluster {
+			None => true,
+			Some(cluster) => {
+				start >= cluster.start_ticks
+					&& (!cluster.fits(start)
+						|| self
+							.fragment_duration
+							.is_some_and(|d| start.saturating_sub(cluster.start_ticks) >= d.as_millis() as u64))
+			}
+		};
+		// A new cluster never starts before the last, so a late cue reaches back from it.
+		let base = match (&self.cluster, roll_over) {
+			(Some(cluster), false) => cluster.start_ticks,
+			_ => start.max(self.cluster_start.unwrap_or_default()),
+		};
+		if i16::try_from(start as i64 - base as i64).is_err() {
+			tracing::warn!(
+				track = %track.rendition,
+				late_ms = base - start,
+				"dropping a cue that became final after the media past it was written"
+			);
+			return Ok(None);
+		}
+		let emit = if roll_over { self.open_cluster(base) } else { None };
+		let cluster = self.cluster.as_mut().expect("a cluster was opened");
+		cluster.append_group(
+			track_number,
+			start,
+			duration,
+			payload.as_bytes(),
+			additional.as_ref().map(String::as_bytes),
+		)?;
+		if zero {
+			return Ok(self.cluster.take().map(ClusterBuilder::finish));
+		}
+		Ok(emit)
+	}
+
 	/// Route an already-transformed frame through the cluster builder. Returns
 	/// a chunk if the cluster rolled over (the returned chunk is the
 	/// *previous* cluster; the new frame becomes the first block of a new
@@ -938,13 +1282,7 @@ impl<S: Stream> Export<S> {
 		let is_video = track.kind == TrackKind::Video;
 		let keyframe = frame.keyframe;
 
-		// MKV's wire scale is ms (TIMESTAMP_SCALE_NS = 1_000_000). Re-express the
-		// frame's timestamp directly at MILLI rather than going through micros.
-		let frame_ticks: u64 = frame
-			.timestamp
-			.as_millis()?
-			.try_into()
-			.map_err(|_| Error::TimestampU64)?;
+		let frame_ticks = ticks(&frame)?;
 
 		// A zero cap means one cluster per frame. Emit immediately instead of
 		// holding the frame until its successor rolls the cluster.
@@ -952,9 +1290,10 @@ impl<S: Stream> Export<S> {
 			// A reconfiguration can leave a cluster open. Roll it out first and
 			// retry this frame on the next poll.
 			if let Some(open) = self.cluster.take() {
-				self.held = Some((name.to_string(), frame));
+				self.held = Some(Block::Frame(name.to_string(), frame));
 				return Ok(Some(open.finish()));
 			}
+			self.cluster_start = Some(frame_ticks);
 			let mut cluster = ClusterBuilder::new(frame_ticks);
 			cluster.append(track_number, frame_ticks, keyframe, &frame.payload, is_video)?;
 			return Ok(Some(cluster.finish()));
@@ -977,9 +1316,7 @@ impl<S: Stream> Export<S> {
 		};
 
 		let emit = if roll_over {
-			let finished = self.cluster.take().map(|c| c.finish());
-			self.cluster = Some(ClusterBuilder::new(frame_ticks));
-			finished
+			self.open_cluster(frame_ticks)
 		} else {
 			None
 		};
@@ -991,6 +1328,16 @@ impl<S: Stream> Export<S> {
 
 		Ok(emit)
 	}
+}
+
+/// A frame's timestamp in MKV's wire scale, ms (TIMESTAMP_SCALE_NS = 1_000_000), re-expressed
+/// directly at MILLI rather than going through micros.
+fn ticks(frame: &Frame) -> Result<u64> {
+	Ok(frame
+		.timestamp
+		.as_millis()?
+		.try_into()
+		.map_err(|_| Error::TimestampU64)?)
 }
 
 fn ensure_legacy(container: &Container, kind: &str, name: &str) -> Result<()> {
@@ -1164,10 +1511,88 @@ pub(super) fn build_audio_track_entry(track_number: u64, config: &AudioConfig) -
 	Ok(MatroskaSpec::TrackEntry(Master::Full(entry)))
 }
 
+/// The TrackEntry of a text rendition: `S_TEXT/UTF8` for `utf8`, `S_TEXT/WEBVTT` for the rest.
+fn build_text_track_entry(track_number: u64, config: &TextConfig) -> MatroskaSpec {
+	let mut entry = vec![
+		MatroskaSpec::TrackNumber(track_number),
+		MatroskaSpec::TrackUID(track_number),
+		MatroskaSpec::TrackType(17),
+	];
+	if config.format == TextFormat::Utf8 {
+		entry.push(MatroskaSpec::CodecID("S_TEXT/UTF8".to_string()));
+	} else {
+		entry.push(MatroskaSpec::CodecID("S_TEXT/WEBVTT".to_string()));
+		// The WebVTT file body before its first cue.
+		entry.push(MatroskaSpec::CodecPrivate(b"WEBVTT".to_vec()));
+		// A cue's settings and identifier ride in BlockAddID 1.
+		entry.push(MatroskaSpec::MaxBlockAdditionID(1));
+	}
+	if let Some(label) = &config.label {
+		entry.push(MatroskaSpec::Name(label.clone()));
+	}
+	// Without Language, readers take the track as English.
+	entry.push(MatroskaSpec::Language(iso639_2(config.lang.as_deref())));
+	if let Some(lang) = &config.lang {
+		// LanguageBCP47, which readers that know it read instead of Language.
+		entry.push(MatroskaSpec::LanguageIETF(lang.clone()));
+	}
+	MatroskaSpec::TrackEntry(Master::Full(entry))
+}
+
+/// The ISO 639-2 code for BCP 47 `lang` that Matroska's `Language` takes: its primary subtag when
+/// that is three letters, and `und` otherwise, rather than map two-letter codes.
+fn iso639_2(lang: Option<&str>) -> String {
+	let primary = lang.and_then(|lang| lang.split('-').next()).unwrap_or_default();
+	if primary.len() == 3 && primary.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+		primary.to_ascii_lowercase()
+	} else {
+		"und".to_string()
+	}
+}
+
+/// A cue as a Block's payload and BlockAdditional for a track in `format`, per the Matroska codec
+/// specification's `S_TEXT/UTF8` and `S_TEXT/WEBVTT`.
+fn cue_block(format: &TextFormat, cue: &Cue) -> std::result::Result<(String, Option<String>), &'static str> {
+	if *format == TextFormat::Utf8 {
+		return Ok((crate::container::srt::text(&cue.text), None));
+	}
+	// Inline timestamps count from the Block's timestamp.
+	let text = match crate::container::text::has_timestamp(&cue.text) {
+		true => {
+			let duration = cue
+				.end
+				.checked_sub(cue.start)
+				.map_err(|_| "cue ends before it starts")?;
+			let start = moq_net::Timestamp::from_micros(0).map_err(|_| "cue timestamp overflow")?;
+			let end = start.checked_add(duration).map_err(|_| "cue timestamp overflow")?;
+			crate::container::text::rebase(&cue.text, start..end, cue.start)?
+		}
+		false => cue.text.clone(),
+	};
+	// The settings line, then the identifier line.
+	let additional =
+		(!cue.settings.is_empty() || !cue.id.is_empty()).then(|| format!("{}\n{}\n", cue.settings, cue.id));
+	Ok((text, additional))
+}
+
 /// EBML tag IDs we hand-encode.
 const ID_CLUSTER: u32 = 0x1F43B675;
 const ID_TIMESTAMP: u16 = 0xE7;
 const ID_SIMPLEBLOCK: u16 = 0xA3;
+const ID_BLOCKGROUP: u32 = 0xA0;
+const ID_BLOCK: u32 = 0xA1;
+const ID_BLOCKDURATION: u32 = 0x9B;
+const ID_BLOCKADDITIONS: u32 = 0x75A1;
+const ID_BLOCKMORE: u32 = 0xA6;
+const ID_BLOCKADDID: u32 = 0xEE;
+const ID_BLOCKADDITIONAL: u32 = 0xA5;
+
+/// Write an EBML element: its ID, its size, then `body`.
+fn write_element(buf: &mut BytesMut, id: u32, body: &[u8]) {
+	write_tag_id(buf, id);
+	write_vint(buf, body.len() as u64);
+	buf.extend_from_slice(body);
+}
 
 /// Encode the body of a SimpleBlock element. The on-wire format is:
 ///   <track-number VINT> <timestamp i16 BE> <flags u8> <frame data>

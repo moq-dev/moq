@@ -38,7 +38,7 @@ fn stamp(millis: u128) -> String {
 /// Convert WebVTT cue text to SubRip: keep `<b>`, `<i>`, and `<u>`, drop every other tag (classes,
 /// voices, timestamps, ruby), decode character references, and drop blank lines, which would end
 /// the cue.
-fn text(value: &str) -> String {
+pub(crate) fn text(value: &str) -> String {
 	let mut output = String::with_capacity(value.len());
 	let mut rest = value;
 	while let Some(at) = rest.find(['<', '&']) {

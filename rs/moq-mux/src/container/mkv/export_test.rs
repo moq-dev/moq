@@ -1652,3 +1652,268 @@ async fn live_reordered_video_keeps_every_frame() {
 	}
 	assert_eq!(blocks, order.len());
 }
+
+/// Add a Legacy text rendition in `format` to `live`.
+fn add_text(
+	live: &mut Live,
+	name: &str,
+	format: hang::catalog::TextFormat,
+	lang: Option<&str>,
+	label: Option<&str>,
+) -> crate::container::Producer<crate::catalog::hang::Wire> {
+	live.add_track(name, |catalog, name| {
+		let mut config = hang::catalog::TextConfig::new(format);
+		config.lang = lang.map(Into::into);
+		config.label = label.map(Into::into);
+		config.container = hang::catalog::Container::Legacy;
+		catalog.modify(None).unwrap().text.renditions.insert(name, config);
+	})
+}
+
+/// One subtitle block: its track, its cluster's timestamp and its own, its duration, payload, and
+/// BlockAdditional.
+#[derive(Debug, PartialEq)]
+struct TextBlock {
+	track: u64,
+	cluster: i64,
+	at: i64,
+	duration: Option<u64>,
+	data: String,
+	additional: Option<String>,
+}
+
+/// The TrackEntries and BlockGroups of `mkv`, each block timed by its cluster.
+fn text_blocks(mkv: &[u8]) -> (Vec<Vec<MatroskaSpec>>, Vec<TextBlock>) {
+	use webm_iterable::matroska_spec::Block;
+
+	let mut entries = Vec::new();
+	let mut blocks = Vec::new();
+	let mut base = 0;
+	let mut cursor = Cursor::new(mkv);
+	let tags = WebmIterator::new(
+		&mut cursor,
+		&[
+			MatroskaSpec::TrackEntry(Master::Start),
+			MatroskaSpec::BlockGroup(Master::Start),
+		],
+	);
+	for tag in tags {
+		match tag.unwrap() {
+			MatroskaSpec::TrackEntry(Master::Full(children)) => entries.push(children),
+			MatroskaSpec::Timestamp(timestamp) => base = timestamp as i64,
+			MatroskaSpec::BlockGroup(Master::Full(children)) => {
+				let mut block = None;
+				let mut duration = None;
+				let mut additional = None;
+				for child in &children {
+					match child {
+						MatroskaSpec::Block(bytes) => {
+							let parsed = Block::try_from(bytes).unwrap();
+							let data = parsed.read_frame_data().unwrap()[0].data.to_vec();
+							block = Some((parsed.track, base + i64::from(parsed.timestamp), data));
+						}
+						MatroskaSpec::BlockDuration(value) => duration = Some(*value),
+						MatroskaSpec::BlockAdditions(Master::Full(additions)) => {
+							let [MatroskaSpec::BlockMore(Master::Full(more))] = additions.as_slice() else {
+								panic!("one BlockMore: {additions:?}");
+							};
+							assert!(more.contains(&MatroskaSpec::BlockAddID(1)), "{more:?}");
+							additional = more.iter().find_map(|field| match field {
+								MatroskaSpec::BlockAdditional(value) => Some(String::from_utf8(value.clone()).unwrap()),
+								_ => None,
+							});
+						}
+						other => panic!("unexpected BlockGroup child {other:?}"),
+					}
+				}
+				let (track, at, data) = block.expect("a Block");
+				blocks.push(TextBlock {
+					track,
+					cluster: base,
+					at,
+					duration,
+					data: String::from_utf8(data).unwrap(),
+					additional,
+				});
+			}
+			_ => {}
+		}
+	}
+	(entries, blocks)
+}
+
+/// The track number of the TrackEntry with CodecID `codec`.
+fn number_of(entries: &[Vec<MatroskaSpec>], codec: &str) -> u64 {
+	let entry = entries
+		.iter()
+		.find(|entry| entry.contains(&MatroskaSpec::CodecID(codec.into())))
+		.unwrap_or_else(|| panic!("no {codec} track in {entries:?}"));
+	entry
+		.iter()
+		.find_map(|field| match field {
+			MatroskaSpec::TrackNumber(number) => Some(*number),
+			_ => None,
+		})
+		.unwrap()
+}
+
+/// Each text rendition with cues is a subtitle track: `utf8` as SubRip text, `vtt` as WebVTT with
+/// its settings and identifier in a BlockAdditional, and a format without cues is left out.
+#[tokio::test(start_paused = true)]
+async fn text_renditions_become_subtitle_tracks() {
+	use hang::catalog::TextFormat;
+
+	let mut live = Live::avc3();
+	let mut utf8 = add_text(&mut live, ".utf8", TextFormat::Utf8, Some("en"), Some("English"));
+	let mut vtt = add_text(&mut live, ".vtt", TextFormat::Vtt, Some("fra-CA"), Some("Français"));
+	let mut cea = add_text(&mut live, ".cea", TextFormat::Unknown("cea608".into()), None, None);
+	for ms in [0, 1000, 2000, 3000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	utf8.write(raw_frame(500_000, b"hello <world> & you\n", true)).unwrap();
+	utf8.write(raw_frame(1_500_000, b"second", true)).unwrap();
+	utf8.write(raw_frame(2_500_000, b"", true)).unwrap();
+	vtt.write(raw_frame(
+		0,
+		b"WEBVTT\n\nintro\n00:00:00.200 --> 00:00:01.700 align:start line:0\n<i>hi</i> &amp; bye\n\n00:00:01.000 --> 00:00:02.000\nka<00:00:01.500>raoke\n",
+		true,
+	))
+	.unwrap();
+	cea.write(raw_frame(0, b"\x14\x20", true)).unwrap();
+	live.track.finish_in_place().unwrap();
+	let _finished = utf8.finish().unwrap();
+	let _finished = vtt.finish().unwrap();
+	let _finished = cea.finish().unwrap();
+	live.catalog.finish().unwrap();
+
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let mut out = Vec::new();
+	while let Some(chunk) = export.next().await.unwrap() {
+		out.extend_from_slice(&chunk);
+	}
+
+	let (entries, blocks) = text_blocks(&out);
+	assert_eq!(
+		entries.len(),
+		3,
+		"video and the two text renditions with cues: {entries:?}"
+	);
+	let srt = number_of(&entries, "S_TEXT/UTF8");
+	let webvtt = number_of(&entries, "S_TEXT/WEBVTT");
+	let entry = |number: u64| {
+		entries
+			.iter()
+			.find(|entry| entry.contains(&MatroskaSpec::TrackNumber(number)))
+			.unwrap()
+	};
+	for field in [
+		MatroskaSpec::TrackType(17),
+		MatroskaSpec::Name("English".into()),
+		MatroskaSpec::Language("und".into()),
+		MatroskaSpec::LanguageIETF("en".into()),
+	] {
+		assert!(entry(srt).contains(&field), "{field:?} in {:?}", entry(srt));
+	}
+	for field in [
+		MatroskaSpec::TrackType(17),
+		MatroskaSpec::CodecPrivate(b"WEBVTT".to_vec()),
+		MatroskaSpec::MaxBlockAdditionID(1),
+		MatroskaSpec::Name("Français".into()),
+		MatroskaSpec::Language("fra".into()),
+		MatroskaSpec::LanguageIETF("fra-CA".into()),
+	] {
+		assert!(entry(webvtt).contains(&field), "{field:?} in {:?}", entry(webvtt));
+	}
+
+	let block = |track, cluster, at, duration, data: &str, additional: Option<&str>| TextBlock {
+		track,
+		cluster,
+		at,
+		duration: Some(duration),
+		data: data.into(),
+		additional: additional.map(Into::into),
+	};
+	let mut sorted = blocks;
+	sorted.sort_by_key(|block| (block.at, block.track));
+	assert_eq!(
+		sorted,
+		[
+			block(
+				webvtt,
+				0,
+				200,
+				1500,
+				"<i>hi</i> &amp; bye",
+				Some("align:start line:0\nintro\n")
+			),
+			block(srt, 0, 500, 1000, "hello <world> & you", None),
+			// Inline timestamps count from the block's. A cue goes before the first frame it
+			// doesn't follow, so this one ends the first GOP's cluster.
+			block(webvtt, 0, 1000, 1000, "ka<00:00:00.500>raoke", None),
+			block(srt, 1000, 1500, 1000, "second", None),
+		]
+	);
+	assert!(
+		out.windows(8).any(|window| window == b"matroska"),
+		"WebM has no S_TEXT codecs"
+	);
+}
+
+/// Sparse text never holds media back: video goes out while a `utf8` cue is still showing, and
+/// the cue joins the open cluster once the next frame ends it, reaching back from its timestamp,
+/// or is dropped when that is further than a block timestamp reaches.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn a_late_cue_joins_the_open_cluster() {
+	use hang::catalog::TextFormat;
+
+	let mut live = Live::avc3();
+	let mut utf8 = add_text(&mut live, ".utf8", TextFormat::Utf8, None, None);
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	let mut out = drain_now(&mut export).await.unwrap();
+
+	utf8.write(raw_frame(0, b"early", true)).unwrap();
+	for ms in [0, 1000, 2000] {
+		live.track.write(video_frame(ms * 1000, true)).unwrap();
+	}
+	let clusters = drain_now(&mut export).await.unwrap();
+	assert!(!clusters.is_empty(), "the showing cue holds no cluster back");
+	out.extend(clusters);
+
+	utf8.write(raw_frame(2_500_000, b"lost", true)).unwrap();
+	live.track.write(video_frame(3_000_000, true)).unwrap();
+	out.extend(drain_now(&mut export).await.unwrap());
+	// Video runs on past the second cue's start by more than a block timestamp reaches back.
+	for seconds in [4, 20, 36, 40] {
+		live.track.write(video_frame(seconds * 1_000_000, true)).unwrap();
+	}
+	out.extend(drain_now(&mut export).await.unwrap());
+	utf8.write(raw_frame(41_000_000, b"", true)).unwrap();
+
+	live.track.finish_in_place().unwrap();
+	let _finished = utf8.finish().unwrap();
+	live.catalog.finish().unwrap();
+	while let Some(chunk) = export.next().await.unwrap() {
+		out.extend_from_slice(&chunk);
+	}
+
+	let (entries, blocks) = text_blocks(&out);
+	let srt = number_of(&entries, "S_TEXT/UTF8");
+	assert_eq!(
+		blocks,
+		[TextBlock {
+			track: srt,
+			cluster: 2000,
+			at: 0,
+			duration: Some(2500),
+			data: "early".into(),
+			additional: None,
+		}]
+	);
+	assert!(
+		logs_contain("dropping a cue that became final"),
+		"the second cue was final, and dropped"
+	);
+}
