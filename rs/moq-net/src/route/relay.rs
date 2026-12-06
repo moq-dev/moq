@@ -588,6 +588,10 @@ struct Peer<I, A> {
 	draining: bool,
 	/// It went unheard for twice its PING interval, until it is heard again.
 	stale: bool,
+	/// This node sent it GOAWAY: what it gives ranks as draining here, which says nothing
+	/// about the neighbour itself, so nothing is named draining to the mesh. Lasts, unlike
+	/// `stale`, which the neighbour being heard again clears.
+	leaving: bool,
 	/// Its first marker arrived: what it sends now answers what this node asked.
 	answering: bool,
 	/// What it answers of what this node asked it for, each with whether its initial set
@@ -628,9 +632,9 @@ struct Gone<N, A> {
 }
 
 impl<I, A> Peer<I, A> {
-	/// Whether what it gives ranks as draining here: it sent GOAWAY, or it is stale.
+	/// Whether what it gives ranks as draining here: either side sent GOAWAY, or it is stale.
 	fn demoted(&self) -> bool {
-		self.draining || self.stale
+		self.draining || self.stale || self.leaving
 	}
 
 	fn routing(&self) -> Option<NodeName> {
@@ -1054,6 +1058,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 				session: self.sessions,
 				draining: false,
 				stale: false,
+				leaving: false,
 				answering: false,
 				asked: BTreeMap::new(),
 				asking: VecDeque::new(),
@@ -1273,6 +1278,28 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 			return;
 		}
 		state.stale = stale;
+		self.rerank(peer);
+	}
+
+	/// This node sent `peer` GOAWAY: every route through it and every claim it gave ranks as
+	/// draining here, and at every node this node's routes reach, so readers move to a
+	/// successor's routes as they land. Unlike the neighbour's own GOAWAY it names nothing
+	/// draining to the mesh: the neighbour is healthy, and a successor session to it ranks as
+	/// usual.
+	pub fn leave(&mut self, peer: N) {
+		let Some(state) = self.peers.get_mut(&peer) else {
+			return;
+		};
+		if state.leaving {
+			return;
+		}
+		state.leaving = true;
+		self.rerank(peer);
+	}
+
+	/// What `peer` offers and gave changed rank here.
+	fn rerank(&mut self, peer: N) {
+		let state = &self.peers[&peer];
 		let origins: Vec<NodeName> = state.offers.iter().copied().collect();
 		let broadcasts: Vec<Broadcast<I>> = state.given.keys().cloned().collect();
 		for origin in origins {

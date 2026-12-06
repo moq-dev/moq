@@ -56,6 +56,7 @@ export interface Session {
 	cost(): Promise<Cost>;
 	/** This link's rank, which every claim through it carries at most. */
 	priority: number;
+	/** Settles when the session departs: the peer sends GOAWAY, or we leave. */
 	goaway?: GetPromise<Goaway>;
 	/** Our grant: the peer answers a prefix wider than what it lets us subscribe to region by region. */
 	grant?: Getter<Grant | undefined>;

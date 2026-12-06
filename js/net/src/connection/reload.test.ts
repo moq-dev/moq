@@ -21,6 +21,7 @@ import { Stream } from "../stream.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import { closeUnwanted } from "../util/announce.ts";
 import { wireOf } from "../wire.ts";
+import { busy } from "./busy.test-util.ts";
 import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Connection, resetShared } from "./pool.ts";
 import { type Backoff, pumpAnnounced, Redirects, Reload, type ReloadProps } from "./reload.ts";
@@ -1764,6 +1765,8 @@ test("a redirect from the draining WebSocket fallback outlives a replacement tha
 	const replacements: Promise<Session>[] = [];
 	const servers: Promise<Session>[] = [];
 	let fallback: WebTransport | undefined;
+	// What the fallback serves, which a subscription holds open so it drains rather than closing idle.
+	const served = new OriginProducer();
 	globalThis.WebTransport = function StubWebTransport(to: string | URL) {
 		if (blocked) {
 			const refused = Promise.reject(new Error("UDP blocked"));
@@ -1781,7 +1784,7 @@ test("a redirect from the draining WebSocket fallback outlives a replacement tha
 	(globalThis as { WebSocketStream?: unknown }).WebSocketStream = linkedWebSocketStream((socket, protocol) => {
 		const transport = Qmux.accept(socket, { protocol }) as unknown as WebTransport;
 		fallback = transport;
-		servers.push(transport.ready.then(() => accept(transport, url)));
+		servers.push(transport.ready.then(() => accept(transport, url, { publish: served.consume() })));
 	});
 
 	spyOn(console, "warn").mockImplementation(() => {});
@@ -1796,6 +1799,7 @@ test("a redirect from the draining WebSocket fallback outlives a replacement tha
 			await clock.advance(Duration.millis(100));
 		}
 		if (!fallback) throw new Error("no fallback session");
+		busy(reload.established.peek(), served);
 
 		blocked = false;
 		for (let i = 0; i < 20 && reload.established.peek()?.transport !== "webtransport"; i++) {

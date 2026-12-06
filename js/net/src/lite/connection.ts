@@ -26,6 +26,7 @@ import { lines } from "../open.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Reader, Readers, Stream, Writer } from "../stream.ts";
+import { Count } from "../util/count.ts";
 import { Observed } from "../util/observed.ts";
 import { withTimeout } from "../util/timeout.ts";
 import { registerWire } from "../wire.ts";
@@ -179,6 +180,14 @@ export class Connection implements Session {
 	// The peer's GOAWAY. Lite carries no deadline, so only the URI is set.
 	#goaway = new Once<Received>();
 
+	// Set by the peer's GOAWAY or our own leaving, whichever comes first: either way the session
+	// is going, so its routes rank as draining and its readers move to a replacement's.
+	#departing = new Once<Received>();
+
+	// What the session carries in either direction, and the announce requests owed their initial set.
+	#work = new Count();
+	#announcing = new Count();
+
 	// How the session ended: `fromClose` of the transport's close, settled after auth lets go of it.
 	#closed = new Once<Error | null>();
 
@@ -277,17 +286,21 @@ export class Connection implements Session {
 			grant: this.#auth.scope,
 			ready: this.#auth.setupAnswered(),
 		});
+		this.#goaway.changed((goaway) => {
+			if (goaway && this.#departing.peek() === undefined) this.#departing.set(goaway);
+		});
 		this.#subscriber = new Subscriber(
 			this.#quic,
 			this.#version,
 			this.hop,
 			this.#probe,
 			this.#peerSetup,
-			this.#goaway,
+			this.#departing,
 			this.#auth.scope,
 			undefined,
 			this.#auth,
 			{ cost, priority },
+			this.#work,
 		);
 		this.#client = client;
 		this.#implementation = implementation;
@@ -298,6 +311,8 @@ export class Connection implements Session {
 			consume: (path, identity) => this.#subscriber.consume(path, identity),
 			exclusive: false,
 			leave: () => this.#leave(),
+			work: this.#work,
+			announcing: this.#announcing,
 			auth: this.#auth,
 		});
 
@@ -307,6 +322,7 @@ export class Connection implements Session {
 	#leave(): void {
 		if (this.#phase.kind !== "open") return;
 		this.#phase = { kind: "leaving" };
+		if (this.#departing.peek() === undefined) this.#departing.set({ uri: "" });
 		if (!hasGoaway(this.#version)) return;
 		const version = this.#version;
 		const send = async () => {
@@ -317,6 +333,16 @@ export class Connection implements Session {
 		};
 		// A session closing first has nothing left to tell.
 		send().catch((err: unknown) => console.debug("failed to send GOAWAY:", err));
+	}
+
+	/** See {@link Session.idle}. */
+	get idle(): Getter<boolean> {
+		return this.#work.zero;
+	}
+
+	/** See {@link Session.synced}. */
+	get synced(): Getter<boolean> {
+		return this.#announcing.zero;
 	}
 
 	/** Our tokens and grants; see {@link Session.auth}. */
@@ -517,19 +543,23 @@ export class Connection implements Session {
 			await this.#publisher.runAnnounce(msg, stream);
 		} else if (typ === StreamId.Subscribe) {
 			// Owed from dispatch, so a close that lands mid-decode still waits for the request.
-			await this.#publisher.owe(
-				(async () => {
-					const msg = await Subscribe.decode(stream.reader, this.#version);
-					await this.#publisher.runSubscribe(msg, stream);
-				})(),
+			await this.#work.track(
+				this.#publisher.owe(
+					(async () => {
+						const msg = await Subscribe.decode(stream.reader, this.#version);
+						await this.#publisher.runSubscribe(msg, stream);
+					})(),
+				),
 			);
 		} else if (typ === StreamId.Datagrams) {
 			if (!hasDatagramTracks(this.#version)) throw unsupported("DATAGRAMS");
-			await this.#publisher.owe(
-				(async () => {
-					const msg = await Datagrams.decode(stream.reader, this.#version);
-					await this.#publisher.runDatagrams(msg, stream);
-				})(),
+			await this.#work.track(
+				this.#publisher.owe(
+					(async () => {
+						const msg = await Datagrams.decode(stream.reader, this.#version);
+						await this.#publisher.runDatagrams(msg, stream);
+					})(),
+				),
 			);
 		} else if (typ === StreamId.Track) {
 			if (!hasTrackStream(this.#version)) throw unsupported("TRACK");

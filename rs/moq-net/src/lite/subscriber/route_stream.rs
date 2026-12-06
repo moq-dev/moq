@@ -99,6 +99,10 @@ struct Running {
 	answer: Answer,
 	/// The subscribe permit's epoch last applied.
 	epoch: u64,
+	/// Whether the route layer heard of the peer's GOAWAY.
+	peer_left: bool,
+	/// Whether the route layer heard of this side's own GOAWAY.
+	leaving: bool,
 	/// Whether the route layer last heard the peer is stale.
 	stale: bool,
 	stall: Stall,
@@ -273,6 +277,8 @@ impl RouteStream {
 			routed,
 			answer,
 			epoch: 0,
+			peer_left: false,
+			leaving: false,
 			stale: false,
 			stall: Stall {
 				session: subscriber.session.clone(),
@@ -286,10 +292,18 @@ impl RouteStream {
 
 impl Running {
 	fn poll(&mut self, subscriber: &Subscriber, publish: &Publish, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		// A draining peer usually stops announcing, so react to the GOAWAY itself.
-		// Idempotent, since the signal stays set.
-		if subscriber.draining.going_away.poll(waiter).is_ready() {
+		// A draining peer usually stops announcing, so react to the GOAWAY itself. Each
+		// signal stays set, so each is taken once rather than locking the node every poll.
+		let going_away = &subscriber.draining.going_away;
+		if !self.peer_left && going_away.poll_peer(waiter).is_ready() {
+			self.peer_left = true;
 			self.routed.goaway();
+		}
+		// Our own GOAWAY demotes only this session's routes: the peer is healthy, so the mesh
+		// is told nothing, and a successor session to it ranks as usual.
+		if !self.leaving && going_away.poll_sent(waiter).is_ready() {
+			self.leaving = true;
+			self.routed.leave();
 		}
 		// A stale peer's routes rank as draining until it is heard again, without the
 		// GOAWAY's lasting word to the mesh.

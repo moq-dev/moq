@@ -157,7 +157,9 @@ impl Machine {
 	}
 }
 
-pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
+/// Start the session's driver, returning it with the session-side GOAWAY halves and the count
+/// of announce snapshots still landing, for [`crate::Session::poll_synced`].
+pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle, kio::Consumer<usize>), Error> {
 	let Config {
 		runtime,
 		stats,
@@ -191,6 +193,8 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 	// its origin's readers watch, a server or relay link about its whole scope. Decided
 	// now, so the origin's announce consumers never read as synced before a request goes
 	// out. An unset half asks nothing.
+	let (landing, synced) = crate::model::Landing::new();
+	let subscribe = subscribe.map(|origin| origin.with_landing(landing));
 	let discovery = subscribe
 		.as_ref()
 		.map(|origin| crate::discovery::Discovery::new(origin, client, runtime.clone()));
@@ -249,6 +253,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 			park: Default::default(),
 		},
 		goaway_handle,
+		synced,
 	))
 }
 
@@ -1824,7 +1829,7 @@ mod tests {
 			let scripted = crate::lite::test_transport::ScriptedSession::new(Vec::new()).without_credit();
 			let log = scripted.log.clone();
 			let session = crate::driver::Transport::new(scripted.clone());
-			let (driver, _goaway) = start(Config {
+			let (driver, _goaway, _) = start(Config {
 				runtime: crate::clock::sim(),
 				stats: Default::default(),
 				session,
@@ -1934,7 +1939,7 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::new(namespace_without_hop_path(VERSION).await);
 		let log = session.log.clone();
 
-		let (driver, _goaway) = start(Config {
+		let (driver, _goaway, _) = start(Config {
 			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			session: crate::driver::Transport::new(session.clone()),
@@ -2000,7 +2005,7 @@ mod tests {
 		let session = crate::lite::test_transport::SinkSession::gated_bi(gate.consume());
 		let log = session.log.clone();
 
-		let (driver, _goaway) = start(Config {
+		let (driver, _goaway, _) = start(Config {
 			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			session: crate::driver::Transport::new(session.clone()),
@@ -2094,7 +2099,7 @@ mod tests {
 		let log = session.log.clone();
 		let session = crate::driver::Transport::new(session);
 
-		let (driver, _goaway) = start(Config {
+		let (driver, _goaway, _) = start(Config {
 			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			session,
@@ -2255,7 +2260,7 @@ mod tests {
 		let session = crate::lite::test_transport::SinkSession::gated_bi(gate.consume());
 		let log = session.log.clone();
 
-		let (driver, _goaway) = start(Config {
+		let (driver, _goaway, _) = start(Config {
 			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			session: crate::driver::Transport::new(session.clone()),
@@ -2350,7 +2355,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let handle = crate::auth::Link::ietf();
-		let (driver, goaway) = start(Config {
+		let (driver, goaway, _) = start(Config {
 			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			session: crate::driver::Transport::new(session.clone()),
@@ -2415,7 +2420,7 @@ mod tests {
 
 		let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
 		let log = session.log.clone();
-		let (driver, _goaway) = start(Config {
+		let (driver, _goaway, _) = start(Config {
 			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			session: crate::driver::Transport::new(session.clone()),
@@ -2498,7 +2503,7 @@ mod tests {
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let log = session.log.clone();
 
-		let (driver, _goaway) = start(Config {
+		let (driver, _goaway, _) = start(Config {
 			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			session: crate::driver::Transport::new(session.clone()),
@@ -2545,7 +2550,7 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
 		let log = session.log.clone();
 
-		let (driver, _goaway) = start(Config {
+		let (driver, _goaway, _) = start(Config {
 			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			session: crate::driver::Transport::new(session.clone()),
@@ -3062,7 +3067,7 @@ mod tests {
 				let session =
 					crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_bidis(vec![payload]);
 				let log = session.log.clone();
-				let (driver, _goaway) = start(Config {
+				let (driver, _goaway, _) = start(Config {
 					runtime: crate::clock::sim(),
 					stats: Default::default(),
 					session: crate::driver::Transport::new(session.clone()),
@@ -3135,7 +3140,7 @@ mod tests {
 				let session =
 					crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_bidis(vec![payload]);
 				let log = session.log.clone();
-				let (driver, _goaway) = start(Config {
+				let (driver, _goaway, _) = start(Config {
 					runtime: crate::clock::sim(),
 					stats: Default::default(),
 					session: crate::driver::Transport::new(session.clone()),
@@ -3229,7 +3234,7 @@ mod tests {
 				let log = session.log.clone();
 				let session = crate::driver::Transport::new(session.clone());
 				let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-				let (driver, _goaway) = start(Config {
+				let (driver, _goaway, _) = start(Config {
 					runtime: crate::clock::sim(),
 					stats: Default::default(),
 					session,
@@ -3473,7 +3478,7 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::new(Vec::new())
 			.with_incoming_unis(vec![setup_stream(VERSION, params, &[])]);
 		let log = session.log.clone();
-		let (driver, _goaway) = start(Config {
+		let (driver, _goaway, _) = start(Config {
 			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			session: crate::driver::Transport::new(session.clone()),
@@ -3585,7 +3590,7 @@ mod tests {
 		// The peer FINs each stream after its script, so a message it cuts short is malformed.
 		session.close(crate::lite::test_transport::Close::Fin);
 		let log = session.log.clone();
-		let (driver, _goaway) = start(Config {
+		let (driver, _goaway, _) = start(Config {
 			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			session: crate::driver::Transport::new(session.clone()),

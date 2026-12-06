@@ -204,7 +204,13 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 		// once the session stream has synced, which it reports only after the last of those
 		// events is reported here. A closing stream also reads as synced, but a failure is not
 		// an answer: the loop below releases it with the downgrade, in one step.
-		const snapshot = originWire.snapshot(prefix);
+		// The session counts it as owed too, until the same point, for `Session.synced`.
+		const origin = originWire.snapshot(prefix);
+		const owed = session.announcing.hold();
+		const snapshot = () => {
+			origin();
+			owed();
+		};
 		const synced = interest.announced.synced.subscribe((synced) => {
 			if (synced && interest.announced.closed.peek() === undefined) snapshot();
 		});

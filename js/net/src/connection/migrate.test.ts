@@ -8,6 +8,7 @@ import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
+import { busy } from "./busy.test-util.ts";
 import { Connection, resetShared } from "./pool.ts";
 import { Redirects, Reload } from "./reload.ts";
 
@@ -108,7 +109,6 @@ test("an empty GOAWAY migrates the follower to the replacement session", async (
 		await elapse(clock, () => dials.length === 2);
 		expect(dials[1]?.url).toBe(url.href);
 		await elapse(clock, () => reload.established.peek() !== first && reload.established.peek() !== undefined);
-		expect(drained.closed).toBe(false);
 		expect(reload.status.peek()).toBe("connected");
 
 		// Without an identity the replacement route is a new publisher identity.
@@ -131,7 +131,7 @@ test("an empty GOAWAY migrates the follower to the replacement session", async (
 test("a replacement that closes mid-handover hands back to the draining session", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const { dials } = fleet();
+	const { dials, origin } = fleet();
 	const reload = new Reload({
 		url,
 		websocket: { enabled: false },
@@ -142,6 +142,8 @@ test("a replacement that closes mid-handover hands back to the draining session"
 	try {
 		await waitUntil(() => reload.established.peek() !== undefined);
 		const first = reload.established.peek();
+		// A subscription that stays on it keeps the drained session from closing once idle.
+		busy(first, origin);
 		const drained = dials[0];
 		if (!drained) throw new Error("no first dial");
 		// Healthy first, so a replacement's close reconnects rather than stopping the URL.
@@ -171,7 +173,7 @@ test("a replacement that closes mid-handover hands back to the draining session"
 test("a GOAWAY without a timeout hands over at the configured cap", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const { dials } = fleet();
+	const { dials, origin } = fleet();
 	const reload = new Reload({
 		url,
 		websocket: { enabled: false },
@@ -181,6 +183,8 @@ test("a GOAWAY without a timeout hands over at the configured cap", async () => 
 
 	try {
 		await waitUntil(() => reload.status.peek() === "connected");
+		// Busy, so it waits for the cap rather than closing once idle.
+		busy(reload.established.peek(), origin);
 		const drained = dials[0];
 		if (!drained) throw new Error("no first dial");
 
@@ -447,12 +451,13 @@ test("the connection's tokens ride every session across a GOAWAY", async () => {
 		await stream.writer.u53(Lite.StreamId.Goaway);
 		await new Lite.Goaway("").encode(stream.writer, Lite.Version.DRAFT_07);
 
-		// The replacement presents it with no help from the application, while the draining
-		// session keeps presenting it beside its successor.
+		// The replacement presents it with no help from the application. The draining session,
+		// carrying nothing, closes once its successor serves, which withdraws the token there
+		// alone: the token itself rides on through the successor.
 		await until(() => relays[1]?.tokens.includes("token") === true);
 		await until(() => token.grant.peek() !== undefined && reload.established.peek() !== undefined);
-		await yieldNow();
-		expect(first.withdrawn).not.toContain("token");
+		await until(() => first.withdrawn.includes("token"));
+		expect(relays[1]?.withdrawn).not.toContain("token");
 		let ended = false;
 		void token.closed.then(() => {
 			ended = true;
