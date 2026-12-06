@@ -275,6 +275,7 @@ impl PrepareFetch {
 	fn judge(&mut self, track: &track::Consumer) -> Result<FetchRange, (Error, String)> {
 		let range = &mut self.range;
 		let largest = fetch_largest(track, self.joined);
+		let reported = self.largest_filter.and_then(|_| track.reported_frame());
 		if let Some(filter) = self.largest_filter {
 			let Some(largest) = largest else {
 				return Err((
@@ -282,6 +283,13 @@ impl PrepareFetch {
 					"FETCH relative to Largest Object needs a known publisher edge".into(),
 				));
 			};
+			// The upstream names a newer group whose Object IDs this copy cannot resolve yet.
+			if reported.is_some_and(|reported| reported.group > largest.group) {
+				return Err((
+					Error::Stream(StreamError::NotSupported),
+					"FETCH relative to Largest Object needs the upstream group".into(),
+				));
+			}
 			range.start = match filter {
 				Filter::Unfiltered => Location { group: 0, object: 0 },
 				Filter::NextObject => Location {
@@ -321,14 +329,20 @@ impl PrepareFetch {
 				// A copy that can't prove its last moq-timestamp ID holds only a lower bound on it,
 				// so a start past that bound in its group may name a published object it can't
 				// serve by ID, or bound by an end it can trust.
-				let estimated = range.start.group == largest.group
+				let uncertain = range.start.group == largest.group
 					&& track
 						.peek_group(largest.group)
-						.is_some_and(|group| !group_last_id_exact(&group));
-				if estimated {
+						.and_then(|group| group.last_object_edge())
+						.is_some_and(|edge| {
+							edge.estimated
+								|| reported.is_some_and(|reported| {
+									reported.group == largest.group && edge.next_frame <= reported.frame
+								})
+						});
+				if uncertain {
 					return Err((
 						Error::Stream(StreamError::NotSupported),
-						"start past an estimated Largest Object".into(),
+						"start past a Largest Object this copy cannot prove".into(),
 					));
 				}
 				let held = range
@@ -406,7 +420,8 @@ fn poll_settle(
 		Poll::Ready(Err(err)) => return Poll::Ready(Err(with_reason(err))),
 		Poll::Pending => {}
 	}
-	let local_edge = group_last_id(group).map_or(0, |last| last.saturating_add(1));
+	let object = group.last_object_edge();
+	let local_edge = object.as_ref().map_or(0, |object| object.id.saturating_add(1));
 	if let Some(until) = range.until(key).filter(|until| *until <= local_edge) {
 		return Poll::Ready(Ok(FetchSettle::Bounded(until)));
 	}
@@ -416,18 +431,27 @@ fn poll_settle(
 		return Poll::Pending;
 	}
 	let live = live_edge(track);
-	if live.latest.is_some_and(|latest| key < latest) {
+	let reported = largest_filter.then(|| track.reported_frame()).flatten();
+	if live
+		.latest
+		.max(reported.map(|reported| reported.group))
+		.is_some_and(|latest| key < latest)
+	{
 		return Poll::Pending;
 	}
 	if largest_filter && !track.is_moq_transport_upstream() {
-		if local_edge == 0
-			|| live
-				.largest
-				.is_some_and(|largest| largest.group == key && largest.object >= local_edge)
+		let Some(object) = object else {
+			return Poll::Pending;
+		};
+		// moq-lite reports frame ordinals, which may be lower than their timestamp Object IDs.
+		if live
+			.largest
+			.is_some_and(|largest| largest.group == key && largest.object >= local_edge)
+			|| reported.is_some_and(|reported| reported.group == key && object.next_frame <= reported.frame)
 		{
 			return Poll::Pending;
 		}
-		if local_edge > range.skip(key) && group_last_id_exact(group) {
+		if local_edge > range.skip(key) && !object.estimated {
 			return Poll::Ready(Ok(FetchSettle::Capped(local_edge)));
 		}
 	}
@@ -16402,6 +16426,40 @@ mod serve_tests {
 	}
 
 	#[kio::test]
+	async fn an_implicit_largest_fetch_respects_the_lite_report() {
+		let version = Version::Draft23;
+		let h = serve_track(version, track::Info::timed().with_timescale(crate::Timescale::MILLI));
+		h.track.received();
+		let mut group = h.track.create_empty(0u64.into()).unwrap();
+		// A timestamp ID can already exceed the reported ordinal while its frame is missing.
+		let timestamp = crate::Timestamp::from_millis(100).unwrap();
+		group.write_frame(Frame::new(timestamp, b"first".as_slice())).unwrap();
+		let track = h.track.consume();
+		let start = Location { group: 0, object: 0 };
+		let range = FetchRange { start, end: start };
+		let filter = Some(Filter::Relative(1));
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		h.track.report_largest(track::Position { group: 0, frame: 1 }, false);
+		let waiter = kio::Waiter::noop();
+		assert!(fetch.poll(&waiter, &track).is_pending());
+		group.write_frame(Frame::new(timestamp, b"second".as_slice())).unwrap();
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Ok(PreparedFetch {
+				settled: FetchSettle::Capped(102),
+				..
+			}))
+		));
+
+		h.track.report_largest(track::Position::group(1), false);
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Err((Error::Stream(StreamError::NotSupported), _)))
+		));
+	}
+
+	#[kio::test]
 	async fn a_joining_fetch_waits_until_its_saved_boundary() {
 		let h = serve(Version::Draft18);
 		let mut live = h.track.create_empty(0u64.into()).unwrap();
@@ -22366,22 +22424,7 @@ fn misses_head(group: &group::Consumer, skip: u64) -> bool {
 /// The Object ID of the group's last object on egress: the relayed one, a moq-timestamp ID
 /// on a timed track, or the last ordinal.
 fn group_last_id(group: &group::Consumer) -> Option<u64> {
-	if group.wire().is_some() {
-		group.last_object()
-	} else if group.timescale().is_some() {
-		group.last_timed_id()
-	} else {
-		group.last_frame()
-	}
-}
-
-/// Whether [`group_last_id`] is the group's exact last Object ID on egress rather than the
-/// lower bound a timed copy without frame 0 answers.
-fn group_last_id_exact(group: &group::Consumer) -> bool {
-	if group.wire().is_some() || group.timescale().is_none() {
-		return true;
-	}
-	group.last_frame().is_none_or(|last| group.timed_id(last).is_some())
+	group.last_object_edge().map(|object| object.id)
 }
 
 /// The moq-timestamp Object ID a track ending before frame `frame` of `group` ends at: one
@@ -23634,7 +23677,7 @@ mod compression_tests {
 					.unwrap();
 			}
 			let consumer = group.consume();
-			assert_eq!(group_last_id_exact(&consumer), !headless, "headless={headless}");
+			assert_eq!(consumer.last_object_edge().unwrap().estimated, headless);
 		}
 	}
 

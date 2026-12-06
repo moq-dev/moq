@@ -9285,6 +9285,15 @@ impl Consumer {
 		self.with_state(|state| state?.read().object_edge())
 	}
 
+	/// The source's reported Largest in frame ordinals, independent of cached writes.
+	#[cfg(feature = "async")]
+	pub(crate) fn reported_frame(&self) -> Option<Position> {
+		if let Some(serving) = self.serving() {
+			return serving.reported_frame();
+		}
+		self.with_state(|state| state?.read().cache.reported_largest())
+	}
+
 	/// Whether the serving copy received this track directly over moq-transport.
 	#[cfg(feature = "async")]
 	pub(crate) fn is_moq_transport_upstream(&self) -> bool {

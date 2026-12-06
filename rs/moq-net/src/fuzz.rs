@@ -170,7 +170,7 @@ pub fn object_group(frames: usize, properties: bool) -> (broadcast::Producer, tr
 /// The moq-timestamp Object ID of a timed group's last frame, which a moq-transport join
 /// reports as its Largest Object.
 pub fn last_timed_id(group: &group::Consumer) -> Option<u64> {
-	group.last_timed_id()
+	group.last_object_edge().map(|object| object.id)
 }
 
 /// A private frame batch for the model's batch read and write benchmarks.
