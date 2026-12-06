@@ -1032,11 +1032,8 @@ mod tests {
 		independent.isolate();
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("audio", None).unwrap();
-		let preferences = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-			start: moq_net::track::Start::Time(5),
-			end: Some(10),
-			..Default::default()
-		}]);
+		let preferences = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(5)).with_end(10)]);
 		let first = track.subscribe(preferences.clone());
 		let held = source.control(first.control()).unwrap();
 		let other = track.subscribe(preferences.clone());
@@ -1860,7 +1857,7 @@ mod tests {
 			.await
 			.expect("old receives fast request")
 			.unwrap();
-		fast_req.reject(moq_net::Error::Unroutable);
+		fast_req.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 
 		let (fast_broadcast, _) = kio::clock::timeout(timeout, fast_task)
 			.await

@@ -97,7 +97,7 @@ Rewrites:
 
 - "A bounded subscription ends once its ranges are read": names `Range::groups(n..)`, `delay.max`, and a `max_delay: None` reader, none of which shipped, and [#9686](https://github.com/moq-dev/moq/pull/9686) removed the one-second wait on local tracks. Replace "A reader that wants to widen its ranges later keeps one open, such as `Range::groups(n..)`, and narrows its reads with `with_range`, whose cap never ends a read." with:
 
-  > A reader that wants to widen its ranges later keeps one open (`end: None`), and narrows its reads with `Subscriber::with_range`, whose cap never ends a read.
+  > A reader that wants to widen its ranges later keeps one open (`end: None`), and skips groups it already read by filtering `group.start` in its read loop.
 
   replace "A missing group the live feed may still deliver is waited for at most one second ... until the track ended." (two sentences) with:
 
@@ -243,12 +243,12 @@ Rewrites:
   > | `origin::Consumer::routed(path)`, then `request_broadcast(path)` | `follow(path, None)?.available().await` |
   > | `origin::Consumer::routed(path)` to read the `Route` | `announced()`, keeping the `announce::Event::Present` whose `prefix` is the path |
   >
-  > `request(path, identity)` resolves one publisher identity. It owns the discovery of its path and retries as the routes covering the path change, so it no longer fails at once when no route covers the path yet: it fails with `Error::Unroutable` only once discovery has synced with no covering route.
+  > `request(path, identity)` resolves one publisher identity. It owns the discovery of its path and retries as the routes covering the path change, so it no longer fails at once when no route covers the path yet: it fails with `Error::Stream(StreamError::Unroutable)` only once discovery has synced with no covering route.
   > Drop a `routed` wait or an `announced()` stream held only so a request could resolve.
   > A selected handler's explicit refusal, including a dropped `origin::Request`, is final; a request no longer waits for the routes to move after one.
   > `follow(path, identity)` returns an `origin::Following`, whose `available()` yields the broadcast each identity serving the path in turn.
   > `Requesting` is the owned task `request` returns: `Requesting::is_queued` is gone, and `poll_ok` takes `&mut self`.
-  > A route updated to another identity refuses the requests its handler still holds with `Unroutable`.
+  > A route updated to another identity refuses the requests its handler still holds with `StreamError::Unroutable`.
 
 - "Request handlers are `requests()` ([#6752](https://github.com/moq-dev/moq/pull/6752))": the origin half is overturned ([#7806](https://github.com/moq-dev/moq/pull/7806), [#8292](https://github.com/moq-dev/moq/pull/8292)). Replace its body with:
   > Rename `broadcast::Producer::dynamic()`, `track::Producer::dynamic()`, and `track::Request::dynamic()` to `requests`, and their handles `broadcast::Dynamic` and `track::Dynamic` to `broadcast::Requests` and `track::Requests`.
@@ -433,11 +433,9 @@ Rewrites:
 
 - "IETF whole-group FETCH answers name the requested group ([#6199](https://github.com/moq-dev/moq/issues/6199))": drafts 14 through 17 are gone. Replace "On moq-transport drafts 14 through 18" with "On moq-transport draft 18".
 
-- "Ranges filter each subscriber's reads (#5929)": `set_groups` is `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138)). Replace its last sentence with:
-  > Once a track finishes, a subscriber with nothing left under its `with_range` cap ends rather than waiting for the cap to rise; raise it before the track finishes to read past it.
+- "Ranges filter each subscriber's reads (#5929)": drop its last sentence. `set_groups` became `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138)), which is crate-private since [#10682](https://github.com/moq-dev/moq/pull/10682).
 
-- "`largest()` reports only upstream state, within a reader's `set_groups` bounds": `set_groups` is `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138)). Rename the heading to "`largest()` reports only upstream state, within a reader's `with_range` bounds", replace each `set_groups` in the body with `with_range`, and replace the last line with:
-  > To read the track's edge from a capped reader, lift the cap with `with_range(floor..)` first.
+- "`largest()` reports only upstream state, within a reader's `set_groups` bounds": rename the heading to "`largest()` reports only upstream state" and drop the `set_groups` bounds from the body: `set_groups` became `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138)), which is crate-private since [#10682](https://github.com/moq-dev/moq/pull/10682).
 
 - "A client session asks only about what its readers watch (#6165)": `origin::Producer::peer()` and `upstream()` are `with_link(origin::Link::Peer)` and `with_link(origin::Link::Upstream)` ([#6470](https://github.com/moq-dev/moq/pull/6470)). Replace "a client fed into a `Producer::peer` or `Producer::upstream` handle" with "a client fed into an origin handle `with_link(origin::Link::Peer)` or `with_link(origin::Link::Upstream)`", and "should feed its client session `origin.upstream()` (or `peer()`)" with "should feed its client session `origin.with_link(origin::Link::Upstream)` (or `Link::Peer`)".
 
@@ -470,6 +468,8 @@ Rewrites:
 
 - "Broadcast `abort` is removed (#4152)": `broadcast::Dynamic` is `broadcast::Requests` ([#6752](https://github.com/moq-dev/moq/pull/6752)). Replace "`closed()` on `Consumer` and `Dynamic` returns `()`" with "`closed()` on `broadcast::Consumer` and `broadcast::Requests` (was `Dynamic`) returns `()`".
 
+- Error variants [#10682](https://github.com/moq-dev/moq/pull/10682) folded: in the `## Unreleased` text, write `Error::TimestampMismatch` as `Error::Stream(StreamError::TimestampMismatch)` (the `rescale` note and the untimed-track subscribe note), `Error::Unroutable` as `Error::Stream(StreamError::Unroutable)` (the `Prepared` publish note and the `request(path, instance)` note), and `Error::NavigationSegment` as `Error::Path(path::Error::Navigation)`.
+
 ### Missing notes
 
 #### Groups are keyed by their start and created from their first frame ([#8638](https://github.com/moq-dev/moq/pull/8638), [#9848](https://github.com/moq-dev/moq/pull/9848), [#9967](https://github.com/moq-dev/moq/pull/9967))
@@ -492,9 +492,9 @@ group.finish()?;
 ```
 
 To stream a large first frame, `track::Producer::{append_frame, create_frame}` take a `frame::Info` and return a `frame::Producer`, whose `finish` hands back the group.
-Starts strictly increase along `append_group`: one at or below a held group's start fails with `Error::TimestampMismatch`, and it skips every start below it the producer never created. `create_group` may create out of order, and replaces a group already at that start; `claim_group(frame)` creates it unless a live group holds the start, returning `None` then. Neither says anything about the gaps they leave: declare one with `skip_groups(range)` or `drop_groups(range)`, or serve it from a `requests()` handler. Creating a skipped start fails with `Error::Skipped`.
+Starts strictly increase along `append_group`: one at or below a held group's start fails with `Error::Stream(StreamError::TimestampMismatch)`, and it skips every start below it the producer never created. `create_group` may create out of order, and replaces a group already at that start; `claim_group(frame)` creates it unless a live group holds the start, returning `None` then. Neither says anything about the gaps they leave: declare one with `skip_groups(range)` or `drop_groups(range)`, or serve it from a `requests()` handler. Creating a skipped start fails with `Error::Skipped`.
 A scale-less track (no `timescale`) has no time: pass `Timestamp::unscaled(key)` as each frame's timestamp, every frame of a group carrying its group's key, with keys increasing as sequences did.
-`Error::Unsupported` now resets a moq-lite stream with the new `NOT_SUPPORTED` code (`0x30`, `StreamError::NotSupported`) instead of `INTERNAL`; an older peer reads it as an unknown code.
+`Error::Stream(StreamError::NotSupported)` now resets a moq-lite stream with the new `NOT_SUPPORTED` code (`0x30`, `StreamError::NotSupported`) instead of `INTERNAL`; an older peer reads it as an unknown code.
 
 `Timestamp` changes:
 
@@ -505,25 +505,28 @@ A scale-less track (no `timescale`) has no time: pass `Timestamp::unscaled(key)`
 
 #### A group's timestamps never decrease ([#9794](https://github.com/moq-dev/moq/pull/9794))
 
-Writing a timed frame below its group's previous frame fails with `Error::TimestampMismatch`. Stamp frames in decode order: a stream with B-frames stamps decode time and carries presentation time in its payload. `group::Producer::latest()` returns the highest timestamp written so far.
+Writing a timed frame below its group's previous frame fails with `Error::Stream(StreamError::TimestampMismatch)`. Stamp frames in decode order: a stream with B-frames stamps decode time and carries presentation time in its payload. `group::Producer::latest()` returns the highest timestamp written so far.
 
 #### `track::Position` is built with constructors ([#8638](https://github.com/moq-dev/moq/pull/8638), [#8931](https://github.com/moq-dev/moq/pull/8931))
 
 `track::Position` is `#[non_exhaustive]`: replace a `Position { group, frame }` literal with `Position::new(group, frame)`, or `Position::group(group)` for a group's first frame.
 `Position::after`, `after_group`, and `group_end` are removed: `after(g, f)` is `Position::new(g, f + 1)`, and `after_group(g)` is `Position::group(g + 1)`.
-`group_end()` bounded a reader's groups; pass `..g` to `with_range` where it gave `Bound::Excluded(g)` (frame 0), else `..=g`.
+`group_end()` bounded a reader's groups; end the subscription's range at the last group to read (`Range::with_end`) instead.
 
-#### `set_groups` and `set_frames` are `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138))
+#### `set_groups` is removed and `set_frames` is `with_range` ([#6138](https://github.com/moq-dev/moq/pull/6138))
 
-`track::Subscriber::set_groups` and `track::Ordered::set_groups` are replaced by the consuming `track::Subscriber::with_range(range) -> Self`, and `group::Consumer::set_frames` by `group::Consumer::with_range`. Rebind the reader, and bound an ordered read on its subscriber before calling `ordered()`.
-Both bounds now assign: an omitted start is group 0, where `set_groups` kept the floor, so pass the floor you want to keep. To lift a capped reader's cap, use `with_range(floor..)` (was `set_groups(..)`).
+`track::Subscriber::set_groups` and `track::Ordered::set_groups` are removed; nothing public narrows a reader in place ([#10682](https://github.com/moq-dev/moq/pull/10682) made their `with_range` replacement crate-private). To skip groups below a floor, filter `group.start` in the read loop, which keeps the subscription's live range and age budget; set the subscription's `ranges` (`update`) only to change what is requested, such as asking for history. `group::Consumer::set_frames` is `group::Consumer::with_range`.
 
 ```rust
 // Before
 subscriber.set_groups(5..);
 // After
-let subscriber = subscriber.with_range(5..);
-let ordered = subscriber.with_range(5..).ordered();
+while let Some(group) = subscriber.recv_group().await? {
+	if group.start < 5 {
+		continue;
+	}
+	// ...
+}
 ```
 
 #### A backlog is read newest first ([#9529](https://github.com/moq-dev/moq/pull/9529))
@@ -550,7 +553,7 @@ group.finish()?;
 #### `track::Producer::abort_unused` is gone ([#9550](https://github.com/moq-dev/moq/pull/9550))
 
 `track::Producer::abort_unused(err)`, which aborted a track nobody used and handed the producer back otherwise, is removed, and nothing replaces its conditional abort: a reader may join between an idle notification and the drop. Where delivery must continue uninterrupted, keep the producer and pause work while `demand()` reports it unwanted. Otherwise drop the producer, and delete the `Err(producer)` retry loop.
-Dropping the last `track::Producer` without a finish now ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`. While a reader still wants a track a request served, the broadcast's live `requests()` handler is asked for it again and its open groups end with `Error::Old`; a track `create_track` made, or one with no handler, ends the reader with `Error::Dropped` (`Error::Unroutable` once its broadcast closed).
+Dropping the last `track::Producer` without a finish now ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`. While a reader still wants a track a request served, the broadcast's live `requests()` handler is asked for it again and its open groups end with `Error::Old`; a track `create_track` made, or one with no handler, ends the reader with `Error::Dropped` (`Error::Stream(StreamError::Unroutable)` once its broadcast closed).
 A re-requested track accepted with an `Info` other than the one it was first accepted with aborts with `Error::MalformedTrack`.
 
 #### A track's request handler serves runs of missed groups ([#6171](https://github.com/moq-dev/moq/pull/6171), [#8017](https://github.com/moq-dev/moq/pull/8017), [#9228](https://github.com/moq-dev/moq/pull/9228))
@@ -589,7 +592,7 @@ Scopes are path prefixes, not wildcard patterns. `moq_net::{Pattern, Patterns, I
 
 - `origin::{Producer, Consumer}::scope(root, &prefixes)` takes `&Prefixes`, and `allowed()` returns `Prefixes`. For a shape a prefix cannot express, such as `*/camera` or `**/*.chat`, a discovery scope can use the enclosing prefix and filter `announce.prefix` yourself; an authorization scope must list each authorized prefix instead, since the enclosing prefix grants requests and publishing on its whole subtree.
 - `announce::Announce` has no `captures`: derive what they held from `announce.prefix`.
-- `Error::InvalidPath` is a unit variant, for a path holding `*`, and no longer carries an `InvalidPattern`.
+- A path holding `*` fails with `Error::Path(path::Error::Wildcard)`, which carries no `InvalidPattern`.
 - `stats::Config::with_exclude` takes a `Prefix`, and `stats::Config::exclude` is `Prefixes`.
 - `request` and `follow` refuse a path whose rooted form exceeds 32 segments with `Error::BoundsExceeded`.
 
@@ -708,7 +711,7 @@ A reader of the old names reads `announces_started` / `announces_ended`, `broadc
 
 A group copy keeps its newest 32 MiB, less under cache pressure, and sheds whole frames from its front to stay there, instead of aborting the group with `GroupTooLarge` once it passes a size limit.
 A reader that reaches a shed frame gets `Error::Evicted`, unless the track's `track::Requests` handler serves it a flight; treat it as the loss of that group.
-`GroupTooLarge` remains only for a write that shedding cannot make room for, and a frame declaring more than 32 MiB is `Error::FrameTooLarge`.
+`GroupTooLarge` remains only for a write that shedding cannot make room for, and a frame declaring more than 32 MiB is `Error::Stream(StreamError::FrameTooLarge)`.
 `group::MAX_GROUP_FRAMES` and `group::MAX_CACHE_BYTES` are removed; keep your own limit if you used them.
 
 #### `time::Instant` is `kio::clock::Instant` ([#5681](https://github.com/moq-dev/moq/pull/5681), [#7027](https://github.com/moq-dev/moq/pull/7027), [#8220](https://github.com/moq-dev/moq/pull/8220))
@@ -778,7 +781,7 @@ No open decision came up for these packages.
 
 ## Notes for the cut
 
-- Several entries now describe the same subject as a Missing note, and the cut should keep them adjacent: "Subscriptions are ranges", "A backlog is read newest first", and "`set_groups` and `set_frames` are `with_range`"; "Groups are keyed by their start...", "A timed track never rewinds", "A replacement track keeps its group starts moving forward", and "`track::Position` is built with constructors"; "Datagrams are their own track kind" and "A track is timed or untimed".
+- Several entries now describe the same subject as a Missing note, and the cut should keep them adjacent: "Subscriptions are ranges", "A backlog is read newest first", and "`set_groups` is removed and `set_frames` is `with_range`"; "Groups are keyed by their start...", "A timed track never rewinds", "A replacement track keeps its group starts moving forward", and "`track::Position` is built with constructors"; "Datagrams are their own track kind" and "A track is timed or untimed".
 - Every code block in the corrections and notes was written against HEAD source but not compiled (the brief forbids builds); the cut's compile-check must cover them, especially the fills loop (`spawn` is a placeholder for the caller's executor) and the moq-pattern table.
 - Pending m2 work will overturn parts of this: `quest/m2/api-audit/net-and-clock.md` plans `moq_net::time` -> `moq_net::clock` (touches "`time::Instant` is `kio::clock::Instant`", "Stats reports take the time"), `Versions::all()` -> `default()`/`stable()` (touches the drafts entry and the `Version` bullets), collapsing flat duplicate `Error` variants (touches "`Error::SessionClosed` and ...", "Transport failures keep their meaning"), and moving `server::Admission` to moq-tokio. The delta pass should recheck those entries.
 - Stale doc comments seen on HEAD (not migration items): `frame::Frame`'s doc says "an optional timestamp"; `track::Producer::append_group`'s doc says "Datagram sequences name no cached content", which #9965 removed; `origin::Consumer::covering()`'s doc cites a `**/*.chat` scope, which #9800 removed.

@@ -281,11 +281,7 @@ fn filled_track(n: usize, payload: &Bytes) -> TrackCtx {
 
 /// Request the full cache window instead of the default live edge.
 fn replay() -> track::Subscription {
-	track::Subscription::default().with_ranges([track::Range {
-		start: track::Start::Time(0),
-		end: None,
-		..Default::default()
-	}])
+	track::Subscription::default().with_ranges([track::Range::from(track::Start::Time(0))])
 }
 
 /// Drain N cached groups from a track, in arrival order and in key order.

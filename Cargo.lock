@@ -3745,9 +3745,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41706b37d68caad3089cbe775f17a701d1a23f90e3d9ee9b4eccbc208ed7b09f"
+checksum = "480fa34e86c15165c37f393a95bcfc295b31a31a9fae4205b72981f7bad05570"
 dependencies = [
  "byteorder",
  "bytes",
@@ -3909,9 +3909,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libcrux-hacl-rs"
-version = "0.0.6"
+version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27ce64ead37fc67c1039fdbcf1e8c97044e6a644cb3d1f79060b5c9ac8fdfe0a"
+checksum = "762189c1588b1b79ebd035cb7685d9c4eb5ecf4a8cd39806e33f3850ac25bc8c"
 dependencies = [
  "libcrux-macros",
 ]
@@ -3928,9 +3928,9 @@ dependencies = [
 
 [[package]]
 name = "libcrux-poly1305"
-version = "0.0.7"
+version = "0.0.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d727ee28ee0d5d2661daa5f2f47965cd3489a0ac9130f3410e95632a98b12e49"
+checksum = "095f778be28b50af4c32887b31c8cc1911c8cd3cb3d51529232f17434cb90c20"
 dependencies = [
  "libcrux-hacl-rs",
  "libcrux-macros",
@@ -7054,9 +7054,9 @@ dependencies = [
 
 [[package]]
 name = "rind"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37c47315f463b429601c472ac6c72bcf2c08d28ac580c8c62d1ad01520cdc9e3"
+checksum = "dc8cb87a3726642d42df517cd0e805eff1a068457c088feefa26977a72d66c80"
 dependencies = [
  "cfg-if",
  "curve25519-dalek",
@@ -7070,9 +7070,9 @@ dependencies = [
 
 [[package]]
 name = "rind-dimpl"
-version = "0.9.4"
+version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bca34ca941a4e90add34ef2406621d3186d5541739e836d1b11e413a9fda1165"
+checksum = "765c7afec49708d6a05f75236da3a7d6f86d93407f48638b0c8a57b7b722b3b4"
 dependencies = [
  "dimpl",
  "rind",
@@ -7082,9 +7082,9 @@ dependencies = [
 
 [[package]]
 name = "rind-jsonwebtoken"
-version = "12.0.0"
+version = "12.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa4ac196c985df853725ea645f312e67527f1f0dd1c1c778505f6285d16c87c2"
+checksum = "80cdf0a27afbb4de1ecaafa5c5b19de2fd6fa6d22435155e2707727cb038c0a4"
 dependencies = [
  "jsonwebtoken",
  "pkcs1",
@@ -7093,9 +7093,9 @@ dependencies = [
 
 [[package]]
 name = "rind-object-store"
-version = "0.14.4"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e279db0268fdfc367fbaf6b2461ea8f3297a6c3be5c787589f2ea449edde4d27"
+checksum = "7a82eee99235c3555af1a36a8b909283e31541acff3fe3c810cc9bd4edcb6e31"
 dependencies = [
  "object_store",
  "rind",
@@ -7104,9 +7104,9 @@ dependencies = [
 
 [[package]]
 name = "rind-rcgen"
-version = "0.14.4"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35e88d489b252c7edd6eba45ffa31cc84e339ef0a53ae5d3f70e3b3c3e6825f8"
+checksum = "c2712769762eae30d8479d0794ce0df630df045a76bf217cff650812bb40d432"
 dependencies = [
  "base64ct",
  "rcgen",
@@ -7117,9 +7117,9 @@ dependencies = [
 
 [[package]]
 name = "rind-rustls"
-version = "0.23.4"
+version = "0.23.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a78b5c3eb25a6779b4aa9c5cc80a93e50481a807d262f305c84d3b78ea1a107"
+checksum = "38b19d940aad4f3d9a11dd3180ead5956ece560c67347ab7cca7b23e85d95a66"
 dependencies = [
  "rind",
  "rustls",
@@ -7127,9 +7127,9 @@ dependencies = [
 
 [[package]]
 name = "rind-str0m"
-version = "0.25.3"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9daa2a89a616cba20b4d5007c25ef3e1328d5abc1c9c32c54c675f1e63d7ab77"
+checksum = "b91c678c359bd19bd46b662c19410aa3bafc1671107eccefb36b2752e6bbee93"
 dependencies = [
  "dimpl",
  "rcgen",
@@ -8287,9 +8287,9 @@ dependencies = [
 
 [[package]]
 name = "str0m"
-version = "0.25.0"
+version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "357c7e453c033c8bb59e912312f9f9ff07c2a9ce7268bcb94f0c828a5b47e58f"
+checksum = "83d8ae460e1e5b327b60abc80ac8ef9c97f0ed8148d92df4c6e1294d9b8a58e0"
 dependencies = [
  "arrayvec",
  "base64ct",
@@ -10513,6 +10513,7 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "reqwest",
+ "rind",
  "rustix 1.1.6",
  "rustls",
  "semver",

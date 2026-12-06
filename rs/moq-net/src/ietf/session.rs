@@ -1874,7 +1874,7 @@ mod tests {
 		);
 		let err = stop_on_error(&mut reader, Err(SessionError::ProtocolViolation.into())).unwrap_err();
 		assert_eq!(SessionError::from(&err), SessionError::ProtocolViolation);
-		assert!(stop_on_error(&mut reader, Err(Error::Unsupported)).is_ok());
+		assert!(stop_on_error(&mut reader, Err(Error::Stream(StreamError::NotSupported))).is_ok());
 		// A malformed property overflows too, but costs only its stream.
 		assert!(stop_on_error(&mut reader, Err(Error::Decode(DecodeError::BoundsExceeded))).is_ok());
 	}

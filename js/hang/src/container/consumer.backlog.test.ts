@@ -36,7 +36,7 @@ async function play(
 	backlog: (group: number) => boolean,
 	observing = false,
 ): Promise<[number, number]> {
-	const track = new Track.Producer("audio").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const subscription = within(Duration.millis(2000));
 	const consumer = new Consumer(track.subscribe(subscription), {
 		format: new Format("audio"),
@@ -140,7 +140,7 @@ test("late groups dropped from the start hold no join open", async () => {
  * `largest` says when asked. Its feed owes every key from `from`, as a session's would.
  */
 function joining(from: bigint, largest: () => bigint | Promise<bigint>) {
-	const track = new Track.Producer("audio").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	track.requests();
 	const subscriber = track.subscribe(within(Duration.millis(2000)));
 	subscriber.withRange({ start: { included: from } });
@@ -309,7 +309,7 @@ test("a gap given up before the join's boundary is known still tells the estimat
 test("a range capped below the largest still delivers", async () => {
 	// The track holds groups 0 to 5, and the subscriber's range ends before 3, so it never reports a
 	// largest: the consumer reports no backlog, but delivers what it can read.
-	const track = new Track.Producer("audio").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
+	const track = new Track.Producer("audio", { timescale: Time.Timescale.MICRO, maxAge: null });
 	for (let sequence = 0; sequence <= 5; sequence++) {
 		const group = hooks.createEmpty(track, BigInt(sequence));
 		const media = sequence * 20;

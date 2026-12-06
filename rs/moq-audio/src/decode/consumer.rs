@@ -838,7 +838,9 @@ impl Consumer {
 			match read {
 				// A scale-less track carries group keys, not times, so there is nothing to place.
 				Some(Ok(Some(Encoded::Frame { frame, .. }))) if frame.timestamp.scale().is_none() => {
-					self.ended = Some(Some(moq_net::Error::TimestampMismatch.into()));
+					self.ended = Some(Some(
+						moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into(),
+					));
 				}
 				Some(Ok(Some(read))) => {
 					// The estimator times arrivals, so it learns of a declared silence as the

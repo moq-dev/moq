@@ -3058,24 +3058,15 @@ struct GroupTrack {
 
 impl GroupTrack {
 	fn span(&self, first: u64, last: u64) -> Span {
-		let (range, keys) = if self.timed {
-			let range = moq_net::track::Range {
-				start: moq_net::track::Start::Time(first),
-				end: Some(last),
-				order: moq_net::track::Order::Ascending,
-				..Default::default()
-			};
-			(range, None)
-		} else {
-			// A legacy upstream may replay extra retained groups through the shared feed.
-			// The local reader takes only the requested sequence span.
-			// A live budget here would expire a group while the indexer waits out a gap after it.
-			(moq_net::track::Range::ALL, Some(first..=last))
-		};
+		// A scale-less track reads `Start::Time` as a bare group key, so one bounded range serves
+		// both kinds; it also filters what a legacy upstream replays through the shared feed. No
+		// live budget: it would expire a group while the indexer waits out a gap after it.
+		let range = moq_net::track::Range::from(moq_net::track::Start::Time(first))
+			.with_end(last)
+			.with_order(moq_net::track::Order::Ascending);
 		let subscription = moq_net::track::Subscription::default().with_ranges([range]);
 		Span::Subscribing {
 			pending: self.track.subscribe(subscription).into_inner(),
-			keys,
 		}
 	}
 
@@ -3173,10 +3164,7 @@ impl InitRead {
 	reason = "one per segment request, and the reading variant is the working state"
 )]
 enum Span {
-	Subscribing {
-		pending: moq_net::track::Subscribing,
-		keys: Option<std::ops::RangeInclusive<u64>>,
-	},
+	Subscribing { pending: moq_net::track::Subscribing },
 	Reading(moq_net::track::Ordered),
 }
 
@@ -3193,13 +3181,9 @@ impl Span {
 			true => Ok(Err(err)),
 			false => Err(err.into()),
 		};
-		if let Self::Subscribing { pending, keys } = self {
+		if let Self::Subscribing { pending } = self {
 			match ready!(pending.poll_ok(waiter)) {
 				Ok(subscriber) => {
-					let subscriber = match keys.take() {
-						Some(keys) => subscriber.with_range(keys),
-						None => subscriber,
-					};
 					*self = Self::Reading(subscriber.ordered());
 				}
 				Err(err) => return Poll::Ready(unservable(err)),

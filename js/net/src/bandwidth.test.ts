@@ -13,7 +13,7 @@ function want(id: number, priority: number, max: number): Want {
 }
 
 function track(priority: number): TrackProducer {
-	return new TrackProducer("t").accept({ priority });
+	return new TrackProducer("t", { priority });
 }
 
 test("strict priority fills the top tier first", () => {

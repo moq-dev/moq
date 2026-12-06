@@ -10,7 +10,7 @@ Rust fix is a one-to-one diff in JS and one fixture table checks both.
 
 ## Plan
 
-Found 2026-11-14 by the [feature review](/quest/m3/release/feature-review.md).
+Found 2026-11-14 by the [feature review](https://github.com/moq-dev/moq/pull/8764).
 The lifecycle is kept three times: `Reconnect` (`rs/moq-net/src/reconnect.rs`),
 moq-tokio's `Lifecycle::Live { migrating, predecessor }`
 (`rs/moq-tokio/src/connection.rs`), and about ten private fields in

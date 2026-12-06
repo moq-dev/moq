@@ -376,7 +376,7 @@ async fn an_include_rendition_whose_broadcast_failed_is_not_listed() {
 		.await
 		.expect("the binding never asked")
 		.unwrap()
-		.reject(moq_net::Error::Unroutable);
+		.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	let listed = master(&server, &format!("@{root_url}/video/same"), true).await;
 	assert!(!listed.contains("include/"), "{listed}");

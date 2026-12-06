@@ -997,7 +997,7 @@ mod hop_tests {
 		] {
 			let res = subscribe_across(values.clone()).await;
 			assert!(
-				matches!(res, Err(crate::Error::UnsupportedExtension)),
+				matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
 				"{values:?}: {res:?}"
 			);
 		}
@@ -1019,7 +1019,10 @@ mod hop_tests {
 			.await;
 			match ok {
 				true => assert!(res.is_ok(), "{timescale}: {res:?}"),
-				false => assert!(matches!(res, Err(crate::Error::Unsupported)), "{timescale}: {res:?}"),
+				false => assert!(
+					matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
+					"{timescale}: {res:?}"
+				),
 			}
 		}
 	}
@@ -1048,7 +1051,7 @@ mod hop_tests {
 			match ok {
 				true => assert!(res.is_ok(), "{refresh:?} {value}: {res:?}"),
 				false => assert!(
-					matches!(res, Err(crate::Error::Unsupported)),
+					matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
 					"{refresh:?} {value}: {res:?}"
 				),
 			}
@@ -1064,7 +1067,10 @@ mod hop_tests {
 			let res = subscribe_across((0..count as u64).map(|i| property(0x40 + 2 * i, 1)).collect()).await;
 			match ok {
 				true => assert!(res.is_ok(), "{count}: {res:?}"),
-				false => assert!(matches!(res, Err(crate::Error::Unsupported)), "{count}: {res:?}"),
+				false => assert!(
+					matches!(res, Err(crate::Error::Stream(crate::StreamError::NotSupported))),
+					"{count}: {res:?}"
+				),
 			}
 		}
 	}
@@ -1206,7 +1212,7 @@ mod hop_tests {
 			let mut rewound = track.append_group(Frame::new(ts(200), b"frame".to_vec())).unwrap();
 			assert!(matches!(
 				rewound.write_frame(Frame::new(ts(50), b"frame".to_vec())),
-				Err(crate::Error::TimestampMismatch)
+				Err(crate::Error::Stream(crate::StreamError::TimestampMismatch))
 			));
 			drop(sessions);
 		}

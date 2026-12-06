@@ -17,7 +17,7 @@ const sweep = [1, 32, 1024, 8192].filter(
 const timed = 256;
 
 function measure(ranges: number, drops: number): number {
-	const producer = new Producer("bench").accept({ timescale: Timescale.MILLI, maxAge: null });
+	const producer = new Producer("bench", { timescale: Timescale.MILLI, maxAge: null });
 	// Every other group, so no two ranges merge into one run, and one open range past them all so
 	// the reader never settles.
 	const spans: Range[] = Array.from({ length: ranges }, (_, range) => {

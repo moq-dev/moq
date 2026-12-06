@@ -6,7 +6,7 @@ import type * as announce from "../announced.ts";
 import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
@@ -1303,9 +1303,9 @@ test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_2
 					const group = await ordered.nextGroup();
 					expect(group?.start).toBe(key);
 					if (!group) throw new Error("missing prefix group");
-					expect(await group.readString()).toBe("object 0");
-					expect(await group.readString()).toBe("object 0");
-					expect(await group.readString()).toBeUndefined();
+					expect(await group.readFrame().then(frameText)).toBe("object 0");
+					expect(await group.readFrame().then(frameText)).toBe("object 0");
+					expect(await group.readFrame().then(frameText)).toBeUndefined();
 				}
 			} finally {
 				ordered.close();
@@ -1535,7 +1535,7 @@ test("a clear FIRST_OBJECT at object 0 is the whole group", async () => {
 	const group = await track.ordered().nextGroup();
 	expect(group?.start).toBe(3n);
 	if (!group) return;
-	expect(await group.readString()).toBe("object 0");
+	expect(await group.readFrame().then(frameText)).toBe("object 0");
 	expect(group.frameCount).toBe(2);
 
 	track.close();
@@ -1561,7 +1561,7 @@ test("an END_OF_GROUP status on a marked stream finishes the group", async () =>
 	expect(group?.start).toBe(3n);
 	if (!group) return;
 	for (let i = 0; i < 5; i++) {
-		expect(await group.readString()).toBe("object 0");
+		expect(await group.readFrame().then(frameText)).toBe("object 0");
 	}
 	expect(await group.readFrame()).toBeUndefined();
 	expect(await group.closed).toBeNull();
@@ -1803,7 +1803,7 @@ test("every object in a chunk reaches the reader before it wakes", async () => {
 
 	const group = await track.ordered().nextGroup();
 	if (!group) throw new Error("no group");
-	expect(await group.readString()).toBe("object 0");
+	expect(await group.readFrame().then(frameText)).toBe("object 0");
 	expect(group.frameCount).toBe(10);
 
 	await handled;
@@ -1863,7 +1863,7 @@ test("object extension limit accepts 64 KiB and stops one byte over before readi
 				expect(stop.mock.calls).toEqual([]);
 				const group = await track.ordered().nextGroup();
 				expect(group?.frameCount).toBe(first ? 1 : 2);
-				expect(await group?.readString()).toBe("*");
+				expect(await group?.readFrame().then(frameText)).toBe("*");
 			} else {
 				expect(stop).toHaveBeenCalledTimes(1);
 				const err = stop.mock.calls[0][0];

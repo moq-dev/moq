@@ -1151,7 +1151,7 @@ impl Publish {
 		let TrackRequest { children, request, .. } = self.track_request.remove(request).ok_or(Error::NotFound)?;
 		// Refused rather than accepted and released, so its reader learns the broadcast left.
 		if children.is_closed() {
-			request.reject(moq_net::Error::Unroutable);
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 			return Err(Error::BroadcastNotFound);
 		}
 		let raw = Kept {
@@ -1215,7 +1215,9 @@ impl Publish {
 	/// Reject a track request, failing every subscriber waiting on it with `error_code`.
 	pub fn track_request_abort(&mut self, request: Id, error_code: u16) -> Result<(), Error> {
 		let request = self.track_request.remove(request).ok_or(Error::NotFound)?;
-		request.request.reject(moq_net::Error::App(error_code));
+		request
+			.request
+			.reject(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
 		Ok(())
 	}
 
@@ -1784,7 +1786,7 @@ mod children_tests {
 			let read = kio::clock::timeout(TIMEOUT, reader.recv_group()).await;
 			assert!(matches!(
 				read.expect("the track carried on"),
-				Err(moq_net::Error::Unroutable)
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 			));
 		}
 		assert!(matches!(state.publish.track_finish(track), Err(Error::TrackNotFound)));
@@ -1822,7 +1824,7 @@ mod children_tests {
 		let read = kio::clock::timeout(TIMEOUT, reader.recv_group()).await;
 		assert!(matches!(
 			read.expect("the track carried on"),
-			Err(moq_net::Error::Unroutable)
+			Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 		));
 	}
 
@@ -1849,7 +1851,7 @@ mod children_tests {
 			let read = kio::clock::timeout(TIMEOUT, reader.recv_group()).await;
 			assert!(matches!(
 				read.expect("the track carried on"),
-				Err(moq_net::Error::Unroutable)
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 			));
 		}
 		let json = serde_json::Value::Null;
@@ -2124,7 +2126,9 @@ impl Publish {
 	pub fn datagram_request_accept(&mut self, id: Id, info: moq_net::datagram::Info) -> Result<Id, Error> {
 		let request = self.datagram_request.remove(id).ok_or(Error::NotFound)?;
 		if request.children.is_closed() {
-			request.request.reject(moq_net::Error::Unroutable);
+			request
+				.request
+				.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 			return Err(Error::BroadcastNotFound);
 		}
 		let entry = Datagrams::new(request.request.accept(info), request.children.clone());
@@ -2136,7 +2140,7 @@ impl Publish {
 			.remove(id)
 			.ok_or(Error::NotFound)?
 			.request
-			.reject(moq_net::Error::App(code));
+			.reject(moq_net::Error::Stream(moq_net::StreamError::App(code)));
 		Ok(())
 	}
 

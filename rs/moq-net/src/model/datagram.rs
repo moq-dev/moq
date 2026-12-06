@@ -105,7 +105,7 @@ pub struct Info {
 	/// Units per second of each datagram's timestamp, or `None` for a track without one.
 	///
 	/// A track is all timed or all untimed: a write that doesn't match is refused with
-	/// [`Error::TimestampMismatch`].
+	/// [`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch).
 	pub timescale: Option<Timescale>,
 	/// The publisher's priority for this track, higher first, defaulting to 0. It breaks
 	/// ties between subscriptions of equal subscriber priority.
@@ -128,14 +128,16 @@ impl Info {
 	/// `timestamp` at this track's [`timescale`](Self::timescale).
 	///
 	/// A track is all timed or all scale-less: a timestamp that doesn't match it, or one the
-	/// track's scale can't hold, is [`Error::TimestampMismatch`]. A writer that changes
+	/// track's scale can't hold, is [`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch). A writer that changes
 	/// state before its datagram reaches the track, such as encrypting it, rescales first so
 	/// a refused timestamp changes nothing.
 	pub fn rescale(&self, timestamp: Timestamp) -> Result<Timestamp> {
 		match (timestamp.scale(), self.timescale) {
-			(Some(_), Some(timescale)) => timestamp.convert(timescale).map_err(|_| Error::TimestampMismatch),
+			(Some(_), Some(timescale)) => timestamp
+				.convert(timescale)
+				.map_err(|_| Error::Stream(crate::StreamError::TimestampMismatch)),
 			(None, None) => Ok(timestamp),
-			_ => Err(Error::TimestampMismatch),
+			_ => Err(Error::Stream(crate::StreamError::TimestampMismatch)),
 		}
 	}
 
@@ -253,7 +255,7 @@ impl super::WeakEntry for Weak {
 /// Writes datagrams to a datagram track.
 ///
 /// Clones share the track. The track ends on [`Self::finish`], or the last producer dropping,
-/// which consumers see as [`Error::Dropped`], or [`Error::Unroutable`] once its broadcast
+/// which consumers see as [`Error::Dropped`], or [`StreamError::Unroutable`](crate::StreamError::Unroutable) once its broadcast
 /// closed.
 pub struct Producer {
 	name: Arc<str>,
@@ -323,7 +325,7 @@ impl Producer {
 	/// The same timestamp must always carry the same payload, and new content takes a fresh
 	/// one, as a group's start does; the track doesn't check, and delivers a repeat or an older
 	/// key, since datagrams are unordered. A timestamp that doesn't match the track's
-	/// [`timescale`](Info::timescale) is [`Error::TimestampMismatch`]. Keep payloads well under
+	/// [`timescale`](Info::timescale) is [`StreamError::TimestampMismatch`](crate::StreamError::TimestampMismatch). Keep payloads well under
 	/// the 1200-byte minimum path MTU: a hop drops a datagram that does not fit.
 	pub fn write(&mut self, datagram: Datagram) -> Result<()> {
 		self.push(datagram, None)
@@ -338,7 +340,7 @@ impl Producer {
 
 	fn push(&mut self, mut datagram: Datagram, wire: Option<u64>) -> Result<()> {
 		if datagram.payload.len() > MAX_PAYLOAD {
-			return Err(Error::FrameTooLarge);
+			return Err(Error::Stream(crate::StreamError::FrameTooLarge));
 		}
 		let mut state = self.state.lock();
 		state.closed()?;
@@ -453,7 +455,7 @@ impl Drop for Producer {
 		// Read before the track's lock, which the broadcast's precedes. A broadcast that went
 		// offline sends a reader to another route rather than leaving it on a dropped producer.
 		let err = match self.home.as_ref().is_some_and(|home| home.closing()) {
-			true => Error::Unroutable,
+			true => Error::Stream(crate::StreamError::Unroutable),
 			false => Error::Dropped,
 		};
 		let mut state = self.state.lock();
@@ -867,7 +869,7 @@ mod tests {
 		let mut consumer = timed.consume();
 		assert!(matches!(
 			timed.write(Datagram::new(seq(0), "x")),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(crate::StreamError::TimestampMismatch))
 		));
 		timed
 			.write(Datagram::new(Timestamp::from_secs(1).unwrap(), "x"))
@@ -880,7 +882,7 @@ mod tests {
 		let mut untimed = Info::default().produce("dg");
 		assert!(matches!(
 			untimed.write(Datagram::new(Timestamp::from_secs(1).unwrap(), "x")),
-			Err(Error::TimestampMismatch)
+			Err(Error::Stream(crate::StreamError::TimestampMismatch))
 		));
 		untimed.write(Datagram::new(seq(4), "x")).unwrap();
 	}
