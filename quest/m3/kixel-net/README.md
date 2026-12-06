@@ -1,0 +1,26 @@
+# Split mesh routing into kixel-net with MoQ as its multicast service
+
+## Goal
+
+Extract prefix-based mesh routing and multi-service link framing out of `moq-net` into a standalone open-source `kixel-net` layer below hop-by-hop MoQ (multicast) and native unicast streams and datagrams, so `moq-net` becomes a clean single-session MoQ library (including direct unannounced `SUBSCRIBE` against stock `moq-transport`) while Kixel owns the routed fabric and branding. Non-goals for this epic: migrating `kixel.ai`'s private trust, daemon, or apps; changing `0.22.0`; building warm-copy multicast routing; or adding `kixel-net` bindings to `moq-ffi`.
+
+## Plan
+
+Decided 2026-12-06 (maintainer, `/quest-plan`):
+- **Scope and target cycle:** ✅ full crate, API, and wire split targeting the `0.23` cycle in `m3` (wire quests wait for `phase = "wire"` after the `0.22.0` cut re-split) (rejected: crate-and-API-only split without `kixel-01-wip`; splitting wire work into `m4`; dropping the split).
+- **Repo and naming:** ✅ start `rs/kixel-net` and `js/kixel-net` (`@kixel/net`) inside the `moq-dev/moq` workspace and extract to a standalone public repo once the seam settles, using ALPN `kixel-01-wip` (rejected: creating a separate `kixel-ai/kixel-net` repo upfront; splitting `kixel-route` and `kixel-link` into separate crates upfront).
+- **Ownership and wire shape:** ✅ `moq-net` depends on `kixel-net` (never the reverse, so pure unicast apps pull in zero MoQ code and legacy `moq-lite-07` uses `kixel_net::route` as a library with no wire change), single ALPN `kixel-01-wip` with 0 extra RTTs via unified `SETUP` capability negotiation and partitioned stream types, and strip routing messages from `moq-lite-08-wip` (rejected: combined ALPNs like `kixel-01+moq-08`; skipping `moq-lite-08`).
+- **Unicast primitives and naming:** ✅ ship native hop-by-hop `stream` and `datagram` forwarding in `kixel-net`, `@kixel/net`, and `moq-relay`, keeping `stream` and `datagram` on the wire/API and reserving `kixel-tcp`/`kixel-udp` for higher-level TCP/UDP proxy layers (rejected: naming wire primitives `kixel-tcp`/`kixel-udp`; deferring unicast forwarding or `@kixel/net` JS).
+- **Bindings and legacy IETF extensions:** ✅ keep `moq-ffi` focused on MoQ (adapt to single-session `moq-net` only; defer `kixel-net` FFI), drop `moq-cluster`, drop the planned `draft-lcurley-moq-meta` extension, and drop `draft-lcurley-moq-socket` from IETF submission while keeping `draft-lcurley-moq-hidden` (rejected: exposing `kixel-net` in `moq-ffi` in `0.23`; keeping `moq-cluster` for `openmoq` interop; keeping `moq-meta` or `moq-socket`).
+
+This epic's own closing work, once all children merge:
+- End-to-end mixed-version cluster and multi-service acceptance tests over real sessions: a `0.22` (`moq-lite-07`) relay peered with a `0.23` (`kixel-01-wip`) relay carrying simultaneous MoQ multicast fan-out, concurrent slow bulk `kixel-net` `stream` transfers (verifying zero media-cache eviction), unreliable `datagram` forwarding, and a direct unannounced `SUBSCRIBE` from a stock `moq-transport` edge client.
+- Delete `drafts/draft-lcurley-moq-socket.md` once `kixel-net` native `stream`/`datagram` forwarding ships and update `doc/` architecture, concept, relay, and Standards pages to present Kixel (`kixel-net`) as the routing/overlay layer and MoQ as its multicast arm (removing the `0.22` announcements-required caveat and `moq-cluster` docs).
+- Run `just check`, `just drafts check`, and `just test interop --all`.
+
+## Related
+
+- [Cluster routing](/quest/m3/cluster-routing/README.md) - route-layer behaviors that move under `rs/kixel-net`
+- [Cache-aware routing](/quest/m3/cache-routing/README.md) - multicast-only warm pulls layered on top of Kixel's cold route costs
+- [Route health](/quest/m3/route-health/README.md) - metadata-only standby failover on MoQ tracks
+- [Standards announcements note](/quest/m3/ietf-require-announcements-doc.md) - `0.22` caveat superseded by single-session `moq-net`

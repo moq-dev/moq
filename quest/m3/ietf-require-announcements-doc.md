@@ -13,3 +13,7 @@ Decided 2026-12-05 (maintainer, `/quest-import` of [#10674](https://github.com/m
 ## Closes
 
 - [#10674](https://github.com/moq-dev/moq/issues/10674)
+
+## Related
+
+- [Single-session moq-net](/quest/m3/kixel-net/single-session.md) - lifts this limitation for single-session clients in `0.23`
