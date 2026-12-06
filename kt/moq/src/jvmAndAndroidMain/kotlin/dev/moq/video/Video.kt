@@ -22,9 +22,39 @@ typealias EncoderInput = uniffi.moq.MoqVideoEncoderInput
 typealias EncoderOutput = uniffi.moq.MoqVideoEncoderOutput
 
 /**
- * What a [Consumer] delivers: an optional resize, a delay, and the decoder's surface (macOS only).
+ * Selects the decoder and configures what a [Consumer] delivers. On Raspberry Pi 4, automatic
+ * selection may pick the higher-latency V4L2 decoder. Set `backend` to [softwareBackend] to use
+ * OpenH264 for H.264.
  */
 typealias DecoderOutput = uniffi.moq.MoqVideoDecoderOutput
+
+/**
+ * A specific encoder or decoder backend: [hardwareBackend], [softwareBackend], or [namedBackend]. A
+ * null `backend` prefers a platform hardware codec, falling back to software.
+ */
+typealias Backend = uniffi.moq.MoqVideoBackend
+
+// Kotlin cannot reach a sealed class's subtypes through its typealias
+// (`Backend.Software` does not resolve), so these constructors keep callers
+// out of `uniffi.moq` for one argument.
+
+/**
+ * Hardware only; fails if none is available. On Android this means MediaCodec, whose preferred
+ * codec is a software one on a device without hardware for it, such as an emulator. A device with
+ * no codec for the stream at all fails.
+ */
+val hardwareBackend: Backend = uniffi.moq.MoqVideoBackend.Hardware
+
+/** Software only (OpenH264, H.264 only). */
+val softwareBackend: Backend = uniffi.moq.MoqVideoBackend.Software
+
+/**
+ * A specific backend these bindings compile: `"videotoolbox"` (macOS, iOS), `"mediafoundation"`
+ * (Windows), `"mediacodec"` (Android), `"vaapi"` / `"v4l2"` / `"nvenc"` for encoding / `"nvdec"`
+ * for decoding (Linux), or `"openh264"` (software, everywhere). Naming one this build lacks fails
+ * with a no-encoder or no-decoder error.
+ */
+fun namedBackend(name: String): Backend = uniffi.moq.MoqVideoBackend.Named(name)
 
 /** One raw picture with its presentation timestamp. */
 typealias Frame = uniffi.moq.MoqVideoFrame
@@ -37,33 +67,6 @@ typealias Codec = uniffi.moq.MoqVideoCodec
 
 /** A CPU pixel layout (I420 or RGBA). */
 typealias PixelFormat = uniffi.moq.MoqVideoPixelFormat
-
-/** The encoder backend: [autoEncoder], [hardwareEncoder], [softwareEncoder], or [namedEncoder]. */
-typealias EncoderBackend = uniffi.moq.MoqVideoEncoderBackend
-
-// Kotlin 2.0.21 cannot reach a sealed class's subtypes through its typealias
-// (`EncoderBackend.Software` does not resolve), so these constructors keep callers
-// out of `uniffi.moq` for one argument.
-
-/** Prefer a platform hardware encoder, falling back to software. */
-val autoEncoder: EncoderBackend = uniffi.moq.MoqVideoEncoderBackend.Auto
-
-/**
- * Hardware only; fails if none is available. On Android this means MediaCodec, whose preferred
- * encoder is a software one on a device without hardware for the codec, such as an emulator. A
- * device with no encoder for the codec at all fails.
- */
-val hardwareEncoder: EncoderBackend = uniffi.moq.MoqVideoEncoderBackend.Hardware
-
-/** Software only (openh264, H.264 only). */
-val softwareEncoder: EncoderBackend = uniffi.moq.MoqVideoEncoderBackend.Software
-
-/**
- * A specific backend these bindings compile: `"videotoolbox"` (macOS, iOS), `"mediafoundation"`
- * (Windows), `"mediacodec"` (Android), `"nvenc"` / `"vaapi"` (Linux), or `"openh264"` (software,
- * everywhere). Naming one this build lacks fails with a no-encoder error.
- */
-fun namedEncoder(name: String): EncoderBackend = uniffi.moq.MoqVideoEncoderBackend.Named(name)
 
 /** Input, codec settings, and publication ownership for a producer. */
 typealias ProducerOptions = uniffi.moq.MoqVideoProducerOptions
@@ -87,6 +90,7 @@ class Consumer private constructor(private val inner: uniffi.moq.MoqVideoConsume
             is MoqVideoRead.Frame -> ReadFrame(DecodedFrame(read.frame))
             is MoqVideoRead.Gap -> ReadGap(read.timestamp, read.duration)
             is MoqVideoRead.End -> ReadEnd(read.end)
+            MoqVideoRead.Unknown -> ReadUnknown
         }
 
     /** Cancel all current and future reads, which then throw [MoqException.Cancelled]. */
@@ -96,18 +100,19 @@ class Consumer private constructor(private val inner: uniffi.moq.MoqVideoConsume
     override fun close() = inner.close()
 
     companion object {
-        /** Subscribe to the catalog video rendition [id] and decode it. */
-        suspend fun subscribe(
-            broadcast: BroadcastConsumer,
-            id: String,
-            catalogVideo: dev.moq.media.Video,
-            output: DecoderOutput,
-        ): Consumer =
-            Consumer(uniffi.moq.MoqVideoConsumer.subscribe(broadcast, id, catalogVideo, output))
+        /** Subscribe to the catalog video rendition [config] names and decode it. */
+        suspend fun subscribe(broadcast: BroadcastConsumer, config: TrackConfig): Consumer =
+            Consumer(uniffi.moq.MoqVideoConsumer.subscribe(broadcast, config))
     }
 }
 
-/** One item a [Consumer] reads, in delivery order: [ReadFrame], [ReadGap], or [ReadEnd]. */
+/** A catalog video rendition, its ID, and how to decode and deliver it. */
+typealias TrackConfig = uniffi.moq.MoqVideoTrackConfig
+
+/**
+ * One item a [Consumer] reads, in delivery order: [ReadFrame], [ReadGap], [ReadEnd], or
+ * [ReadUnknown].
+ */
 sealed class Read
 
 /** A decoded picture; `close()` its frame promptly, since held frames stall the decoder. */
@@ -126,6 +131,9 @@ data class ReadEnd(
     /** Where the stopped encoder's media stops. */
     val end: Timestamp
 ) : Read()
+
+/** A kind of read this version cannot name yet; skip it. */
+data object ReadUnknown : Read()
 
 /**
  * One decoded picture, owning the decoder's surface until closed; [pixels] converts it to packed

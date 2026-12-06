@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { expect, spyOn, test } from "bun:test";
+import { Duration, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Echo as Schema } from "@moq/hang";
 import type * as Catalog from "@moq/hang/catalog";
@@ -9,10 +9,7 @@ import { Signal } from "@moq/signals";
 import { Broadcast } from "./broadcast.ts";
 import { checkName, Echo } from "./echo.ts";
 import type { Received } from "./feedback.ts";
-
-const flush = async (): Promise<void> => {
-	for (let i = 0; i < 5; i++) await yieldNow();
-};
+import { waitFor } from "./wait-for.test-util.ts";
 
 // A watched broadcast whose catalog the test sets directly.
 function watched(origin: Origin.Producer, name: string, catalog: Signal<Catalog.Root | undefined>): Broadcast {
@@ -42,14 +39,12 @@ function announced(origin: Origin.Producer): Set<string> {
 // Read the newest feedback report published at `path`.
 async function read(origin: Origin.Producer, path: string, clock: Manual): Promise<Schema.Snapshot | undefined> {
 	const request = origin.request(Path.from(path));
-	await flush();
-	const broadcast = request.active.peek();
+	const broadcast = await waitFor(request.active, (value) => value !== undefined);
 	if (!broadcast) throw new Error(`no feedback at ${path}`);
 	const consumer = new Json.Snapshot.Consumer<Schema.Snapshot>({
 		track: broadcast.track(Schema.TRACK),
 		schema: Schema.SnapshotSchema,
 	});
-	await flush();
 	await clock.advance(Duration.millis(1000));
 	const value = (await consumer.latest())?.value;
 	consumer.close();
@@ -76,33 +71,51 @@ test("publishes feedback where the catalog solicits it and follows the solicitat
 		broadcast,
 		origin,
 		name: "alice",
-		probe: { rtt: Duration.millis(20) },
+		probe: { rtt: Duration.millis(20), estimatedRecvRate: 3_000_000 },
+		// A viewer reports the rate it receives at, and not its own uplink's.
+		sample: { at: now(), bytesSent: 12, estimatedSendRate: 9_000_000, packetsLost: 0 },
 		sources: [
 			source("room/live.hang", { video: { frames: 2, bytes: 20 } }),
 			source("room/live.hang", { audio: { underruns: 1 } }),
 		],
 	});
 	try {
-		await flush();
+		// Without an echo solicitation, the reporter should publish nothing.
+		await yieldNow();
 		// Nothing is solicited, so nothing is published.
 		expect([...paths]).toEqual([]);
 
 		catalog.set({ echo: { path: "viewers" } } as Catalog.Root);
-		await flush();
+		await waitFor(
+			() => [...paths],
+			(value) => value.join(",") === "room/viewers/alice.echo",
+		);
 		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 		expect((await read(origin, "room/viewers/alice.echo", clock)) as unknown).toEqual({
-			transport: { rtt: Duration.millis(20) },
+			transport: {
+				uptime: Duration.secs(1),
+				age: Duration.secs(1),
+				rtt: Duration.millis(20),
+				rate: 3_000_000,
+				lostPackets: 0,
+			},
 			renditions: { video: { frames: 2, bytes: 20 }, audio: { underruns: 1 } },
 		});
 
 		// A moved path retracts the broadcast it replaces.
 		catalog.set({ echo: { path: "live/viewers" } } as Catalog.Root);
-		await flush();
+		await waitFor(
+			() => [...paths],
+			(value) => value.join(",") === "room/live/viewers/alice.echo",
+		);
 		expect([...paths]).toEqual(["room/live/viewers/alice.echo"]);
 
 		// A removed section retracts it.
 		catalog.set({});
-		await flush();
+		await waitFor(
+			() => paths.size,
+			(value) => value === 0,
+		);
 		expect([...paths]).toEqual([]);
 	} finally {
 		echo.close();
@@ -129,7 +142,6 @@ test("a rendition named __proto__ keeps its counters in the published report", a
 		],
 	});
 	try {
-		await flush();
 		const renditions = (await read(origin, "room/viewers/alice.echo", clock))?.renditions ?? {};
 		expect(Object.keys(renditions).sort()).toEqual(["__proto__", "video"]);
 		expect(Object.hasOwn(renditions, "__proto__")).toBe(true);
@@ -150,6 +162,7 @@ test("a second reporter at a feedback path in use publishes nothing until the ho
 	const first = watched(origin, "room/live.hang", catalog);
 	const second = watched(origin, "room/live.hang", catalog);
 	const enabled = new Signal(true);
+	const warnings = spyOn(console, "warn").mockImplementation(() => {});
 	const reporters = [
 		new Echo({
 			broadcast: first,
@@ -166,27 +179,36 @@ test("a second reporter at a feedback path in use publishes nothing until the ho
 		}),
 	];
 	try {
-		await flush();
+		await waitFor(
+			() => [...paths],
+			(value) => value.join(",") === "room/viewers/alice.echo",
+		);
 		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 		// Only the first reporter's own counts, never a sum.
 		expect((await read(origin, "room/viewers/alice.echo", clock)) as unknown).toEqual({
+			transport: { uptime: Duration.secs(1) },
 			renditions: { video: { frames: 1 } },
 		});
 
 		// The refused one leaving changes nothing.
 		enabled.set(false);
-		await flush();
+		// Disabling a reporter that never claimed the path should leave the route alone.
+		await yieldNow();
 		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 		expect((await read(origin, "room/viewers/alice.echo", clock))?.renditions?.video.frames as unknown).toBe(1);
 
 		// The holder leaving frees the path for a waiting reporter, which takes it over.
+		warnings.mockClear();
 		enabled.set(true);
-		await flush();
+		await waitFor(
+			() => warnings.mock.calls,
+			(calls) => calls.some(([message]) => String(message).startsWith("feedback path already in use")),
+		);
 		reporters[0].close();
-		await flush();
-		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 		expect((await read(origin, "room/viewers/alice.echo", clock))?.renditions?.video.frames as unknown).toBe(10);
+		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 	} finally {
+		warnings.mockRestore();
 		for (const reporter of reporters) reporter.close();
 		first.close();
 		second.close();
@@ -208,10 +230,14 @@ test("a reporter for another catalog at a path in use publishes nothing", async 
 		new Echo({ broadcast: b, origin, name: "alice", sources: [source("room/b.hang", { video: { frames: 100 } })] }),
 	];
 	try {
-		await flush();
+		await waitFor(
+			() => [...paths],
+			(value) => value.join(",") === "room/viewers/alice.echo",
+		);
 		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 		// Only the first catalog's counts, never a sum across catalogs.
 		expect((await read(origin, "room/viewers/alice.echo", clock)) as unknown).toEqual({
+			transport: { uptime: Duration.secs(1) },
 			renditions: { video: { frames: 2 } },
 		});
 	} finally {

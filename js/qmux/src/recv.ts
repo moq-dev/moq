@@ -2,6 +2,30 @@ import type { Window } from "./credit.ts";
 import { TransportCode, TransportError } from "./error.ts";
 import { Queue } from "./queue.ts";
 
+/** A QMux readable with a non-consuming notification of peer reset. */
+export interface ReceiveStream extends ReadableStream<Uint8Array> {
+	/** Aborts with the peer's reset error even while reliable bytes remain unread. */
+	readonly resetSignal: AbortSignal;
+}
+
+class Readable extends ReadableStream<Uint8Array> implements ReceiveStream {
+	#reset?: AbortController | Error;
+
+	get resetSignal(): AbortSignal {
+		if (!(this.#reset instanceof AbortController)) {
+			const reason = this.#reset;
+			this.#reset = new AbortController();
+			if (reason) this.#reset.abort(reason);
+		}
+		return this.#reset.signal;
+	}
+
+	reset(error: Error): void {
+		if (this.#reset instanceof AbortController) this.#reset.abort(error);
+		else this.#reset = error;
+	}
+}
+
 /** A receive half's phase, each carrying its own data: the RFC 9000 §3.2 states,
  *  plus `stopped` once the application stops reading.
  *
@@ -57,13 +81,13 @@ export class RecvStream {
 	#sendStop: (reason: unknown) => void;
 
 	/** The application-facing readable. */
-	readonly readable: ReadableStream<Uint8Array>;
+	readonly readable: Readable;
 
 	constructor(options: RecvStreamOptions) {
 		this.#conn = options.conn;
 		this.#window = options.window;
 		this.#sendStop = options.stop;
-		this.readable = new ReadableStream<Uint8Array>(
+		this.readable = new Readable(
 			{
 				pull: async (controller) => {
 					let phase = this.#phase;
@@ -209,6 +233,7 @@ export class RecvStream {
 			// Nothing is buffered, so only the gap is freed.
 			this.#phase = { state: "stopped", error: phase.error, sizeKnown: true };
 			this.#conn.release(gap);
+			this.readable.reset(err);
 			this.#signal();
 			return;
 		}
@@ -232,6 +257,7 @@ export class RecvStream {
 		}
 		this.#phase = { state: "resetRecvd", queue, error: err };
 		this.#conn.release(gap + discarded);
+		this.readable.reset(err);
 		this.#signal();
 	}
 

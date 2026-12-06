@@ -236,9 +236,9 @@ pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, e
 		}
 	}
 	listed.objects.sort();
-	if end {
-		// The producer writes every track's `end` before the broadcast's `.end`.
-		let path = found.ok_or_else(|| Error::NotFound(format!("{dir}/{}", layout::TRACK_END)))?;
+	if end && let Some(path) = found {
+		// The producer writes every clean `end` before the broadcast's `.end`, so a track without
+		// one stopped without finishing.
 		listed.end = Some(End::decode(&store.get(&path).await?.bytes().await?)?);
 	}
 	Ok(listed)

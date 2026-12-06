@@ -121,6 +121,30 @@ pub struct Track {
 	/// Packaging mode.
 	pub packaging: Packaging,
 
+	/// MPEG-2 TS carriage mode, such as `unmodified-program` or `unmodified-multiplex`.
+	#[serde(rename = "mpeg2tsMode")]
+	pub mpeg2ts_mode: Option<String>,
+
+	/// MPEG-2 TS source packet size in bytes.
+	#[serde(rename = "mpeg2tsPacketSize")]
+	pub mpeg2ts_packet_size: Option<u16>,
+
+	/// MPEG-2 TS program number, or the reference program of a multiplex.
+	#[serde(rename = "mpeg2tsProgramNumber")]
+	pub mpeg2ts_program_number: Option<u16>,
+
+	/// PID carrying the reference program clock.
+	#[serde(rename = "mpeg2tsPcrPid")]
+	pub mpeg2ts_pcr_pid: Option<u16>,
+
+	/// Whether every group's first object contains a random access point.
+	#[serde(rename = "mpeg2tsRandomAccess")]
+	pub mpeg2ts_random_access: Option<bool>,
+
+	/// MPEG-2 TS stuffing target in bits per second, for derived tracks.
+	#[serde(rename = "mpeg2tsMuxRate")]
+	pub mpeg2ts_mux_rate: Option<u64>,
+
 	/// Whether new objects will be appended.
 	///
 	/// draft-00 marks this required, but its own examples omit it on
@@ -529,6 +553,12 @@ impl Track {
 			name: name.into(),
 			namespace: None,
 			packaging,
+			mpeg2ts_mode: None,
+			mpeg2ts_packet_size: None,
+			mpeg2ts_program_number: None,
+			mpeg2ts_pcr_pid: None,
+			mpeg2ts_random_access: None,
+			mpeg2ts_mux_rate: None,
 			is_live: false,
 			role: None,
 			label: None,
@@ -570,6 +600,8 @@ pub enum Packaging {
 	Raw,
 	/// A QUIC varint composition time offset (in the track's timescale), then the raw codec payload.
 	Cts,
+	/// Whole MPEG-2 transport stream packets (MSFTS).
+	Mpeg2ts,
 	/// Unknown packaging type.
 	Unknown(String),
 }
@@ -584,6 +616,7 @@ impl fmt::Display for Packaging {
 			Packaging::EventTimeline => write!(f, "eventtimeline"),
 			Packaging::Raw => write!(f, "raw"),
 			Packaging::Cts => write!(f, "cts"),
+			Packaging::Mpeg2ts => write!(f, "mpeg2ts"),
 			Packaging::Unknown(s) => write!(f, "{s}"),
 		}
 	}
@@ -601,6 +634,7 @@ impl FromStr for Packaging {
 			"eventtimeline" => Packaging::EventTimeline,
 			"raw" => Packaging::Raw,
 			"cts" => Packaging::Cts,
+			"mpeg2ts" => Packaging::Mpeg2ts,
 			other => Packaging::Unknown(other.to_string()),
 		})
 	}
@@ -830,6 +864,12 @@ mod test {
 			name: "video0".to_string(),
 			namespace: None,
 			packaging: Packaging::Legacy,
+			mpeg2ts_mode: None,
+			mpeg2ts_packet_size: None,
+			mpeg2ts_program_number: None,
+			mpeg2ts_pcr_pid: None,
+			mpeg2ts_random_access: None,
+			mpeg2ts_mux_rate: None,
 			is_live: true,
 			role: Some(Role::Video),
 			label: None,
@@ -857,6 +897,12 @@ mod test {
 			name: "audio0".to_string(),
 			namespace: None,
 			packaging: Packaging::Legacy,
+			mpeg2ts_mode: None,
+			mpeg2ts_packet_size: None,
+			mpeg2ts_program_number: None,
+			mpeg2ts_pcr_pid: None,
+			mpeg2ts_random_access: None,
+			mpeg2ts_mux_rate: None,
 			is_live: true,
 			role: Some(Role::Audio),
 			label: None,
@@ -884,6 +930,12 @@ mod test {
 			name: "video0".to_string(),
 			namespace: None,
 			packaging: Packaging::Cmaf,
+			mpeg2ts_mode: None,
+			mpeg2ts_packet_size: None,
+			mpeg2ts_program_number: None,
+			mpeg2ts_pcr_pid: None,
+			mpeg2ts_random_access: None,
+			mpeg2ts_mux_rate: None,
 			is_live: true,
 			role: Some(Role::Video),
 			label: None,
@@ -953,6 +1005,7 @@ mod test {
 			("eventtimeline", Packaging::EventTimeline),
 			("raw", Packaging::Raw),
 			("cts", Packaging::Cts),
+			("mpeg2ts", Packaging::Mpeg2ts),
 			("custom", Packaging::Unknown("custom".to_string())),
 		] {
 			let packaging: Packaging = s.parse().unwrap();

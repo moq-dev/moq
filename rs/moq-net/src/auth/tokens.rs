@@ -124,7 +124,7 @@ impl Tokens {
 	///
 	/// # Errors
 	///
-	/// The peer's refusal of a token as [`Error::Session`], [`Error::Unsupported`] when the
+	/// The peer's refusal of a token as [`Error::Session`], [`StreamError::NotSupported`](crate::StreamError::NotSupported) when the
 	/// session cannot carry an in-band token, or the connection's end, such as a refused dial.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_answered(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
@@ -274,7 +274,7 @@ impl Configured {
 		let slot = state.links.get(link)?.slots.get(id)?;
 		match &slot.phase {
 			// The moq-transport SETUP that carried it accepted it before the peer declined AUTH.
-			Phase::Ended(Error::Unsupported) => Some(Ok(())),
+			Phase::Ended(Error::Stream(crate::StreamError::NotSupported)) => Some(Ok(())),
 			// If the connection closed while still waiting, the close answers that wait.
 			Phase::Ended(err)
 			| Phase::Disconnected {
@@ -293,7 +293,7 @@ impl Configured {
 			return match state.tokens.get(id)?.answered.clone()? {
 				Ok(Answer::Granted) => Some(Ok(())),
 				// Taken only for the requests that name it, and a configured token rides none.
-				Ok(Answer::Requests) => Some(Err(Error::Unsupported)),
+				Ok(Answer::Requests) => Some(Err(Error::Stream(crate::StreamError::NotSupported))),
 				Err(err) => Some(Err(err)),
 			};
 		}
@@ -446,7 +446,7 @@ impl State {
 		// A session without AUTH answers a new token at once, before it was held.
 		for id in presented {
 			let answered = self.tokens.get(&id).and_then(|entry| entry.answered.as_ref());
-			if let Some(Ok(Answer::Requests) | Err(Error::Unsupported)) = answered {
+			if let Some(Ok(Answer::Requests) | Err(Error::Stream(crate::StreamError::NotSupported))) = answered {
 				self.unsupported(id);
 			}
 		}
@@ -970,7 +970,10 @@ mod tests {
 		let first = dial(&set, false, true);
 		let answer = answered(&set);
 		assert!(
-			matches!(answer, Poll::Ready(Err(Error::Unsupported))),
+			matches!(
+				answer,
+				Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)))
+			),
 			"a session without AUTH carried a token in band: {answer:?}"
 		);
 		first.lost();
@@ -1026,7 +1029,10 @@ mod tests {
 			set.set(tokens(&["connection", "a"]));
 			let answer = answered(&set);
 			assert!(
-				matches!(answer, Poll::Ready(Err(Error::Unsupported))),
+				matches!(
+					answer,
+					Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)))
+				),
 				"requests {requests}: {answer:?}"
 			);
 		}
@@ -1054,7 +1060,7 @@ mod tests {
 	#[test]
 	fn setup_versions_keep_the_credential_out_of_the_url() {
 		let url: Url = "https://relay.example.com/room".parse().unwrap();
-		let dialed = locate(&url, "a", &versions(&["moq-lite-07-wip", "moq-transport-18"]));
+		let dialed = locate(&url, "a", &versions(&["moq-lite-07", "moq-transport-18"]));
 		assert_eq!(dialed, url);
 	}
 

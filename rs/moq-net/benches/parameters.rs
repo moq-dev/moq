@@ -14,7 +14,7 @@ fn bench(c: &mut Criterion) {
 			.chain((100..100 + count).flat_map(|kind| [kind, 0]))
 			.collect();
 		// The existing fuzz adapter round-trips the private parameter codec on lite-07.
-		let mut wire = vec![6, 20];
+		let mut wire = vec![6, 19];
 		encode_varints(&values, true, &mut wire);
 		group.throughput(Throughput::Elements(count));
 		group.bench_with_input(BenchmarkId::from_parameter(count), &wire, |b, wire| {

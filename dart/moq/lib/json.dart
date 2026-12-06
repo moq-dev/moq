@@ -45,8 +45,10 @@ typedef SnapshotConfig = MoqJsonSnapshotConfig;
 typedef SnapshotConsumerConfig = MoqJsonSnapshotConsumerConfig;
 
 /// Publishes a lossless stream of JSON records on a track it takes over.
-/// Disposed unfinished, it ends its track cleanly while nobody reads it; once
-/// it appended a record, a reader still reading reads `Dropped`.
+/// Disposed unfinished, it ends its track cleanly while nobody reads it. A log
+/// has a single incarnation, so don't dispose and recreate one a reader may
+/// still want under the same name: keep it while idle, or use a fresh name or
+/// broadcast.
 typedef StreamProducer = MoqJsonStreamProducer;
 
 /// Consumes a lossless stream of JSON records from a track it takes over.
@@ -58,8 +60,9 @@ typedef Value = MoqJsonValue;
 
 /// Publishes a sliding window of JSON records on a track it takes over, pushed
 /// at the back and popped from the front. Disposed unfinished, it ends its
-/// track cleanly while nobody reads it; once it pushed a record, a reader still
-/// reading reads `Dropped`.
+/// track cleanly while nobody reads it. A window has a single incarnation, so
+/// don't dispose and recreate one a reader may still want under the same name:
+/// keep it while idle, or use a fresh name or broadcast.
 typedef WindowProducer = MoqJsonWindowProducer;
 
 /// Consumes each push, pop, and skip of a JSON window from a track it takes
@@ -69,8 +72,8 @@ typedef WindowConsumer = MoqJsonWindowConsumer;
 /// Configures a JSON window producer.
 typedef WindowConfig = MoqJsonWindowConfig;
 
-/// One change to a window: [WindowEventPush], [WindowEventPop], or
-/// [WindowEventSkip].
+/// One change to a window: [WindowEventPush], [WindowEventPop],
+/// [WindowEventSkip], or [WindowEventUnknown].
 typedef WindowEvent = MoqJsonWindowEvent;
 
 /// A record joined the window at its absolute index.
@@ -81,6 +84,9 @@ typedef WindowEventPop = PopMoqJsonWindowEvent;
 
 /// The records in `[start, end)` will never be delivered to this reader.
 typedef WindowEventSkip = SkipMoqJsonWindowEvent;
+
+/// An event kind this version cannot name yet: read past it.
+typedef WindowEventUnknown = UnknownMoqJsonWindowEvent;
 
 /// A [WindowEvent] and the timestamp of the frame that carried it, or its
 /// unscaled group key on a scale-less track.

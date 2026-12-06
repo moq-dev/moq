@@ -297,6 +297,17 @@ test("a session labels its transport as websocket", () => {
 	session.close();
 });
 
+// The public types are structural so Node builds need no `lib.dom`; this keeps a session
+// assignable wherever a DOM `WebTransport` is expected.
+test("a session is a drop-in WebTransport", () => {
+	const { session } = connect();
+	const transport: WebTransport = session;
+	const error: Pick<WebTransportError, "source" | "streamErrorCode"> = new SessionError("closed");
+	expect(transport.datagrams.maxDatagramSize).toBe(0);
+	expect(error.source).toBe("session");
+	session.close();
+});
+
 test("timeouts from another copy of @moq/clock are accepted like this copy's", async () => {
 	const Other = await otherClock();
 	const { session } = connect({ idleTimeout: Other.Duration.secs(1), handshakeTimeout: Other.Duration.secs(2) });
@@ -662,7 +673,7 @@ describe("Session integration (scripted peer)", () => {
 		// The peer may open any index under its credit, implicitly opening every
 		// lower one. Tracking each skipped index would let one tiny frame make us
 		// allocate (and loop) once per stream below it.
-		const { session, peer } = connect({ maxStreams: 1n << 40n });
+		const { session, peer } = connect({ maxStreams: 2 ** 40 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 
@@ -687,7 +698,7 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("RESET_STREAM final_size consumes connection flow control", async () => {
-		const { session, peer } = connect({ receiveWindow: 4n, streamReceiveWindow: 10n });
+		const { session, peer } = connect({ receiveWindow: 4, streamReceiveWindow: 10 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 
@@ -704,7 +715,7 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("RESET_STREAM final_size is cumulative with later stream data for MAX_DATA", async () => {
-		const { session, peer } = connect({ receiveWindow: 10n, streamReceiveWindow: 10n });
+		const { session, peer } = connect({ receiveWindow: 10, streamReceiveWindow: 10 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 
@@ -730,7 +741,7 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("RESET_STREAM final_size replenishes connection credit once discarded", async () => {
-		const { session, peer } = connect({ receiveWindow: 10n, streamReceiveWindow: 10n });
+		const { session, peer } = connect({ receiveWindow: 10, streamReceiveWindow: 10 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 
@@ -1144,13 +1155,16 @@ describe("Session integration (scripted peer)", () => {
 			{ receiveWindow: -1 },
 			{ receiveWindow: null },
 			{ receiveWindow: "64" },
-			{ streamReceiveWindow: 64 },
+			{ receiveWindow: 1.5 },
+			{ receiveWindow: Number.NaN },
+			{ streamReceiveWindow: 64n },
 			{ maxStreams: null },
-			{ maxStreams: 1 },
-			{ maxStreamsBidi: 1n },
-			{ maxStreamsUni: 1n },
+			{ maxStreams: 1n },
+			{ maxStreams: Number.MAX_SAFE_INTEGER + 1 },
+			{ maxStreamsBidi: 1 },
+			{ maxStreamsUni: 1 },
 			{ maxRecordSize: null },
-			{ maxDatagramFrameSize: 64 },
+			{ maxDatagramFrameSize: 64n },
 			{ maxData: 64n },
 			{ maxStreamDataUni: 64n },
 			{ maxIdleTimeout: 1000n },
@@ -1183,7 +1197,7 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("one maxStreams is advertised for both directions", async () => {
-		const { session, peer } = connect({ maxStreams: 7n });
+		const { session, peer } = connect({ maxStreams: 7 });
 		await started(peer);
 		await waitFor(() => peer.has("transport_parameters"));
 		const frame = peer
@@ -1210,22 +1224,17 @@ describe("Session integration (scripted peer)", () => {
 				"handshakeTimeout",
 			);
 		}
-		expect(() => new Session("https://example/test", { config: { maxDatagramFrameSize: 0n } })).toThrow(
+		expect(() => new Session("https://example/test", { config: { maxDatagramFrameSize: 0 } })).toThrow(
 			"maxDatagramFrameSize",
 		);
 	});
 
-	test("config values that don't fit a varint are refused up front", () => {
+	test("config sizes that aren't non-negative safe integers are refused up front", () => {
 		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = FakePeer;
-		expect(() => new Session("https://example/test", { config: { receiveWindow: -1n } })).toThrow("VarInt");
-		expect(() => new Session("https://example/test", { config: { maxStreams: VarInt.MAX + 1n } })).toThrow(
-			"VarInt",
-		);
-	});
-
-	test("maxStreams past 2^60 is refused up front, as no stream ID can name it", () => {
-		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = FakePeer;
-		expect(() => new Session("https://example/test", { config: { maxStreams: (1n << 60n) + 1n } })).toThrow("2^60");
+		expect(() => new Session("https://example/test", { config: { receiveWindow: -1 } })).toThrow("receiveWindow");
+		expect(
+			() => new Session("https://example/test", { config: { maxStreams: Number.MAX_SAFE_INTEGER + 1 } }),
+		).toThrow("maxStreams");
 	});
 
 	test("a failed write closes the session even if the socket never reports closing", async () => {
@@ -1395,7 +1404,8 @@ describe("Session integration (scripted peer)", () => {
 	test("a maxRecordSize below the protocol minimum is refused up front", () => {
 		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = FakePeer;
 		expect(
-			() => new Session("https://example/test", { config: { maxRecordSize: DEFAULT_MAX_RECORD_SIZE - 1n } }),
+			() =>
+				new Session("https://example/test", { config: { maxRecordSize: Number(DEFAULT_MAX_RECORD_SIZE) - 1 } }),
 		).toThrow("maxRecordSize");
 	});
 
@@ -2126,7 +2136,7 @@ describe("Session integration (scripted peer)", () => {
 	test("datagrams: a DATAGRAM whose frame exactly fits our advertised size is delivered", async () => {
 		// ourParams.maxDatagramFrameSize = 10; an 8-byte payload encodes to a
 		// 1 (type) + 1 (length varint) + 8 = 10-byte frame - exactly the limit.
-		const { session, peer } = connect({ maxDatagramFrameSize: 10n });
+		const { session, peer } = connect({ maxDatagramFrameSize: 10 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 
@@ -2140,7 +2150,7 @@ describe("Session integration (scripted peer)", () => {
 		// ourParams.maxDatagramFrameSize = 10. A 10-byte payload encodes to a
 		// 1 + 1 + 10 = 12-byte frame > 10 - a peer exceeding the size we negotiated
 		// is a PROTOCOL_VIOLATION (RFC 9221), so the session must close, not drop.
-		const { session, peer } = connect({ maxDatagramFrameSize: 10n });
+		const { session, peer } = connect({ maxDatagramFrameSize: 10 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 
@@ -2166,7 +2176,7 @@ describe("Session integration (scripted peer)", () => {
 		// varint, so a 9-byte payload is a 1 + 9 = 10-byte frame - exactly the
 		// limit - even though the length-prefixed reconstruction (1 + 1 + 9 = 11)
 		// would wrongly drop it. Hand-build the record: a 0x30 type byte + payload.
-		const { session, peer } = connect({ maxDatagramFrameSize: 10n });
+		const { session, peer } = connect({ maxDatagramFrameSize: 10 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 
@@ -2220,7 +2230,7 @@ describe("Session integration (scripted peer)", () => {
 
 	test("MAX_STREAM_DATA is extended on delivery to the app, not on receipt", async () => {
 		// Small per-stream window so a few delivered chunks cross the half-window threshold.
-		const { session, peer } = connect({ streamReceiveWindow: 1000n });
+		const { session, peer } = connect({ streamReceiveWindow: 1000 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 
@@ -2264,9 +2274,9 @@ describe("Session integration (scripted peer)", () => {
 		// immediately observable. This is the reproduction from issue #299: the peer
 		// sends a full stream plus FIN while the application never reads the acceptor.
 		const { session, peer } = connect({
-			maxStreams: 1n,
-			receiveWindow: 100n,
-			streamReceiveWindow: 100n,
+			maxStreams: 1,
+			receiveWindow: 100,
+			streamReceiveWindow: 100,
 		});
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
@@ -2302,7 +2312,7 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("accepted active streams do not recycle stream-count credit", async () => {
-		const { session, peer } = connect({ maxStreams: 1n });
+		const { session, peer } = connect({ maxStreams: 1 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 
@@ -2327,7 +2337,7 @@ describe("Session integration (scripted peer)", () => {
 		const id = Stream.Id.create(0n, Stream.Dir.Bi, true);
 
 		async function accept() {
-			const { session, peer } = connect({ maxStreams: 1n });
+			const { session, peer } = connect({ maxStreams: 1 });
 			peer.send({ type: "transport_parameters", params: peerParams() });
 			await session.ready;
 			peer.send({ type: "stream", id, data: new Uint8Array([1]), fin: false });
@@ -2439,7 +2449,7 @@ describe("Session integration (scripted peer)", () => {
 	// slot returns as soon as both halves are done on the wire.
 	describe("a refused peer stream returns its stream-count credit", () => {
 		test("uni, once the peer finishes it", async () => {
-			const { session, peer } = connect({ maxStreams: 1n });
+			const { session, peer } = connect({ maxStreams: 1 });
 			peer.send({ type: "transport_parameters", params: peerParams() });
 			await session.ready;
 			await session.incomingUnidirectionalStreams.cancel();
@@ -2451,7 +2461,7 @@ describe("Session integration (scripted peer)", () => {
 		});
 
 		test("bidi, resetting our send half, once the peer finishes its own", async () => {
-			const { session, peer } = connect({ maxStreams: 1n });
+			const { session, peer } = connect({ maxStreams: 1 });
 			peer.send({ type: "transport_parameters", params: peerParams() });
 			await session.ready;
 			await session.incomingBidirectionalStreams.cancel();
@@ -2478,7 +2488,7 @@ describe("Session integration (scripted peer)", () => {
 		// Half a record, so each frame fits in one.
 		const chunk = new Uint8Array(8 << 10);
 		const size = BigInt(chunk.byteLength);
-		const { session, peer } = connect({ receiveWindow: window, streamReceiveWindow: 16n << 10n });
+		const { session, peer } = connect({ receiveWindow: Number(window), streamReceiveWindow: 16 << 10 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 
@@ -2563,7 +2573,7 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("window updates owed behind a wedged socket go out once, with the newest limit", async () => {
-		const { session, peer } = connect({ receiveWindow: 100n, streamReceiveWindow: 100n });
+		const { session, peer } = connect({ receiveWindow: 100, streamReceiveWindow: 100 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 		await waitFor(() => peer.has("transport_parameters"));
@@ -2595,7 +2605,7 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("a late STREAM frame on a bidi stream we opened and stopped reading returns its credit", async () => {
-		const { session, peer } = connect({ receiveWindow: 100n });
+		const { session, peer } = connect({ receiveWindow: 100 });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 
@@ -2848,7 +2858,7 @@ describe("Session integration (scripted peer)", () => {
 			// connection recv offset; if they aren't also counted as consumed, the
 			// advertised window never replenishes and the peer is wrongly starved /
 			// eventually tripped into a FLOW_CONTROL_ERROR close.
-			const { session, peer } = connect({ receiveWindow: 300n });
+			const { session, peer } = connect({ receiveWindow: 300 });
 			peer.send({ type: "transport_parameters", params: peerParams() });
 			await session.ready;
 
@@ -3178,6 +3188,31 @@ describe("Session.accept (server role)", () => {
 		expect(params.type).toBe("transport_parameters");
 		session.close();
 	});
+
+	test("a write during WebSocket CLOSING preserves the session's peer close reason", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		try {
+			const ws = new FakeServerSocket("wss://example/test", "qmux-01");
+			const session = Session.accept(ws, { config: { idleTimeout: null } });
+			ws.onmessage?.({ data: Frame.encode({ type: "transport_parameters", params: peerParams() }, "qmux-01") });
+			await session.ready;
+			await clock.advance(Duration.ZERO);
+			const sent = ws.sent.length;
+
+			ws.readyState = 2; // CLOSING
+			ws.onmessage?.({ data: Frame.encode({ type: "ping_request", sequence: 1n }, "qmux-01") });
+			await clock.advance(Duration.ZERO);
+			expect(ws.sent).toHaveLength(sent);
+
+			ws.readyState = 3; // CLOSED
+			ws.onclose?.({ code: 1001, reason: "going away" });
+			const error = await expectSessionFailure(session);
+			expect(error.message).toBe("Connection closed: 1001 going away");
+		} finally {
+			installed.close();
+		}
+	});
 });
 
 // STREAM frame sizing. What we accept is bounded by the `max_record_size` we
@@ -3421,7 +3456,7 @@ describe("RESET_STREAM_AT (qmux-02)", () => {
 	test("the delivered prefix and the discarded tail both return connection credit", async () => {
 		// A 10-byte window replenishes once 5 or more are consumed: the discarded
 		// tail (4) or the prefix (6) alone stays below that, so MAX_DATA 20 needs both.
-		const { session, peer, id, reader } = await open([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]], { receiveWindow: 10n });
+		const { session, peer, id, reader } = await open([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]], { receiveWindow: 10 });
 		await reset(peer, resetStreamAt(id, 0, 10n, 6n));
 		expect(peer.has("max_data")).toBe(false);
 
@@ -3434,7 +3469,7 @@ describe("RESET_STREAM_AT (qmux-02)", () => {
 	});
 
 	test("a refused stream's reliable prefix still returns connection credit", async () => {
-		const { session, peer } = accept({ protocol: "qmux-02", config: { receiveWindow: 10n } });
+		const { session, peer } = accept({ protocol: "qmux-02", config: { receiveWindow: 10 } });
 		peer.send({ type: "transport_parameters", params: peerParams() });
 		await session.ready;
 

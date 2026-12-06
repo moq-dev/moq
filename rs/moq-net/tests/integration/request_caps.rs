@@ -192,7 +192,7 @@ async fn an_announce_past_the_cap_closes_the_session() {
 /// first claim fill it, and the second claim closes the session.
 #[kio::test]
 async fn a_lite07_claim_past_the_cap_closes_the_session() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let client = produce_origin(1);
 	let server = produce_origin(2);
 	let a = client.route("a", moq_net::origin::RouteOptions::hidden()).unwrap();

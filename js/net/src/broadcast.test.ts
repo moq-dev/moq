@@ -6,7 +6,7 @@ import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, TooFarBehind } from "./error.ts";
 import { hooks } from "./internal.ts";
-import { textFrame } from "./mock.ts";
+import { frameText, textFrame } from "./mock.ts";
 import { everyRange, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Request as TrackRequest } from "./track.ts";
@@ -46,8 +46,8 @@ test("consumer dedupes repeat subscriptions onto one upstream request", async ()
 	if (!request) throw new Error("expected request");
 	const producer = request.accept({ timescale: Timescale.MILLI });
 	producer.writeFrame(textFrame("hello"));
-	expect(await a.readString()).toBe("hello");
-	expect(await b.readString()).toBe("hello");
+	expect(await a.readFrame().then(frameText)).toBe("hello");
+	expect(await b.readFrame().then(frameText)).toBe("hello");
 
 	// A different track still opens its own request.
 	consumer.track("audio").subscribe();
@@ -77,7 +77,7 @@ test("a staged track resolves its subscribers at commit, with what was written",
 
 	staged.commit();
 	expect((await track.info()).timescale).toBe(Timescale.MILLI);
-	expect(await reader.readString()).toBe("hello");
+	expect(await reader.readFrame().then(frameText)).toBe("hello");
 });
 
 // A broadcast keeps nothing of a name once its track is gone: a replacement numbers and times its
@@ -125,7 +125,7 @@ test("createTrack answers a queued request", async () => {
 	// The track is created before any handler takes the queued request.
 	const producer = defined(broadcast.createTrack("media", { timescale: Timescale.MILLI, priority: 3 }));
 	producer.writeFrame(textFrame("hello", Timestamp.fromMillis(1)));
-	expect(await subscriber.readString()).toBe("hello");
+	expect(await subscriber.readFrame().then(frameText)).toBe("hello");
 	expect((await info).priority).toBe(3);
 
 	// No handler ever sees the request, and the lookup that opened it leaves the track open.
@@ -137,7 +137,7 @@ test("createTrack answers a queued request", async () => {
 	// Later subscriptions read the created track, and the name stays taken.
 	const again = broadcast.track("media").subscribe().ordered();
 	producer.writeFrame(textFrame("again", Timestamp.fromMillis(2)));
-	expect(await again.readString()).toBe("again");
+	expect(await again.readFrame().then(frameText)).toBe("again");
 	expect(broadcast.createTrack("media")).toBeUndefined();
 
 	broadcast.close();
@@ -186,8 +186,8 @@ test("publishing-side subscriptions coalesce onto one request", async () => {
 	if (!request) throw new Error("expected request");
 	const producer = request.accept({ timescale: Timescale.MILLI });
 	producer.writeFrame(textFrame("hello"));
-	expect(await a.readString()).toBe("hello");
-	expect(await b.readString()).toBe("hello");
+	expect(await a.readFrame().then(frameText)).toBe("hello");
+	expect(await b.readFrame().then(frameText)).toBe("hello");
 	await info;
 	// The lookup leaves the shared producer to its subscribers.
 	expect(producer.closed.peek()).toBeUndefined();
@@ -446,13 +446,13 @@ test("consumer track subscriptions fan out and close independently", async () =>
 
 	const producer = request.accept({ timescale: Timescale.MILLI });
 	producer.writeFrame(textFrame("one", Timestamp.fromMillis(1)));
-	expect(await a.readString()).toBe("one");
-	expect(await b.readString()).toBe("one");
+	expect(await a.readFrame().then(frameText)).toBe("one");
+	expect(await b.readFrame().then(frameText)).toBe("one");
 
 	// ...and closing one subscriber leaves the other (and the shared upstream) delivering.
 	a.close();
 	producer.writeFrame(textFrame("two", Timestamp.fromMillis(2)));
-	expect(await b.readString()).toBe("two");
+	expect(await b.readFrame().then(frameText)).toBe("two");
 });
 
 test("subscribe serves a statically inserted track without a request", async () => {
@@ -493,10 +493,10 @@ test("two subscribers to one inserted track each get a full copy", async () => {
 	producer.writeFrame(textFrame("world", Timestamp.fromMillis(2)));
 
 	// Neither subscriber steals from the other: both see every frame in order.
-	expect(await a.readString()).toBe("hello");
-	expect(await b.readString()).toBe("hello");
-	expect(await a.readString()).toBe("world");
-	expect(await b.readString()).toBe("world");
+	expect(await a.readFrame().then(frameText)).toBe("hello");
+	expect(await b.readFrame().then(frameText)).toBe("hello");
+	expect(await a.readFrame().then(frameText)).toBe("world");
+	expect(await b.readFrame().then(frameText)).toBe("world");
 });
 
 test("a late subscriber replays the cached window", async () => {
@@ -507,10 +507,10 @@ test("a late subscriber replays the cached window", async () => {
 	producer.writeFrame(textFrame("early", Timestamp.fromMillis(1)));
 
 	const late = broadcast.track("video").subscribe().ordered();
-	expect(await late.readString()).toBe("early");
+	expect(await late.readFrame().then(frameText)).toBe("early");
 
 	producer.writeFrame(textFrame("later", Timestamp.fromMillis(2)));
-	expect(await late.readString()).toBe("later");
+	expect(await late.readFrame().then(frameText)).toBe("later");
 });
 
 test("a read skips a group whose front was shed, as it does any failed group", async () => {
@@ -532,7 +532,7 @@ test("a read skips a group whose front was shed, as it does any failed group", a
 	g1.finish();
 
 	// The reader hits the shed front in group 0, a gap it reads past to group 1.
-	expect(await sub.readString()).toBe("ok");
+	expect(await sub.readFrame().then(frameText)).toBe("ok");
 });
 
 test("a stalled consumer does not pin evicted groups", async () => {
@@ -605,15 +605,15 @@ test("a finished track is still served from its cache", async () => {
 		.track("track1")
 		.subscribe(withMax({ delay: { max: Duration.millis(5000) } }))
 		.ordered();
-	expect(await late.readString()).toBe("last");
+	expect(await late.readFrame().then(frameText)).toBe("last");
 	expect(await late.nextGroup()).toBeUndefined();
 	expect(await broadcast.track("track1").info()).toBeDefined();
 	expect(await pendingRequest(broadcast)).toBeUndefined();
 });
 
-test("an aborted track is gone, so a subscribe with no handler answers NotFound", async () => {
+test("a closed track is gone, so a subscribe with no handler answers NotFound", async () => {
 	const broadcast = new BroadcastProducer();
-	defined(broadcast.createTrack("track1")).abort(new Error("boom"));
+	defined(broadcast.createTrack("track1")).close();
 
 	// Nothing serves requests on demand, so this must fail rather than wait forever.
 	const subscriber = broadcast.consume().track("track1").subscribe();
@@ -622,10 +622,10 @@ test("an aborted track is gone, so a subscribe with no handler answers NotFound"
 	await expect(broadcast.track("track1").info()).rejects.toBeInstanceOf(NotFound);
 });
 
-test("an aborted track falls through to a request when a handler is serving", async () => {
+test("a closed track falls through to a request when a handler is serving", async () => {
 	const broadcast = new BroadcastProducer();
 	const pulled = wireOf(broadcast).requested();
-	defined(broadcast.createTrack("track1")).abort(new Error("boom"));
+	defined(broadcast.createTrack("track1")).close();
 
 	broadcast.track("track1").subscribe();
 	expect((await pulled)?.name).toBe("track1");
@@ -682,7 +682,7 @@ test("a fetch of a group still to come asks the request handler, and the write a
 
 	const group = await pending;
 	expect(group.start).toBe(1n);
-	expect(await group.readString()).toBe("1");
+	expect(await group.readFrame().then(frameText)).toBe("1");
 
 	requests.close();
 	broadcast.close();

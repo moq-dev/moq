@@ -1,7 +1,7 @@
 #![cfg(feature = "async")]
 
 //! In-band AUTH over the in-memory mock transport: both sides learn their grant,
-//! tokens union, and a publication outside the grant fails loud, on moq-lite-07-wip.
+//! tokens union, and a publication outside the grant fails loud, on moq-lite-07.
 //! moq-transport carries tokens only on the requests that name them.
 
 use crate::WithMax as _;
@@ -28,7 +28,7 @@ fn timed() -> moq_net::track::Info {
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The first lite version with the Auth Stream, still work-in-progress.
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 /// The newest published lite version, which has no Auth Stream.
 const LITE_06: &str = "moq-lite-06";
 /// The lite Auth Stream's type byte.
@@ -1031,7 +1031,7 @@ async fn a_refused_token_reports_the_code(version: &'static str) {
 		let err = added(&pair.client.auth(), "forged").await.expect_err("refused");
 		assert!(matches!(err, Error::Session(SessionError::Unauthorized)), "{err:?}");
 		let err = added(&pair.client.auth(), "opaque").await.expect_err("refused");
-		assert!(matches!(err, Error::Unsupported), "{err:?}");
+		assert!(matches!(err, Error::Stream(StreamError::NotSupported)), "{err:?}");
 	})
 	.await
 	.expect("timed out");
@@ -1188,7 +1188,7 @@ async fn a_reset_auth_stream_reports_unsupported(version: &'static str) {
 		granted(&pair.client).await;
 
 		let err = added(&pair.client.auth(), "token").await.expect_err("no acceptor");
-		assert!(matches!(err, Error::Unsupported), "{err:?}");
+		assert!(matches!(err, Error::Stream(StreamError::NotSupported)), "{err:?}");
 		assert_eq!(pair.client_transport.close_reason(), None);
 	})
 	.await
@@ -1205,7 +1205,7 @@ async fn older_versions_have_no_grant(version: &'static str) {
 		match version.starts_with("moq-lite") {
 			true => assert!(matches!(
 				added(&pair.client.auth(), "token").await,
-				Err(Error::Unsupported)
+				Err(Error::Stream(StreamError::NotSupported))
 			)),
 			false => {
 				let auth = added(&pair.client.auth(), "token").await.expect("kept for requests");
@@ -1556,7 +1556,7 @@ async fn a_grant_update_too_large_for_one_message_is_unsupported(version: &'stat
 			.collect();
 		updated.update(grant_of(huge, Prefixes::new()));
 		let err = token.closed().await;
-		assert!(matches!(err, Error::Unsupported), "{err:?}");
+		assert!(matches!(err, Error::Stream(StreamError::NotSupported)), "{err:?}");
 		assert_eq!(token.grant().peek(), None);
 		wait_for(pair.client.auth().grant(), |g| g == &Some(grant(&["a"], &[]))).await;
 		assert_eq!(pair.client_transport.close_reason(), None);
@@ -1984,7 +1984,7 @@ async fn a_narrowing_resets_a_fetch_in_flight(version: &'static str) {
 		// leaves ends `Unroutable` locally, so the reader may see either. The wire carries
 		// the revocation regardless.
 		assert!(
-			unauthorized(&err) || matches!(err, moq_net::Error::Unroutable),
+			unauthorized(&err) || matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
 			"{err:?}"
 		);
 		let resets = pair.server_transport.resets();

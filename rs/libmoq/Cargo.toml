@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>", "Brian Medley <bpm@bmedley.org>"
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.7.0"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -32,10 +32,9 @@ moq-json = { workspace = true, features = ["async"] }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
 moq-tokio = { workspace = true, features = ["env-filter", "watch"] }
-# Select the NVIDIA and VAAPI hardware codecs explicitly because workspace
-# defaults are off. The hardware backends dlopen their driver, so neither needs
-# anything on the build host. The software fallback is `openh264`.
-moq-video = { workspace = true, features = ["nvidia", "vaapi"] }
+# Select the NVIDIA, V4L2, and VAAPI hardware codecs explicitly because
+# workspace defaults are off. The software fallback is `openh264`.
+moq-video = { workspace = true, features = ["nvidia", "v4l2", "vaapi"] }
 # Blocking on `encode::Sink` from the synchronous C entry points; see
 # `video::block_on` for why not a tokio helper.
 pollster = { workspace = true }
@@ -50,7 +49,6 @@ cbindgen = "0.29"
 
 [dev-dependencies]
 kio = { path = "../kio", features = ["runtime"] }
-moq-loc = { path = "../moq-loc" }
 # A peer without MoQ Solicit.
 moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }
 # The tests encode with OpenH264, the one encoder a GPU-less host has, so they

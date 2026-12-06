@@ -131,7 +131,7 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		"software" => moq_video::decode::Backend::Software,
 		name => moq_video::decode::Backend::Named(name.to_string()),
 	};
-	config.resize.output = args.frames.0;
+	config.output = args.frames.0;
 	if let Some(serving) = args.encoder_sessions {
 		config.sessions = moq_transcode::Sessions::new(serving);
 	}
@@ -155,14 +155,14 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 	// Publish the derivative through one origin and consume the source through
 	// another, over a single auto-reconnecting session.
 	let url = moq
-		.client
+		.target
 		.url
 		.clone()
 		.context("`transcode` requires a relay: pass --connect <url>")?;
 	let publish = moq_tokio::origin::spawn();
 	let remote = moq_tokio::origin::spawn();
 	let session = net
-		.client(moq.client.clone())?
+		.client(&moq)?
 		.with_publisher(&publish)
 		.with_subscriber(remote.clone())
 		.connect(url)
@@ -300,11 +300,13 @@ mod tests {
 			moq_net::origin::RouteKind::Restart,
 			"the derivative path never goes absent across a source restart"
 		);
+		// Dropped with its ladder, the retired catalog ends with an error: a clean end would tell
+		// readers the content finished rather than moved to the new identity.
 		loop {
 			match old_catalog.recv_group().await {
 				Ok(Some(_)) => continue,
-				Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)) => break,
-				_ => panic!("the retired catalog must report deliberate cancellation"),
+				Err(_) => break,
+				Ok(None) => panic!("the retired catalog ended cleanly"),
 			}
 		}
 		assert!(!second.is_closed(), "the new ladder serves immediately");

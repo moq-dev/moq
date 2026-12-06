@@ -53,6 +53,9 @@ impl fmt::Display for Delay {
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Args {
+	/// Publish viewer feedback under this name when the watched catalog solicits it.
+	#[usage(long, value_name = "NAME")]
+	pub echo: Option<crate::report::EchoName>,
 	/// Catalog format, detected from the broadcast suffix when omitted.
 	#[usage(long, value_enum)]
 	pub catalog_format: Option<CatalogFormatArg>,
@@ -106,7 +109,7 @@ pub struct Args {
 }
 
 impl Args {
-	pub(super) fn catalog_format(&self, broadcast: &str) -> CatalogFormat {
+	pub(crate) fn catalog_format(&self, broadcast: &str) -> CatalogFormat {
 		self.catalog_format
 			.map(Into::into)
 			.or_else(|| CatalogFormat::detect(broadcast))

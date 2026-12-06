@@ -32,7 +32,7 @@ captions on, or a transcoder's extra renditions.
 
 A broadcast can be announced over several connections. Seamless failover
 between them needs a [publisher identity](/concept/moq-lite#publisher-identities)
-carried on every hop (moq-lite 07, opt-in), which names the stream behind a
+carried on every hop (moq-lite 07), which names the stream behind a
 broadcast: replicas sharing one fail over mid-group, and a restart is a new
 identity that viewers switch to instead of stalling on the old group numbers.
 The RTMP, SRT, and WHIP ingests mint one per connection. Over an older wire the
