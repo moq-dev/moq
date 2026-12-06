@@ -928,12 +928,17 @@ impl Recovery {
 					if let Some(stall) = &mut self.stall {
 						stall.restart();
 					}
-					// What the publisher gives up of the groups, accounted for in the tail.
-					let mut given_up = |given: Range<u64>, refusal: Refusal| {
+					// Where the SUBSCRIBE_START's answer for the groups below its start ends.
+					let answered = active
+						.started
+						.map(|start| start.unwrap_or(groups.end).clamp(groups.start, groups.end));
+					// What the publisher gives up of the groups, accounted for in the tail, refused
+					// from `from` on.
+					let mut given_up = |given: Range<u64>, refusal: Refusal, from: Option<u64>| {
 						if let Ok(mut tail) = active.tail.write() {
 							tail.account(given.clone(), now);
 						}
-						let given = given.start.max(groups.start)..given.end.min(groups.end);
+						let given = given.start.max(groups.start).max(from.unwrap_or(0))..given.end.min(groups.end);
 						if !given.is_empty() {
 							self.refused.insert(given.clone(), refusal.clone());
 							self.fresh.insert(given, refusal);
@@ -949,6 +954,7 @@ impl Recovery {
 							given_up(
 								groups.start..from.clamp(groups.start, groups.end),
 								Refusal::Passing(StreamError::NotFound),
+								None,
 							);
 							active.started = Some(start.start);
 							self.start = Some(start.start);
@@ -959,13 +965,15 @@ impl Recovery {
 							}
 						}
 						// Before lite-07 a drop only ever named staleness. A lite-07 drop is this
-						// subscription's alone, so it answers the fills owing the groups now.
+						// subscription's alone, so it answers the fills owing the groups now. Below
+						// its start the SUBSCRIBE_START already answered them, which a publisher
+						// naming them again, as an OLD too, does not change.
 						Recv::Message(lite::SubscribeResponse::Drop(dropped)) => {
 							let refusal = match version.has_skip() {
 								true => Refusal::Passing(StreamError::NotFound),
 								false => Refusal::Stale,
 							};
-							given_up(dropped.groups, refusal);
+							given_up(dropped.groups, refusal, answered);
 						}
 						// Never produced, such as the keys between two sparse group starts: the copy
 						// records the skip, as the subscription itself does, and a fill owing one is
@@ -973,11 +981,11 @@ impl Recovery {
 						Recv::Message(lite::SubscribeResponse::Skip(skipped)) => {
 							if !skipped.groups.is_empty() {
 								self.serving.skip_received(skipped.groups.clone());
-								given_up(skipped.groups, Refusal::Skipped);
+								given_up(skipped.groups, Refusal::Skipped, None);
 							}
 						}
 						Recv::Message(lite::SubscribeResponse::Old(old)) => {
-							given_up(old.groups, Refusal::Stale);
+							given_up(old.groups, Refusal::Stale, answered);
 						}
 						// Nothing at or past the track's end will be produced. Lite-05 specified an
 						// inclusive end, which `@moq/net` 0.1.3 to 0.1.9 sent, so its end group may
@@ -987,7 +995,7 @@ impl Recovery {
 								lite::Version::Lite05 => finish.group.saturating_add(1),
 								_ => finish.group,
 							};
-							given_up(end.max(groups.start)..groups.end, Refusal::Lost);
+							given_up(end.max(groups.start)..groups.end, Refusal::Lost, None);
 							active.end = Some(finish);
 						}
 						Recv::Message(lite::SubscribeResponse::Ok(_)) => {}

@@ -592,6 +592,14 @@ impl FillState {
 		runs
 	}
 
+	/// The parts of `groups` a fill out, queued or taken, still owes.
+	pub(super) fn owing(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		self.covers
+			.overlapping(&groups)
+			.map(|(run, _)| run.start.max(groups.start)..run.end.min(groups.end))
+			.collect()
+	}
+
 	pub(super) fn has_queued(&self) -> bool {
 		!self.queue.is_empty()
 	}

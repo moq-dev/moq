@@ -7297,6 +7297,12 @@ impl Producer {
 		self.modify().unwrap().forget_drops(groups);
 	}
 
+	/// The parts of `groups` a fill out, queued or taken, still owes.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn fills_owe(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		self.state.read().fills.read().owing(groups)
+	}
+
 	/// Record `groups` given up as `hole` describes, returning the runs recorded; see
 	/// [`Writer::give_up`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]

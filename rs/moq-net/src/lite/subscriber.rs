@@ -7617,6 +7617,70 @@ mod tests {
 		assert!(fills.recovering(), "group 3 may still land");
 	}
 
+	/// A publisher holding its drops until a recovery's SUBSCRIBE_START names the groups below that
+	/// start dropped right after it. Before lite-07 a drop reads as stale, but the START already
+	/// answered them: the reader gets NotFound, not Old.
+	#[kio::test]
+	async fn a_recovery_drop_below_its_start_leaves_the_start_answer() {
+		for version in [Version::Lite05, Version::Lite06] {
+			let responses = encode_responses(
+				version,
+				[
+					lite::SubscribeResponse::Start(lite::SubscribeStart {
+						id: 0,
+						start: Some(4),
+						largest: lite::Edge::Unknown,
+					}),
+					lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: 2..4 }),
+				],
+			);
+			let session = crate::lite::test_transport::ScriptedSession::new(responses);
+			let serve = serve_over(session.clone(), version);
+			let waiter = kio::Waiter::noop();
+			let copy = crate::track::Producer::new(
+				std::sync::Arc::new(crate::broadcast::Info::default()),
+				"video",
+				crate::track::Info::default()
+					.with_timescale(crate::Timescale::MILLI)
+					.with_max_age(None),
+			);
+			let requests = copy.requests();
+			// Groups 0..6 written and 2..4 evicted again, which the reader reads.
+			for key in 0..6 {
+				let mut group = copy.create_empty(group::Info { start: key }).unwrap();
+				group
+					.write_frame(Frame::new(
+						crate::Timestamp::from_millis(key * 1000).unwrap(),
+						b"x".as_slice(),
+					))
+					.unwrap();
+				group.finish().unwrap();
+			}
+			for key in 2..4 {
+				copy.evict(key);
+			}
+			let mut reader = copy
+				.subscribe(crate::track::Subscription::default().with_range(2..4))
+				.ordered();
+			assert!(reader.poll_next_group(&waiter).is_pending(), "the read is owed");
+			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+				panic!("the read is a miss");
+			};
+			let mut fills = fills::RangeFills::new(version);
+			fills.push(fill);
+			// The recovery opens, reads both responses, and the next poll answers the fill.
+			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+			let next = reader
+				.poll_next_group(&waiter)
+				.map(|next| next.map(|group| group.is_some()));
+			assert!(
+				matches!(next, Poll::Ready(Err(Error::Stream(crate::StreamError::NotFound)))),
+				"{version:?}: {next:?}"
+			);
+		}
+	}
+
 	/// A lite-07 recovery whose proven tail forgot its lowest run still waits, after the publisher's
 	/// FIN, for the groups above what it forgot, which may still land; only the part below is
 	/// refused, with a retryable UNROUTABLE.
@@ -7974,6 +8038,53 @@ mod tests {
 		assert!(reader.poll_drop(&waiter).is_pending());
 		let group = reader.recv_group().await.unwrap().unwrap();
 		assert_eq!(group.start, 5, "the group that arrived is kept");
+	}
+
+	/// Before lite-07 a SUBSCRIBE_DROP reads as stale, but a group a fill still owes is left to
+	/// the fill's recovery, which asks with no max delay: the publisher answers both, and which
+	/// lands first must not decide what the reader gets. The rest of the run is given up.
+	#[kio::test]
+	#[expect(clippy::single_range_in_vec_init, reason = "the owed runs are a list, here one")]
+	async fn a_fill_recovery_answers_a_group_the_subscription_drops() {
+		for version in [Version::Lite05, Version::Lite06] {
+			let budget = Duration::from_millis(500);
+			let (serve, mut serving, tail, _broadcast) = serving_at(version, budget).await;
+			let lag = Some(Duration::from_secs(10));
+			let mut reader = serving
+				.serving
+				.subscribe(
+					crate::track::Subscription::default().with_ranges([crate::track::Range::from(
+						crate::track::Start::Live {
+							min: lag,
+							max: Some(budget),
+						},
+					)]),
+				);
+			serving.serving.answer_join(lag, None, Some(0), Duration::MAX);
+			let requests = serving.serving.requests();
+			let fetch = serving.serving.consume().fetch_group(1, None);
+			let _fill = requests.requested_fill_group().await.unwrap();
+			assert_eq!(
+				serving.serving.fills_owe(0..4).iter().cloned().collect::<Vec<_>>(),
+				[1..2],
+				"{version:?}: the fetch's fill owes group 1"
+			);
+
+			serving
+				.apply_response(
+					&serve,
+					lite::SubscribeResponse::Drop(lite::SubscribeDrop { groups: 1..3 }),
+				)
+				.unwrap();
+			assert!(tail.read().covers(1..3), "{version:?}: accounted for");
+			let waiter = kio::Waiter::noop();
+			assert_eq!(
+				reader.poll_drop(&waiter),
+				Poll::Ready((2..3, track::Hole::superseded())),
+				"{version:?}: only the group no fill owes is given up"
+			);
+			drop(fetch);
+		}
 	}
 
 	/// A late DROP ends only the group being written by its own subscription.
@@ -16583,7 +16694,9 @@ impl ServeLoop {
 			// A lite-07 drop is this subscription's alone: it ends the copy it was delivering, and
 			// a reader still owed the group asks for it afresh. Before lite-07 a drop carries no
 			// code and only ever names staleness, judged under no budget this side can see:
-			// superseded, as it always read.
+			// superseded, as it always read. A group a fill still owes is left to the fill's
+			// recovery, which asks with no max delay: the publisher answers both, and which lands
+			// first must not decide what the reader gets.
 			lite::SubscribeResponse::Drop(dropped) => {
 				let groups = dropped.groups.clone();
 				if groups.is_empty() {
@@ -16604,7 +16717,14 @@ impl ServeLoop {
 						if let Ok(mut tail) = active.tail.write() {
 							tail.account(groups.clone(), now);
 						}
-						self.serving.give_up(groups.clone(), track::Hole::superseded());
+						let mut given = rangemap::RangeSet::new();
+						given.insert(groups.clone());
+						for owed in self.serving.fills_owe(groups.clone()).iter() {
+							given.remove(owed.clone());
+						}
+						for given in given.iter() {
+							self.serving.give_up(given.clone(), track::Hole::superseded());
+						}
 						self.range_fills.refuse(groups, Refusal::Stale);
 					}
 				}
