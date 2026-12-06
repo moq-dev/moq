@@ -7,7 +7,9 @@ connection dials a successor at once, signing fresh tokens through `Dials`,
 while the live session keeps serving as a predecessor whose routes rank as
 draining both locally and at the peer. Local readers move to the successor's
 routes as they land, and the peer's readers move to the successor's
-announcements. The predecessor closes once it is idle and the successor's
+announcements, wherever the successor's route proves the same broadcast
+identity (a different or unprovable identity keeps today's drain or restart,
+never splicing another broadcast into a reader). The predecessor closes once it is idle and the successor's
 announcements have synced, or at the handover cap. A subscription through
 either end receives every frame across the handover. The same predecessor
 rule applies to a peer's GOAWAY and to leaving the WebSocket fallback, which
@@ -50,7 +52,8 @@ API:
 
 - `moq_net::Reconnect::handover(now)` asks for a successor; `moq_tokio::Connection::handover(&self)` and `Connection.handover(): void` in `@moq/net` drive it. Mirror the names.
 - Synchronous and fire-and-forget: progress shows on `status` (JS stays `connected` while the predecessor serves; Rust's `Monitor` passes `Migrating`), `answered()`, and `failure`. A successor's failed dials report on `failure` while the predecessor serves, and only a give-up sets `error`.
-- Calls coalesce: one successor at a time, and a call while one dials hands over again once it establishes, so a renewal is never lost. A no-op while disconnected, backing off, or before the first session establishes. It throws on a shared JS `Connection`, whose siblings' subscriptions it would end (`share: false` is required; `tokens` and `urlAuth` already make one private).
+- Calls coalesce: one successor at a time, and a call during any dial (the first, a reconnect, or a successor) hands over once that dial establishes, so a renewal is never lost. With no dial in flight and no session, as while backing off, the next dial takes the latest tokens anyway, so it does nothing. It throws on a handle that shares its loop with others, whose subscriptions it would end; a handle is private with `share: false` or any option that implies a private loop (`requiresPrivate` in `js/net/src/connection/pool.ts`, which `tokens` and `urlAuth` trigger).
+- A handover we start, unlike a peer's GOAWAY, has no peer deadline: the predecessor serves until a successor establishes, and the handover cap counts from then. A successor that fails retries on the backoff, reporting on `failure`, while the predecessor serves, until the predecessor itself ends.
 - Pace repeated handovers of a session younger than `backoff.healthy` through the backoff, so a caller cannot spin-dial.
 
 Implementation guidance (from the review of the shape; check each against the code):
@@ -58,7 +61,7 @@ Implementation guidance (from the review of the shape; check each against the co
 - Reuse the self-initiated path that leaving the fallback takes: `Reconnect::probed` in `rs/moq-net/src/reconnect.rs` and the `Reached` branch of `Reload` in `js/net/src/connection/reload.ts`.
 - Sending our own GOAWAY does not rank local routes as draining today. In Rust, `goaway::Handle::send` (`rs/moq-net/src/goaway.rs`) sets the trigger but not `going_away`, which also guards against a duplicate peer GOAWAY. In JS, `leave()` (`js/net/src/lite/connection.ts`, `js/net/src/ietf/connection.ts`) frees the auth handle, but the subscriber watches only the peer's GOAWAY. Demote local routes on leaving without tripping the duplicate check. This is the fix for #10372.
 - Drain the live session before the successor's dial presents, or the `auth::Handle` refuses a second active session (`js/net/src/auth_session.ts`).
-- Close an idle predecessor once the successor's announcements have synced, in both languages, keeping the handover cap as the upper bound. That needs a per-session "announcements synced" readiness, which moq-net does not expose yet. JS also needs an idle signal mirroring `Session::poll_idle`, and should close early instead of holding the predecessor for `goaway.handover`. This applies to a peer's GOAWAY too, so an unsubscribed broadcast never reads as ended and started again across a migration. First check whether [moq-dev/moq#8375](https://github.com/moq-dev/moq/pull/8375)'s offline-not-END already hides that flap from listeners.
+- Close an idle predecessor once the successor's announcements have synced, in both languages, keeping the handover cap as the upper bound. That needs a per-session "announcements synced" readiness, which moq-net does not expose yet: lite-07's announce sync, the IETF equivalent, or a bound where the version cannot say (lite-05/06), so those handovers have a close rule short of the cap. JS also needs an idle signal mirroring `Session::poll_idle`, and should close early instead of holding the predecessor for `goaway.handover`. This applies to a peer's GOAWAY too, so an unsubscribed broadcast never reads as ended and started again across a migration. First check whether [moq-dev/moq#8375](https://github.com/moq-dev/moq/pull/8375)'s offline-not-END already hides that flap from listeners.
 - Keep following a redirect the draining predecessor's peer sends (`#follow` in `reload.ts`, the fallback redirect in `reconnect.rs`).
 - Run `/verify-reconnect` and update the reconnect model.
 

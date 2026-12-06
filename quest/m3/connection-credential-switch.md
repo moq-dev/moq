@@ -1,4 +1,4 @@
-# [S] A connection switches sessions without a gap when its credential changes
+# [M] A connection switches sessions without a gap when its credential changes
 
 ## Goal
 
