@@ -89,6 +89,20 @@ export interface Session {
 	abort(): void;
 
 	/**
+	 * Whether the session carries no subscription or fetch in either direction. A request still
+	 * being set up counts; announcements and the other control streams don't, so a session can
+	 * be idle while it still serves discovery. Mirrors Rust's `Session::poll_idle`.
+	 */
+	readonly idle: Getter<boolean>;
+
+	/**
+	 * Whether every announce request the session opened has delivered its initial set, so a
+	 * path it has not announced by now is absent rather than unheard of. Mirrors Rust's
+	 * `Session::poll_synced`.
+	 */
+	readonly synced: Getter<boolean>;
+
+	/**
 	 * Settles with the peer's GOAWAY, its request that this session move elsewhere. The session
 	 * keeps serving until it closes, and a one-shot session never moves on its own, so answer it
 	 * by connecting again and closing this one. Stays pending if the session closes without one.

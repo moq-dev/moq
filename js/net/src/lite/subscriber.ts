@@ -51,6 +51,7 @@ import type * as track from "../track.ts";
 import { raceAborted, untilAborted } from "../util/abort.ts";
 import { closeUnwanted } from "../util/announce.ts";
 import { toNumber } from "../util/bigint.ts";
+import { Count } from "../util/count.ts";
 import { Deadline } from "../util/deadline.ts";
 import { isAbandoned, unwanted } from "../util/demand.ts";
 import { max, min, RESERVED, UNBOUNDED } from "../util/key.ts";
@@ -474,6 +475,8 @@ export class Subscriber {
 
 	// Settles when the peer sends GOAWAY, ranking this session's routes last.
 	#goaway?: GetPromise<Received>;
+	// The session's subscriptions and fetches, which the ones this side asks for join.
+	#work: Count;
 
 	// Our price and rank for this link; see {@link Link}.
 	#link: Link;
@@ -498,10 +501,11 @@ export class Subscriber {
 	 * @param origin - Hop id shared with the Publisher
 	 * @param probe - Optional sink for the peer's PROBE estimates
 	 * @param peerSetup - Optional peer SETUP slot for capability gating (lite-05+)
-	 * @param goaway - Settles when the peer sends GOAWAY
+	 * @param goaway - Settles when the session departs: the peer sends GOAWAY, or we leave
 	 * @param grant - The union of our tokens' grants, which bounds what we subscribe to
 	 * @param limits - How many live requests the peer may hold
 	 * @param link - Our price and rank for this link
+	 * @param work - The session's subscriptions and fetches, which the ones this side asks for join
 	 *
 	 * @internal
 	 */
@@ -516,9 +520,11 @@ export class Subscriber {
 		limits: Limits = LIMITS,
 		auth?: AuthSession,
 		link: Link = { cost: Cost.link, priority: 0 },
+		work?: Count,
 	) {
 		this.#quic = quic;
 		this.#link = link;
+		this.#work = work ?? new Count();
 		void quic?.closed?.then(
 			() => this.#quicClosed.set(true),
 			() => this.#quicClosed.set(true),
@@ -570,13 +576,13 @@ export class Subscriber {
 		return this.#linkCost;
 	}
 
-	// Whether the peer has sent GOAWAY. Requests keep opening here until a replacement
-	// session's route outranks this one.
+	// Whether the session departs: the peer sent GOAWAY, or we left for a replacement. Requests
+	// keep opening here until a replacement session's route outranks this one.
 	#goingAway(): boolean {
 		return this.#goaway?.peek() !== undefined;
 	}
 
-	// A route ranks below every available one once the peer has asked us to leave. A later announce on a
+	// A route ranks below every available one once the session departs. A later announce on a
 	// draining session must not win selection, however cheap the path it advertises.
 	#drained(route: WireRoute): WireRoute {
 		return this.#goingAway() ? { ...route, draining: true } : route;
@@ -1098,7 +1104,7 @@ export class Subscriber {
 			for (;;) {
 				const request = await wireOf(consumer).requested();
 				if (!request) break;
-				void this.#runSubscribe(path, consumed, request, consumer);
+				void this.#work.track(this.#runSubscribe(path, consumed, request, consumer));
 			}
 		})();
 
@@ -1106,7 +1112,7 @@ export class Subscriber {
 			for (;;) {
 				const request = await wireOf(consumer).requestedDatagrams();
 				if (!request) return;
-				void this.#runDatagramRequest(path, consumed, consumer, request);
+				void this.#work.track(this.#runDatagramRequest(path, consumed, consumer, request));
 			}
 		})();
 		return this.#consumes.insert(path, identity, consumer);
@@ -2218,7 +2224,9 @@ export class Subscriber {
 			consumer = group.mirror();
 			entry = {
 				group,
-				accepted: this.#runFetchSubscribe(broadcast, consumed, track, key, options.priority ?? 0, group),
+				accepted: this.#work.track(
+					this.#runFetchSubscribe(broadcast, consumed, track, key, options.priority ?? 0, group),
+				),
 			};
 			this.#fetches.set(slot, entry);
 			void group.closed.then(() => {

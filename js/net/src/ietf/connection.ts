@@ -13,6 +13,7 @@ import { Cost } from "../hop.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Reader, Readers, type Stream } from "../stream.ts";
+import { Count } from "../util/count.ts";
 import { withTimeout } from "../util/timeout.ts";
 import { registerWire } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
@@ -102,6 +103,14 @@ export class Connection implements Session {
 
 	// The peer's GOAWAY, read off its SETUP stream.
 	#goaway = new Once<Goaway>();
+
+	// Set by the peer's GOAWAY or our own leaving, whichever comes first: either way the session
+	// is going, so its routes rank as draining and its readers move to a replacement's.
+	#departing = new Once<Goaway>();
+
+	// What the session carries in either direction, and the announce requests owed their initial set.
+	#work = new Count();
+	#announcing = new Count();
 
 	// How the session ended: `fromClose` of the transport's close, settled after auth lets go of it.
 	#closed = new Once<Error | null>();
@@ -229,13 +238,17 @@ export class Connection implements Session {
 		this.#solicit = solicit;
 		this.#declaredSolicit = declaredSolicit;
 		this.#cluster = cluster;
+		this.#goaway.changed((goaway) => {
+			if (goaway && this.#departing.peek() === undefined) this.#departing.set(goaway);
+		});
 		this.#subscriber = new Subscriber({
 			session: this.#session,
 			quic,
 			cluster,
 			hidden,
 			activeCount,
-			goaway: this.#goaway,
+			goaway: this.#departing,
+			work: this.#work,
 			grant: this.#auth.scope,
 			auth: this.#auth,
 			link: { cost: linkCost ?? Cost.zero, priority },
@@ -247,12 +260,26 @@ export class Connection implements Session {
 			exclusive: solicit === undefined,
 			// Drained locally only: this compatibility layer sends no client GOAWAY.
 			leave: () => {
-				if (this.#phase.kind === "open") this.#phase = { kind: "leaving" };
+				if (this.#phase.kind !== "open") return;
+				this.#phase = { kind: "leaving" };
+				if (this.#departing.peek() === undefined) this.#departing.set({ uri: "" });
 			},
+			work: this.#work,
+			announcing: this.#announcing,
 			auth: this.#auth,
 		});
 
 		void this.#run(early);
+	}
+
+	/** See {@link Session.idle}. */
+	get idle(): Getter<boolean> {
+		return this.#work.zero;
+	}
+
+	/** See {@link Session.synced}. */
+	get synced(): Getter<boolean> {
+		return this.#announcing.zero;
 	}
 
 	/** Snapshot the transport's counters; see {@link Session.stats}. */
@@ -385,7 +412,7 @@ export class Connection implements Session {
 			case BigInt(Subscribe.id): {
 				const decoded = Subscribe.decode(stream.reader, this.#session.version);
 				const msg = await this.#request(stream, "subscribe", decoded);
-				if (msg) await handed(this.#publisher.runSubscribe(msg, stream));
+				if (msg) await handed(this.#work.track(this.#publisher.runSubscribe(msg, stream)));
 				break;
 			}
 			case BigInt(SUBSCRIBE_TRACKS_ID): {

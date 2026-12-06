@@ -184,6 +184,10 @@ export interface Established {
 	 * keeps serving.
 	 */
 	leave(): void;
+	/** The subscriptions and fetches the session carries, in either direction. */
+	readonly work: import("./util/count.ts").Count;
+	/** The announce requests whose initial set the session has yet to deliver. */
+	readonly announcing: import("./util/count.ts").Count;
 	// private: plumbing
 	/**
 	 * This session's side of its auth handle.

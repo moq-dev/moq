@@ -264,6 +264,8 @@ export class Connection {
 	readonly #viewers = new Signal<Pick<Viewers, "watch" | "setTarget" | "target"> | undefined>(undefined);
 	readonly #auth = new Signal<Auth.Handle | undefined>(undefined);
 	readonly #loop = new Signal<Reload | undefined>(undefined);
+	// Whether this handle runs its own loop rather than sharing one keyed by URL.
+	#private = false;
 	readonly #error = new Signal<Error | undefined>(undefined);
 	readonly #failure = new Signal<Error | undefined>(undefined);
 	#signals: Effect;
@@ -312,6 +314,7 @@ export class Connection {
 		const href = this.#signals.computed((effect) => effect.get(this.url)?.href);
 
 		if (props && (props.share === false || requiresPrivate(props))) {
+			this.#private = true;
 			this.#runPrivate(props, href);
 			// Only once nothing above threw, so a rejected config leaves the dials free.
 			this.#dials?.claim();
@@ -496,6 +499,25 @@ export class Connection {
 				closing();
 			}
 		}
+	}
+
+	/**
+	 * Move to a fresh session without a gap, as after renewing a credential the live session
+	 * cannot carry: dial a successor now, signing fresh tokens through {@link Dials}, while the
+	 * live session serves on as its predecessor. Its routes rank as draining here and at the
+	 * peer, so readers on either side move to the successor's as they land, and it closes once
+	 * its handover window (`goaway.handover`) passes after the successor serves. `status`
+	 * stays `connected` throughout; a successor's failed dials show on `failure` and retry on
+	 * the backoff while the predecessor serves. A call during a dial hands over once that
+	 * dial's session serves, calls coalesce until it does, and with neither a session nor a
+	 * dial under way it does nothing, since the next dial signs fresh tokens anyway.
+	 *
+	 * @throws On a handle that shares its connection with others, whose subscriptions it would
+	 * end: pass `share: false`, or any option that makes the connection private.
+	 */
+	handover(): void {
+		if (!this.#private) throw new Error("a shared connection cannot hand over; pass share: false");
+		this.#loop.peek()?.handover();
 	}
 
 	/**
