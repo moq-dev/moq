@@ -77,8 +77,7 @@ skipping inside the Nix shell.
   there and panicking without a device; they passed on the CI host's RTX 3070
   Ti with `--include-ignored` and `LD_LIBRARY_PATH=/run/opengl-driver/lib`.
   kodecs's merge queue doesn't run them yet, since its `just ci` skips ignored
-  tests. moq-video's NVENC, NVDEC,
-  and CUDA tests stay here.
+  tests. moq-video's NVENC, NVDEC, and CUDA tests stay here.
 - Found 2026-11-30 on the CI host's RTX 3070 Ti (driver 580): moq-video's
   20 NVIDIA tests (`--features nvidia,openh264`, filter
   `test(/nvenc|nvdec|cuda/)`) pass except `nvdec_to_nvenc_zero_copy`, which
