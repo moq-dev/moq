@@ -10,6 +10,7 @@
 //! driver task per connection.
 
 mod connection;
+pub mod datagram;
 mod endpoint;
 pub mod recv;
 pub mod send;
@@ -150,7 +151,6 @@ fn transport_config(config: &transport::Config) -> Result<kuic::transport::Confi
 	let mut transport = kuic::transport::Config::default();
 	transport.idle_timeout = config.idle_timeout;
 	transport.handshake_timeout = config.handshake_timeout;
-	transport.ping_interval = config.ping_interval;
 	// Our defaults where the caller set none, rather than kuic's; the rate caps pass through.
 	transport.limits = config.limits;
 	let limits = &mut transport.limits;
@@ -160,10 +160,7 @@ fn transport_config(config: &transport::Config) -> Result<kuic::transport::Confi
 	limits.send_window = limits.send_window.or(NonZeroU64::new(SEND_WINDOW.into()));
 	transport.datagram.receive_buffer = Some(DATAGRAM_WINDOW);
 	transport.datagram.send_buffer = DATAGRAM_WINDOW;
-	// kuic probes by default; the 1200-byte floor reaches every path.
-	if !config.mtu_discovery {
-		transport.mtu = None;
-	}
+	transport.mtu_discovery = config.mtu_discovery;
 	transport.congestion = config.congestion.clone();
 	// A value that cannot go on the wire is an error: clamping it would ignore what was set.
 	transport.validate()?;

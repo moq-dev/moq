@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { Effect, Signal } from "@moq/signals";
-import type * as Audio from "./audio";
-import type * as Source from "./source";
-import { clearSourceState, type SourceState } from "./source-state";
-import type * as Video from "./video";
+import type * as Audio from "./audio/index.ts";
+import type * as Source from "./source/index.ts";
+import { clearSourceState, type SourceState } from "./source-state.ts";
+import type * as Video from "./video/index.ts";
 
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 

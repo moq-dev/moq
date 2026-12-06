@@ -49,8 +49,9 @@ public final class DatagramProducer: Sendable {
     /// Finish the track; existing consumers drain their unread datagrams.
     public func finish() throws { try ffi.finish() }
 
-    /// Abort the track with an application error, discarding unread datagrams.
-    public func abort(errorCode: UInt16) throws { try ffi.abort(errorCode: errorCode) }
+    /// Release the track without finishing it: readers end with `Dropped`. Later calls throw
+    /// `Closed`; closing again is a no-op.
+    public func close() { ffi.close() }
 }
 
 /// Reads live datagrams in arrival order from its own cursor.

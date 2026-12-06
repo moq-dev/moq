@@ -1,11 +1,13 @@
 /** WebTransport over WebSockets with QMux framing: a browser client and a server for an accepted socket. @module */
 
 export { SessionError, StreamError } from "./error.ts";
+export type { ReceiveStream } from "./recv.ts";
 export type {
 	AcceptOptions,
 	BidirectionalStream,
+	CloseInfo,
 	Config,
-	KeepAlive,
+	Datagrams,
 	SendStream,
 	SendStreamOptions,
 	SendStreamStats,

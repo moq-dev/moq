@@ -104,7 +104,7 @@ async fn a_subscription_keeps_both_ends_busy() {
 	for version in [
 		"moq-lite-04",
 		"moq-lite-06",
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 	] {
@@ -156,7 +156,7 @@ async fn a_subscription_keeps_both_ends_busy() {
 /// moq-transport refuses a FETCH of the whole live group rather than waiting on it.
 #[kio::test]
 async fn a_fetch_keeps_both_ends_busy() {
-	for version in ["moq-lite-07-wip"] {
+	for version in ["moq-lite-07"] {
 		let Setup {
 			pair,
 			track,
@@ -212,7 +212,7 @@ async fn a_fetch_keeps_both_ends_busy() {
 async fn a_track_ended_under_a_datagram_flood_keeps_its_stream() {
 	use crate::transport::poll::Session as _;
 
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		let Setup {
 			pair,
 			remote,

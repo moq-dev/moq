@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.1.10"
+version = "0.22.0"
 edition = "2024"
 rust-version.workspace = true
 
@@ -68,11 +68,8 @@ bytes = { workspace = true }
 cpal = { version = "0.18", optional = true }
 hang = { workspace = true }
 kio = { workspace = true, features = ["async", "runtime"] }
-# Pure-Rust transpilation of libopus 1.3.1 (our fork of unsafe-libopus, with
-# SILK concealment fixed): no CMake toolchain and no C linker hackery, which
-# keeps cross-compiling the bindings simple. Trade-off: ~20% slower than the C
-# version with intrinsics enabled, but for the 20 ms Opus frames moq-audio
-# publishes that's still well under any real-time budget.
+# Safe-Rust port of libopus 1.6.1: no CMake toolchain and no C linker hackery,
+# which keeps cross-compiling simple.
 kodecs-opus = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }

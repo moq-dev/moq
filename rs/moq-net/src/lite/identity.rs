@@ -1,7 +1,7 @@
 use crate::{
 	Identity,
 	coding::{DecodeError, Decoder, EncodeError, Encoder},
-	route::NodeId,
+	route::NodeName,
 };
 
 use super::Version;
@@ -42,7 +42,7 @@ pub(super) fn decode_pin(r: &mut Decoder<'_>, version: Version) -> Result<Option
 /// Encode the forwarding node a request names, or none to let the receiver select one,
 /// as Node ID 0. Only lite-07 carries it, so an older peer always selects, and what is
 /// set here is dropped.
-pub(super) fn encode_node(w: &mut Encoder<'_>, version: Version, node: Option<NodeId>) -> Result<(), EncodeError> {
+pub(super) fn encode_node(w: &mut Encoder<'_>, version: Version, node: Option<NodeName>) -> Result<(), EncodeError> {
 	if !version.has_routes() {
 		return Ok(());
 	}
@@ -53,13 +53,13 @@ pub(super) fn encode_node(w: &mut Encoder<'_>, version: Version, node: Option<No
 }
 
 /// Decode the forwarding node a request names; see [`encode_node`].
-pub(super) fn decode_node(r: &mut Decoder<'_>, version: Version) -> Result<Option<NodeId>, DecodeError> {
+pub(super) fn decode_node(r: &mut Decoder<'_>, version: Version) -> Result<Option<NodeName>, DecodeError> {
 	if !version.has_routes() {
 		return Ok(None);
 	}
 	Ok(match r.varint()? {
 		0 => None,
-		relay => Some(NodeId {
+		relay => Some(NodeName {
 			relay,
 			marked: r.bool()?,
 		}),

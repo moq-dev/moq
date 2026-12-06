@@ -1,7 +1,6 @@
 import { Duration } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Fanout } from "./fanout";
-import type * as Encoder from "./video";
+import type { Fanout } from "./fanout.ts";
 
 /** Signals the transcoder reads. */
 export type TranscodeInput = {
@@ -9,8 +8,8 @@ export type TranscodeInput = {
 	source: Getter<Fanout<VideoFrame> | undefined>;
 	// The resolved WebCodecs config to mirror.
 	config: Getter<VideoEncoderConfig | undefined>;
-	// The rendition's encoder settings, read for keyframe cadence so the preview's GOP matches the wire.
-	settings: Getter<Encoder.Config | undefined>;
+	// The publisher's effective keyframe interval, which the preview's own keyframes follow.
+	interval: Getter<Duration | undefined>;
 };
 
 /** Constructor options for {@link Transcode}. */
@@ -22,9 +21,15 @@ export type TranscodeOutput = {
 	frame: Getter<VideoFrame | undefined>;
 };
 
+type Active = {
+	effect: Effect;
+	encoder: VideoEncoder;
+	config: VideoEncoderConfig;
+	pending?: VideoEncoderConfig;
+};
+
 /**
- * Encodes the captured frames with the live rendition settings and decodes the result, so the
- * output frame is what a viewer would actually see after transmission.
+ * Approximates the received picture by encoding and decoding its own copy of the captured frames.
  */
 export class Transcode {
 	/** The wired inputs, read-only. */
@@ -37,19 +42,13 @@ export class Transcode {
 	readonly out: Readonlys<TranscodeOutput> = this.#out;
 
 	#signals = new Effect();
-	#active?: {
-		effect: Effect;
-		encoder: VideoEncoder;
-		codec: string;
-		width: number;
-		height: number;
-	};
+	#active?: Active;
 
 	constructor(props?: TranscodeProps) {
 		this.in = {
 			source: getter(props?.source),
 			config: getter(props?.config),
-			settings: getter(props?.settings),
+			interval: getter(props?.interval),
 		};
 		this.#signals.run(this.#run.bind(this));
 		this.#signals.cleanup(() => {
@@ -75,12 +74,23 @@ export class Transcode {
 		if (
 			active &&
 			active.encoder.state !== "closed" &&
-			active.codec === config.codec &&
-			active.width === config.width &&
-			active.height === config.height
+			active.config.codec === config.codec &&
+			active.config.width === config.width &&
+			active.config.height === config.height
 		) {
+			// The preview has its own frame queue and may already have encoded the publisher's
+			// keyframe when the new rate arrives. Apply it on the preview's next keyframe.
+			if (
+				active.config.bitrateMode === "constant" &&
+				config.bitrateMode === "constant" &&
+				JSON.stringify({ ...active.config, bitrate: undefined }) ===
+					JSON.stringify({ ...config, bitrate: undefined })
+			) {
+				active.pending = config.bitrate === active.config.bitrate ? undefined : config;
+				return;
+			}
 			try {
-				active.encoder.configure(config);
+				configure(active, config);
 			} catch (error) {
 				console.warn("preview: encode configuration error", error);
 				active.effect.close();
@@ -94,15 +104,14 @@ export class Transcode {
 		// previous failure replace the codec pair and its frame ownership scope.
 		const run = new Effect();
 		try {
-			const encoder = this.#start(run, config);
-			this.#active = { effect: run, encoder, codec: config.codec, width: config.width, height: config.height };
+			this.#active = this.#start(run, config);
 		} catch (error) {
 			console.warn("preview: codec setup error", error);
 			run.close();
 		}
 	}
 
-	#start(effect: Effect, config: VideoEncoderConfig): VideoEncoder {
+	#start(effect: Effect, config: VideoEncoderConfig): Active {
 		const decoder = new VideoDecoder({
 			output: (frame: VideoFrame) => {
 				if (effect.abort.aborted) {
@@ -149,6 +158,7 @@ export class Transcode {
 			});
 		});
 		encoder.configure(config);
+		const active: Active = { effect, encoder, config };
 
 		// The encoder emits Annex B (inline SPS/PPS on keyframes), so the decoder needs no description.
 		decoder.configure({ codec: config.codec, optimizeForLatency: true });
@@ -178,13 +188,15 @@ export class Transcode {
 						if (inner.abort.aborted) break;
 						if (encoder.state !== "configured") continue;
 
-						// Mirror Encoder.serve: default to a 2s GOP unless the rendition overrides it.
-						const settings = this.in.settings.peek();
-						const interval = (settings?.join ?? Duration.secs(2)).asMicros();
+						// Mirror the publisher's cadence, so pending rate changes apply as often as its own.
+						const interval = (this.in.interval.peek() ?? Duration.secs(2)).asMicros();
 
 						const timestamp = frame.timestamp;
 						const keyFrame = lastKeyframe === undefined || lastKeyframe + interval <= timestamp;
-						if (keyFrame) lastKeyframe = timestamp;
+						if (keyFrame) {
+							if (active.pending) configure(active, active.pending);
+							lastKeyframe = timestamp;
+						}
 
 						encoder.encode(frame, { keyFrame });
 					} catch (error) {
@@ -198,7 +210,7 @@ export class Transcode {
 			});
 		});
 
-		return encoder;
+		return active;
 	}
 
 	/** Stop transcoding and close the last output frame. */
@@ -209,4 +221,10 @@ export class Transcode {
 			return undefined;
 		});
 	}
+}
+
+function configure(active: Active, config: VideoEncoderConfig): void {
+	active.encoder.configure(config);
+	active.config = config;
+	active.pending = undefined;
 }

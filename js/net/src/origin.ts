@@ -300,6 +300,12 @@ interface RequestSlot {
 	 * is pending: the evidence a read stranded on that route waits for.
 	 */
 	readonly moved: Set<() => void>;
+	/**
+	 * Open handles pinned to an identity on a slot that is not pinned itself, which they share while
+	 * that identity wins the path: each ends on a refusal that speaks for its identity even once
+	 * another identity wins, as its own resolution would meet it.
+	 */
+	readonly pinned: Set<{ readonly identity: Identity.Valid; refuse(err: Error): void }>;
 	readonly route: Signal<Resolution | undefined>;
 	/** The front a detached slot took from the table, closed with its last handle. */
 	retired?: broadcast.Consumer;
@@ -323,6 +329,8 @@ interface Resolution {
 	readonly source?: object;
 	/** Whether the front is the local broadcast, whose word on a track no route news overtakes. */
 	readonly local?: boolean;
+	/** Whether the front came from a lite-07 peer's claim, whose refusal is final once its identity loses the path. */
+	readonly claim?: boolean;
 	/** Kept while a cheaper route of the identity has yet to answer: a takeover is pending. */
 	readonly pending?: boolean;
 }
@@ -430,8 +438,36 @@ class ServeState {
 	settled = new Signal(0);
 	/** Counts {@link reset}s, so a waiter can tell its request was released rather than answered. */
 	resets = 0;
-	/** Set on a claim serving an identity it minted, which it hands to its jobs' exact routes. */
-	handoff?: Handoff;
+	/**
+	 * Whether the origin publishes a broadcast of another identity that wins the absolute `path`.
+	 * Set on an application's claim, whose handler may answer with such a broadcast under that
+	 * broadcast's own identity: a request still reaching the claim past it can only be pinned to
+	 * the claim's, and is refused rather than start a second job. Mirrors the Rust
+	 * `ServeState::publishing`.
+	 */
+	publishes: (path: Path.Valid) => boolean = () => false;
+	/**
+	 * The claim's cost while it is announced at its own {@link prefix}, where a job answering it
+	 * ranks in the claim's tier, cost first. See {@link Request.route}.
+	 */
+	cost: () => Cost | undefined = () => undefined;
+	/** The announced cost of each job's route at the claim's own {@link prefix}, undefined while hidden. */
+	readonly jobs = new Set<() => Cost | undefined>();
+
+	/** Whether `cost` prices a job at the claim's own prefix above the announced claim. */
+	exceeds(cost: Cost): boolean {
+		const claim = this.cost();
+		return claim !== undefined && cost > claim;
+	}
+
+	/** Whether `cost` prices the claim below one of its announced jobs at its own prefix. */
+	undercuts(cost: Cost): boolean {
+		for (const job of this.jobs) {
+			const priced = job();
+			if (priced !== undefined && priced > cost) return true;
+		}
+		return false;
+	}
 	onChange: (path: Path.Valid) => void = () => {};
 	onReject: (path: Path.Valid, err: Error) => void = () => {};
 
@@ -499,6 +535,21 @@ class ServeState {
 		this.settled.update((n) => n + 1);
 	}
 
+	/**
+	 * A job's exact route just took `request`'s path under an identity of its own, so the claim
+	 * never answers with it: that would hand requesters resolved under the claim's identity another
+	 * stream. The request is refused instead, and its requesters resolve the path afresh: an
+	 * unpinned one onto the job, a peer naming no identity once the job's announcement reaches
+	 * it, and one pinned to the claim's identity is refused.
+	 */
+	release(request: Request): void {
+		const path = Path.join(this.root, request.path);
+		// Already forgotten when nothing else wanted it once the route landed.
+		this.forget(path, request);
+		this.onReject(path, unroutable());
+		this.settled.update((n) => n + 1);
+	}
+
 	close(abort?: Error): void {
 		if (this.closed.peek() !== undefined) return;
 		const err = abort ?? unroutable();
@@ -530,19 +581,6 @@ class ServeState {
 		this.demanding.clear();
 		this.settled.update((n) => n + 1);
 	}
-}
-
-/**
- * What a claim that minted its identity shares with its jobs. A job naming no identity
- * continues the claim's, so a reader resolved through the claim continues on the job's exact
- * route; once that job stops being advertised the claim moves to a fresh identity, so the next
- * job for the path is a new stream and nothing answers the ended one's identity again.
- */
-interface Handoff {
-	/** The identity and epoch the claim serves now, which a job binds when it first announces or reads its identity. */
-	current(): { identity: Identity.Valid; epoch: bigint };
-	/** A job serving `identity` stopped being advertised; the claim moves on if it still serves it. */
-	advance(identity: Identity.Valid): void;
 }
 
 interface Presented extends Advertised {
@@ -579,12 +617,10 @@ function nameable(path: Path.Valid): void {
 	if (path.includes("*")) throw new Error("path contains a `*`");
 }
 
-// A broadcast created through the origin: its producer, the handle the origin routes, and
-// how its route stops being advertised.
+// A broadcast created through the origin: its producer, and the handle the origin routes.
 interface Created {
 	producer: broadcast.Producer;
 	front: broadcast.Consumer;
-	retract: () => void;
 }
 
 // End a created broadcast the origin no longer routes. Consumer handles never end a produced
@@ -715,7 +751,14 @@ class OriginState {
 	// providing route goes away or the last request releases it.
 	materialized = new Map<
 		Path.Valid,
-		{ entry: RouteEntry; front: broadcast.Consumer; identity?: Identity.Valid; epoch?: bigint; source: object }
+		{
+			entry: RouteEntry;
+			front: broadcast.Consumer;
+			identity?: Identity.Valid;
+			epoch?: bigint;
+			source: object;
+			claim?: boolean;
+		}
 	>();
 
 	// Paths consumers asked for without waiting for an announcement; attached sessions
@@ -1023,6 +1066,15 @@ class OriginState {
 			slot.failover = undefined;
 			return;
 		}
+		// An application's claim refuses a path this origin publishes, rather than ask its
+		// handler for another job or hand out an answer it held from before: see
+		// {@link ServeState.publishes}.
+		if (entry.server.publishes(path)) {
+			slot.failover = undefined;
+			for (const closed of slot.handles) refusedRequests.add(closed);
+			this.drop(path, slot, unroutable());
+			return;
+		}
 		const served = entry.server.served.get(path);
 		if (!served || served.closed.peek() !== undefined) {
 			// Held by the slot, so the pending request outlives a forget.
@@ -1037,7 +1089,8 @@ class OriginState {
 		}
 		slot.failover = undefined;
 		this.retain(path, slot, served);
-		slot.route.set({ front: served, identity, epoch: entry.route.peek().epoch, source: entry.ref });
+		const { epoch, claimed } = entry.route.peek();
+		slot.route.set({ front: served, identity, epoch, source: entry.ref, claim: claimed });
 	}
 
 	/**
@@ -1159,8 +1212,15 @@ class OriginState {
 		const slot = this.requests.peek().get(path);
 		if (!slot) return;
 		// Only the route the request is waiting on speaks for it; one superseded by another
-		// route or a local broadcast has a moot answer.
-		if (this.bestEntry(path) !== entry || this.localWins(path, entry)) return;
+		// route or a local broadcast has a moot answer. Not for a handle pinned to the refusing
+		// claim's identity while this origin publishes the path, though: that claim refuses every
+		// request for the path (see ServeState.publishes), so it would refuse the handle's own.
+		if (this.bestEntry(path) !== entry || this.localWins(path, entry)) {
+			if (!entry.server?.publishes(path)) return;
+			const refused = entry.route.peek().identity;
+			for (const pinned of [...slot.pinned]) if (pinned.identity === refused) pinned.refuse(err);
+			return;
+		}
 		for (const closed of slot.handles) refusedRequests.add(closed);
 		this.drop(path, slot, err);
 	}
@@ -1332,6 +1392,27 @@ class OriginState {
 	}
 
 	/**
+	 * Whether a claim of `identity` serving `path` refuses a new request pinned to it, because
+	 * this origin publishes the path under another identity (see {@link publishes}).
+	 */
+	refuses(path: Path.Valid, identity: Identity.Valid): boolean {
+		const skip: Skip = (claim, route) =>
+			route.identity !== identity || (!(claim instanceof broadcast.Consumer) && !claim.server);
+		return this.bestEntry(path, skip)?.server?.publishes(path) ?? false;
+	}
+
+	/**
+	 * Whether an announced local broadcast of another identity than `identity` wins `path`, so a
+	 * request reaching a claim of `identity` for it can only be pinned to that identity. Another
+	 * epoch of `identity` continues its stream, so it does not count. Mirrors the Rust `publishes`.
+	 */
+	publishes(path: Path.Valid, identity: Identity.Valid | undefined): boolean {
+		const local = this.advertisedLocal.peek().get(path);
+		if (!local || local.identity === identity) return false;
+		return this.localWins(path, this.bestEntry(path));
+	}
+
+	/**
 	 * What `path` resolves to: an announced local publish, a broadcast materialized from
 	 * the best covering route, or the blind answer.
 	 *
@@ -1371,7 +1452,8 @@ class OriginState {
 
 		const served = entry.server.served.get(path);
 		if (served && served.closed.peek() === undefined) {
-			const resolution = { entry, front: served, identity, epoch, source: entry.ref };
+			const claim = entry.route.peek().claimed;
+			const resolution = { entry, front: served, identity, epoch, source: entry.ref, claim };
 			this.materialized.set(path, resolution);
 			if (cached && cached.front !== served) this.closeUnheld(path, cached.front);
 			return resolution;
@@ -1381,7 +1463,14 @@ class OriginState {
 		// The same identity and epoch over another route: the old front serves until the new one
 		// answers. An older epoch never stands in for a newer one.
 		const kept = cached?.identity === identity && (cached?.epoch ?? 0n) === (epoch ?? 0n) ? cached : undefined;
-		return { front: kept?.front, identity, epoch: kept?.epoch, source: kept?.source, pending: true };
+		return {
+			front: kept?.front,
+			identity,
+			epoch: kept?.epoch,
+			source: kept?.source,
+			claim: kept?.claim,
+			pending: true,
+		};
 	}
 }
 
@@ -1435,8 +1524,7 @@ export interface Table extends Reader {
  * its price, its credential, and, rarely, a stable identity.
  *
  * The default announces at once, at cost 0, under the session's scope, serving a fresh random
- * identity minted when the route is created. A job's route ({@link Request.route}) instead
- * continues its claim's identity when that one was minted; see {@link Route.identity}.
+ * identity minted when the route or claim is created.
  */
 export interface RouteOptions {
 	/**
@@ -1656,39 +1744,38 @@ export class Producer implements Table {
 			cost: options.cost,
 			auth: options.auth,
 		});
-
-		// A job naming no identity continues its claim's, bound when it first announces or when its
-		// identity is read, whichever comes first. One that never read it is not invalidated by the
-		// claim moving on while it is prepared; one that read it announces under it or not at all.
-		const claim = request && options.identity === undefined ? requestHandoff(request) : undefined;
-		let bound = false;
+		// A job at its claim's own prefix ranks in the claim's tier, cost first: priced above the
+		// claim, it would lose its path to the claim, which would ask for another job.
+		const claim = request && jobServer(request).prefix === path ? jobServer(request) : undefined;
+		if (claim?.exceeds(info.cost)) {
+			rejectJob(request as Request, unroutable());
+			throw unroutable();
+		}
 
 		const producer = new broadcast.Producer();
 		hooks.stampPath(producer, path);
 		const front = producer.consume();
 		const announced = () => this.#state.local.peek().get(path) === front;
-		// The claim moves on before the retraction reroutes anything, so no request resolving the
-		// claim in this step is answered under the ended stream.
-		const retract = () => {
-			if (bound && announced()) claim?.advance(info.identity as Identity.Valid);
-			this.#retractExact(path, front);
-		};
-		const entry = { producer, front, retract };
+		const retract = () => this.#retractExact(path, front);
+		const entry = { producer, front };
 		const previous = created.get(path);
 		created.set(path, entry);
 		if (previous) {
-			previous.retract();
+			this.#retractExact(path, previous.front);
 			retire(previous);
 		}
 
-		// The request a job's route answers when it first announces.
+		// The request a job's route releases when it first announces.
 		let pending = request;
+		const priced = () => (announced() ? info.cost : undefined);
+		claim?.jobs.add(priced);
 		// Drop the route when its broadcast closes, unless a recreate already replaced it: a
 		// stale broadcast closing must not unpublish the live one. Clearing `created` also stops
 		// a later announce. A job's unanswered request can never be answered now.
 		const release = this.#hold(() => {
 			stop();
 			retract();
+			claim?.jobs.delete(priced);
 			if (created.get(path) === entry) created.delete(path);
 			retire(entry);
 			const job = pending;
@@ -1702,47 +1789,33 @@ export class Producer implements Table {
 			if (producer.closed.peek() !== undefined) throw new Error("broadcast is closed");
 			const job = pending;
 			if (!job) {
+				if (claim?.exceeds(info.cost)) throw unroutable();
 				this.#advertiseExact(path, front, info);
 				return;
 			}
 			pending = undefined;
 			try {
 				// A request released meanwhile can never be answered, so this route never announces.
-				if (!jobPending(job)) throw unroutable();
-				if (claim) {
-					const current = claim.current();
-					// A job that read its identity announces under it or not at all. Its requesters ask
-					// the claim again, so the worker prepares the job under the claim's new identity.
-					if (bound && current.identity !== info.identity) {
-						requeueJob(job);
-						throw unroutable();
-					}
-					info = { ...info, ...current };
-					bound = true;
-				}
+				if (!jobPending(job) || claim?.exceeds(info.cost)) throw unroutable();
 				this.#advertiseExact(path, front, info);
 			} catch (err) {
 				release();
 				rejectJob(job, err instanceof Error ? err : new Error(String(err)));
 				throw err;
 			}
-			answerJob(job);
+			// After the route lands, so a requester the release sends back resolves the path onto it.
+			releaseJob(job);
 		};
 		const change = (next: WireRoute) => {
 			if (producer.closed.peek() !== undefined) throw new Error("broadcast is closed");
 			if (this.#state.closed.peek() !== undefined) throw new Error("origin is closed");
+			if (next.cost !== info.cost && claim?.exceeds(next.cost)) throw unroutable();
 			info = next;
 			if (announced()) this.#advertiseExact(path, front, info);
 		};
 
 		const route = makeRoute(producer, {
-			identity: () => {
-				if (claim && !bound && pending) {
-					info = { ...info, ...claim.current() };
-					bound = true;
-				}
-				return info.identity as Identity.Valid;
-			},
+			identity: () => info.identity as Identity.Valid,
 			announce,
 			withdraw: retract,
 			announced,
@@ -1752,6 +1825,8 @@ export class Producer implements Table {
 			info: () => (announced() ? this.#state.advertisedLocal.peek().get(path) : undefined),
 			update: (next) => {
 				const named = WireRoute.normalize(next);
+				// Refused before it is kept, so a refused price never lingers for a later change.
+				if (claim?.exceeds(named.cost)) throw unroutable();
 				info = named.identity === undefined ? { ...named, identity: info.identity, epoch: info.epoch } : named;
 				announce();
 			},
@@ -1800,12 +1875,11 @@ export class Producer implements Table {
 	 * A consumer resolving a path under it that no announced local broadcast wins is handed to
 	 * {@link Claim.requested} as a {@link Request}: answer it by serving a broadcast already held
 	 * ({@link Request.serve}), under this claim's identity, or by creating the path's own exact
-	 * route ({@link Request.route}), a job. Without {@link RouteOptions.identity} this claim
-	 * serves a minted identity that its jobs continue, so a reader resolved through it keeps
-	 * reading when the job's route lands; once a job stops being advertised, this claim moves to
-	 * a fresh identity, so restarting the job never splices into a copy of the last. With a named
-	 * identity, each job mints its own. A publisher that knows its broadcasts creates each one's
-	 * exact {@link route} instead, so subscribers can enumerate them.
+	 * route ({@link Request.route}), a job. The claim keeps its identity, minted unless
+	 * {@link RouteOptions.identity} names one, for as long as it lives: each job's exact route
+	 * carries its own, so a job that ends and restarts is a new stream at its path without
+	 * touching the claim or its other paths. A publisher that knows its broadcasts creates each
+	 * one's exact {@link route} instead, so subscribers can enumerate them.
 	 */
 	claim(prefix: Path.Valid, options: RouteOptions = {}): Claim {
 		const info = WireRoute.normalize({
@@ -1827,12 +1901,12 @@ export class Producer implements Table {
 
 	#serving(prefix: Path.Valid, route: WireRoute, originated: boolean, publishes: boolean, visible: boolean): Claim {
 		prefix = this.#scope.prefix(prefix);
-		// A route that names no identity serves one of its own, and a claim hands that one to its jobs.
-		const minted = route.identity === undefined;
-		if (minted) route = { ...route, identity: Identity.random(), epoch: 0n };
+		// A route that names no identity serves one of its own.
+		if (route.identity === undefined) route = { ...route, identity: Identity.random(), epoch: 0n };
 		publishPath(prefix);
 		const server = new ServeState(this.#scope.root, prefix);
 		server.onChange = (path) => this.#state.refresh(path);
+		if (publishes) server.publishes = (path) => this.#state.publishes(path, current.identity);
 		// Filed where the scope lets it serve whole subtrees, each place as many segments above
 		// its path as the claim is broader: one claim, with one ref and one server.
 		const ref = {};
@@ -1871,9 +1945,13 @@ export class Producer implements Table {
 			inserted = false;
 			throw new Error("origin is closed");
 		};
+		// Only a claim filed at its own prefix shares a tier with a job there.
+		const own = filed.some(({ below }) => below === 0n);
+		server.cost = () => (own && inserted && this.#state.closed.peek() === undefined ? current.cost : undefined);
 		const insert = () => {
 			open();
 			if (inserted) return;
+			if (own && server.undercuts(current.cost)) throw unroutable();
 			this.#state.routes.mutate((routes) => {
 				for (const { at, entry } of filed) {
 					const entries = routes.get(at);
@@ -1925,10 +2003,7 @@ export class Producer implements Table {
 			if (visible) insert();
 		}
 
-		// An `advance` to a fresh identity of the claim's own keeps the requests its handler holds,
-		// which a job binding at announce answers under the new identity, and the held answers it
-		// served; only readers restart.
-		const update = (next: WireRoute, advance = false) => {
+		const update = (next: WireRoute) => {
 			open();
 			const previous = current.identity;
 			const restart = inserted && previous !== next.identity;
@@ -1938,11 +2013,7 @@ export class Producer implements Table {
 				if (restart) this.#state.restart(entry);
 				entry.route.set(lowered(next, below));
 			}
-			if (previous !== next.identity) {
-				// Wakes a peer's demand pinned to the old identity, which then refuses it.
-				if (advance) server.settled.update((n) => n + 1);
-				else server.reset();
-			}
+			if (previous !== next.identity) server.reset();
 			if (!inserted) return;
 			// A claim is new when it restarts, so it moves to the newest place and yields a tie
 			// it held to one that kept its identity (see compareTie), at each filing and across them.
@@ -1961,19 +2032,6 @@ export class Producer implements Table {
 			refresh();
 		};
 
-		if (publishes && minted) {
-			server.handoff = {
-				current: () => {
-					const { identity, epoch } = current;
-					return { identity: identity as Identity.Valid, epoch: epoch ?? 0n };
-				},
-				advance: (identity) => {
-					if (ended || this.#state.closed.peek() !== undefined || current.identity !== identity) return;
-					update({ ...current, identity: Identity.random(), epoch: 0n }, true);
-				},
-			};
-		}
-
 		const publisher = publishes ? this : undefined;
 		return makeClaim(
 			{
@@ -1984,7 +2042,11 @@ export class Producer implements Table {
 					remove(() => server.reset());
 				},
 				announced: () => inserted && this.#state.closed.peek() === undefined,
-				change: (changed) => update(WireRoute.normalize({ ...current, ...changed })),
+				change: (changed) => {
+					const next = WireRoute.normalize({ ...current, ...changed });
+					if (own && next.cost !== current.cost && server.undercuts(next.cost)) throw unroutable();
+					update(next);
+				},
 				close: release,
 				end: () => {
 					lost = false;
@@ -2009,8 +2071,6 @@ export class Producer implements Table {
 	/**
 	 * Register an attached session, counting it toward the `discovery` state. Returns the
 	 * detach; call it exactly once when the session dies.
-	 *
-	 * @internal
 	 */
 	#attach(discovery: boolean): Dispose {
 		if (this.#borrowed?.closed) return () => {};
@@ -2045,8 +2105,6 @@ export class Producer implements Table {
 	/**
 	 * Resolves once anything a serving session scans changes: the open requests, either
 	 * side of the routing table, or the attached sessions that decide which requests are blind.
-	 *
-	 * @internal
 	 */
 	#changed(): GetPromise<unknown> {
 		return Signal.race(
@@ -2066,8 +2124,6 @@ export class Producer implements Table {
 	 * withdraw releases the front and, if it was the standing answer, vacates the slot and
 	 * wakes the other serving loops so a standby session answers immediately; call it when
 	 * the session dies.
-	 *
-	 * @internal
 	 */
 	#answer(path: Path.Valid, front: broadcast.Consumer): Dispose | undefined {
 		const slot = this.#state.requests.peek().get(path);
@@ -2217,10 +2273,9 @@ let makeRequest: (path: Path.Valid, server: ServeState) => Request;
 let finishRequest: (request: Request, err: Error) => void;
 let setRequestPublisher: (request: Request, publisher: Producer | undefined) => void;
 let jobPending: (request: Request) => boolean;
-let answerJob: (request: Request) => void;
+let releaseJob: (request: Request) => void;
 let rejectJob: (request: Request, err: Error) => void;
-let requeueJob: (request: Request) => void;
-let requestHandoff: (request: Request) => Handoff | undefined;
+let jobServer: (request: Request) => ServeState;
 
 /**
  * An owned request for one publisher identity at a broadcast path; see {@link Consumer.request}.
@@ -2436,8 +2491,6 @@ export class Consumer implements Reader {
 	 * Availability, not a handle: {@link request} is the only way to consume by path. A
 	 * request on a routed path resolves to that route and never to a blind answer, which is
 	 * why a serving session leaves it alone.
-	 *
-	 * @internal
 	 */
 	#routes(path: Path.Valid): boolean {
 		if (this.#state.local.peek().has(path)) return true;
@@ -2453,6 +2506,11 @@ export class Consumer implements Reader {
 	 * discovery instead. With no session attached, such as between reconnects, it waits. Once resolved it keeps
 	 * that identity, ending when the identity stops serving. Use {@link follow} to move on
 	 * to the next one. Await the handle for the broadcast, or the error ending it first.
+	 *
+	 * A job's exact route ({@link Request.route}) carries its own identity. On this origin, a
+	 * request waiting on the job's claim resolves onto the job once its route announces. Through
+	 * a peer's claim, the request resolves the claim's broadcast instead, which is reset once the
+	 * job's route announces: read an on-demand job across a session with {@link follow}.
 	 */
 	request(path: Path.Valid, options: RequestOptions = {}): Requesting {
 		return this.#resolve(path, options.identity, false);
@@ -2591,11 +2649,15 @@ export class Consumer implements Reader {
 		// slot shared only by requests pinned to it, rather than filter the winner afterward.
 		const pin =
 			identity !== undefined && this.#state.identity(path)?.route.identity !== identity ? identity : undefined;
+		let fresh: RequestSlot | undefined;
+		// A claim refusing the pin hands a new handle no answer it held from before.
+		const refused = pin !== undefined && this.#state.refuses(path, pin);
 		let slot =
 			pin === undefined
 				? requests.get(path)
 				: [...(this.#state.detached.get(path) ?? [])].find(
-						(other) => other.pin === pin && !this.#state.retained.has(other) && !outdated(other),
+						(other) =>
+							other.pin === pin && !refused && !this.#state.retained.has(other) && !outdated(other),
 					);
 		if (!slot && pin !== undefined) {
 			const created: RequestSlot = {
@@ -2603,6 +2665,7 @@ export class Consumer implements Reader {
 				handles: new Set(),
 				absent: new Set(),
 				moved: new Set(),
+				pinned: new Set(),
 				route: new Signal<Resolution | undefined>(undefined),
 				pin,
 			};
@@ -2613,7 +2676,8 @@ export class Consumer implements Reader {
 				this.#state.detached.set(path, detached);
 			}
 			detached.add(created);
-			this.#state.follow(path, created, pin, undefined);
+			// Followed once this handle is on it, below, since following can refuse it at once.
+			fresh = created;
 		} else if (!slot) {
 			// Seeded through the constructor, so a path the table already routes resolves on the
 			// first read. It must not go through a silent set: that still captures the pre-seed
@@ -2625,6 +2689,7 @@ export class Consumer implements Reader {
 				handles: new Set(),
 				absent: new Set(),
 				moved: new Set(),
+				pinned: new Set(),
 				route: new Signal(this.#state.route(path, {})),
 			};
 			slot = created;
@@ -2655,6 +2720,12 @@ export class Consumer implements Reader {
 		let source: Resolution | undefined;
 		let handle: broadcast.Consumer | undefined;
 		let logical: Front | undefined;
+		// Whether another identity than the one the handle reads wins the path, judged over every
+		// route the origin holds: a claim's refusal is then final. Mirrors the Rust `superseded`.
+		const superseded = () => {
+			const winner = this.#state.identity(path)?.route.identity;
+			return winner !== undefined && winner !== source?.identity;
+		};
 		const own = (resolution: Resolution | undefined): broadcast.Consumer | undefined => {
 			if (released) return undefined;
 			// A follower takes only a front something announced; a blind answer is for plain handles.
@@ -2662,7 +2733,7 @@ export class Consumer implements Reader {
 			const front = identity === undefined || resolution?.identity === identity ? offered : undefined;
 			if (logical && source?.identity !== undefined && resolution?.identity === source.identity) {
 				// Between routes of the identity, readers wait for the next one to answer.
-				if (front) logical.serve(front, resolution?.local);
+				if (front) logical.serve(front, resolution?.local, resolution?.claim);
 				else logical.park();
 				return handle;
 			}
@@ -2673,8 +2744,8 @@ export class Consumer implements Reader {
 				// A minted identity names an announcement over a wire that carries none, whose
 				// route may answer a re-request with another stream, so nothing re-sources it.
 				const carried = resolution?.identity !== undefined && !Identity.isMinted(resolution.identity);
-				logical = front && carried ? new Front() : undefined;
-				logical?.serve(front as broadcast.Consumer, resolution?.local);
+				logical = front && carried ? new Front(superseded) : undefined;
+				logical?.serve(front as broadcast.Consumer, resolution?.local, resolution?.claim);
 				handle = logical ? logical.consumer : front?.clone();
 				if (handle) {
 					hooks.stampPath(handle, relative);
@@ -2724,6 +2795,19 @@ export class Consumer implements Reader {
 			});
 		};
 		taken.moved.add(moved);
+		const pinned =
+			identity !== undefined && taken.pin === undefined
+				? {
+						identity,
+						refuse: (err: Error) => {
+							if (released || closed.peek() !== undefined) return;
+							refusedRequests.add(closed);
+							closed.set(err);
+							release();
+						},
+					}
+				: undefined;
+		if (pinned) taken.pinned.add(pinned);
 
 		const unsubscribe = route.subscribe((resolution) => {
 			own(resolution);
@@ -2737,6 +2821,7 @@ export class Consumer implements Reader {
 			unsubscribe();
 			taken.absent.delete(absent);
 			taken.moved.delete(moved);
+			if (pinned) taken.pinned.delete(pinned);
 			logical?.conclude();
 			logical = undefined;
 			handle?.close();
@@ -2773,6 +2858,7 @@ export class Consumer implements Reader {
 			});
 		};
 
+		if (fresh) this.#state.follow(path, fresh, identity, undefined);
 		if (!announced) absent();
 		return makeRequesting(relative, active, closed, release);
 	}
@@ -2851,9 +2937,7 @@ export class Consumer implements Reader {
 		};
 		const present = (entry: Candidate): Presented => ({
 			ref: entry.ref,
-			// Draining is this node's selection state: readers, and the peers a relay forwards to, see
-			// the route as it is.
-			route: entry.route.draining === undefined ? entry.route : { ...entry.route, draining: undefined },
+			route: entry.route,
 			lost: entry.lost,
 		});
 		// Every prefix at or above the root presents as the empty path, where the claims covering the
@@ -3036,8 +3120,6 @@ export class Consumer implements Reader {
 	/**
 	 * Resolve `path` for serving: an announced local broadcast, or wait for an originated
 	 * dynamic to accept it. Undefined when nothing here can serve the path.
-	 *
-	 * @internal
 	 */
 	async #demand(
 		path: Path.Valid,
@@ -3075,6 +3157,10 @@ export class Consumer implements Reader {
 				}
 
 				const server = entry.server;
+				// Past a broadcast this origin publishes at the path, such as the job answering it,
+				// an application's claim refuses rather than ask its handler for another or hand
+				// out an answer it held from before.
+				if (server.publishes(path)) throw unroutable();
 				const live = server.served.get(path);
 				if (live && live.closed.peek() === undefined) return live;
 
@@ -3098,14 +3184,8 @@ export class Consumer implements Reader {
 				try {
 					for (;;) {
 						signal?.throwIfAborted();
-						// The route may name another identity by the time its handler answers, as when a
-						// sibling job ending moves a claim on. A job's route still carrying the requested
-						// identity serves it.
-						if (identity !== undefined && entry.route.peek().identity !== identity) {
-							const job = this.#local(path, identity);
-							if (job) return job;
-							throw unroutable();
-						}
+						// The route may name another identity by the time its handler answers.
+						if (identity !== undefined && entry.route.peek().identity !== identity) throw unroutable();
 						const served = server.served.get(path);
 						if (served && served.closed.peek() === undefined) return served;
 						const rejected = server.rejected.get(path);
@@ -3120,9 +3200,9 @@ export class Consumer implements Reader {
 						// Released by an identity change, which also dropped this pass's count: ask again.
 						if (server.resets !== resets) break;
 						if (!server.pending.has(path)) {
-							// Answered by a job's exact route. A peer naming no identity cannot tell
-							// that route's stream from the claim's, so it is refused and subscribes
-							// again once the route's announcement reaches it.
+							// Released by a job's exact route, a stream of its own: a peer naming no
+							// identity subscribes again once that route's announcement reaches it, and
+							// one pinned to the claim's identity is refused, unless the job carries it.
 							if (identity === undefined) return undefined;
 							const job = this.#local(path, identity);
 							if (job) return job;
@@ -3182,6 +3262,14 @@ async function* serveRequests(server: ServeState, publisher: Producer | undefine
 				server.queue.mutate((queue) => {
 					queue.delete(next.value);
 				});
+				// Only a request pinned to the claim's identity reaches it past a broadcast this
+				// origin publishes at the path, such as the job answering it: that stream is not
+				// the claim's, so the claim refuses rather than start another. Checked here too,
+				// since the broadcast may have landed while the request was queued.
+				if (publisher && server.publishes(Path.join(server.root, next.value.path))) {
+					next.value.reject(unroutable());
+					continue;
+				}
 				current = next.value;
 				setRequestPublisher(current, publisher);
 				yield next.value;
@@ -3231,12 +3319,7 @@ export class Route {
 
 	/**
 	 * The stream this route serves, minted when it was created unless {@link RouteOptions.identity}
-	 * named one.
-	 *
-	 * A job's route ({@link Request.route}) naming none takes its claim's current one when it
-	 * first announces, or when this reads it first. Read before announcing, it is the one the job
-	 * announces under, and {@link announce} throws {@link StreamCode | StreamCode.Unroutable} once
-	 * the claim has moved past it, so a signer built from it stays valid.
+	 * named one, and fixed for the route's life.
 	 */
 	get identity(): Identity.Valid {
 		return this.#control.identity();
@@ -3246,11 +3329,12 @@ export class Route {
 	 * Make the route visible, or keep it so. Idempotent.
 	 *
 	 * Visible to local consumers before it returns. A job's route ({@link Request.route}) also
-	 * answers the requesters waiting on its path. Throws once the route or its broadcast closed,
-	 * and, announcing nothing, with {@link StreamCode | StreamCode.Unroutable} when a job's request
-	 * was released or its claim retracted meanwhile, or when the job read its {@link identity} and
-	 * its claim has moved past it since: that route can never announce. In that last case its
-	 * requesters ask the claim again.
+	 * releases the requesters waiting on its path through the claim, which resolve it afresh: onto
+	 * this route, under its own identity, unless pinned to the claim's. Throws once the route or its
+	 * broadcast closed, and, announcing nothing, with {@link StreamCode | StreamCode.Unroutable} when
+	 * a job's request was released or its claim retracted meanwhile: that route can never announce.
+	 * A job's route priced above its visible claim at the claim's own prefix (see
+	 * {@link Request.route}) throws the same way, and its first announce can never be retried.
 	 */
 	announce(): void {
 		this.#control.announce();
@@ -3274,7 +3358,9 @@ export class Route {
 	/**
 	 * Re-price the route: lower wins among routes covering the same prefix and anonymity. A
 	 * visible route changes in place, as an update to its readers; a hidden one announces at
-	 * this price. Throws once the route or its broadcast closed.
+	 * this price. Throws once the route or its broadcast closed, and with
+	 * {@link StreamCode | StreamCode.Unroutable}, keeping the old price, when a job's route would
+	 * cost more than its visible claim at the claim's own prefix (see {@link Request.route}).
 	 */
 	setCost(cost: Cost): void {
 		this.#control.change({ cost });
@@ -3312,7 +3398,7 @@ export class Route {
  * for await (const request of claim.requested()) {
  * 	const route = request.route({ hidden: true });
  * 	route.broadcast.createTrack("catalog.json");
- * 	route.announce(); // answers the requesters
+ * 	route.announce(); // the requesters read it
  * }
  * ```
  *
@@ -3336,11 +3422,7 @@ export class Claim {
 
 	/**
 	 * The stream this claim serves, minted when it was created unless {@link RouteOptions.identity}
-	 * named one.
-	 *
-	 * Unnamed, it can change: the claim moves to a fresh identity, as a restart, each time a job's
-	 * route holding its current one stops being advertised. A claim naming its identity gives each
-	 * job a fresh one instead. See {@link Producer.claim}.
+	 * named one. A session's claim follows its peer's.
 	 */
 	get identity(): Identity.Valid {
 		return this.#control.identity();
@@ -3348,7 +3430,9 @@ export class Claim {
 
 	/**
 	 * Make the claim visible, or keep it so. Idempotent. Visible to local consumers before it
-	 * returns. Throws once the claim or the origin closed.
+	 * returns. Throws once the claim or the origin closed, and with
+	 * {@link StreamCode | StreamCode.Unroutable}, staying hidden, when it would cost less than a
+	 * visible job's route at its own prefix (see {@link Request.route}).
 	 */
 	announce(): void {
 		this.#control.announce();
@@ -3371,7 +3455,9 @@ export class Claim {
 	/**
 	 * Re-price the claim: lower wins among routes covering the same prefix and anonymity. A
 	 * visible claim changes in place, as an update to its readers; a hidden one announces at
-	 * this price. Throws once the claim or the origin closed.
+	 * this price. Throws once the claim or the origin closed, and with
+	 * {@link StreamCode | StreamCode.Unroutable}, keeping the old price, when the claim would cost
+	 * less than a visible job's route at its own prefix (see {@link Request.route}).
 	 */
 	setCost(cost: Cost): void {
 		this.#control.change({ cost });
@@ -3411,7 +3497,7 @@ export class Claim {
  *
  * Yielded by {@link Claim.requested}. Answer it one of three ways: {@link serve} a broadcast
  * already held, under the claim's identity; create the path's own exact route with
- * {@link route}, a job; or {@link reject} it with an error. Advancing the iterator or closing it
+ * {@link route}, a job of its own identity; or {@link reject} it with an error. Advancing the iterator or closing it
  * without answering rejects the request.
  *
  * @public
@@ -3438,19 +3524,11 @@ export class Request {
 			request.#publisher = publisher;
 		};
 		jobPending = (request) => request.#server.has(request);
-		answerJob = (request) => {
-			// Its exact route owns availability: never cache a published job under the
-			// prefix, which would keep serving it after that exact route is withdrawn.
-			request.#server.forget(Path.join(request.#server.root, request.path), request);
-			request.#server.settled.update((n) => n + 1);
-		};
+		// Its exact route owns availability: never cache a published job under the prefix,
+		// which would keep serving it after that exact route is withdrawn.
+		releaseJob = (request) => request.#server.release(request);
 		rejectJob = (request, err) => request.#server.reject(request, err);
-		requeueJob = (request) => {
-			const path = Path.join(request.#server.root, request.path);
-			request.#server.forget(path, request);
-			request.#server.enqueue(path);
-		};
-		requestHandoff = (request) => request.#server.handoff;
+		jobServer = (request) => request.#server;
 		finishRequest = (request, err) => {
 			request.#state = "withdrawn";
 			if (request.#unwanted.peek() === undefined) request.#unwanted.set(true);
@@ -3471,25 +3549,35 @@ export class Request {
 	/**
 	 * Answer with the path's own exact route, owning a new broadcast.
 	 *
-	 * Unless `options` names an identity, the route continues the claim's minted
-	 * identity, bound when it first announces or {@link Route.identity} first reads it, so readers that resolved the path through the
-	 * claim keep reading the same stream. Once this route stops being advertised the
-	 * claim moves to a fresh identity, so a job that restarts beneath it is a new stream
-	 * for its restarted keys, and a request naming the ended identity is refused. Under a
-	 * claim naming its identity, the route mints a fresh one. Closing the route withdraws
-	 * only this path: the claim keeps answering later requests. Created
-	 * visible, the route announces now and answers the requesters waiting on its path. Created
-	 * {@link RouteOptions.hidden | hidden}, they wait until {@link Route.announce}, so the job can
-	 * fill its catalog first; closing the route or its broadcast before then refuses them.
+	 * The route mints its own identity unless `options` names one, as {@link Producer.route}
+	 * does: the job is its own stream, so a job that ends and restarts beneath the same claim is a
+	 * new stream at its path, and the claim keeps its identity and keeps answering later
+	 * requests. A reader that resolved the path through the claim moves to the job's identity as a
+	 * new stream: a follower is handed the job's broadcast, and a request pinned to the claim's
+	 * identity is refused. Created visible, the route announces now and releases the requesters
+	 * waiting on its path, which resolve it afresh. Created {@link RouteOptions.hidden | hidden},
+	 * they wait until {@link Route.announce}, so the job can fill its catalog first; closing the
+	 * route or its broadcast before then refuses them.
+	 *
+	 * At the claim's own prefix, the job may cost no more than the claim: both rank in one tier,
+	 * where cost comes first, so a pricier job would lose its path to the claim, which would ask for
+	 * another job. Neither may be re-priced past the other while both are visible.
 	 *
 	 * Throws {@link StreamCode | StreamCode.Unroutable} on a request a session forwarded, which can
-	 * only {@link serve} its peer's broadcast, and, announcing nothing, once the request was
+	 * only {@link serve} its peer's broadcast, when `options` price the job above its claim at the
+	 * claim's own prefix, refusing the requesters, and, announcing nothing, once the request was
 	 * released or its claim retracted. Otherwise it throws as {@link Producer.route} does.
 	 */
 	route(options: RouteOptions = {}): Route {
 		if (this.#state !== "pending") throw new Error("request is closed");
 		if (!this.#publisher) throw unroutable();
-		const route = exactRoute(this.#publisher, this.path, options, this);
+		let route: Route;
+		try {
+			route = exactRoute(this.#publisher, this.path, options, this);
+		} finally {
+			// Refused for its price, the request is answered: its requesters were refused.
+			if (!jobPending(this)) this.#state = "answered";
+		}
 		this.#state = "answered";
 		return route;
 	}
@@ -3500,7 +3588,7 @@ export class Request {
 	 * Takes ownership of a consumer; a producer stays the caller's. Every answer at this
 	 * path belongs to the claim's identity and must continue the same keys and
 	 * bytes. Start a new claim for different content, or use {@link route} for a job
-	 * that can restart independently.
+	 * that can restart independently, whose route carries its own identity.
 	 */
 	serve(source: broadcast.Producer | broadcast.Consumer): void {
 		if (this.#state !== "pending") {

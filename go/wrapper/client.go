@@ -26,6 +26,15 @@ var implementation = func() string {
 	return "moq-go/" + version
 }()
 
+// productTokens is the caller's product tokens, if any, then this module's.
+func productTokens(prefix string) *string {
+	tokens := implementation
+	if prefix != "" {
+		tokens = prefix + " " + implementation
+	}
+	return &tokens
+}
+
 // ClientConfig configures a client created with Dial, mirroring moq-ffi's
 // MoqClientConfig. The zero value dials with the native defaults: an empty
 // string, a zero MaxStreams, or a nil pointer keeps each one.
@@ -54,7 +63,8 @@ type ClientConfig struct {
 	ResolutionDelay *time.Duration
 	// TLS sets certificate trust and the mTLS identity.
 	TLS ClientTLS
-	// QUIC tunes the QUIC transport; the WebSocket fallback ignores it.
+	// QUIC tunes the QUIC transport; the WebSocket fallback takes only its
+	// MaxStreams, IdleTimeout, IdleTimeoutUnlimited, and PingInterval.
 	QUIC QUICConfig
 	// WebSocket configures the fallback raced against QUIC for http(s) URLs.
 	WebSocket WebSocketConfig
@@ -69,6 +79,9 @@ type ClientConfig struct {
 	Publish *OriginProducer
 	// Consume is the origin that receives broadcasts consumed from the remote.
 	Consume *OriginProducer
+	// Implementation is your own space-separated "name/version" product tokens,
+	// advertised in SETUP ahead of this module's, like "myapp/1.2".
+	Implementation string
 }
 
 // ClientTLS is the certificate trust and mTLS identity for a ClientConfig.
@@ -93,7 +106,7 @@ type ClientTLS struct {
 }
 
 // QUICConfig tunes the QUIC transport of a client (ClientConfig.QUIC) or server
-// (WithServerQUIC). Zero and nil fields leave the choice to the library or backend.
+// (ServerConfig.QUIC). Zero and nil fields leave the choice to the library or backend.
 type QUICConfig struct {
 	// MaxStreams caps the concurrent QUIC streams the peer may open toward this
 	// connection; zero keeps the default. MoQ opens a stream per group, and for
@@ -101,13 +114,14 @@ type QUICConfig struct {
 	// many tracks wants this raised.
 	MaxStreams uint64
 	// IdleTimeout is how long an idle connection survives before it is dropped.
-	// Nil uses 10s, and zero is refused.
+	// Nil keeps each transport's own default, which IdleTimeoutDefaults reports; set,
+	// it governs the WebSocket fallback too. Zero is refused.
 	IdleTimeout *time.Duration
 	// IdleTimeoutUnlimited never drops an idle connection locally; the peer's idle
 	// timeout still applies. Refused with IdleTimeout set.
 	IdleTimeoutUnlimited bool
-	// PingInterval is how often an idle connection sends a PING. Nil derives it
-	// from the idle timeout both ends settle on, and zero is refused.
+	// PingInterval is how long the peer may go unheard before a PING probes it.
+	// Nil derives it from the effective idle timeout, and zero is refused.
 	PingInterval *time.Duration
 	// GSO toggles UDP generic segmentation offload, which batches sends into one syscall.
 	GSO *bool
@@ -213,7 +227,7 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		Websocket:      ffi.MoqWebSocketConfig{Enabled: c.WebSocket.Enabled, Delay: c.WebSocket.Delay},
 		Once:           c.Once,
 		Backoff:        backoff,
-		Implementation: &implementation,
+		Implementation: productTokens(c.Implementation),
 	}
 	if c.Publish != nil {
 		cfg.Publish = &c.Publish.inner

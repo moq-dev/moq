@@ -20,9 +20,9 @@
 //!   - `encode::publish_capture` publishes an already-open capture consumer,
 //!     returning a `Publication` that reports its state and level, and the
 //!     `Driver` that encodes. Its rendition is registered before processing
-//!     samples. Capture keeps running while raw audio waits for a subscriber,
-//!     then encodes that history and continues live. Set
-//!     `encode::Capture::retain` to false to encode continuously instead.
+//!     samples. It encodes continuously; with `encode::Capture::on_demand`,
+//!     capture keeps running while raw audio waits for a subscriber, which
+//!     then encodes that history and continues live.
 //!   - [`encode::Producer`] publishes PCM you hand it.
 //! - [`decode`] subscribes to an encoded track and decodes it back to PCM.
 //!   [`decode::Consumer`] is the mirror of [`encode::Producer`]. It reads AAC-LC

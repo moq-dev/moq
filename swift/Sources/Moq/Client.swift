@@ -26,6 +26,8 @@ public final class Client: Sendable {
     ///   - websocket: The WebSocket fallback raced against QUIC for `http(s)` URLs.
     ///   - once: Dial once instead of redialing with backoff whenever the transport drops.
     ///   - backoff: Retry pacing for the automatic reconnect.
+    ///   - implementation: The caller's own space-separated product tokens (`myapp/1.2`),
+    ///     advertised in SETUP ahead of this package's.
     ///   - publish: The origin whose broadcasts are published to the remote.
     ///   - consume: The origin that receives the remote's broadcasts. With neither origin
     ///     given, both sides of each session share one, so a broadcast announced via
@@ -44,6 +46,7 @@ public final class Client: Sendable {
         websocket: WebSocketConfig = WebSocketConfig(),
         once: Bool = false,
         backoff: Backoff = Backoff(),
+        implementation: String? = nil,
         publish: OriginProducer? = nil,
         consume: OriginProducer? = nil
     ) throws {
@@ -67,7 +70,7 @@ public final class Client: Sendable {
                 websocket: websocket,
                 once: once,
                 backoff: backoff,
-                implementation: implementation,
+                implementation: implementationTokens(implementation),
                 publish: publish?.ffi,
                 consume: consume?.ffi
             ))
@@ -96,6 +99,12 @@ public final class Client: Sendable {
 /// `Client(versions:)` takes them.
 public func versions() -> [String] {
     moqVersions()
+}
+
+/// The default idle timeouts for QUIC and QMux (including WebSocket), for display while
+/// `QuicConfig.idleTimeout` is unset.
+public func idleTimeoutDefaults() -> IdleTimeouts {
+    moqIdleTimeoutDefaults()
 }
 
 /// A MoQ session, established by `Client.connect(to:)` or `Request.accept`.

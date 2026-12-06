@@ -64,12 +64,11 @@ impl Recorder {
 }
 
 impl Controller for Recorder {
-	fn on_sent(&mut self, sent: congestion::Sent) -> congestion::Packet {
+	fn on_sent(&mut self, sent: congestion::Sent, _packet: &mut congestion::Packet) {
 		self.pacer.on_sent(sent.now, sent.bytes, self.rate);
-		Default::default()
 	}
 
-	fn on_ack(&mut self, ack: congestion::Ack<'_>) {
+	fn on_ack(&mut self, ack: congestion::Ack<'_>, _delivery: &mut congestion::Delivery) {
 		let mut log = self.log.lock().unwrap();
 		for (i, packet) in ack.packets.iter().enumerate() {
 			log.push(Acked {
@@ -81,7 +80,7 @@ impl Controller for Recorder {
 		}
 	}
 
-	fn on_loss(&mut self, _loss: congestion::Loss<'_>) {}
+	fn on_loss(&mut self, _loss: congestion::Loss<'_>, _delivery: &congestion::Delivery) {}
 
 	fn on_ce(&mut self, _ce: congestion::Ce) {}
 
@@ -165,9 +164,8 @@ fn send(
 		}
 		if let Some(recv) = recv {
 			let mut stream = pair.server_recv(server_ch, recv);
-			let mut chunks = stream.read().unwrap();
+			let mut chunks = stream.test_reader();
 			while let Poll::Ready(Ok(Some(_))) = chunks.try_next(usize::MAX) {}
-			chunks.finalize();
 		}
 
 		if now >= start.saturating_add(end) {

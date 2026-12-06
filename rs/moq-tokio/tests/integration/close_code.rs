@@ -54,7 +54,7 @@ async fn serve(case: Case) -> Server {
 						let Ok(session) = request.ok().await else {
 							return;
 						};
-						session.abort(moq_net::Error::App(CODE));
+						session.abort(moq_net::Error::Stream(moq_net::StreamError::App(CODE)));
 						if let Case::Abort = case {
 							// Hold the handle until the test's runtime shuts down.
 							std::future::pending::<()>().await;

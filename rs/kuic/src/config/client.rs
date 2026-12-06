@@ -23,7 +23,7 @@ pub struct Config {
 	pub(crate) crypto: Arc<dyn crypto::ClientConfig>,
 
 	/// QUIC protocol version to use
-	pub version: Version,
+	pub(crate) version: Version,
 
 	/// Validation token store to use
 	pub(crate) token_store: Arc<dyn TokenStore>,

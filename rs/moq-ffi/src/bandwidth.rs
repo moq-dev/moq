@@ -50,7 +50,8 @@ impl MoqAllocator {
 /// means no estimate, so hold the current rate, and `Some(0)` is a real zero rate.
 #[derive(uniffi::Object)]
 pub struct MoqReservation {
-	claim: Claim,
+	/// `None` once [`cancel`](Self::cancel) let go of it.
+	claim: std::sync::Mutex<Option<Claim>>,
 }
 
 /// Who keeps a [`MoqReservation`]'s claim alive.
@@ -65,20 +66,20 @@ enum Claim {
 impl MoqReservation {
 	pub(crate) fn new(inner: moq_net::bandwidth::Reservation) -> Self {
 		Self {
-			claim: Claim::Owned(Arc::new(inner)),
+			claim: std::sync::Mutex::new(Some(Claim::Owned(Arc::new(inner)))),
 		}
 	}
 
 	/// A view of a claim `owner` holds, released when the owner drops it.
 	pub(crate) fn borrowed(owner: &Arc<moq_net::bandwidth::Reservation>) -> Self {
 		Self {
-			claim: Claim::Borrowed(Arc::downgrade(owner)),
+			claim: std::sync::Mutex::new(Some(Claim::Borrowed(Arc::downgrade(owner)))),
 		}
 	}
 
-	/// The claim, or `None` once its owner released it.
+	/// The claim, or `None` once its owner released it or this handle was cancelled.
 	fn get(&self) -> Option<Arc<moq_net::bandwidth::Reservation>> {
-		match &self.claim {
+		match self.claim.lock().unwrap().as_ref()? {
 			Claim::Owned(inner) => Some(inner.clone()),
 			Claim::Borrowed(inner) => inner.upgrade(),
 		}
@@ -104,12 +105,22 @@ impl MoqReservation {
 	}
 
 	/// Change the ceiling, keeping the same claim. Does nothing once a producer that
-	/// owns this claim releases it.
+	/// owns this claim releases it, or after [`cancel`](Self::cancel).
 	pub fn update(&self, max_bps: u64) {
 		let _guard = crate::ffi::enter();
 		if let Some(inner) = self.get() {
 			inner.update(moq_net::bandwidth::Rate::from_bps(max_bps));
 		}
+	}
+
+	/// Let go of the claim here, not when the handle is: one from
+	/// [`MoqAllocator::reserve`] returns its slice to the other reservations, while a
+	/// producer's own claim stays the producer's and only this view of it ends. Afterward
+	/// [`rate`](Self::rate) is `None`. Terminal.
+	pub fn cancel(&self) {
+		let _guard = crate::ffi::enter();
+		let claim = self.claim.lock().unwrap().take();
+		drop(claim);
 	}
 }
 
@@ -147,7 +158,9 @@ impl MoqViewers {
 			.inner
 			.watch(moq_net::bandwidth::Rate::from_bps(max_bps))
 			.map_err(out_of_range)?;
-		Ok(Arc::new(MoqViewer { inner }))
+		Ok(Arc::new(MoqViewer {
+			inner: std::sync::Mutex::new(Some(inner)),
+		}))
 	}
 
 	/// Send `target_bps` as the PROBE target instead of the viewers' sum, or `None` to
@@ -179,7 +192,8 @@ fn out_of_range(err: moq_net::Error) -> MoqError {
 /// receive estimate, so hold the current selection.
 #[derive(uniffi::Object)]
 pub struct MoqViewer {
-	inner: moq_net::bandwidth::Viewer,
+	/// `None` once [`cancel`](Self::cancel) let go of it.
+	inner: std::sync::Mutex<Option<moq_net::bandwidth::Viewer>>,
 }
 
 #[uniffi::export]
@@ -187,20 +201,39 @@ impl MoqViewer {
 	/// This viewer's slice of the receive estimate right now, in bits per second.
 	///
 	/// `None` means no estimate: hold the current selection. `Some(0)` is a real zero rate.
+	/// `None` too after [`cancel`](Self::cancel).
 	pub fn rate(&self) -> Option<u64> {
 		let _guard = crate::ffi::enter();
-		self.inner.rate().map(moq_net::bandwidth::Rate::as_bps)
+		self.inner
+			.lock()
+			.unwrap()
+			.as_ref()?
+			.rate()
+			.map(moq_net::bandwidth::Rate::as_bps)
 	}
 
 	/// Change the ceiling, keeping the same claim.
 	///
 	/// Errors with [`MoqError::OutOfRange`], keeping the previous ceiling, when the
-	/// ceilings would sum above `2^53 - 1`.
+	/// ceilings would sum above `2^53 - 1`, and with [`MoqError::Cancelled`] after
+	/// [`cancel`](Self::cancel).
 	pub fn update(&self, max_bps: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.inner
+			.lock()
+			.unwrap()
+			.as_ref()
+			.ok_or(MoqError::Cancelled)?
 			.update(moq_net::bandwidth::Rate::from_bps(max_bps))
 			.map_err(out_of_range)
+	}
+
+	/// Stop watching the broadcast here, not when the handle is, returning its slice of the
+	/// receive estimate to the other viewers. Terminal.
+	pub fn cancel(&self) {
+		let _guard = crate::ffi::enter();
+		let viewer = self.inner.lock().unwrap().take();
+		drop(viewer);
 	}
 }
 
@@ -370,6 +403,12 @@ mod tests {
 
 		drop(first);
 		assert_eq!(second.rate(), Some(2_000_000));
+
+		// Cancelling frees the share while the handle lives.
+		second.cancel();
+		assert_eq!(second.rate(), None);
+		second.update(1_000_000);
+		assert_eq!(second.rate(), None);
 	}
 
 	/// A missing estimate (disconnected) reports `None`; a later value is a grant
@@ -419,6 +458,13 @@ mod tests {
 
 		drop(second);
 		assert_eq!(first.rate(), Some(3_000_000));
+
+		// Cancelling stops watching while the handle lives.
+		let third = viewers.watch(3_000_000).unwrap();
+		assert_eq!(first.rate(), Some(1_500_000));
+		third.cancel();
+		assert_eq!((first.rate(), third.rate()), (Some(3_000_000), None));
+		assert!(matches!(third.update(1), Err(MoqError::Cancelled)));
 	}
 
 	/// Ceilings and overrides past what a PROBE target carries are refused as out of range.

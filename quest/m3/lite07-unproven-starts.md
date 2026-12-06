@@ -3,7 +3,7 @@
 ## Goal
 
 On lite-07, every start inside a group span is named to the subscriber
-(`GROUP_END` or `SUBSCRIBE_DROP(SKIP)`) or re-asked, even when the group's
+(`GROUP_END` or `SUBSCRIBE_SKIP`) or re-asked, even when the group's
 stream is reset mid-send, evicted after its FIN, or outside a bounded request's
 range, so no ordered reader, `SUBSCRIBE_START`, or graceful close waits until
 track end or eviction. Each bug has a regression test. No public API or wire
@@ -21,7 +21,7 @@ reviewer)`, and adds one regression test per bug.
 
 These are non-breaking fixes in shipped lite-07-wip code, so they sit in m3
 with the other lite-07 subscriber fixes, not under
-[lite-07 finalization](/quest/m2/lite07-finalize.md).
+[lite-07 finalization](https://github.com/moq-dev/moq/pull/10595).
 
 1. **A reset before `GROUP_END` leaves inner starts unaccounted for.**
    `settle_reset` pushes `cut` only when `GROUP_END` was already buffered

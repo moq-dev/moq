@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ComfortNoise } from "./comfort";
+import { ComfortNoise } from "./comfort.ts";
 
 type Step = { play: number[]; frames: number } | { fill: number };
 type Case = { name: string; rate: number; channels: number; steps: Step[] };

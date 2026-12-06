@@ -8,9 +8,8 @@
 //! producer per broadcast; the producer stores no identity. See the [crate docs](crate#layout) for
 //! what it writes.
 //!
-//! A producer started under a prefix that already holds objects resumes each track at the frame
-//! after its last stored one, and one under a prefix holding `.end` records nothing. It learns
-//! what the prefix holds by listing it, and reads only listed keys.
+//! A producer resumes each track after its last stored frame or declared group end. A prefix
+//! holding `.end` is already complete. The producer lists the prefix and reads only listed keys.
 //!
 //! ```no_run
 //! # async fn example(broadcast: moq_net::broadcast::Consumer) -> moq_archive::Result<()> {
@@ -121,7 +120,7 @@ impl Config {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Dvr {
-	/// How long an object stays after a newer one of its track supersedes it.
+	/// How long an object stays after a newer media object in its track supersedes it.
 	pub window: Duration,
 	/// How much longer it stays, so readers that already listed it finish their GETs.
 	pub grace: Duration,
@@ -160,7 +159,8 @@ impl<S: ObjectStore> Producer<S> {
 		}
 	}
 
-	/// Record until the broadcast ends, then write each track's `end` and the broadcast's `.end`.
+	/// Record until the broadcast ends, then write each clean track `end` and the broadcast's
+	/// `.end`.
 	///
 	/// Returns at once, recording nothing, when the prefix already holds `.end`, or when TRACKS
 	/// is refused with not found, since the path names no broadcast. Any other refusal, a store
@@ -248,8 +248,9 @@ impl<S: ObjectStore> Producer<S> {
 				store.inner().put(&path, PutPayload::from(end.encode()?)).await?;
 			}
 		}
-		// A stored track that ended unseen, or was never listed again, may still grow.
-		let complete = ends.values().all(Option::is_some) && stored.values().all(|track| track.end.is_some());
+		// A stored track never listed again may still grow: without an `end`, it may have dropped or
+		// its recorder may have stopped mid-run.
+		let complete = stored.values().all(|track| track.end.is_some());
 		if complete {
 			let path = push(store.prefix(), layout::BROADCAST_END)?;
 			store.inner().put(&path, PutPayload::new()).await?;

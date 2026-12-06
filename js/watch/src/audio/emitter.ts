@@ -1,6 +1,6 @@
 import { Duration } from "@moq/clock";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import type { Decoder } from "./decoder";
+import type { Decoder } from "./decoder.ts";
 
 // How long a volume change ramps for.
 const FADE = Duration.millis(200);

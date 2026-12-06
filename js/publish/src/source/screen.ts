@@ -1,7 +1,7 @@
-import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
-import type * as Audio from "../audio";
-import type * as Video from "../video";
-import type { Media } from "./types";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import type * as Audio from "../audio/index.ts";
+import type * as Video from "../video/index.ts";
+import { ended, type Media, OFF, Phase, type State } from "./types.ts";
 
 /** Signals the screen capture reads. */
 export type ScreenInput = {
@@ -18,34 +18,13 @@ export interface ScreenProps extends Inputs<ScreenInput> {
 	audio?: Audio.Constraints | boolean | Signal<Audio.Constraints | boolean | undefined>;
 }
 
-/** Why a screen share ended. */
-export type ScreenEnd =
-	// The user stopped sharing through the browser, or the surface went away.
-	| { reason: "stopped" }
-	// The user dismissed the picker or refused permission.
-	| { reason: "dismissed" }
-	// The browser could not capture.
-	| { reason: "error"; error: Error };
-
-/**
- * The phase of a screen share. `ended` holds until the next enable, so it says why sharing stopped
- * even after the app switches it off in response.
- */
-export type ScreenState =
-	| { kind: "off" }
-	| { kind: "prompting" }
-	| { kind: "live"; media: Media }
-	| ({ kind: "ended" } & ScreenEnd);
-
 /** Signals the screen capture derives. */
 export type ScreenOutput = {
 	// The share's phase.
-	state: Getter<ScreenState>;
+	state: Getter<State>;
 	// The captured surface while live, otherwise undefined.
 	source: Getter<Media | undefined>;
 };
-
-const OFF: ScreenState = { kind: "off" };
 
 /** Captures a screen, window, or tab that the user picks. */
 export class Screen {
@@ -57,12 +36,12 @@ export class Screen {
 	/** The audio constraints the next picker uses, or false to capture video only. */
 	readonly audio: Signal<Audio.Constraints | boolean | undefined>;
 
-	readonly #state = new Signal<ScreenState>(OFF);
+	readonly #state = new Phase();
 
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<ScreenOutput> = readonlys({
-		state: this.#state,
-		source: new Derived([this.#state], (state) => (state.kind === "live" ? state.media : undefined)),
+		state: this.#state.state,
+		source: this.#state.source,
 	});
 
 	#signals = new Effect();
@@ -126,15 +105,10 @@ export class Screen {
 		effect.spawn(async () => {
 			let media: MediaStream | undefined;
 			try {
-				media = await effect.race(pending);
+				media = await effect.race([pending]);
 			} catch (error) {
 				if (abort.aborted) return;
-				// The spec reports a refused or dismissed picker as NotAllowedError, and nothing else does.
-				const end: ScreenEnd =
-					error instanceof DOMException && error.name === "NotAllowedError"
-						? { reason: "dismissed" }
-						: { reason: "error", error: error instanceof Error ? error : new Error(String(error)) };
-				this.#state.set({ kind: "ended", ...end });
+				this.#state.set(ended(error));
 				return;
 			}
 			if (!media || abort.aborted) return;

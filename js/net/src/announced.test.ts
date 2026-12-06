@@ -33,7 +33,8 @@ test("a listing reports only a path becoming present or absent", async () => {
 	const producer = new Announce.Producer();
 	const listing = Announce.list(producer.consume());
 
-	const route = WireRoute.default;
+	// The origin mints every delivered route's identity.
+	const route = WireRoute.normalize({ identity: Identity.random() });
 	producer.append({ prefix: p("a"), kind: "start", route });
 	producer.append({ prefix: p("a"), kind: "update", route });
 	producer.append({ prefix: p("a"), kind: "restart", route });
@@ -43,7 +44,7 @@ test("a listing reports only a path becoming present or absent", async () => {
 	expect((await listing.next())?.kind).toBe("absent");
 });
 
-test("a listing shows a route's facts, never its epoch, hops, credential, or drain state", async () => {
+test("a listing shows a route's facts, never its epoch, hops, or credential", async () => {
 	const producer = new Announce.Producer();
 	const listing = Announce.list(producer.consume());
 
@@ -62,9 +63,9 @@ test("a listing shows a route's facts, never its epoch, hops, credential, or dra
 	expect(event).toEqual({
 		kind: "present",
 		prefix: p("a"),
-		route: { identity, cost: 5n, available: true },
+		route: { identity, cost: 5n, available: true, draining: true },
 	});
-	expect(Object.keys(event?.route ?? {}).sort()).toEqual(["available", "cost", "identity"]);
+	expect(Object.keys(event?.route ?? {}).sort()).toEqual(["available", "cost", "draining", "identity"]);
 });
 
 test("a listing stays quiet as availability flips and reports a let-go path absent", async () => {

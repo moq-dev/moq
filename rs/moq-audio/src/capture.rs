@@ -118,6 +118,9 @@ pub(crate) struct Samples {
 	/// behind wall clock.
 	pub gap: bool,
 
+	/// Known number of interleaved input samples lost before this buffer.
+	dropped_samples: u64,
+
 	/// When the first sample was captured, or `None` when the host did not report
 	/// a usable capture time and the buffer should be stamped at arrival.
 	pub captured: Option<Instant>,
@@ -134,6 +137,7 @@ impl Samples {
 		Self {
 			data,
 			gap,
+			dropped_samples: 0,
 			captured: None,
 			recycle: None,
 		}
@@ -151,10 +155,17 @@ impl Samples {
 	}
 
 	/// Samples borrowed from the microphone callback's fixed buffer pool.
-	fn pooled(data: Vec<f32>, gap: bool, captured: Option<Instant>, recycle: ringbuf::HeapProd<Vec<f32>>) -> Self {
+	fn pooled(
+		data: Vec<f32>,
+		gap: bool,
+		dropped_samples: u64,
+		captured: Option<Instant>,
+		recycle: ringbuf::HeapProd<Vec<f32>>,
+	) -> Self {
 		Self {
 			data,
 			gap,
+			dropped_samples,
 			captured,
 			recycle: Some(recycle),
 		}
@@ -329,10 +340,12 @@ impl Producer {
 	pub async fn run(mut self) -> Result<(), Error> {
 		// A gap reported by an empty buffer still belongs before the next samples.
 		let mut gap = false;
+		let mut dropped_samples = 0u64;
 		let error = loop {
 			match self.stream.read().await {
 				Ok(Some(samples)) => {
 					gap |= samples.gap;
+					dropped_samples = dropped_samples.saturating_add(samples.dropped_samples);
 					if samples.data.is_empty() {
 						continue;
 					}
@@ -344,7 +357,7 @@ impl Producer {
 						gap: std::mem::take(&mut gap),
 					};
 					drop(samples);
-					self.shared.write(buffer);
+					self.shared.write(buffer, std::mem::take(&mut dropped_samples));
 				}
 				Ok(None) => break Error::Capture("audio capture stream stopped".into()),
 				Err(failure) => break failure,

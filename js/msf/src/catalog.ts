@@ -4,7 +4,7 @@ import * as z from "zod/mini";
 
 /** Zod schema for a track's wire packaging. Accepts known values or any future string. */
 export const PackagingSchema = z.union([
-	z.enum(["loc", "cmaf", "legacy", "mediatimeline", "eventtimeline", "raw", "cts"]),
+	z.enum(["loc", "cmaf", "legacy", "mediatimeline", "eventtimeline", "raw", "cts", "mpeg2ts"]),
 	z.string(),
 ]);
 
@@ -27,6 +27,18 @@ const trackShape = {
 	/** The track's absolute namespace; absent inherits the catalog's namespace. */
 	namespace: z.optional(z.string()),
 	packaging: PackagingSchema,
+	/** MPEG-2 TS carriage mode. */
+	mpeg2tsMode: z.optional(z.string()),
+	/** MPEG-2 TS source packet size in bytes. */
+	mpeg2tsPacketSize: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
+	/** MPEG-2 TS program number, or the reference program of a multiplex. */
+	mpeg2tsProgramNumber: z.optional(z.number().check(z.int(), z.nonnegative(), z.lte(0xffff))),
+	/** PID carrying the reference program clock. */
+	mpeg2tsPcrPid: z.optional(z.number().check(z.int(), z.gte(1), z.lte(0x1ffe))),
+	/** Whether every group's first object contains a random access point. */
+	mpeg2tsRandomAccess: z.optional(z.boolean()),
+	/** MPEG-2 TS stuffing target in bits per second, for derived tracks. */
+	mpeg2tsMuxRate: z.optional(z.number().check(z.int(), z.nonnegative())),
 	// draft-00 marks isLive required but omits it on mediatimeline/eventtimeline
 	// tracks, so accept its absence rather than reject the whole catalog.
 	isLive: z.optional(z.boolean()),
@@ -52,7 +64,7 @@ const trackShape = {
 	// Non-standard: maximum delay (ms) between consecutive frames on this track.
 	// The player's buffer must be at least this large to avoid underruns.
 	// Mirrors the `jitter` field in the hang catalog.
-	jitter: z.optional(z.number()),
+	jitter: z.optional(z.number().check(z.nonnegative())),
 
 	// Non-standard: how far this rendition trails the broadcast's earliest, in milliseconds.
 	// Mirrors hang `delay`. A player holds `delay + jitter` and does not subtract across renditions.
@@ -66,8 +78,17 @@ export const TrackSchema = z.object(trackShape);
 /** A single track in an MSF catalog, including its codec and media properties. */
 export type Track = z.infer<typeof TrackSchema>;
 
+/** The default MSF catalog track name. */
+export const DEFAULT_NAME = "catalog";
+
+const metadata = {
+	generatedAt: z.optional(z.int().check(z.nonnegative())),
+	isComplete: z.optional(z.boolean()),
+};
+
 /** Zod schema for the top-level MSF catalog: a version-agnostic snapshot of tracks. */
 export const CatalogSchema = z.object({
+	...metadata,
 	tracks: z.array(TrackSchema),
 	// The application extension: root members beyond the ones MSF defines, kept
 	// verbatim. An extension adds a section here, e.g. the `mpegts` section of
@@ -120,6 +141,7 @@ const WireTrackSchema = z.object({
 });
 
 const WireCatalogSchema = z.object({
+	...metadata,
 	// draft-00 used the number 1; draft-01 uses a "draft-XX" string. Accept both.
 	version: z.union([z.literal(1), z.string()]),
 	tracks: z.optional(z.array(WireTrackSchema)),
@@ -185,7 +207,12 @@ export function encode(catalog: Catalog): Uint8Array {
 	// Null prototype: a `__proto__` member of the extension must land as an own property.
 	// Assigning it to an ordinary object would invoke the prototype setter instead, dropping
 	// the member from the encoded catalog.
-	const wire: Record<string, unknown> = Object.assign(Object.create(null), { version: VERSION, tracks });
+	const wire: Record<string, unknown> = Object.assign(Object.create(null), {
+		version: VERSION,
+		tracks,
+		generatedAt: catalog.generatedAt,
+		isComplete: catalog.isComplete,
+	});
 	if (initDataList.length > 0) wire.initDataList = initDataList;
 
 	// Extension members are written flat, so one named after a field MSF defines would
@@ -278,7 +305,12 @@ export function decode(raw: Uint8Array): Catalog {
 		return track;
 	});
 
-	return Object.keys(ext).length > 0 ? { tracks, ext } : { tracks };
+	return {
+		tracks,
+		...(wire.generatedAt !== undefined && { generatedAt: wire.generatedAt }),
+		...(wire.isComplete !== undefined && { isComplete: wire.isComplete }),
+		...(Object.keys(ext).length > 0 && { ext }),
+	};
 }
 
 /** Read and decode the next catalog frame from a track, or undefined if the track ended. */

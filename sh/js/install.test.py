@@ -42,10 +42,11 @@ if sys.argv[1] == '--version':
 else:
     with (r / 'calls').open('a') as f:
         f.write('install\\n')
-    # Signal the parent while holding the install lock, then block on a pipe.
+    # Signal the parent while holding the install lock, then block until the
+    # parent sends a byte; waiting for EOF instead can stall on macOS.
     print('ready', flush=True)
-    with open(r / 'continue') as f:
-        f.read()
+    with open(r / 'continue', 'rb') as f:
+        assert f.read(1) == b'x'
     (r / 'node_modules').mkdir(exist_ok=True)
     (r / 'js/libav/dist').mkdir(parents=True, exist_ok=True)
     (r / 'js/libav/dist/libav-opus-aac-af.mjs').touch()
@@ -73,10 +74,13 @@ else:
             self.addCleanup(lambda: os.killpg(test.pid, signal.SIGKILL) if test.poll() is None else None)
             self.assertIn("install.py frozen", test.stdout.readline())
             self.assertEqual(test.stdout.readline(), "waiting for another workspace dependency install\n")
-            with (root / "continue").open("w"):
-                pass
-            self.assertEqual(recipe.wait(), 0)
-            self.assertEqual(test.wait(), 0)
+            # O_RDWR never blocks on a missing reader, and the parent keeps the
+            # write end open so the byte is the only signal.
+            release = os.open(root / "continue", os.O_RDWR)
+            self.addCleanup(os.close, release)
+            os.write(release, b"x")
+            self.assertEqual(recipe.wait(timeout=60), 0)
+            self.assertEqual(test.wait(timeout=60), 0)
             self.assertEqual((root / "calls").read_text(), "install\n")
             # Frozen readers reuse the post-update fingerprint as well.
             subprocess.run(["just", "--justfile", "test/justfile", "media"], cwd=root, env=env, check=True)

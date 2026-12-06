@@ -66,20 +66,16 @@ export async function exchangeSetup(
 		client,
 		token,
 		cost,
-		solicit = true,
 	}: {
 		client: boolean;
 		token?: Uint8Array;
 		/** Our price for this link, declared as RELAY_COST and winning over the peer's. */
 		cost?: Cost;
-		/** Declare MoQ Solicit. `false` only in a test acting as a peer without it. */
-		solicit?: boolean;
 	},
 ): Promise<{
 	control: Stream;
 	early: Reader[];
 	solicit: boolean | undefined;
-	declaredSolicit: boolean;
 	hidden: boolean;
 	activeCount: boolean;
 	cluster: Ietf.Cluster.Hops;
@@ -88,7 +84,7 @@ export async function exchangeSetup(
 }> {
 	const params = new Ietf.SetupOptions();
 	Ietf.implementationIntoSetup(params, implementation);
-	if (solicit) Ietf.solicitIntoSetup(params);
+	Ietf.solicitIntoSetup(params);
 	Ietf.hiddenIntoSetup(params);
 	Ietf.activeCountIntoSetup(params);
 	// Only a client presents a connection credential.
@@ -120,7 +116,6 @@ export async function exchangeSetup(
 		control: new Stream({ writer, reader: received.reader }),
 		early: received.early,
 		solicit: received.solicit,
-		declaredSolicit: solicit,
 		hidden: received.hidden,
 		activeCount: received.activeCount,
 		cluster: { self, peer: received.cluster },

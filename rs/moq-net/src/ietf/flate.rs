@@ -31,7 +31,7 @@ pub(crate) fn egress(info: &crate::track::Info, compression: bool) -> Result<(),
 			.as_ref()
 			.is_some_and(|p| p.sealed().any(|id| id == COMPRESSION))
 	{
-		return Err(crate::Error::Unsupported);
+		return Err(crate::Error::Stream(crate::StreamError::NotSupported));
 	}
 	Ok(())
 }

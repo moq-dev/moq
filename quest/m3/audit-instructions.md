@@ -11,3 +11,7 @@ Run the `instructions` audit: `quest audit instructions` prints what it checks, 
 ## Required
 
 - [Release cut](/quest/m3/release/cut.md) - the release in flight ships before this run starts
+
+## Related
+
+- [Agent instructions slimming and executable lints](/quest/m3/agent-instructions/README.md) - 2026-12-04 ablation-backed instruction pruning and lint epic

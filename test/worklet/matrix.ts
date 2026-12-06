@@ -42,7 +42,7 @@ try {
 			`export { default as worker } from "${js}/publish/src/video/capture-worker.ts?worklet";`,
 			`export { assets as watchAssets, hosted as watchHosted } from "${js}/watch/src/assets.ts";`,
 			`export { assets as publishAssets, hosted as publishHosted } from "${js}/publish/src/assets.ts";`,
-			`export { polyfill } from "${js}/hang/src/util/libav.ts";`,
+			`export { polyfill } from "${js}/browser/src/libav.ts";`,
 		].join("\n"),
 	);
 	for (const name of libav) {
@@ -57,7 +57,7 @@ try {
 		build: {
 			outDir: lib,
 			lib: { entry: join(root, "lib.js"), formats: ["es"], fileName: "index" },
-			// Published packages leave these to the app's bundler, as @moq/hang's dependencies.
+			// Published packages leave these to the app's bundler, as @moq/watch's and @moq/publish's dependencies.
 			rolldownOptions: { external: [...libav] },
 		},
 	});

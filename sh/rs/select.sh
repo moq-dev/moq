@@ -3,13 +3,13 @@
 # plus their dependents. `platform` is the Windows and macOS compile on those
 # hosts, and `cross` lints for both from any host.
 #
-# Usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross|uring LISTFILE|--all
+# Usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all
 #
 # LISTFILE holds the changed paths, one per line. `--all` is the whole
 # workspace, as is a change to anything every crate is built or tested by.
 set -euo pipefail
 
-usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross|uring LISTFILE|--all"
+usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|platform|cross LISTFILE|--all"
 action=${1:?$usage}
 list=${2:?$usage}
 
@@ -17,10 +17,6 @@ cd "$(git rev-parse --show-toplevel)"
 
 # Print `ALL`, nothing (no crate affected), or cargo package ids.
 select_packages() {
-    if [[ "$action" == uring && -f "$list" ]] && grep -qE '^(justfile|flake\.(nix|lock)|sh/changed\.sh|\.github/workflows/uring\.yml|\.cargo/.*|\.github/actions/.*)$' "$list"; then
-        echo ALL
-        return
-    fi
     # The flake pins the cross toolchain and zig.
     if [[ "$action" == cross && -f "$list" ]] && grep -qE '^flake\.(nix|lock)$' "$list"; then
         echo ALL
@@ -219,6 +215,19 @@ has_benches_or_examples() {
         )'
 }
 
+# Prints `true` when any selected crate in $1 (or any non-fuzz crate under ALL)
+# has a library target, else `false`. `cargo clippy --lib` fails on a selection
+# of bin-only crates, such as moq-cli, rather than skipping them.
+has_lib() {
+    cargo metadata --locked --format-version 1 --no-deps | jq -r --arg names "$1" --arg all "$packages" '
+        ($names | split(" ") | map(select(. != ""))) as $want
+        | any(
+            .packages[];
+            (if $all == "ALL" then (.name | endswith("-fuzz") | not) else (.name as $n | $want | index($n) != null) end)
+            and any(.targets[]; .kind // [] | any(. == "lib" or . == "rlib" or . == "dylib" or . == "cdylib" or . == "staticlib" or . == "proc-macro"))
+        )'
+}
+
 case "$packages" in
     "")
         echo "rs: no crates affected; skipping."
@@ -247,9 +256,6 @@ else
 fi
 
 case "$action" in
-    uring)
-        if wants '(moq-uring|moq-relay)'; then just rs uring; fi
-        ;;
     check | check-test | lint)
         # The session driver's Send proof runs on nightly in its own target dir
         # (target/send-depth), so overlap it with the stable lint steps and
@@ -265,7 +271,7 @@ case "$action" in
 
         fail=0
         # The isolated feature builds (`just rs features`) stay out of the
-        # gate; the Features workflow runs them nightly and on release PRs.
+        # gate; the Features workflow runs them nightly.
         just rs "$action" "${flags[@]}" || fail=1
         # Lint benches and examples in check mode (no codegen or linking) with
         # their required features, since `test` runs nextest on `--tests` alone.
@@ -326,7 +332,7 @@ case "$action" in
         # A selection can hold nothing testable, and
         # nextest exits 4 on that; the whole workspace finding none really is wrong.
         [[ "$packages" == ALL ]] || flags+=(--no-tests=pass)
-        # CI keeps Cargo's per-crate build timings, which check.yml uploads.
+        # CI keeps Cargo's per-crate build timings, which queue-build.yml uploads.
         timings=()
         [[ "${GITHUB_ACTIONS:-}" != true ]] || timings=(--timings)
         # The tests behind the off-by-default device and runtime features join this build
@@ -401,9 +407,11 @@ case "$action" in
         # moq-cli anyway.
         features=()
         if wants moq-cli; then features+=(moq-cli/play moq-cli/capture moq-cli/pipewire moq-cli/pulseaudio); fi
-        # `--all-targets` skips a target whose required features are off, such
-        # as moq-boy's binary without `openh264`, so turn those on for the
-        # selected crates, as the test build does. moq-gst is never built here.
+        # Cargo skips a target whose required features are off, such as moq-boy's
+        # binary without `openh264`, so turn those on for the selected crates,
+        # as the test build does. They also compile the library code behind
+        # them, which cross-lint.sh must reach even when only a test or bench
+        # needs the feature. moq-gst is never built here.
         building=$(tr ' ' '\n' <<<"$names" | grep -vx moq-gst | tr '\n' ' ' || true)
         required=$(
             set -e
@@ -414,6 +422,12 @@ case "$action" in
         done
         if ((${#features[@]})); then flags+=(--features "${features[*]}"); fi
         if [[ "$action" == cross ]]; then
+            # cross-lint.sh adds the bin and example targets.
+            has_lib=$(
+                set -e
+                has_lib "$building"
+            )
+            if [[ "$has_lib" == true ]]; then flags+=(--lib); fi
             sh/rs/cross-lint.sh "${flags[@]}"
         else
             cargo check --locked "${flags[@]}" --all-targets

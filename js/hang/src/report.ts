@@ -3,14 +3,44 @@
  * @module
  */
 
-import { Duration } from "@moq/clock";
+import { Duration, type Instant, now } from "@moq/clock";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import type * as z from "zod/mini";
 import { toWire } from "./snapshot.ts";
+import type { SnapshotInput } from "./stats.ts";
 
 /** How often a reporter writes: about once a second, as the hang draft asks. */
 export const INTERVAL = Duration.secs(1);
+
+/** Which way the reported media crosses the connection: a publisher sends, a viewer receives. */
+export type Direction = "send" | "receive";
+
+/**
+ * Connection measurements for a report of media crossing the connection in `direction`, in wire
+ * units. The rate is the estimate in that direction: the transport's send rate, or the peer's PROBE
+ * estimate of what it sends us. Only a sender reports its sent bytes, which its readers need to grade
+ * the counters.
+ */
+export function transport(
+	direction: Direction,
+	started: Instant,
+	probe?: Moq.Connection.Probe,
+	sample?: Moq.Connection.Sample,
+): SnapshotInput["transport"] {
+	const time = now();
+	const send = direction === "send";
+	const rate = send ? sample?.estimatedSendRate : probe?.estimatedRecvRate;
+	return {
+		uptime: Math.floor(time.since(started).asMillis()),
+		rtt: probe?.rtt && Math.floor(probe.rtt.asMillis()),
+		age: sample && Math.floor(time.since(sample.at).asMillis()),
+		sentBytes: send ? sample?.bytesSent : undefined,
+		lostBytes: sample?.bytesLost,
+		lostPackets: sample?.packetsLost,
+		rate: rate === undefined ? undefined : Math.floor(rate),
+	};
+}
 
 // Below every media track, so a report never delays the media it describes.
 const PRIORITY = -128;
@@ -50,7 +80,7 @@ export class Writer<T, I = T> {
 	/**
 	 * Publish `value` when someone subscribes (observe `track.demand().wanted` to follow that); an
 	 * unchanged value writes nothing. A track that refuses a write would refuse every later one, so it
-	 * is aborted with the cause, which its subscribers read.
+	 * is closed unfinished, and the cause only logged.
 	 */
 	update(value: I): void {
 		if (this.#closed || !this.track.demand().wanted.peek()) return;
@@ -60,7 +90,7 @@ export class Writer<T, I = T> {
 		} catch (err) {
 			console.warn("a report track failed; closing it", err);
 			this.#closed = true;
-			this.track.abort(err instanceof Error ? err : new Error(String(err)));
+			this.#producer.close();
 		}
 	}
 
