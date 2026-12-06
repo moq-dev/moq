@@ -1640,16 +1640,18 @@ async fn audio_outlives_video_that_fails_before_its_first_output() {
 		let at = kio::clock::now();
 		// A backlog for a late join: the keyframe is stale under the clock acquired
 		// from the tail of its own group. No following keyframe arrives.
-		failed.start = at;
 		failed.offset = if replacing { 10_000_000 } else { 0 };
 		let mut group = Lazy::new(&failed.video);
 		write_video(&mut group, failed.video_frame(0));
 		write_video(&mut group, failed.video_frame(2 * GOP - 1));
 		group.finish().unwrap();
 		failed.audio_index = (2 * GOP * VIDEO_US).div_ceil(AUDIO_US * AUDIO_GROUP) * AUDIO_GROUP;
+		// Keep the audio on a live cadence while the video backlog lands at once.
+		let audio_start = failed.audio_index * AUDIO_US;
+		failed.start = at.saturating_sub(Duration::from_micros(audio_start));
 		failed.send_audio();
 		assert!(!leg.poll());
-		failed.advance(at.saturating_add(2 * DELAY), &mut [&mut leg]);
+		failed.run_audio(audio_start + (2 * DELAY).as_micros() as u64, &mut [&mut leg]);
 		let count = leg.units().len();
 		assert_eq!(leg.export.discontinuity(), 0);
 		assert!(replacing || count == 0, "video went out before it failed");
@@ -1659,7 +1661,7 @@ async fn audio_outlives_video_that_fails_before_its_first_output() {
 			.unique_track(".unused", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let original_name = failed.video.name().to_string();
 		drop(std::mem::replace(&mut failed.video, spare));
-		failed.run_audio(3_000_000, &mut [&mut leg]);
+		failed.run_audio(audio_start + 3_000_000, &mut [&mut leg]);
 
 		assert_eq!(leg.export.discontinuity(), u64::from(replacing));
 		let units = leg.units();
@@ -1668,13 +1670,25 @@ async fn audio_outlives_video_that_fails_before_its_first_output() {
 
 		// A newly advertised video track need not have produced its first keyframe
 		// yet. Audio already playing must continue while that track joins.
-		let count = units.len();
+		let audio_return = failed.audio_index * AUDIO_US;
+		let first_new = audio_return.strict_add_signed(failed.offset) * 9 / 100;
 		let mut catalog = failed.catalog.modify(None).unwrap();
 		let config = catalog.video.renditions.remove(&original_name).unwrap();
 		catalog.video.renditions.insert(failed.video.name().to_string(), config);
 		drop(catalog);
-		failed.run_audio(4_000_000, &mut [&mut leg]);
-		assert!(leg.units().len() > count, "audio stalled when video returned");
+		// The late join carries the initial video backlog and the export delay.
+		// Allow that much media to go by and check audio written after the update.
+		failed.run_audio(
+			audio_return + audio_start + (2 * DELAY).as_micros() as u64,
+			&mut [&mut leg],
+		);
+		assert!(
+			leg.units()
+				.iter()
+				.any(|unit| unit.pid == AUDIO_PID && unit.decode >= first_new),
+			"audio stalled when video returned, replacement={replacing}, stats={:?}",
+			leg.export.stats(),
+		);
 	}
 }
 
