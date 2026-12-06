@@ -954,13 +954,15 @@ impl Consumer {
 			});
 		}
 
-		// A packet shorter than the resampler's chunk leaves nothing to hand
-		// over yet. Read on rather than returning a frame with no samples, which
+		// A packet shorter than the resampler's chunk, or wholly warmup, leaves nothing
+		// to hand over yet. Read on rather than returning a frame with no samples, which
 		// a caller would otherwise see as audio arriving.
+		let (pcm, timestamp) = self.trim_warmup(pcm, timestamp)?;
 		if pcm.is_empty() {
 			return Ok(());
 		}
 
+		// Looked up where the trimmed frame begins, which trimming can move into a later packet.
 		let (activity, arrived) = if resampled {
 			self.source_at(timestamp)
 		} else {
@@ -968,9 +970,8 @@ impl Consumer {
 		};
 		// Queued rather than returned, so a tail drained at a gap earlier in this
 		// same iteration still comes out first. The next turn of the loop pops it.
-		if let Some(frame) = self.frame(pcm, timestamp, activity)? {
-			self.ready.push_back((Read::Frame(frame), arrived));
-		}
+		let frame = self.frame(pcm, timestamp, activity)?;
+		self.ready.push_back((Read::Frame(frame), arrived));
 		Ok(())
 	}
 
@@ -1245,12 +1246,17 @@ impl Consumer {
 		pcm: Vec<f32>,
 		timestamp: Option<moq_net::Timestamp>,
 	) -> Result<Option<(Frame, Option<kio::clock::Instant>)>, Error> {
-		let Some(timestamp) = timestamp.filter(|_| !pcm.is_empty()) else {
+		let Some(timestamp) = timestamp else {
 			return Ok(None);
 		};
+		let (pcm, timestamp) = self.trim_warmup(pcm, timestamp)?;
+		if pcm.is_empty() {
+			return Ok(None);
+		}
 
+		// Looked up where the trimmed tail begins, which trimming can move into a later packet.
 		let (activity, arrived) = self.source_at(timestamp);
-		Ok(self.frame(pcm, timestamp, activity)?.map(|frame| (frame, arrived)))
+		Ok(Some((self.frame(pcm, timestamp, activity)?, arrived)))
 	}
 
 	/// The codec activity covering `timestamp`, and when the packet it came from
@@ -1275,14 +1281,15 @@ impl Consumer {
 		Some(read)
 	}
 
-	/// Remix and pack decoded PCM into an output frame.
-	fn frame(
+	/// Drop the warmup from the front of output starting at `timestamp`, returning what
+	/// remains and where it now starts.
+	///
+	/// Warmup must prime the resampler too, so only what reaches presentation is trimmed.
+	fn trim_warmup(
 		&self,
 		mut pcm: Vec<f32>,
 		mut timestamp: moq_net::Timestamp,
-		activity: Activity,
-	) -> Result<Option<Frame>, Error> {
-		// Warmup must prime the resampler too; trim only what reaches presentation.
+	) -> Result<(Vec<f32>, moq_net::Timestamp), Error> {
 		if let Some(until) = self.warmup_until
 			&& timestamp < until
 		{
@@ -1294,9 +1301,11 @@ impl Consumer {
 			pcm.drain(..trim * channels);
 			timestamp = advance(timestamp, trim, self.resolved_sample_rate)?;
 		}
-		if pcm.is_empty() {
-			return Ok(None);
-		}
+		Ok((pcm, timestamp))
+	}
+
+	/// Remix and pack trimmed PCM into an output frame.
+	fn frame(&self, pcm: Vec<f32>, timestamp: moq_net::Timestamp, activity: Activity) -> Result<Frame, Error> {
 		let pcm = match &self.remix {
 			Some(remix) => remix.process(&pcm),
 			None => pcm,
@@ -1307,11 +1316,11 @@ impl Consumer {
 			.output
 			.format
 			.from_interleaved_f32(&pcm, self.resolved_layout.channels())?;
-		Ok(Some(Frame {
+		Ok(Frame {
 			timestamp,
 			data: Bytes::from(bytes),
 			activity,
-		}))
+		})
 	}
 }
 
@@ -2381,6 +2390,57 @@ mod tests {
 		);
 	}
 
+	/// A resampled join's first frame reports the arrival of the packet it begins in once the
+	/// warmup is trimmed, not of an earlier packet the resampler's held samples came from.
+	#[tokio::test(start_paused = true)]
+	async fn a_trimmed_join_reports_the_packet_its_frame_begins_in() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(80));
+		// 20 ms packets landing 20 ms apart, so each has its own arrival.
+		let mut arrivals = Vec::new();
+		for packet in 0..8u64 {
+			create_packet(
+				&track,
+				Timestamp::from_micros(1_000_000 + packet * 20_000).unwrap(),
+				[0, 0, 0x80, 0x3e].repeat(960).into(),
+			);
+			arrivals.push(kio::clock::now());
+			tokio::time::advance(Duration::from_millis(20)).await;
+		}
+		let _finished = track.finish().unwrap();
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					max: Some(Duration::from_secs(1)),
+					..Delay::default()
+				},
+				output: Output {
+					sample_rate: Some(44_100),
+					..Output::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		let frame = next_frame(&mut consumer).await.unwrap().unwrap();
+		let start = frame.timestamp.as_micros().unwrap();
+		assert!(start >= 1_080_000, "the warmup was trimmed: {start}");
+		let packet = ((start - 1_000_000) / 20_000) as usize;
+		assert_eq!(
+			consumer.arrival(),
+			Some(arrivals[packet]),
+			"the frame starts at {start}"
+		);
+	}
+
 	/// Decodes a finished track of `packets` 20 ms Opus packets in one group, from the track's
 	/// start or `joined` mid-stream a second in, keeping the encoder's declared warmup, and
 	/// returns the first frame's stamp and the frames decoded.
@@ -2544,7 +2604,13 @@ mod tests {
 		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", options).await.unwrap();
 		for index in 0..2 {
 			producer
-				.write(moq_mux::container::Frame::new(Timestamp::from_micros(index * 20_000).unwrap(), vec![0u8; 960 * size_of::<f32>()]).with_keyframe(true))
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(index * 20_000).unwrap(),
+						vec![0u8; 960 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		}
 		// The publisher pauses and sends nothing more, leaving the track open.
@@ -2594,7 +2660,13 @@ mod tests {
 		backpressure.set_latency(Duration::from_millis(100), Duration::from_secs(60));
 		let write = |producer: &mut moq_mux::container::Producer<_>, micros: u64| {
 			producer
-				.write(moq_mux::container::Frame::new(Timestamp::from_micros(micros).unwrap(), vec![0u8; 960 * size_of::<f32>()]).with_keyframe(true))
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(micros).unwrap(),
+						vec![0u8; 960 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
 				.unwrap();
 		};
 		write(&mut producer, 0);
