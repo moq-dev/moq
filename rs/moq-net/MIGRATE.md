@@ -49,7 +49,7 @@ The flat `Error` variants that repeated a `StreamError` or `SessionError` code a
 | Before | After |
 | --- | --- |
 | `Error::Cancel`, `NotFound`, `Unauthorized`, `Old`, `Evicted` | `Error::Stream(StreamError::Cancel)`, and so on with the same name |
-| `Error::Unroutable`, `WrongSize`, `FrameTooLarge`, `GroupTooLarge`, `TimestampMismatch`, `GoingAway`, `MalformedTrack` | `Error::Stream(StreamError::Unroutable)`, and so on with the same name |
+| `Error::Unroutable`, `FrameTooLarge`, `GroupTooLarge`, `TimestampMismatch` | `Error::Stream(StreamError::Unroutable)`, and so on with the same name |
 | `Error::Unsupported` | `Error::Stream(StreamError::NotSupported)` |
 | `Error::App(code)` | `Error::Stream(StreamError::App(code))` |
 | `Error::GoawayTimeout` | `Error::Session(SessionError::GoawayTimeout)` |
@@ -58,7 +58,7 @@ The flat `Error` variants that repeated a `StreamError` or `SessionError` code a
 
 <!-- /pending -->
 
-A match that listed both spellings keeps one. `Error::ProtocolViolation`, `TooManyRequests`, and `Version` stay flat: each is a verdict this side reached, distinct from a session the peer closed with that code. `Error::Lagged` stays flat too.
+A match that listed both spellings keeps one. `Error::ProtocolViolation`, `TooManyRequests`, `Version`, `WrongSize`, `MalformedTrack`, and `GoingAway` stay flat: each is a verdict this side reached, distinct from a session the peer closed or a stream the peer reset with that code, which reads as `Error::Stream` or `Error::Session`. `Error::Lagged` stays flat too.
 
 <!-- pending #10682 -->
 
