@@ -50,7 +50,10 @@ ever a clean `End::Finish(At)`, and `.end` follows every track's `end`):
    Every track the prefix holds gets an `end`, including stored tracks this
    run never saw listed, since the host declared the whole archive done; then
    `.end` is written. A track whose recorder already returned its source's own
-   end keeps that end.
+   end keeps that end. With `.info` refresh on, a finish also rewrites the
+   `.info` of each stored track this run never recorded before writing its
+   `end` (bytes from the resume GET), since an earlier run may have stored
+   objects after its last rewrite.
 
 A finish racing the source's end writes each marker once (the producer
 already writes markers in one place, after every recorder returned). A finish
@@ -84,7 +87,8 @@ two leaves the same gap; no producer option, which makes every host list
 tracks and re-PUT on its own timer, racing the producer's create). ✅ When the
 producer is create-only (not `Config::exclusive`), the rewrite is a plain
 overwrite of the identical stored bytes; the first write stays create-only,
-which is what detects a conflicting writer (rejected: requiring `exclusive`,
+as today, refusing a stored `.info` with other properties (object creates are
+what catch a second writer with the same properties) (rejected: requiring `exclusive`,
 which makes S3 and GCS hosts give up conflict detection to use lifecycle
 expiry; a conditional `If-Match` overwrite, whose store support varies and
 which adds ETag bookkeeping to resume).
@@ -97,7 +101,7 @@ its first object rewrites it. A recorder about to return its end to `run()`
 (source end or finish) rewrites `.info` first if it stored an object since the
 last rewrite, so a cleanly ended archive's `.info` expires no earlier than its
 objects. While recording, and after a crash, a track's `.info` can expire up
-to one interval before its newest object: a track that goes idle just before
+to one interval, plus that object's upload time, before its newest object: a track that goes idle just before
 its next rewrite keeps that gap until the run ends. An idle track writes
 nothing otherwise. The rewrite PUTs the exact bytes already stored (kept from
 the create, or from the GET on resume and on a create that found the object),
@@ -130,11 +134,24 @@ skipped track's `.info` can come back, since the producer rewrites an idle
 track's `.info` before its next object, so each refresh rechecks every listed
 track it is not serving yet, as `refresh` already does, at one GET per expired
 track per refresh (rejected: remembering a skipped track, which hides a
-restored track until the reader reopens the archive);
+restored track until the reader reopens the archive).
+A missing `.info` is confirmed from a listing of the track directory, as
+`resume::load_track` already does, never from a failed GET: a prefix-scoped B2
+key answers a GET of a missing key with 403, which is neither proof of expiry
+nor safe to fail the whole archive on. The listing starts before `.info`, so
+it replaces the GET-first probe at one LIST per unserved track per refresh,
+then one GET once `.info` is listed;
 a track already served when its `.info` expires keeps serving from what it
-read, as its objects expire through the existing pruned path. The producer's
-resume keeps refusing such a track with `Error::NotFound`, since resuming a
-prefix that old is not a supported case.
+read, as its objects expire through the existing pruned path.
+
+The producer's resume skips a track directory whose listing holds no `.info`
+and no object (only its `end`, or nothing), as fully expired: it gets no
+recorder state, no finish `end`, and does not hold back `.end`. A track that
+left the listing early in a continuous recording otherwise blocks every
+restart once it expires. A directory with objects but no `.info` (the refresh
+gap) keeps failing resume with `Error::NotFound`, since a new recorder would
+create a fresh `.info` beside objects it cannot vouch for; that gap closes
+once the rest of the track expires.
 
 ### Tests
 
@@ -152,14 +169,20 @@ On a paused clock in `producer/tests.rs`, using `mock.rs` for PUT counts:
 - A `Consumer` on a prefix with one track reduced to its `end`, and one track
   with objects but no `.info`, skips both and serves every other track, at open
   and on a refresh that first lists them, and serves a skipped track once a
-  later refresh finds its `.info` again.
+  later refresh finds its `.info` again, including with `Mock::deny_missing`
+  so a GET of the missing `.info` would answer 403.
+- Resume and finish on a prefix with one fully expired track directory skip it
+  and write `.end`; one with objects but no `.info` still fails resume.
+- A finish that restarts a producer only to seal a prefix rewrites each stored
+  track's `.info` when refresh is on.
 - `producer/backends.rs` runs a refreshing recording on the S3 adapter
   (`s3s`) in create-only and `exclusive` mode, so the overwrite is proven on a
   real S3 code path, not only on `InMemory`.
 
 Public API: additive (`Producer::finisher` with `producer::Finisher::finish`, and one `Config` field with its
 `with_` setter); `Consumer` stops refusing an archive with a track missing its
-`.info`, a behavior change.
+`.info`, and the producer's resume stops refusing a fully expired track
+directory, both behavior changes.
 Stored format: none. Wire: none.
 
 ## Closes
