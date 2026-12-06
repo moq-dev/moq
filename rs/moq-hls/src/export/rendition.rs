@@ -285,10 +285,17 @@ impl Media {
 		if !self.lazy && handle.binding.poll_broadcast(waiter).is_ready() {
 			let _ = handle.poll_capture(&self.track, waiter);
 		}
-		// Closed for good: a cold claim's broadcast closing hands off to its job instead. A refused
-		// lookup is not an end: the read surfaces it.
-		let resolved = matches!(handle.binding.poll_broadcast(waiter), Poll::Ready(Ok(_)));
-		if self.sibling && resolved && handle.binding.poll_closed(waiter).is_ready() {
+		// Closed for good: a cold claim's broadcast closing hands off to its job instead. Once
+		// `Capture::Ready` holds a broadcast, watch that captured broadcast directly so a failed
+		// query on a provisional binding still ends the rendition when its broadcast closes.
+		let closed = match &handle.capture {
+			Capture::Ready { broadcast, .. } => broadcast.poll_closed(waiter).is_ready(),
+			_ => {
+				matches!(handle.binding.poll_broadcast(waiter), Poll::Ready(Ok(_)))
+					&& handle.binding.poll_closed(waiter).is_ready()
+			}
+		};
+		if self.sibling && closed {
 			// End and Restart both drain only the pinned identity. Looking its path up again
 			// could serve a replacement under the old track's rows.
 			window.end();

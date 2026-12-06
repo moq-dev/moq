@@ -596,8 +596,9 @@ impl Binding {
 	/// when another identity serves it. A reader resolving a cold on-demand path through a
 	/// session gets the claim's broadcast, whose tracks fail once the job the claim started
 	/// announces its own route; this follows it onto the job. When the same identity answers
-	/// again or nothing does, which settles it, the open's own failure is reported. A broadcast
-	/// already settled, or bound with [`Binding::new`], reports its failure at once.
+	/// again or nothing does, the open's own failure is reported and a provisional pin stays
+	/// provisional for later opens. A broadcast already settled, or bound with [`Binding::new`],
+	/// reports its failure at once.
 	///
 	/// `open` starts its request on the broadcast at once, so a track subscription, metadata
 	/// subscription, fetch, or datagram read is pipelined with the broadcast's answer rather than
