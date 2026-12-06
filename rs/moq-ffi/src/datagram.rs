@@ -1,7 +1,7 @@
 //! Live datagram tracks, independent of stream tracks with the same name.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Poll, ready};
 
 use crate::consumer::MoqBroadcastConsumer;
@@ -78,27 +78,33 @@ impl MoqBroadcastConsumer {
 		let datagrams = match self.routed_binding()? {
 			Some(binding) => {
 				let priority = Arc::new(AtomicI8::new(0));
+				let current: Arc<Mutex<Option<moq_net::datagram::Consumer>>> = Arc::new(Mutex::new(None));
 				let track = name.clone();
 				let current_priority = priority.clone();
+				let current_consumer = current.clone();
 				let mut open = binding
 					.open(move |broadcast| {
+						// Drop any prior in-flight consumer before opening on a replacement pin.
+						*current_consumer.lock().expect("datagram consumer poisoned") = None;
 						let mut consumer = broadcast.datagrams(&track)?;
 						consumer.set_priority(current_priority.load(Ordering::Relaxed));
+						*current_consumer.lock().expect("datagram consumer poisoned") = Some(consumer);
 						Ok(DatagramOpening {
-							consumer: Some(consumer),
-							priority: current_priority.clone(),
+							consumer: current_consumer.clone(),
 						})
 					})
 					.into_inner();
-				// Start the request now so publisher handlers see it before `info()`/`recv()`.
+				// Start the request now so publisher handlers see it before `info()`/`recv()`, and
+				// surface synchronous lookup errors (such as `NotFound` on a local broadcast) now.
 				match open.poll_ok(&kio::Waiter::noop()) {
 					Poll::Ready(Ok((_, consumer))) => Datagrams::Ready(consumer),
-					Poll::Ready(Err(error)) => Datagrams::Failed {
+					Poll::Ready(Err(error)) => return Err(error.into()),
+					Poll::Pending => Datagrams::Opening {
 						name,
-						priority: 0,
-						error,
+						priority,
+						current,
+						open,
 					},
-					Poll::Pending => Datagrams::Opening { name, priority, open },
 				}
 			}
 			None => Datagrams::Ready(self.inner.datagrams(&name)?),
@@ -223,18 +229,24 @@ impl MoqDatagramProducer {
 /// Opens a datagram consumer on a broadcast at once, answering once the publisher accepts it
 /// (`poll_info`), so a cold on-demand claim settles only on a real acceptance.
 struct DatagramOpening {
-	consumer: Option<moq_net::datagram::Consumer>,
-	priority: Arc<AtomicI8>,
+	consumer: Arc<Mutex<Option<moq_net::datagram::Consumer>>>,
+}
+
+impl Drop for DatagramOpening {
+	fn drop(&mut self) {
+		// Release the in-flight consumer immediately when the opener is cancelled or replaced.
+		*self.consumer.lock().expect("datagram consumer poisoned") = None;
+	}
 }
 
 impl kio::Task for DatagramOpening {
 	type Output = moq_net::Result<moq_net::datagram::Consumer>;
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
-		ready!(self.consumer.as_ref().expect("answers once").poll_info(waiter))?;
-		let mut consumer = self.consumer.take().expect("answers once");
-		consumer.set_priority(self.priority.load(Ordering::Relaxed));
-		Poll::Ready(Ok(consumer))
+		let mut guard = self.consumer.lock().expect("datagram consumer poisoned");
+		let result = ready!(guard.as_ref().expect("answers once").poll_info(waiter));
+		let consumer = guard.take().expect("answers once");
+		Poll::Ready(result.map(|_| consumer))
 	}
 }
 
@@ -244,6 +256,7 @@ enum Datagrams {
 	Opening {
 		name: String,
 		priority: Arc<AtomicI8>,
+		current: Arc<Mutex<Option<moq_net::datagram::Consumer>>>,
 		open: moq_mux::binding::Open<DatagramOpening>,
 	},
 	Ready(moq_net::datagram::Consumer),
@@ -256,7 +269,10 @@ enum Datagrams {
 
 impl Datagrams {
 	fn poll_ready(&mut self, waiter: &kio::Waiter) -> Poll<Result<&mut moq_net::datagram::Consumer, MoqError>> {
-		if let Self::Opening { name, priority, open } = self {
+		if let Self::Opening {
+			name, priority, open, ..
+		} = self
+		{
 			match ready!(open.poll_ok(waiter)) {
 				Ok((_, consumer)) => *self = Self::Ready(consumer),
 				Err(error) => {
@@ -295,7 +311,12 @@ impl Datagrams {
 
 	fn set_priority(&mut self, value: i8) {
 		match self {
-			Self::Opening { priority, .. } => priority.store(value, Ordering::Relaxed),
+			Self::Opening { priority, current, .. } => {
+				priority.store(value, Ordering::Relaxed);
+				if let Some(consumer) = current.lock().expect("datagram consumer poisoned").as_mut() {
+					consumer.set_priority(value);
+				}
+			}
 			Self::Failed { priority, .. } => *priority = value,
 			Self::Ready(consumer) => consumer.set_priority(value),
 		}

@@ -510,9 +510,10 @@ impl Server {
 				moq_mux::catalog::Subscribing::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang);
 			let answer = kio::clock::timeout_at(deadline, kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
 			match answer {
-				Ok(Ok(catalog)) => break Some(catalog),
+				Ok(Ok(catalog)) => break Some(crate::export::InitialCatalog::Ready(Box::new(catalog))),
 				Ok(Err(_)) => {}
-				Err(_) => break None,
+				// Keep the pending subscription alive so publisher demand is not withdrawn at the deadline.
+				Err(_) => break Some(crate::export::InitialCatalog::Subscribing(subscribing)),
 			}
 			match kio::clock::timeout_at(deadline, self.inner.origin.request(name, None)).await {
 				Ok(Ok(next)) if next.info().identity != broadcast.info().identity => broadcast = next,
@@ -565,7 +566,7 @@ impl Inner {
 	fn serve(
 		&self,
 		broadcast: moq_net::broadcast::Consumer,
-		catalog: Option<moq_mux::catalog::Consumer<()>>,
+		catalog: Option<crate::export::InitialCatalog>,
 	) -> Broadcaster {
 		// The path's follower hands out each identity, so the source never moves off this one.
 		let source = moq_mux::Source::pinned(self.origin.consume(), broadcast);

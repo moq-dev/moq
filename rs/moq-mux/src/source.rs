@@ -662,7 +662,7 @@ impl Binding {
 				let next = ready!(requesting.poll_ok(waiter));
 				let from = from.clone();
 				*closing = None;
-				if let Reasked::Settled = self.reasked(&from, next) {
+				if let Reasked::Same = self.reasked(&from, next, true) {
 					return Poll::Ready(());
 				}
 				continue;
@@ -761,7 +761,7 @@ impl Binding {
 						});
 						return Poll::Pending;
 					};
-					if let Reasked::Settled = self.reasked(&from, next) {
+					if let Reasked::Same = self.reasked(&from, next, false) {
 						return Poll::Ready(Err(error));
 					}
 				}
@@ -841,13 +841,15 @@ impl Binding {
 		}
 	}
 
-	/// Settle on the answer to asking the path again for `from`: move the pin onto `next` when
-	/// another identity serves the path, or hold `from` for good. False when the pin moved off
-	/// `from` meanwhile, so the caller reads the pin again.
+	/// Apply the answer to asking the path again for `from`: move the pin onto `next` when
+	/// another identity serves the path, otherwise leave `from` in place (settling it only when
+	/// `settle_same` is true, as when `from` itself closed). Returns [`Reasked::Moved`] when the
+	/// pin moved off `from` meanwhile, so the caller reads the pin again.
 	fn reasked(
 		&self,
 		from: &moq_net::broadcast::Consumer,
 		next: Result<moq_net::broadcast::Consumer, moq_net::Error>,
+		settle_same: bool,
 	) -> Reasked {
 		let Bound::Path(pinned) = &self.bound else {
 			unreachable!("only a path is asked again");
@@ -868,11 +870,14 @@ impl Binding {
 				moved.wake();
 				Reasked::Moved
 			}
-			// The path's own identity answered again, or nothing did: hold it, so a failure reads
-			// as final.
+			// The path's own identity answered again, or nothing did. A closed broadcast settles;
+			// a failed open leaves a provisional pin movable so a later open (after, say, an
+			// unsupported feature error that never woke a cold claim) can still follow its job.
 			_ => {
-				pin.settle();
-				Reasked::Settled
+				if settle_same {
+					pin.settle();
+				}
+				Reasked::Same
 			}
 		}
 	}
@@ -881,12 +886,12 @@ impl Binding {
 /// The pin is held for good, so nothing asks its path again.
 struct Settled;
 
-/// What asking a provisional pin's path again settled.
+/// What asking a provisional pin's path again produced.
 enum Reasked {
 	/// The pin moved, onto the answer or by another reader: read it again.
 	Moved,
-	/// The pin is held for good on the broadcast that was asked about.
-	Settled,
+	/// No replacement identity answered for the path.
+	Same,
 }
 
 /// Starts one request on a broadcast for [`Open`].
@@ -1870,5 +1875,35 @@ mod tests {
 			.unwrap()
 			.expect("slow succeeds on replacement");
 		assert_eq!(slow_broadcast.info().identity, Some(new.identity().clone()));
+	}
+
+	/// A failed open whose re-ask finds no replacement reports its error without settling a
+	/// provisional pin, so a later open can still follow when a replacement identity takes over
+	/// (for example after an unsupported feature error that never woke a cold claim).
+	#[tokio::test(start_paused = true)]
+	async fn a_failed_open_without_a_replacement_leaves_the_pin_provisional() {
+		let origin = produce_origin();
+		let _old = origin.route("live", Default::default()).unwrap();
+		settle().await;
+		let source = resolved(&origin, "live").await;
+		let first = source.broadcast();
+
+		assert!(
+			source.subscribe_track(None, "missing").await.is_err(),
+			"missing track fails immediately on the current identity"
+		);
+		assert!(source.broadcast().is_clone(&first));
+
+		let new = origin.route("live", Default::default()).unwrap();
+		let _video = new.broadcast().create_track("video", None).unwrap();
+		settle().await;
+
+		let (broadcast, _) = source
+			.bind(None)
+			.unwrap()
+			.subscribe("video", None)
+			.await
+			.expect("pin remained provisional and followed the replacement");
+		assert_eq!(broadcast.info().identity, Some(new.identity().clone()));
 	}
 }

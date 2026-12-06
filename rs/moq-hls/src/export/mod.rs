@@ -165,6 +165,17 @@ impl Drop for Guard {
 	}
 }
 
+/// A catalog subscription handed from the server's cold-claim probe into [`WatchCatalog`], either
+/// already accepted or still opening at the probe deadline so publisher demand is not dropped.
+#[cfg_attr(
+	not(feature = "server"),
+	allow(dead_code, reason = "only `server` probes the catalog")
+)]
+pub(crate) enum InitialCatalog {
+	Subscribing(catalog::Subscribing<()>),
+	Ready(Box<catalog::Consumer<()>>),
+}
+
 impl Broadcaster {
 	/// Start tracking the own renditions of `source`'s catalog broadcast, once the returned
 	/// [`Driver`] runs.
@@ -176,13 +187,13 @@ impl Broadcaster {
 		Self::start(source, config, None, None)
 	}
 
-	/// [`new`](Self::new), reading includes from `origin` when given and reusing an already-opened
+	/// [`new`](Self::new), reading includes from `origin` when given and reusing an already-started
 	/// catalog subscription when the caller probed with it.
 	pub(crate) fn start(
 		source: moq_mux::Source,
 		config: Config,
 		includes: Option<include::Sources>,
-		catalog: Option<catalog::Consumer<()>>,
+		catalog: Option<InitialCatalog>,
 	) -> (Self, Driver) {
 		// Its URLs name this broadcast's identity, so the source holds it for good: a cold claim
 		// it would otherwise follow onto its job is served by a broadcaster of the job's own.
@@ -599,10 +610,14 @@ impl WatchCatalog {
 		broadcast: moq_net::broadcast::Consumer,
 		renditions: renditions::Producer,
 		role: Role,
-		catalog: Option<catalog::Consumer<()>>,
+		catalog: Option<InitialCatalog>,
 	) -> Self {
 		let state = match catalog {
-			Some(consumer) => Watch::Reading { consumer, latest: None },
+			Some(InitialCatalog::Ready(consumer)) => Watch::Reading {
+				consumer: *consumer,
+				latest: None,
+			},
+			Some(InitialCatalog::Subscribing(subscribing)) => Watch::Subscribing(subscribing),
 			None => Self::subscribe(&broadcast),
 		};
 		Self {

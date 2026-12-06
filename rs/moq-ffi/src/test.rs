@@ -11802,22 +11802,29 @@ async fn routed_json_snapshot_starts_demand_at_construction() {
 /// Sibling references resolved through a long-lived broadcast handle are not permanently pinned on
 /// the parent handle, so a sibling that republishes under a new identity is reached on the next
 /// resolution instead of staying stuck on the old one.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn sibling_resolution_does_not_pin_stale_siblings_on_parent() {
-	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
-	let consumer = origin.consume();
+	let (publisher, viewer) = memory_pair("moq-lite-07").await;
+	let origin = publisher.publish();
+	let consumer = viewer.consume();
 
-	let catalog = create_announced(&origin, "a/pub");
-	let first_sibling = create_announced(&origin, "a/source");
-	let _first_audio = first_sibling.publish_track("audio".into(), Some(timed_info())).unwrap();
+	let catalog = origin.route("a/pub".into(), MoqRouteOptions::default()).unwrap();
+	let first_sibling = origin.route("a/source".into(), MoqRouteOptions::default()).unwrap();
+	let _first_audio = first_sibling
+		.broadcast()
+		.publish_track("audio".into(), Some(timed_info()))
+		.unwrap();
 
-	let broadcast = await_announced(&consumer, "a/pub").await;
-	await_announced(&consumer, "a/source").await;
+	let broadcast = kio::clock::timeout(TIMEOUT, consumer.request("a/pub".into(), None))
+		.await
+		.expect("catalog resolves")
+		.unwrap();
 
 	let resolved_first = kio::clock::timeout(TIMEOUT, broadcast.resolve(referencing(Some("./source"))))
 		.await
 		.expect("first resolve")
 		.unwrap();
+	let first_id = resolved_first.inner().info().identity.clone();
 	kio::clock::timeout(TIMEOUT, resolved_first.subscribe_track("audio".into(), None))
 		.await
 		.expect("first subscribe")
@@ -11825,11 +11832,23 @@ async fn sibling_resolution_does_not_pin_stale_siblings_on_parent() {
 	drop(resolved_first);
 
 	// Retire the first sibling and announce a replacement at the same sibling path.
-	first_sibling.close().unwrap();
-	let second_sibling = create_announced(&origin, "a/source");
+	first_sibling.broadcast().close().unwrap();
+	first_sibling.cancel();
+	let second_sibling = origin.route("a/source".into(), MoqRouteOptions::default()).unwrap();
 	let _second_audio = second_sibling
+		.broadcast()
 		.publish_track("audio2".into(), Some(timed_info()))
 		.unwrap();
+	let following = consumer.follow("a/source".into(), None).unwrap();
+	loop {
+		let next = kio::clock::timeout(TIMEOUT, following.available())
+			.await
+			.expect("replacement sibling announces")
+			.unwrap();
+		if next.is_some_and(|b| b.inner().info().identity != first_id) {
+			break;
+		}
+	}
 
 	let resolved_second = kio::clock::timeout(TIMEOUT, broadcast.resolve(referencing(Some("./source"))))
 		.await
@@ -11840,8 +11859,67 @@ async fn sibling_resolution_does_not_pin_stale_siblings_on_parent() {
 		.expect("second subscribe")
 		.expect("parent handle should resolve the replacement sibling, not a stale pin");
 
-	catalog.close().unwrap();
-	second_sibling.close().unwrap();
+	catalog.broadcast().close().unwrap();
+	catalog.cancel();
+	second_sibling.broadcast().close().unwrap();
+	second_sibling.cancel();
+}
+
+/// On a routed local broadcast with an on-demand datagram handler, `set_priority` before the
+/// handler accepts the request updates the in-flight consumer immediately so the handler sees it.
+#[tokio::test(start_paused = true)]
+async fn routed_datagrams_apply_priority_before_handler_accepts() {
+	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+	let _driver = tokio::spawn(moq_net::clock::run(driver));
+	let route = origin.route("live", Default::default()).unwrap();
+	let requests = route.broadcast().requests();
+	let mut datagrams = requests.datagrams();
+	let consumer = origin.consume();
+	let raw = kio::clock::timeout(TIMEOUT, consumer.request("live", None))
+		.await
+		.expect("route resolves")
+		.unwrap();
+	let routed = MoqBroadcastConsumer::routed(raw, consumer, crate::ffi::Background::default());
+
+	let sub = routed.datagrams("events".into()).unwrap();
+	sub.set_priority(10).unwrap();
+
+	let request = kio::clock::timeout(TIMEOUT, datagrams.requested())
+		.await
+		.expect("handler receives datagram request")
+		.unwrap();
+	assert_eq!(
+		request.priority(),
+		Some(10),
+		"handler should see priority change made before acceptance"
+	);
+	let _producer = request.accept(Default::default());
+	kio::clock::timeout(TIMEOUT, sub.info())
+		.await
+		.expect("info resolves")
+		.unwrap();
+	assert_eq!(sub.priority().unwrap(), 10);
+}
+
+/// On a local broadcast obtained through `follow()`, opening a missing datagram track with no
+/// request handler returns `NotFound` synchronously from `datagrams()`.
+#[tokio::test(start_paused = true)]
+async fn routed_local_datagrams_returns_not_found_synchronously() {
+	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+	let _driver = tokio::spawn(moq_net::clock::run(driver));
+	let _route = origin.route("live", Default::default()).unwrap();
+	let consumer = origin.consume();
+	let raw = kio::clock::timeout(TIMEOUT, consumer.follow("live", None).unwrap().available())
+		.await
+		.expect("route announces")
+		.unwrap()
+		.expect("broadcast available");
+	let followed = MoqBroadcastConsumer::pinned(raw, consumer, crate::ffi::Background::default());
+
+	assert!(
+		matches!(followed.datagrams("missing".into()), Err(MoqError::NotFound)),
+		"missing local datagram track without handler should fail synchronously with NotFound"
+	);
 }
 
 /// A broadcast requested without an identity ends only once nothing serves its path: when the
