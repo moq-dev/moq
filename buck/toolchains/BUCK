@@ -1,0 +1,93 @@
+load("@prelude//tests:test_toolchain.bzl", "noop_test_toolchain")
+load("@prelude//toolchains:cxx.bzl", "system_cxx_toolchain")
+load("@prelude//toolchains:remote_test_execution.bzl", "remote_test_execution_toolchain")
+load("@prelude//toolchains:genrule.bzl", "system_genrule_toolchain")
+load("@prelude//toolchains:python.bzl", "remote_python_toolchain", "system_python_bootstrap_toolchain")
+load("@prelude//toolchains:rust.bzl", "system_rust_toolchain")
+load(":rust.bzl", "pinned_rust_toolchain")
+
+# rustc is a pinned download; gcc and python3 come from PATH (the Nix dev shell).
+system_cxx_toolchain(
+    name = "cxx",
+    compiler = "gcc",
+    compiler_type = "gcc",
+    cxx_compiler = "g++",
+    linker = "g++",
+    visibility = ["PUBLIC"],
+)
+
+RUST_VERSION = "1.98.1"
+
+RUST_DIST = "https://static.rust-lang.org/dist/{}-" + RUST_VERSION + "-x86_64-unknown-linux-gnu.tar.xz"
+
+# Matches Cargo.toml's [profile.dev].
+RUST_FLAGS = ["-Cdebuginfo=line-tables-only"]
+
+# `buck2 build -c spike.rust=path` uses the dev shell's rustc instead of the pinned download.
+RUST_FROM_PATH = read_config("spike", "rust", "pinned") == "path"
+
+http_archive(
+    name = "rustc-dist",
+    sha256 = "e974f036b28565f37c0f3bd92ddefa809bee16c04f9dcf07b9ed96e05aaaf7c4",
+    strip_prefix = "rustc-" + RUST_VERSION + "-x86_64-unknown-linux-gnu/rustc",
+    urls = [RUST_DIST.format("rustc")],
+)
+
+http_archive(
+    name = "rust-std-dist",
+    sha256 = "fa3ff450172a16c026944030230c5069947af93c728d9179971d44e5e0cfb561",
+    strip_prefix = "rust-std-" + RUST_VERSION + "-x86_64-unknown-linux-gnu/rust-std-x86_64-unknown-linux-gnu",
+    urls = [RUST_DIST.format("rust-std")],
+)
+
+# rustc finds its sysroot beside its own binary, so the two components share one directory.
+genrule(
+    name = "rust-sysroot",
+    out = "sysroot",
+    cmd = "mkdir -p $OUT && cp -a $(location :rustc-dist)/. $(location :rust-std-dist)/. $OUT/",
+)
+
+pinned_rust_toolchain(
+    name = "rust-pinned",
+    default_edition = "2024",
+    rustc_flags = RUST_FLAGS,
+    sysroot = ":rust-sysroot",
+)
+
+system_rust_toolchain(
+    name = "rust-path",
+    default_edition = "2024",
+    rustc_flags = RUST_FLAGS,
+)
+
+toolchain_alias(
+    name = "rust",
+    actual = ":rust-path" if RUST_FROM_PATH else ":rust-pinned",
+    visibility = ["PUBLIC"],
+)
+
+system_genrule_toolchain(
+    name = "genrule",
+    visibility = ["PUBLIC"],
+)
+
+remote_python_toolchain(
+    name = "python",
+    bootstrap = False,
+    visibility = ["PUBLIC"],
+)
+
+system_python_bootstrap_toolchain(
+    name = "python_bootstrap",
+    visibility = ["PUBLIC"],
+)
+
+noop_test_toolchain(
+    name = "test",
+    visibility = ["PUBLIC"],
+)
+
+remote_test_execution_toolchain(
+    name = "remote_test_execution",
+    visibility = ["PUBLIC"],
+)

@@ -75,3 +75,6 @@ __pycache__/
 
 # msys/cygwin crash dumps, from running the shell scripts on Windows.
 *.stackdump
+
+# Buck2 spike output.
+/buck-out/

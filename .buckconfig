@@ -1,0 +1,26 @@
+# Buck2 spike: builds a slice of the Rust workspace (kio, kio-macros, moq-net) beside Cargo.
+[cells]
+root = .
+prelude = prelude
+toolchains = buck/toolchains
+none = none
+
+[cell_aliases]
+config = prelude
+ovr_config = prelude
+fbcode = none
+fbsource = none
+fbcode_macros = none
+buck = none
+
+[external_cells]
+prelude = bundled
+
+[parser]
+target_platform_detector_spec = target:root//...->prelude//platforms:default
+
+[build]
+execution_platforms = prelude//platforms:default
+
+[project]
+ignore = .git, .tmp, .direnv, target, node_modules, js, doc, demo

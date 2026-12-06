@@ -1,0 +1,37 @@
+# Third-party crates for the Buck2 spike; reindeer turns this into BUCK targets.
+[workspace]
+
+[package]
+name = "rust-third-party"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "top/lib.rs"
+
+[dependencies]
+arrayvec = "0.7"
+bytes = "1"
+crossbeam-epoch = "0.9.21"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+futures = "0.3"
+hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher", "inline-more"] }
+hashlink = "0.12.2"
+libc = "0.2"
+num_enum = "0.7"
+proc-macro2 = "1"
+proptest = { version = "1.12.0", default-features = false, features = ["std", "handle-panics"] }
+quote = "1"
+rand = "0.10.1"
+rangemap = "1.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_with = "3"
+slab = "0.4.12"
+smallvec = { version = "1.15", features = ["union"] }
+syn = { version = "3", features = ["full", "visit-mut"] }
+thiserror = "2"
+tokio = { version = "1.48", features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
+tracing = "0.1"
+url = "2"

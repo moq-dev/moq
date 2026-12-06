@@ -1,0 +1,52 @@
+MOQ_NET_FEATURES = ["async", "fuzz", "_relay", "test-support"]
+
+MOQ_NET_DEPS = [
+    "//rs/kio:kio",
+    "//buck/third-party/rust:arrayvec",
+    "//buck/third-party/rust:bytes",
+    "//buck/third-party/rust:flate2",
+    "//buck/third-party/rust:futures",
+    "//buck/third-party/rust:hashbrown",
+    "//buck/third-party/rust:hashlink",
+    "//buck/third-party/rust:num_enum",
+    "//buck/third-party/rust:rand",
+    "//buck/third-party/rust:rangemap",
+    "//buck/third-party/rust:serde",
+    "//buck/third-party/rust:slab",
+    "//buck/third-party/rust:thiserror",
+    "//buck/third-party/rust:tracing",
+    "//buck/third-party/rust:url",
+]
+
+MOQ_NET_ENV = {
+    "CARGO_MANIFEST_DIR": "rs/moq-net",
+    "CARGO_PKG_VERSION": "0.3.10",
+}
+
+rust_library(
+    name = "moq-net",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    env = MOQ_NET_ENV,
+    features = MOQ_NET_FEATURES,
+    deps = MOQ_NET_DEPS,
+    visibility = ["PUBLIC"],
+)
+
+rust_test(
+    name = "moq-net-unittest",
+    srcs = glob(["src/**", "fixtures/**"]),
+    crate = "moq_net",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    env = MOQ_NET_ENV,
+    features = MOQ_NET_FEATURES,
+    deps = MOQ_NET_DEPS + [
+        "//buck/third-party/rust:crossbeam-epoch",
+        "//buck/third-party/rust:libc",
+        "//buck/third-party/rust:proptest",
+        "//buck/third-party/rust:serde_json",
+        "//buck/third-party/rust:tokio",
+    ],
+)

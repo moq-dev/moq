@@ -1,0 +1,7 @@
+rust_library(
+    name = "test-env",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["PUBLIC"],
+)

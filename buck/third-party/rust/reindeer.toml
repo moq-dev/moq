@@ -1,0 +1,7 @@
+# Generate BUCK next to this file; download crates from crates.io instead of vendoring them.
+cargo_env = true
+vendor = false
+precise_srcs = false
+
+[buck]
+file_name = "BUCK"
