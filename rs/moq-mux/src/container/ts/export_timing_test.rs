@@ -1657,6 +1657,7 @@ async fn audio_outlives_video_that_fails_before_its_first_output() {
 		let spare = failed
 			._broadcast
 			.unique_track(".unused", hang::container::track_info(hang::catalog::PRIORITY.video));
+		let original_name = failed.video.name().to_string();
 		drop(std::mem::replace(&mut failed.video, spare));
 		failed.run_audio(3_000_000, &mut [&mut leg]);
 
@@ -1664,6 +1665,16 @@ async fn audio_outlives_video_that_fails_before_its_first_output() {
 		let units = leg.units();
 		assert!(units.len() > count, "no media survived, replacement={replacing}");
 		assert!(units[count..].iter().all(|unit| unit.pid == AUDIO_PID));
+
+		// A newly advertised video track need not have produced its first keyframe
+		// yet. Audio already playing must continue while that track joins.
+		let count = units.len();
+		let mut catalog = failed.catalog.modify(None).unwrap();
+		let config = catalog.video.renditions.remove(&original_name).unwrap();
+		catalog.video.renditions.insert(failed.video.name().to_string(), config);
+		drop(catalog);
+		failed.run_audio(4_000_000, &mut [&mut leg]);
+		assert!(leg.units().len() > count, "audio stalled when video returned");
 	}
 }
 

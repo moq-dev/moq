@@ -272,8 +272,8 @@ where
 	/// mid-stream join the audio source can start over a second before the oldest
 	/// cached video keyframe; emitting that lead audio first would bury the parameter
 	/// sets behind an audio-only preamble, and a live decoder probing the stream gives
-	/// up before it ever configures video. `None` until the tables are built, and for
-	/// programs with no video track (nothing to align to).
+	/// up before it ever configures video. `None` until the tables are built, or once
+	/// the program starts without video.
 	video_start: Option<Timestamp>,
 	/// The jitter buffer key of the first video frame out since `video_start` was set.
 	/// A video track whose start group went stale starts at its next keyframe instead
@@ -956,6 +956,7 @@ impl Track {
 		// their ordering survives even when the full replay lead would precede the clock's origin.
 		let ahead = ahead.min(arrived.duration_since(kio::clock::Instant::ZERO));
 		let ahead = ahead.min(read.duration_since(kio::clock::Instant::ZERO));
+		let read = read.saturating_sub(ahead);
 		let key_time = key.try_into()?;
 		// A timed cue can still reach the decoder after its nominal placement. Use
 		// one slot of grace, leaving a slot for transport before the earliest splice.
@@ -972,7 +973,7 @@ impl Track {
 		};
 		let arrival = Arrival {
 			arrived: arrived.saturating_sub(ahead),
-			read: read.saturating_sub(ahead),
+			read,
 			deadline_floor,
 			decode: key_time,
 			restart,
@@ -1749,12 +1750,14 @@ where
 	/// early, as a TS mux does, is trailed by the delay; one that sends every track at its
 	/// decode time, by the delay and the video's send-ahead. The output then keeps the
 	/// source's pace and muxes every track in `(release time, PID)` order whatever the
-	/// arrival skew between them. A frame that arrives after its deadline is dropped, and a
-	/// video track that dropped one resumes at its next keyframe. A source whose clock runs
+	/// arrival skew between them. Late frames drop, except that a timed SCTE-35 cue with an
+	/// upcoming splice can go out up to one PCR interval late. A video track that dropped a
+	/// frame resumes at its next keyframe. A source whose clock runs
 	/// further off ours than 13818-1 lets the PCR follow fails the export once it has used half
-	/// the delay, where a brief network stall only drops what it made late. Every track is
-	/// subscribed with the whole delay as its max, so a relay resets a group only once it is that
-	/// old; a live export joins at the edge, and a replay reaches back the whole delay. The export skips a stalled group once it falls the whole delay behind the
+	/// the delay, where a brief network stall only drops what it made late. Track subscriptions
+	/// use the delay as their max age, plus one PCR interval for sections with a nonzero delay.
+	/// A live export joins at the edge, and a replay reaches back the whole delay. The export
+	/// skips a stalled group once it falls its subscription's max age behind the
 	/// newest content (see [`Consumer`](crate::container::Consumer)), so a stall shorter than the
 	/// delay loses nothing, while a group whose tail never arrives makes the start of the next one
 	/// late.
@@ -1985,6 +1988,7 @@ where
 			if self.program.queue.is_empty() && !self.jitter.is_committed() {
 				// Releasing a due frame opens room in its source. Read it before parking:
 				// a zero-delay slot may need another frame to prove the slot is complete.
+				let video_start = self.audio_alignment();
 				let track = self.program.tracks.get_mut(&name).expect("the released frame's track");
 				let live = track.read == Read::Live;
 				let filled = track.fill(
@@ -1992,7 +1996,7 @@ where
 					waiter,
 					&mut Input {
 						waiting_for_header: false,
-						video_start: self.program.video_out.and(self.program.video_start),
+						video_start,
 						jitter: &mut self.jitter,
 						trimmed: &mut self.program.trimmed,
 					},
@@ -2059,17 +2063,7 @@ where
 			&& self.pending.as_ref().is_some_and(|pending| {
 				let finished = !matches!(pending.feed, Feed::Live)
 					&& (pending.tracks.is_empty() || pending.tracks.values().all(|track| track.read != Read::Live));
-				let no_video_start = pending.video_out.is_none()
-					&& pending
-						.tracks
-						.values()
-						.any(|track| matches!(track.kind, Kind::Video(_)))
-					&& pending
-						.tracks
-						.values()
-						.filter(|track| matches!(track.kind, Kind::Video(_)))
-						.all(|track| !self.jitter.holds(&track.key));
-				finished && (self.jitter.pending_empty() || no_video_start)
+				finished && self.jitter.pending_empty()
 			});
 		if pending_ended
 			&& (drained || self.program.tracks.is_empty())
@@ -2443,7 +2437,7 @@ where
 	fn fill(&mut self, waiter: &kio::Waiter) -> crate::Result<()> {
 		let mut input = Input {
 			waiting_for_header: self.program.psi.is_none(),
-			video_start: self.program.video_out.and(self.program.video_start),
+			video_start: self.audio_alignment(),
 			jitter: &mut self.jitter,
 			trimmed: &mut self.program.trimmed,
 		};
@@ -2603,7 +2597,9 @@ where
 
 		if self.program.psi.is_some() {
 			self.resubscribe(&catalog, &mpegts)?;
-			self.rebind(&catalog)?;
+		}
+		self.rebind(&catalog)?;
+		if self.program.psi.is_some() {
 			// A listed track keeps its PID, kind and descriptors, which its packets went out
 			// under, even when the catalog moves it to another track: a stream the source
 			// revises comes under a new name. The timing is not fixed: a `jitter` or
@@ -2712,7 +2708,9 @@ where
 			.extract_if(|name, _| pids.contains_key(name))
 			.collect();
 		if self.program.psi.is_none() {
-			self.program.tracks.clear();
+			self.program
+				.tracks
+				.retain(|name, track| active.contains_key(name) && track.failed());
 		}
 		for (name, config) in catalog.video.renditions.iter() {
 			let Some(&pid) = pids.get(name) else {
@@ -2951,8 +2949,9 @@ where
 		Ok(())
 	}
 
-	/// Move each listed track whose rendition the catalog moved to another track or broadcast
-	/// onto it. One the PMT does not list yet starts over on the new track instead.
+	/// Move a listed rendition when the catalog points it at another track or broadcast.
+	/// A failed source may also be repointed, so a failed rendition can join again as
+	/// soon as a catalog snapshot points it at a new source.
 	///
 	/// The PID, PMT and lane stay as announced, and so does the kind the track's frames are
 	/// framed under as they go out, so the new track must have the same kind: an AAC track keeps
@@ -3291,11 +3290,18 @@ where
 	/// Whether a video track can still start the program, including one whose last
 	/// keyframe is buffered after its source ended.
 	fn waiting_for_video(&self, program: &Program<S>) -> bool {
-		program.video_out.is_none()
+		program.video_start.is_some()
+			&& program.video_out.is_none()
 			&& program.tracks.values().any(|track| {
 				matches!(track.kind, Kind::Video(_))
 					&& (track.read == Read::Live || track.pending.is_some() || self.jitter.holds(&track.key))
 			})
+	}
+
+	fn audio_alignment(&self) -> Option<Timestamp> {
+		self.program
+			.video_start
+			.filter(|_| self.program.video_out.is_some() || self.waiting_for_video(&self.program))
 	}
 
 	/// Whether a frame of `kind` released now presents ahead of the video keyframe the stream
@@ -3344,7 +3350,15 @@ where
 			true => queued.key,
 			false => queued.frame.timestamp,
 		};
-		next.map_or_else(|| self.waiting_for_video(&self.program), |next| at < next)
+		if let Some(next) = next {
+			return at < next;
+		}
+		if self.waiting_for_video(&self.program) {
+			return true;
+		}
+		// The program starts with audio. Video can join later as an ordinary rendition.
+		self.program.video_start = None;
+		false
 	}
 
 	/// Discard what has not gone out and restart the program clock. Every rendition
