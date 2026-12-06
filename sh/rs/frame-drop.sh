@@ -14,13 +14,18 @@ if [[ "${GITHUB_ACTIONS:-}" != true && "${LOCAL_SUPERVISED:-}" != 1 ]]; then
 fi
 
 cd "$(git rev-parse --show-toplevel)"
-mir=$(mktemp)
-trap 'rm -f "$mir"' EXIT
 
-# Only kuic gets `--emit`, so its dependencies build as usual. The extra flag
-# changes kuic's fingerprint, so a target dir of its own keeps the gate's other
-# builds from rebuilding kuic and its dependents after this one.
-cargo rustc --locked --target-dir "${CARGO_TARGET_DIR:-$PWD/target}/frame-drop" -p kuic --lib -- --emit "mir=$mir"
+# Only kuic gets `--emit`, which cargo hashes into an artifact of its own, so
+# the gate's other kuic builds stay fresh. With no path, rustc writes the MIR
+# beside that artifact's `.rmeta`, so the arguments, and the artifact, stay the
+# same from run to run, and a fresh build keeps the MIR it last wrote.
+rmeta=$(cargo rustc --locked -p kuic --lib --message-format=json-render-diagnostics -- --emit mir |
+    jq -r 'select(.reason == "compiler-artifact" and .target.name == "kuic") | .filenames[] | select(endswith(".rmeta"))')
+mir=$(dirname "$rmeta")/$(basename "$rmeta" .rmeta | sed 's/^lib//').mir
+if [[ ! -f $mir ]]; then
+    echo "error: kuic's build left no MIR at $mir; rerun after \`cargo clean -p kuic\`" >&2
+    exit 1
+fi
 
 # rustc prints the body as `fn connection::<impl at ...>::process_payload(...) {`,
 # each local as `let [mut] _N: frame::Frame;`, each block as `bbN: {` or
