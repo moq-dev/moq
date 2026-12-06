@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
+
 ### Fixed
 
 - The openh264 decoder outputs a Main or High H.264 picture as soon as it decodes when the SPS rules reordering out (picture order count type 2, or a VUI `max_num_reorder_frames` of 0). openh264 used to hold each such picture until the next access unit arrived, a frame interval of decode latency (50 ms at 20 fps) for streams from hardware encoders such as VA-API.

@@ -993,7 +993,7 @@ export class Subscriber {
 			}
 			if (terminal === revokedEnded) {
 				console.info(`subscription no longer authorized: broadcast=${broadcast} track=${request.name}`);
-				producer.abort(refused);
+				hooks.abortTrack(producer, refused);
 			} else {
 				// Only a received end declares one; a copy nobody wants anymore is released, not finished.
 				if (!known) hooks.releaseTrack(producer);
@@ -1010,7 +1010,7 @@ export class Subscriber {
 			stream.abort(err);
 			const e = await sessionCause(this.#quic, err);
 			if (known) hooks.refuseLive(producer, known.edge, e);
-			else producer.abort(e);
+			else hooks.abortTrack(producer, e);
 			console.warn(
 				`subscribe error: id=${requestId} broadcast=${broadcast} track=${request.name} error=${reason(e)}`,
 			);
@@ -1020,9 +1020,9 @@ export class Subscriber {
 				const shared = subscription.datagrams;
 				shared.dispose();
 				const closed = hooks.trackReleased(producer).peek();
-				if (closed instanceof Error) shared.producer.abort(closed);
+				if (closed instanceof Error) hooks.abortDatagrams(shared.producer, closed);
 				else if (hooks.trackFinished(producer)) shared.producer.finish();
-				else shared.producer.abort(new StreamError(StreamCode.Cancel));
+				else shared.producer.close();
 			}
 			if (known) hooks.cacheTrack(producer);
 			// A track end already settled the head; anything else leaves it for a later join.
@@ -1193,7 +1193,7 @@ export class Subscriber {
 				void job.then(() => jobs.delete(job));
 			}
 		} catch (cause) {
-			if (!signal.aborted) producer.abort(error(cause));
+			if (!signal.aborted) hooks.abortTrack(producer, error(cause));
 		} finally {
 			stop.abort();
 			released();
@@ -1467,7 +1467,7 @@ export class Subscriber {
 			} catch (err) {
 				// Nothing reached the wire, but the track can no longer follow its subscribers.
 				console.warn(`subscribe update failed: id=${requestId} error=${reason(error(err))}`);
-				producer.abort(error(err));
+				hooks.abortTrack(producer, error(err));
 				return;
 			}
 			// Counted before writing: the answer can be read before the write's promise resolves.
@@ -2127,14 +2127,14 @@ export class Subscriber {
 			if (e instanceof EndOfTrackProperties) {
 				// The group before the marker is complete; only the track's end can't be carried.
 				producer?.finish();
-				track.abort(e);
+				hooks.abortTrack(track, e);
 			} else if (
 				e instanceof ProtocolViolation ||
 				(e instanceof StreamError && e.code === StreamCode.MalformedTrack)
 			) {
 				// The publisher broke the track's end or its content, which no later group can repair.
 				if (producer) hooks.abortGroup(producer, e);
-				track.abort(e);
+				hooks.abortTrack(track, e);
 			} else {
 				// A stream that fails before its first object still names a group, which the
 				// reader sees fail rather than silently go missing.
@@ -2286,7 +2286,7 @@ export class Subscriber {
 			join.fail(e, producer);
 			if (e instanceof ProtocolViolation) this.#fail(e.code, e.message);
 			// As for a subgroup object: the track is malformed, not just its head.
-			if (e instanceof StreamError && e.code === StreamCode.MalformedTrack) track.abort(e);
+			if (e instanceof StreamError && e.code === StreamCode.MalformedTrack) hooks.abortTrack(track, e);
 			stream.stop(e);
 		} finally {
 			read?.done();

@@ -995,15 +995,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-loc"
-version = "0.2.19"
-dependencies = [
- "bytes",
- "moq-net",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "moq-msf"
 version = "0.5.1"
 dependencies = [
@@ -1027,7 +1018,6 @@ dependencies = [
  "kodecs-h265",
  "memchr",
  "moq-json",
- "moq-loc",
  "moq-msf",
  "moq-net",
  "mp4-atom",

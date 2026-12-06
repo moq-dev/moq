@@ -192,7 +192,7 @@ impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
 		quic.ping_interval = config.ping_interval.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
-		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0);
+		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0.clone());
 		quic.qlog = config.qlog.map(Into::into);
 		quic.keylog = config
 			.keylog
@@ -842,6 +842,8 @@ pub enum MoqConnectionPhase {
 		/// The terminal error, or none after a local close.
 		failure: Option<MoqError>,
 	},
+	/// A phase this version of the bindings cannot name yet.
+	Unknown,
 }
 
 /// One coherent connection lifecycle observation.
@@ -1169,7 +1171,7 @@ impl MoqSession {
 
 	/// Request a draining close now; wait for its result with [`closed`](Self::closed).
 	///
-	/// Finish or abort live tracks first. The request survives disposal of this
+	/// Finish or close live tracks first. The request survives disposal of this
 	/// handle or a `closed()` waiter; repeated requests share the same drain.
 	/// `cancel` stays immediate; after it, this drains nothing and `closed()` reports the
 	/// cancel. The name avoids Kotlin's generated `AutoCloseable.close()`, which releases

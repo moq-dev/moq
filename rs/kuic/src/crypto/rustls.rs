@@ -1,4 +1,7 @@
-use std::{io, str, sync::Arc};
+use std::{
+	io, str,
+	sync::{Arc, OnceLock},
+};
 
 use bytes::BytesMut;
 use rind::aead;
@@ -13,6 +16,7 @@ use crate::{
 	ConnectionId, Side, TransportError, TransportErrorCode,
 	crypto::{self, CryptoError, HandshakeData, HeaderKey, KeyPair, Keys},
 	endpoint::ConnectError,
+	path,
 	transport_parameters::TransportParameters,
 };
 
@@ -278,6 +282,9 @@ impl HeaderKey for Box<dyn HeaderProtectionKey> {
 pub(crate) struct QuicClientConfig {
 	pub(crate) inner: Arc<rustls::ClientConfig>,
 	initial: Option<Suite>,
+	/// The provider's answer to `multipath`, probed once per config, the first time it is asked,
+	/// so building a config derives no keys
+	multipath: OnceLock<bool>,
 }
 
 impl QuicClientConfig {
@@ -287,7 +294,11 @@ impl QuicClientConfig {
 			Arc::make_mut(&mut inner).enable_early_data = false;
 		}
 		let initial = initial_suite(inner.crypto_provider());
-		Self { inner, initial }
+		Self {
+			inner,
+			initial,
+			multipath: OnceLock::new(),
+		}
 	}
 
 	/// A TLS 1.3 config on `provider` that verifies the server with `verifier`.
@@ -323,6 +334,10 @@ impl crypto::ClientConfig for QuicClientConfig {
 			.map_err(ConnectError::Tls)?;
 		Ok(Box::new(TlsSession::new(version, Connection::Client(inner), initial)))
 	}
+
+	fn multipath(&self) -> bool {
+		probed(&self.multipath, self.inner.crypto_provider())
+	}
 }
 
 /// A rustls server config made safe for QUIC: early data stays off, while session tickets
@@ -330,6 +345,9 @@ impl crypto::ClientConfig for QuicClientConfig {
 pub(crate) struct QuicServerConfig {
 	pub(crate) inner: Arc<rustls::ServerConfig>,
 	initial: Option<Suite>,
+	/// The provider's answer to `multipath`, probed once per config, the first time it is asked,
+	/// so building a config derives no keys
+	multipath: OnceLock<bool>,
 }
 
 impl QuicServerConfig {
@@ -339,7 +357,11 @@ impl QuicServerConfig {
 			Arc::make_mut(&mut inner).max_early_data_size = 0;
 		}
 		let initial = initial_suite(inner.crypto_provider());
-		Self { inner, initial }
+		Self {
+			inner,
+			initial,
+			multipath: OnceLock::new(),
+		}
 	}
 
 	/// A TLS 1.3 config on the process's provider that presents `cert_chain`.
@@ -377,6 +399,10 @@ impl crypto::ServerConfig for QuicServerConfig {
 			}
 		})?;
 		Ok(Box::new(TlsSession::new(version, Connection::Server(inner), initial)))
+	}
+
+	fn multipath(&self) -> bool {
+		probed(&self.multipath, self.inner.crypto_provider())
 	}
 
 	fn initial_keys(&self, version: crate::Version, dst_cid: ConnectionId) -> Option<Keys> {
@@ -423,6 +449,50 @@ pub(crate) fn initial_suite(provider: &rustls::crypto::CryptoProvider) -> Option
 		.quic_suite()
 }
 
+/// `provider`'s answer to [`multipath`], probed the first time `answer` is asked
+fn probed(answer: &OnceLock<bool>, provider: &rustls::crypto::CryptoProvider) -> bool {
+	*answer.get_or_init(|| multipath(provider))
+}
+
+/// Whether every QUIC suite `provider` offers seals and opens packets on a path other than 0, as
+/// RFC 10069 section 2.4's nonce needs.
+///
+/// rustls refuses both by default and leaves them to each provider, which may implement either
+/// alone or answer only path 0, so this seals and opens on path 1, and requires path 0's seal to be
+/// refused there. That refusal catches a per-path open that checks no tag or ignores the path,
+/// which would accept forged packets, and a per-path seal that ignores the path, which seals path
+/// 0's bytes and would reuse each nonce on every path. Suites without QUIC keys are skipped: rustls
+/// never negotiates them on a QUIC connection.
+#[cold]
+fn multipath(provider: &rustls::crypto::CryptoProvider) -> bool {
+	let mut suites = provider
+		.cipher_suites
+		.iter()
+		.filter_map(|suite| suite.tls13()?.quic_suite())
+		.peekable();
+	suites.peek().is_some() && suites.all(|suite| seals_per_path(&suite))
+}
+
+/// Whether a key of `suite` seals on path 1, opens that on path 1, and refuses path 0's seal there:
+/// every key of a suite shares its algorithm, so one key answers for them all.
+fn seals_per_path(suite: &Suite) -> bool {
+	const PATH: u32 = 1;
+	const PACKET: u64 = 0;
+	let key = suite.keys(&[0; 8], rustls::Side::Client, Version::V1).local.packet;
+	let Ok(tag) = key.encrypt_in_place_for_path(PATH, PACKET, &[], &mut []) else {
+		return false;
+	};
+	let Ok(zero) = key.encrypt_in_place(PACKET, &[], &mut []) else {
+		return false;
+	};
+	// An empty payload seals to its tag alone, and opens to nothing.
+	let mut sealed = tag.as_ref().to_vec();
+	let mut forged = zero.as_ref().to_vec();
+	key.decrypt_in_place_for_path(PATH, PACKET, &[], &mut sealed)
+		.is_ok_and(<[u8]>::is_empty)
+		&& key.decrypt_in_place_for_path(PATH, PACKET, &[], &mut forged).is_err()
+}
+
 fn no_initial_suite() -> rustls::Error {
 	rustls::Error::General("the provider lacks TLS13_AES_128_GCM_SHA256, which QUIC Initial packets need".into())
 }
@@ -447,18 +517,30 @@ pub(crate) fn initial_keys(version: Version, dst_cid: ConnectionId, side: Side, 
 	}
 }
 
+// Path 0's RFC 10069 nonce is RFC 9001's, so it takes the single-path methods every provider
+// implements; only another path asks for the per-path ones, which rustls refuses by default.
+// Those calls stay out of line and cold, so path 0 falls straight through to the single-path
+// call.
 impl crypto::PacketKey for Box<dyn PacketKey> {
-	fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
+	fn encrypt(&self, path: path::Id, packet: u64, buf: &mut [u8], header_len: usize) {
 		let (header, payload_tag) = buf.split_at_mut(header_len);
 		let (payload, tag_storage) = payload_tag.split_at_mut(payload_tag.len() - self.tag_len());
-		let tag = self.encrypt_in_place(packet, &*header, payload).unwrap();
+		let tag = match path {
+			path::Id::ZERO => self.encrypt_in_place(packet, &*header, payload),
+			path => seal_on_path(&**self, path, packet, header, payload),
+		}
+		// A payload never outgrows the AEAD, and only a provider whose multipath probe passed is
+		// asked to seal on another path.
+		.expect("the provider sealed the packet");
 		tag_storage.copy_from_slice(tag.as_ref());
 	}
 
-	fn decrypt(&self, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError> {
-		let plain = self
-			.decrypt_in_place(packet, header, payload.as_mut())
-			.map_err(|_| CryptoError)?;
+	fn decrypt(&self, path: path::Id, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError> {
+		let plain = match path {
+			path::Id::ZERO => self.decrypt_in_place(packet, header, payload.as_mut()),
+			path => open_on_path(&**self, path, packet, header, payload.as_mut()),
+		}
+		.map_err(|_| CryptoError)?;
 		let plain_len = plain.len();
 		payload.truncate(plain_len);
 		Ok(())
@@ -477,6 +559,32 @@ impl crypto::PacketKey for Box<dyn PacketKey> {
 	}
 }
 
+/// Seals on a path other than 0, which only a connection that negotiated multipath has
+#[cold]
+#[inline(never)]
+fn seal_on_path(
+	key: &dyn PacketKey,
+	path: path::Id,
+	packet: u64,
+	header: &[u8],
+	payload: &mut [u8],
+) -> Result<rustls::quic::Tag, rustls::Error> {
+	key.encrypt_in_place_for_path(path.0, packet, header, payload)
+}
+
+/// Opens on a path other than 0, which only a connection that negotiated multipath has
+#[cold]
+#[inline(never)]
+fn open_on_path<'a>(
+	key: &dyn PacketKey,
+	path: path::Id,
+	packet: u64,
+	header: &[u8],
+	payload: &'a mut [u8],
+) -> Result<&'a [u8], rustls::Error> {
+	key.decrypt_in_place_for_path(path.0, packet, header, payload)
+}
+
 fn rustls_version(version: crate::Version) -> Version {
 	match version {
 		crate::Version::V1 => Version::V1,
@@ -485,7 +593,34 @@ fn rustls_version(version: crate::Version) -> Version {
 
 #[cfg(test)]
 mod tests {
+	use std::sync::{
+		LazyLock,
+		atomic::{AtomicUsize, Ordering},
+	};
+
+	use proptest::prelude::*;
+	use rustls::{
+		CipherSuite, SupportedCipherSuite, Tls13CipherSuite,
+		crypto::{
+			CipherSuiteCommon, CryptoProvider,
+			cipher::{AeadKey, Iv, Nonce},
+		},
+		quic::Tag,
+	};
+
 	use super::*;
+
+	/// A self-signed certificate for `localhost`.
+	fn identity() -> rcgen::CertifiedKey<rind_rcgen::KeyPair> {
+		(|| -> std::result::Result<_, rcgen::Error> {
+			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+			let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()])?;
+			params.serial_number = Some(1u64.into());
+			let cert = params.self_signed(&signing_key)?;
+			Ok(rcgen::CertifiedKey { cert, signing_key })
+		})()
+		.unwrap()
+	}
 
 	fn handshake(
 		client: Arc<rustls::ClientConfig>,
@@ -528,14 +663,7 @@ mod tests {
 	/// caller's shared configs retain their original policy.
 	#[test]
 	fn supplied_configs_reject_early_data_and_keep_resumption() {
-		let identity = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-			let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()])?;
-			params.serial_number = Some(1u64.into());
-			let cert = params.self_signed(&signing_key)?;
-			Ok(rcgen::CertifiedKey { cert, signing_key })
-		})()
-		.unwrap();
+		let identity = identity();
 		let cert = identity.cert.der().clone();
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(cert.clone()).unwrap();
@@ -581,14 +709,7 @@ mod tests {
 			.cipher_suites
 			.retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
 		let provider = Arc::new(provider);
-		let identity = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-			let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()])?;
-			params.serial_number = Some(1u64.into());
-			let cert = params.self_signed(&signing_key)?;
-			Ok(rcgen::CertifiedKey { cert, signing_key })
-		})()
-		.unwrap();
+		let identity = identity();
 
 		let client = rustls::ClientConfig::builder_with_provider(provider.clone())
 			.with_protocol_versions(&[&rustls::version::TLS13])
@@ -612,5 +733,497 @@ mod tests {
 		let server = QuicServerConfig::new(Arc::new(server));
 		let dcid = ConnectionId::new(&[1; 8]);
 		assert!(crypto::ServerConfig::initial_keys(&server, crate::Version::V1, dcid).is_none());
+	}
+
+	/// How a test key answers rustls's per-path methods, as a provider may
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Paths {
+		/// Keeps rustls's default, refusing to seal or open per path
+		Default,
+		/// Seals and opens on every path with RFC 10069's nonce
+		All,
+		/// Seals on every path, but keeps rustls's default refusal to open
+		SealOnly,
+		/// Seals and opens every path with path 0's nonce, reusing each nonce on every path
+		Ignored,
+		/// Seals on every path, but opens per path by stripping the tag without checking it
+		Unverified,
+		/// Seals on every path, and opens per path after checking the tag, but keeps the tag in
+		/// what it returns
+		Unstripped,
+	}
+
+	/// A packet key on rind's AEAD, with rustls's nonces: on path 0 they are RFC 9001's, so it
+	/// seals what rind-rustls's own key does.
+	struct TestKey {
+		key: rind::aead::Key,
+		iv: Iv,
+		paths: Paths,
+	}
+
+	impl TestKey {
+		fn seal(&self, nonce: Nonce, header: &[u8], payload: &mut [u8]) -> Result<Tag, rustls::Error> {
+			let nonce = rind::aead::Nonce::assume_unique_for_key(nonce.0);
+			let tag = self
+				.key
+				.seal_in_place_separate_tag(nonce, header, payload)
+				.map_err(|_| rustls::Error::EncryptError)?;
+			Ok(Tag::from(tag.as_ref()))
+		}
+
+		fn open<'a>(&self, nonce: Nonce, header: &[u8], payload: &'a mut [u8]) -> Result<&'a [u8], rustls::Error> {
+			let nonce = rind::aead::Nonce::assume_unique_for_key(nonce.0);
+			match self.key.open_in_place(nonce, header, payload) {
+				Ok(plain) => Ok(plain),
+				Err(_) => Err(rustls::Error::DecryptError),
+			}
+		}
+	}
+
+	impl PacketKey for TestKey {
+		fn encrypt_in_place(&self, packet: u64, header: &[u8], payload: &mut [u8]) -> Result<Tag, rustls::Error> {
+			self.seal(Nonce::new(&self.iv, packet), header, payload)
+		}
+
+		fn encrypt_in_place_for_path(
+			&self,
+			path: u32,
+			packet: u64,
+			header: &[u8],
+			payload: &mut [u8],
+		) -> Result<Tag, rustls::Error> {
+			match self.paths {
+				Paths::All | Paths::SealOnly | Paths::Unverified | Paths::Unstripped => {
+					self.seal(Nonce::for_path(path, &self.iv, packet), header, payload)
+				}
+				Paths::Ignored => self.encrypt_in_place(packet, header, payload),
+				Paths::Default => unreachable!("a Default key is a Single, which keeps rustls's refusal"),
+			}
+		}
+
+		fn decrypt_in_place<'a>(
+			&self,
+			packet: u64,
+			header: &[u8],
+			payload: &'a mut [u8],
+		) -> Result<&'a [u8], rustls::Error> {
+			self.open(Nonce::new(&self.iv, packet), header, payload)
+		}
+
+		fn decrypt_in_place_for_path<'a>(
+			&self,
+			path: u32,
+			packet: u64,
+			header: &[u8],
+			payload: &'a mut [u8],
+		) -> Result<&'a [u8], rustls::Error> {
+			match self.paths {
+				Paths::All => self.open(Nonce::for_path(path, &self.iv, packet), header, payload),
+				Paths::Ignored => self.decrypt_in_place(packet, header, payload),
+				Paths::Unverified => {
+					let plain = payload.len().checked_sub(16).ok_or(rustls::Error::DecryptError)?;
+					Ok(&payload[..plain])
+				}
+				Paths::Unstripped => {
+					let plain = self
+						.open(Nonce::for_path(path, &self.iv, packet), header, payload)?
+						.len();
+					Ok(&payload[..plain + 16])
+				}
+				Paths::SealOnly => Err(rustls::Error::DecryptError),
+				Paths::Default => unreachable!("a Default key is a Single, which keeps rustls's refusal"),
+			}
+		}
+
+		fn tag_len(&self) -> usize {
+			16
+		}
+
+		fn confidentiality_limit(&self) -> u64 {
+			u64::MAX
+		}
+
+		fn integrity_limit(&self) -> u64 {
+			u64::MAX
+		}
+	}
+
+	/// A [`TestKey`] that leaves rustls's default per-path methods in place
+	struct Single(TestKey);
+
+	impl PacketKey for Single {
+		fn encrypt_in_place(&self, packet: u64, header: &[u8], payload: &mut [u8]) -> Result<Tag, rustls::Error> {
+			self.0.encrypt_in_place(packet, header, payload)
+		}
+
+		fn decrypt_in_place<'a>(
+			&self,
+			packet: u64,
+			header: &[u8],
+			payload: &'a mut [u8],
+		) -> Result<&'a [u8], rustls::Error> {
+			self.0.decrypt_in_place(packet, header, payload)
+		}
+
+		fn tag_len(&self) -> usize {
+			self.0.tag_len()
+		}
+
+		fn confidentiality_limit(&self) -> u64 {
+			self.0.confidentiality_limit()
+		}
+
+		fn integrity_limit(&self) -> u64 {
+			self.0.integrity_limit()
+		}
+	}
+
+	/// A suite's QUIC keys: rind-rustls's header protection, and [`TestKey`]s
+	struct TestAlgorithm {
+		inner: &'static dyn rustls::quic::Algorithm,
+		aead: &'static rind::aead::Algorithm,
+		paths: Paths,
+		/// Packet keys built, shared by the provider's suites
+		built: &'static AtomicUsize,
+	}
+
+	impl rustls::quic::Algorithm for TestAlgorithm {
+		fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn PacketKey> {
+			self.built.fetch_add(1, Ordering::Relaxed);
+			let key = TestKey {
+				key: rind::aead::Key::new(self.aead, key.as_ref()).unwrap(),
+				iv,
+				paths: self.paths,
+			};
+			match self.paths {
+				Paths::Default => Box::new(Single(key)),
+				_ => Box::new(key),
+			}
+		}
+
+		fn header_protection_key(&self, key: AeadKey) -> Box<dyn HeaderProtectionKey> {
+			self.inner.header_protection_key(key)
+		}
+
+		fn aead_key_len(&self) -> usize {
+			self.inner.aead_key_len()
+		}
+	}
+
+	/// rind's AEAD for one of rind-rustls's TLS 1.3 suites
+	fn aead(suite: CipherSuite) -> &'static rind::aead::Algorithm {
+		match suite {
+			CipherSuite::TLS13_AES_128_GCM_SHA256 => &rind::aead::AES_128_GCM,
+			CipherSuite::TLS13_AES_256_GCM_SHA384 => &rind::aead::AES_256_GCM,
+			CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => &rind::aead::CHACHA20_POLY1305,
+			suite => panic!("rind-rustls offers no {suite:?}"),
+		}
+	}
+
+	/// rind-rustls's provider with [`TestKey`]s on each TLS 1.3 suite, answering as `paths` says
+	/// for that suite, and the count of packet keys its suites have built
+	fn provider(paths: impl Fn(CipherSuite) -> Paths) -> (Arc<CryptoProvider>, &'static AtomicUsize) {
+		let built: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+		let mut provider = rind_rustls::default_provider();
+		for suite in &mut provider.cipher_suites {
+			let SupportedCipherSuite::Tls13(inner) = *suite else {
+				continue;
+			};
+			let quic = TestAlgorithm {
+				inner: inner.quic.expect("rind-rustls's TLS 1.3 suites run QUIC"),
+				aead: aead(inner.common.suite),
+				paths: paths(inner.common.suite),
+				built,
+			};
+			*suite = with_quic(inner, Some(Box::leak(Box::new(quic))));
+		}
+		(Arc::new(provider), built)
+	}
+
+	/// `inner` with `quic` as its QUIC keys, or none
+	fn with_quic(inner: &Tls13CipherSuite, quic: Option<&'static dyn rustls::quic::Algorithm>) -> SupportedCipherSuite {
+		SupportedCipherSuite::Tls13(Box::leak(Box::new(Tls13CipherSuite {
+			common: CipherSuiteCommon {
+				suite: inner.common.suite,
+				hash_provider: inner.common.hash_provider,
+				confidentiality_limit: inner.common.confidentiality_limit,
+			},
+			hkdf_provider: inner.hkdf_provider,
+			aead_alg: inner.aead_alg,
+			quic,
+		})))
+	}
+
+	/// The QUIC suites `provider` offers, each with keys whose sending side is the client
+	fn suites(provider: &CryptoProvider) -> Vec<(CipherSuite, Suite)> {
+		let suites: Vec<_> = provider
+			.cipher_suites
+			.iter()
+			.filter_map(|suite| Some((suite.suite(), suite.tls13()?.quic_suite()?)))
+			.collect();
+		assert_eq!(suites.len(), 3, "rind-rustls offers three TLS 1.3 suites");
+		suites
+	}
+
+	/// The client's packet key and the server's key that opens it, on `suite`'s Initial keys
+	fn key_pair(suite: &Suite) -> (Box<dyn PacketKey>, Box<dyn PacketKey>) {
+		const DCID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+		let client = suite.keys(&DCID, rustls::Side::Client, Version::V1);
+		let server = suite.keys(&DCID, rustls::Side::Server, Version::V1);
+		(client.local.packet, server.remote.packet)
+	}
+
+	const HEADER: &[u8] = b"a short header";
+	const PAYLOAD: &[u8] = b"a payload of frames";
+
+	/// `PAYLOAD` sealed by kuic on `path`, header first and tag last
+	fn seal(key: &dyn crypto::PacketKey, path: path::Id, packet: u64) -> Vec<u8> {
+		let mut buf = [HEADER, PAYLOAD, &[0; 16]].concat();
+		key.encrypt(path, packet, &mut buf, HEADER.len());
+		buf
+	}
+
+	/// What kuic opens of `sealed` on `path`
+	fn open(key: &dyn crypto::PacketKey, path: path::Id, packet: u64, sealed: &[u8]) -> Result<BytesMut, CryptoError> {
+		let mut payload = BytesMut::from(&sealed[HEADER.len()..]);
+		key.decrypt(path, packet, HEADER, &mut payload)?;
+		Ok(payload)
+	}
+
+	/// `PAYLOAD` sealed by rustls's single-path method, as kuic sealed every packet before paths
+	fn sealed_single_path(key: &dyn PacketKey, packet: u64) -> Vec<u8> {
+		let mut payload = PAYLOAD.to_vec();
+		let tag = key.encrypt_in_place(packet, HEADER, &mut payload).unwrap();
+		[HEADER, &payload, tag.as_ref()].concat()
+	}
+
+	/// Only a provider whose every QUIC suite seals and opens per path, with a nonce of the path's
+	/// own, supports multipath: a provider may refuse both, seal without opening, ignore the path,
+	/// open without checking the tag, or open but return the tag with the payload. A TLS 1.3 suite
+	/// without QUIC keys never runs on QUIC, so the probe skips it.
+	#[test]
+	fn multipath_needs_every_suite_per_path() {
+		assert!(multipath(&provider(|_| Paths::All).0));
+		for paths in [
+			Paths::Default,
+			Paths::SealOnly,
+			Paths::Ignored,
+			Paths::Unverified,
+			Paths::Unstripped,
+		] {
+			assert!(!multipath(&provider(|_| paths).0), "{paths:?}");
+			let one = |suite| match suite {
+				CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => paths,
+				_ => Paths::All,
+			};
+			assert!(!multipath(&provider(one).0), "{paths:?} on one suite");
+		}
+
+		let mut tls12 = (*provider(|_| Paths::All).0).clone();
+		tls12.cipher_suites.retain(|suite| suite.tls13().is_none());
+		assert!(!multipath(&tls12), "a provider without QUIC suites");
+
+		let without_quic = |suite: &mut SupportedCipherSuite| {
+			if let SupportedCipherSuite::Tls13(inner) = *suite {
+				*suite = with_quic(inner, None);
+			}
+		};
+		let mut partly = (*provider(|_| Paths::All).0).clone();
+		without_quic(
+			partly
+				.cipher_suites
+				.iter_mut()
+				.find(|suite| suite.tls13().is_some())
+				.unwrap(),
+		);
+		assert!(multipath(&partly), "one TLS 1.3 suite without QUIC keys");
+		partly.cipher_suites.iter_mut().for_each(without_quic);
+		assert!(!multipath(&partly), "TLS 1.3 suites, none with QUIC keys");
+	}
+
+	/// rind-rustls's provider, which `moq_crypto` installs as the process default, seals and opens
+	/// per path on every suite, as both configs report.
+	#[test]
+	fn rind_rustls_supports_multipath() {
+		assert!(multipath(&moq_crypto::provider::rind()));
+
+		let identity = identity();
+		let server = QuicServerConfig::inner(
+			vec![identity.cert.der().clone()],
+			PrivateKeyDer::Pkcs8(identity.signing_key.serialize_der().into()),
+		)
+		.unwrap();
+		assert!(crypto::ServerConfig::multipath(&QuicServerConfig::new(Arc::new(
+			server
+		))));
+		let client = rustls::ClientConfig::builder_with_provider(moq_crypto::provider::provider())
+			.with_protocol_versions(&[&rustls::version::TLS13])
+			.unwrap()
+			.with_root_certificates(rustls::RootCertStore::empty())
+			.with_no_client_auth();
+		assert!(crypto::ClientConfig::multipath(&QuicClientConfig::new(Arc::new(
+			client
+		))));
+	}
+
+	/// The configs ask the provider once, when first asked: building them and starting sessions
+	/// on them derive no keys, so a handshake never pays for the probe.
+	#[test]
+	fn configs_probe_once_off_the_handshake() {
+		let identity = identity();
+		let params = TransportParameters::default();
+		let mut probed = Vec::new();
+		for paths in [Paths::All, Paths::Default] {
+			let (provider, built) = provider(|_| paths);
+			let client = rustls::ClientConfig::builder_with_provider(provider.clone())
+				.with_protocol_versions(&[&rustls::version::TLS13])
+				.unwrap()
+				.with_root_certificates(rustls::RootCertStore::empty())
+				.with_no_client_auth();
+			let client = Arc::new(QuicClientConfig::new(Arc::new(client)));
+			let server = rustls::ServerConfig::builder_with_provider(provider)
+				.with_protocol_versions(&[&rustls::version::TLS13])
+				.unwrap()
+				.with_no_client_auth()
+				.with_single_cert(
+					vec![identity.cert.der().clone()],
+					PrivateKeyDer::Pkcs8(identity.signing_key.serialize_der().into()),
+				)
+				.unwrap();
+			let server = Arc::new(QuicServerConfig::new(Arc::new(server)));
+			crypto::ClientConfig::start_session(client.clone(), crate::Version::V1, "localhost", &params).unwrap();
+			crypto::ServerConfig::start_session(server.clone(), crate::Version::V1, &params).unwrap();
+			assert_eq!(built.load(Ordering::Relaxed), 0, "{paths:?}");
+
+			let expected = paths == Paths::All;
+			assert_eq!(crypto::ClientConfig::multipath(&*client), expected);
+			let once = built.load(Ordering::Relaxed);
+			assert!(once > 0);
+			assert_eq!(crypto::ClientConfig::multipath(&*client), expected);
+			assert_eq!(crypto::ServerConfig::multipath(&*server), expected);
+			assert_eq!(crypto::ServerConfig::multipath(&*server), expected);
+			assert_eq!(built.load(Ordering::Relaxed), 2 * once, "{paths:?}");
+			probed.push(once);
+		}
+		// Passing probes every suite; the first refusal ends it after one.
+		let (provider, _) = provider(|_| Paths::All);
+		assert_eq!(probed[0], suites(&provider).len() * probed[1]);
+	}
+
+	/// Path 0 seals the bytes kuic sealed before paths on every suite of rind-rustls's provider,
+	/// and on keys that refuse per-path calls, so it never asks for the per-path methods. The test
+	/// keys seal what rind-rustls's own keys do.
+	#[test]
+	fn path_zero_seals_as_before() {
+		let rind: Vec<_> = suites(&moq_crypto::provider::rind())
+			.into_iter()
+			.map(|(name, suite)| {
+				let (send, recv) = key_pair(&suite);
+				let sealed = seal(&send, path::Id::ZERO, 7);
+				assert_eq!(sealed, sealed_single_path(&*send, 7), "{name:?}");
+				assert_eq!(open(&recv, path::Id::ZERO, 7, &sealed).unwrap(), PAYLOAD, "{name:?}");
+				(name, sealed)
+			})
+			.collect();
+
+		for paths in [Paths::Default, Paths::SealOnly, Paths::All] {
+			for ((name, suite), (_, expected)) in suites(&provider(|_| paths).0).into_iter().zip(&rind) {
+				let (send, recv) = key_pair(&suite);
+				let sealed = seal(&send, path::Id::ZERO, 7);
+				assert_eq!(&sealed, expected, "{name:?} on {paths:?}");
+				assert_eq!(open(&recv, path::Id::ZERO, 7, &sealed).unwrap(), PAYLOAD, "{name:?}");
+			}
+		}
+	}
+
+	/// A key seals on path 3 as its own per-path method does, which differs from path 0, and
+	/// opens it on path 3 only, on rind-rustls's provider and the test key alike. Keys that cannot
+	/// open per path refuse it instead of panicking.
+	#[test]
+	fn seals_and_opens_on_path_3() {
+		let path = path::Id(3);
+		let providers = [moq_crypto::provider::rind(), provider(|_| Paths::All).0];
+		for (name, suite) in providers.iter().flat_map(|provider| suites(provider)) {
+			let (send, recv) = key_pair(&suite);
+			let sealed = seal(&send, path, 9);
+			let mut payload = PAYLOAD.to_vec();
+			let tag = send.encrypt_in_place_for_path(3, 9, HEADER, &mut payload).unwrap();
+			assert_eq!(sealed, [HEADER, &payload, tag.as_ref()].concat(), "{name:?}");
+			assert_ne!(sealed, sealed_single_path(&*send, 9), "{name:?}");
+
+			assert_eq!(open(&recv, path, 9, &sealed).unwrap(), PAYLOAD, "{name:?}");
+			for other in [path::Id::ZERO, path::Id(2), path::Id(4), path::Id(3 << 16)] {
+				assert!(open(&recv, other, 9, &sealed).is_err(), "{name:?} on {other:?}");
+			}
+			assert!(open(&recv, path, 10, &sealed).is_err(), "{name:?} as another packet");
+
+			let receiver = |paths| {
+				let (provider, _) = provider(|_| paths);
+				key_pair(&suites(&provider).into_iter().find(|(s, _)| *s == name).unwrap().1).1
+			};
+			for paths in [Paths::Default, Paths::SealOnly] {
+				assert!(
+					open(&receiver(paths), path, 9, &sealed).is_err(),
+					"{name:?} on {paths:?}"
+				);
+			}
+		}
+	}
+
+	/// A key that refuses to seal on another path panics rather than leave the packet unsealed. Only
+	/// a provider whose probe passed is asked to, so this is a provider breaking its own answer.
+	#[test]
+	#[should_panic(expected = "the provider sealed the packet")]
+	fn refused_seal_panics() {
+		let (provider, _) = provider(|_| Paths::Default);
+		let (send, _) = key_pair(&suites(&provider).remove(0).1);
+		seal(&send, path::Id(3), 9);
+	}
+
+	/// A path ID, drawing 0, 1, and the largest as often as any other
+	fn path_id() -> impl Strategy<Value = u32> {
+		prop_oneof![Just(0), Just(1), Just(u32::MAX), any::<u32>()]
+	}
+
+	proptest! {
+		/// kuic seals on any path exactly as the key's method for it does: path 0 as the
+		/// single-path method, any other path as the per-path method, and opens only on that path.
+		/// rind-rustls's keys, which rind-rustls checks against picoquic's vector, and the test key
+		/// seal the same bytes and open each other's.
+		#[test]
+		fn dispatches_by_path(
+			path in path_id(),
+			other in path_id(),
+			packet in prop_oneof![Just(0), Just((1u64 << 62) - 1), 0..1u64 << 62],
+			payload in proptest::collection::vec(any::<u8>(), 0..64),
+		) {
+			prop_assume!(path != other);
+			static ALL: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| provider(|_| Paths::All).0);
+			let rind = moq_crypto::provider::rind();
+			for ((name, real), (_, test)) in suites(&rind).into_iter().zip(suites(&ALL)) {
+				let real = key_pair(&real);
+				let test = key_pair(&test);
+				let mut sealed = Vec::new();
+				for (send, recv) in [(&real.0, &test.1), (&test.0, &real.1)] {
+					let mut buf = [HEADER, &payload, &[0; 16]].concat();
+					crypto::PacketKey::encrypt(send, path::Id(path), packet, &mut buf, HEADER.len());
+
+					let mut expected = payload.clone();
+					let tag = match path {
+						0 => send.encrypt_in_place(packet, HEADER, &mut expected),
+						path => send.encrypt_in_place_for_path(path, packet, HEADER, &mut expected),
+					}
+					.unwrap();
+					prop_assert_eq!(&buf[HEADER.len()..], &[&expected[..], tag.as_ref()].concat()[..], "{:?}", name);
+
+					let mut opened = BytesMut::from(&buf[HEADER.len()..]);
+					prop_assert!(crypto::PacketKey::decrypt(recv, path::Id(other), packet, HEADER, &mut opened.clone()).is_err());
+					crypto::PacketKey::decrypt(recv, path::Id(path), packet, HEADER, &mut opened).unwrap();
+					prop_assert_eq!(&opened[..], &payload[..]);
+					sealed.push(buf);
+				}
+				prop_assert_eq!(&sealed[0], &sealed[1], "{:?}: rind-rustls against the test key", name);
+			}
+		}
 	}
 }

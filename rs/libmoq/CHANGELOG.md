@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A video, audio, or raw track consumer of a rendition whose catalog names a sibling broadcast on a cold on-demand path follows the claim onto the job it started, instead of failing once the job announces.
+
 ### Changed
 
 - [**breaking**] `moq_video_encoder_kind` is now `moq_video_encoder_backend` (`MOQ_VIDEO_ENCODER_BACKEND_*`), and `moq_video_encoder_output.kind` is now `backend`, matching the Rust API.

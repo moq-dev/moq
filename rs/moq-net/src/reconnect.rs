@@ -1566,7 +1566,7 @@ struct Redirected {
 impl Predecessor {
 	/// Close the old session now, whatever remains of its window.
 	fn retire(self) {
-		self.session.abort(Error::GoawayTimeout);
+		self.session.abort(Error::Session(crate::SessionError::GoawayTimeout));
 	}
 
 	/// Close the old session gracefully once it carries no subscription or fetch.
@@ -1590,7 +1590,7 @@ impl Predecessor {
 		}
 		if now >= self.deadline {
 			tracing::warn!("old session did not drain in time; closing");
-			self.session.abort(Error::GoawayTimeout);
+			self.session.abort(Error::Session(crate::SessionError::GoawayTimeout));
 			return true;
 		}
 		false

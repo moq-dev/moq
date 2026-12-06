@@ -234,9 +234,9 @@ async function accounts(stream: Writer, held: boolean): Promise<boolean> {
 /** A listing event as TRACKS carries it: an added track's info as its kind's request would answer. */
 function tracksEvent(event: broadcast.TracksEvent, version: Version): TracksMessageEvent {
 	if (event.kind !== "added") return event;
-	if (event.datagrams)
-		return { kind: "added", name: event.name, datagrams: true, info: new DatagramsInfo(event.info) };
-	return { kind: "added", name: event.name, info: trackInfoMessage(event.info, version) };
+	if (event.type === "datagrams")
+		return { kind: "added", name: event.name, type: "datagrams", info: new DatagramsInfo(event.info) };
+	return { kind: "added", name: event.name, type: "track", info: trackInfoMessage(event.info, version) };
 }
 
 function trackInfoMessage(info: track.Info, version: Version): TrackInfoMessage {

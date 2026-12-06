@@ -467,7 +467,7 @@ impl Control {
 					let Some(kind) = kind else {
 						// A type this version does not know is an extension stream opened without
 						// negotiating it: the draft refuses the stream and keeps the session.
-						stream.writer.abort(&Error::Unsupported);
+						stream.writer.abort(&Error::Stream(StreamError::NotSupported));
 						return Poll::Ready(Ok(()));
 					};
 					self.state = match kind {
@@ -564,12 +564,12 @@ impl AuthServe {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let res = ready!(self.poll_serve(waiter)).map_err(crate::auth::protocol_error);
 		let err = match res {
-			Ok(()) if self.unsupported => Error::Unsupported,
+			Ok(()) if self.unsupported => Error::Stream(StreamError::NotSupported),
 			Ok(()) => Error::Stream(StreamError::Cancel),
 			Err(err) => {
 				match &err {
 					Error::Stream(StreamError::Cancel)
-					| Error::Unsupported
+					| Error::Stream(StreamError::NotSupported)
 					| Error::Stream(_)
 					| Error::Session(_)
 					| Error::Transport(_)
@@ -613,7 +613,7 @@ impl AuthServe {
 						let mut state = issue.lock();
 						state.queue(crate::auth::Reply::Refuse {
 							code: crate::SessionError::Unsupported,
-							reason: Error::Unsupported.to_string(),
+							reason: Error::Stream(StreamError::NotSupported).to_string(),
 						});
 						state.finish();
 						self.unsupported = true;
@@ -707,7 +707,7 @@ impl AuthServe {
 			tracing::debug!(%err, "auth reply cannot be encoded; refusing the token");
 			stream.writer.buffer(&lite::AuthReply::Error(lite::AuthError {
 				code: crate::lite::error::to_session_code(&crate::SessionError::Unsupported).into(),
-				reason: Error::Unsupported.to_string(),
+				reason: Error::Stream(StreamError::NotSupported).to_string(),
 			}))?;
 			return Ok(false);
 		}
@@ -1964,7 +1964,7 @@ impl<R: Request> RequestServe<R> {
 							self.shared
 								.poll_node_filter(origin, &path, R::identity(msg), R::node(msg), waiter);
 						let Some(origin) = ready!(filtered) else {
-							return Poll::Ready(Err(Error::Unroutable));
+							return Poll::Ready(Err(Error::Stream(StreamError::Unroutable)));
 						};
 						*requesting = Some(origin.lookup(path, R::identity(msg)).into_inner());
 					}
@@ -4590,7 +4590,7 @@ impl Stamp {
 			});
 		}
 		// A timed timestamp on a track declared scale-less: the model never writes one.
-		let timescale = self.timescale.ok_or(Error::TimestampMismatch)?;
+		let timescale = self.timescale.ok_or(Error::Stream(StreamError::TimestampMismatch))?;
 		timestamp
 			.convert(timescale)
 			.map(|time| time.value())
@@ -7998,7 +7998,9 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 		return Ok(None);
 	}
 	// A group never ends below a frame of its own (see `group::Producer::finish_at`).
-	let delta = clock.end_delta(end).ok_or(Error::TimestampMismatch)?;
+	let delta = clock
+		.end_delta(end)
+		.ok_or(Error::Stream(StreamError::TimestampMismatch))?;
 	writer.buffer_varint(0)?;
 	writer.buffer_varint(delta)?;
 	Ok(Some(end))
@@ -11315,7 +11317,7 @@ mod serve_group_test {
 		let restore = (0..100)
 			.find_map(|_| {
 				let _ = run.poll_step(&mut writer, &waiter);
-				let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+				let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 					return None;
 				};
 				let keys = fill.start().group..fill.end();
@@ -11387,7 +11389,7 @@ mod serve_group_test {
 		let mut settle = |run: &mut TrackRun| {
 			for _ in 0..100 {
 				let _ = run.poll_step(&mut writer, &waiter);
-				if let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) {
+				if let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) {
 					fill.drop_groups(fill.start().group..fill.end());
 				}
 			}
@@ -11436,7 +11438,7 @@ mod serve_group_test {
 			.find_map(|_| {
 				let _ = run.poll_step(&mut writer, &waiter);
 				match requests.poll_requested_fill(&waiter) {
-					Poll::Ready(Ok(lookup)) => Some(lookup),
+					Poll::Ready(Ok(Some(lookup))) => Some(lookup),
 					_ => None,
 				}
 			})
@@ -13759,7 +13761,7 @@ mod serve_group_test {
 		assert!(run.answer.resolved().is_some());
 
 		let group = track.create_empty(group::Info { start: 1 }).unwrap();
-		group.handle().abort(Error::App(1)).unwrap();
+		group.handle().abort(Error::Stream(StreamError::App(1))).unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 
@@ -14610,7 +14612,7 @@ mod serve_group_test {
 		assert!(run.answer.resolved().is_some());
 
 		let group = track.create_empty(group::Info { start: 1 }).unwrap();
-		group.handle().abort(Error::App(1)).unwrap();
+		group.handle().abort(Error::Stream(StreamError::App(1))).unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 
@@ -14723,7 +14725,7 @@ mod serve_group_test {
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
 
 		// Given up and re-created whole after its DROP, it stays dropped.
-		headless.handle().abort(Error::App(1)).unwrap();
+		headless.handle().abort(Error::Stream(StreamError::App(1))).unwrap();
 		write_group(&mut track, 1, 1);
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(

@@ -578,7 +578,7 @@ export class Publisher {
 			}
 			if (selected.kind === "datagram") {
 				track.close();
-				datagramTrack = new TrackProducer(msg.trackName).accept(selected.info);
+				datagramTrack = new TrackProducer(msg.trackName, selected.info);
 				track = hooks.parked(datagramTrack.subscribe(latestAt(fromWire(msg.subscriberPriority))));
 				return datagramTrackInfo(selected.info);
 			}
@@ -613,7 +613,7 @@ export class Publisher {
 			// a new SUBSCRIBE would, so nothing carries across but the request.
 			while (paused) {
 				track.close();
-				datagramTrack?.abort(cancel);
+				if (datagramTrack) hooks.abortTrack(datagramTrack, cancel);
 				datagramTrack = undefined;
 				datagrams?.close();
 				datagrams = undefined;
@@ -653,7 +653,7 @@ export class Publisher {
 			}
 		} finally {
 			track.close();
-			datagramTrack?.abort(cancel);
+			if (datagramTrack) hooks.abortTrack(datagramTrack, cancel);
 			datagrams?.close();
 		}
 	}
@@ -862,7 +862,7 @@ export class Publisher {
 							datagramTrack?.finish();
 						},
 						(err: unknown) => {
-							if (datagramTrack) datagramTrack.abort(error(err));
+							if (datagramTrack) hooks.abortTrack(datagramTrack, error(err));
 							else console.debug(`stopping datagrams on this subscription: ${reason(err)}`);
 						},
 					)

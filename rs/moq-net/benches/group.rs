@@ -281,11 +281,7 @@ fn filled_track(n: usize, payload: &Bytes) -> TrackCtx {
 
 /// Request the full cache window instead of the default live edge.
 fn replay() -> track::Subscription {
-	track::Subscription::default().with_ranges([track::Range {
-		start: track::Start::Time(0),
-		end: None,
-		..Default::default()
-	}])
+	track::Subscription::default().with_ranges([track::Range::from(track::Start::Time(0))])
 }
 
 /// Drain N cached groups from a track, in arrival order and in key order.
@@ -1114,7 +1110,7 @@ fn replay_flights(ctx: &Flights, payloads: &[Bytes], readers: usize, apart: usiz
 				*read += 1;
 			}
 		}
-		while let Poll::Ready(Ok(fill)) = ctx.requests.poll_requested_fill(&waiter) {
+		while let Poll::Ready(Ok(Some(fill))) = ctx.requests.poll_requested_fill(&waiter) {
 			let start = fill.start();
 			let group = fill.accept(start.group, None).unwrap().expect("a fresh group");
 			let demand = group.demand();

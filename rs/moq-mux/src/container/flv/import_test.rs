@@ -543,14 +543,15 @@ async fn avc_keyframe_decides_where_parameter_sets_live() {
 		let VideoCodec::H264(codec) = &video.codec else {
 			panic!("{:?}", video.codec);
 		};
-		assert_eq!(codec.inline, inline, "{}", video.codec);
+		assert_eq!(codec.in_band, inline, "{}", video.codec);
 		assert_eq!(video.description.as_deref(), Some(avcc().as_slice()));
 	}
 }
 
 /// A publisher that keeps changing its audio and video config replaces each track under a fresh
 /// name. A replaced track flushes its last frame and ends, and the importer retires it, so the HLS
-/// records it holds stay those of the live renditions. Dropping the importer ends and retires those.
+/// records it holds stay those of the live renditions. Finishing the importer ends those, and dropping
+/// it retires them.
 #[tokio::test(start_paused = true)]
 async fn config_churn_keeps_flat_state() {
 	const NALU: [u8; 9] = [0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00];
@@ -607,9 +608,9 @@ async fn config_churn_keeps_flat_state() {
 		.subscribe(crate::container::test_util::live(Duration::from_secs(1)))
 		.await
 		.unwrap();
-	drop(importer);
+	drop(importer.finish().unwrap());
 
-	for (track, label) in [(replaced, "replaced"), (live, "dropped")] {
+	for (track, label) in [(replaced, "replaced"), (live, "finished")] {
 		let mut track =
 			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		let frame = track.read_frame().await.unwrap();
@@ -767,10 +768,10 @@ async fn import_reports_negative_pts_and_can_resume() {
 	let err = importer.decode(&bytes::BytesMut::from(out.as_slice())).unwrap_err();
 	assert!(matches!(
 		err,
-		crate::Error::NegativeFlvPts {
+		crate::Error::Flv(crate::container::flv::Error::NegativePts {
 			dts_ms: 0,
 			composition_time_ms: -1
-		}
+		})
 	));
 	importer.decode(&[]).unwrap();
 	let _finished = importer.finish().unwrap();

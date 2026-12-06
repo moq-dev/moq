@@ -35,7 +35,7 @@ async fn prepare(tracks: usize, frames: usize, live: bool) -> (moq_mux::Source, 
 	let driver = tokio::spawn(moq_net::clock::run(driver));
 	let broadcast = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
-	let stream = moq_mux::catalog::Consumer::from(catalog.consume().unwrap());
+	let stream = catalog.consume().unwrap();
 	let mut publishers = Vec::new();
 	for index in 0..tracks {
 		let track = broadcast
@@ -52,13 +52,13 @@ async fn prepare(tracks: usize, frames: usize, live: bool) -> (moq_mux::Source, 
 	for track in &mut publishers {
 		for index in 0..frames {
 			track
-				.write(Frame {
-					timestamp: Timestamp::from_millis(index as u64 * 20).unwrap(),
-					decode: None,
-					duration: None,
-					payload: Bytes::from_static(b"audio-frame"),
-					keyframe: index == 0,
-				})
+				.write(
+					Frame::new(
+						Timestamp::from_millis(index as u64 * 20).unwrap(),
+						Bytes::from_static(b"audio-frame"),
+					)
+					.with_keyframe(index == 0),
+				)
 				.unwrap();
 		}
 	}
@@ -252,7 +252,7 @@ async fn prepare_video(
 	let driver = tokio::spawn(moq_net::clock::run(driver));
 	let broadcast = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
-	let stream = moq_mux::catalog::Consumer::from(catalog.consume().unwrap());
+	let stream = catalog.consume().unwrap();
 	let track = broadcast
 		.broadcast()
 		.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
@@ -261,7 +261,7 @@ async fn prepare_video(
 		profile: 100,
 		constraints: 0,
 		level: 10,
-		inline: false,
+		in_band: false,
 	});
 	config.coded_width = Some(64);
 	config.coded_height = Some(64);
@@ -292,13 +292,7 @@ async fn prepare_video(
 		payload[..4].copy_from_slice(&((size - 4) as u32).to_be_bytes());
 		payload[4] = if index == 0 { 0x65 } else { 0x41 };
 		video
-			.write(Frame {
-				timestamp: Timestamp::from_scale(pts, 90_000).unwrap(),
-				decode: None,
-				duration: None,
-				payload: payload.into(),
-				keyframe: index == 0,
-			})
+			.write(Frame::new(Timestamp::from_scale(pts, 90_000).unwrap(), payload).with_keyframe(index == 0))
 			.unwrap();
 	}
 	let video = video.finish().unwrap();

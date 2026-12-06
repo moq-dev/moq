@@ -115,13 +115,14 @@ async fn read_as(version: Option<&str>, range: Range, how: Read) -> Result<Group
 
 	// A range with no start joins live, `how.min` behind the live edge, when one is given.
 	let range = match (range.start, how.min) {
-		(moq_net::track::Start::Oldest, Some(min)) => Range {
-			start: moq_net::track::Start::Live {
+		(moq_net::track::Start::Oldest, Some(min)) => {
+			let mut range = range;
+			range.start = moq_net::track::Start::Live {
 				min: Some(min),
 				max: Some(FOREVER),
-			},
-			..range
-		},
+			};
+			range
+		}
 		_ => range,
 	};
 	let subscription = Subscription::default().with_ranges([range]).ordered(Order::Ascending);
@@ -169,11 +170,7 @@ fn range(start: Option<u64>, end: Option<u64>) -> Range {
 		Some(start) => moq_net::track::Start::Time(start),
 		None => moq_net::track::Start::Oldest,
 	};
-	Range {
-		start,
-		end,
-		..Default::default()
-	}
+	Range::from(start).with_end(end)
 }
 
 /// Time ranges, with what a reader of the held track reads.
@@ -288,14 +285,11 @@ async fn a_sparse_request_places_its_live_join_as_the_publisher_did() {
 		.expect("broadcast resolves")
 		.unwrap();
 	// The live edge is at 9 ms, so a 2 ms lag joins at group 7.
-	let join = Range {
-		start: moq_net::track::Start::Live {
-			min: Some(Duration::from_millis(2)),
-			max: Some(FOREVER),
-		},
-		end: Some(8),
-		..Default::default()
-	};
+	let join = Range::from(moq_net::track::Start::Live {
+		min: Some(Duration::from_millis(2)),
+		max: Some(FOREVER),
+	})
+	.with_end(8);
 	let subscription = Subscription::default()
 		.with_ranges([range(Some(1), Some(2)), join])
 		.ordered(Order::Ascending);

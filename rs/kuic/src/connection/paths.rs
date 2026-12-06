@@ -40,6 +40,9 @@ pub(super) struct PathData {
 	pub(super) sending_ecn: bool,
 	/// Congestion controller state
 	pub(super) congestion: Box<dyn congestion::Controller>,
+	/// The delivery counters stamped on every packet the controller hears of, built, cloned, and
+	/// reset with it.
+	pub(super) delivery: congestion::Delivery,
 	/// The PATH_CHALLENGE validating this path, until it is answered or abandoned
 	pub(super) challenge: Option<Challenge>,
 	/// Whether we're certain the peer can both send and receive on this address
@@ -110,6 +113,7 @@ impl PathData {
 			sending_ecn: true,
 			// Sized for the MTU discovery starts at, which a known peer limit may have lowered
 			congestion: build_congestion(now, mtud.current_mtu(), seed, config),
+			delivery: congestion::Delivery::default(),
 			challenge: None,
 			validated: false,
 			total_sent: 0,
@@ -130,6 +134,7 @@ impl PathData {
 			rtt: prev.rtt,
 			sending_ecn: true,
 			congestion: prev.congestion.clone_box(),
+			delivery: prev.delivery.clone(),
 			challenge: None,
 			validated: false,
 			total_sent: 0,
@@ -153,6 +158,7 @@ impl PathData {
 		self.reordering = config.packet_threshold;
 		self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
 		self.congestion = build_congestion(now, self.mtud.current_mtu(), seed, config);
+		self.delivery = congestion::Delivery::default();
 	}
 
 	/// Indicates whether we're a server that hasn't validated the peer's address and hasn't

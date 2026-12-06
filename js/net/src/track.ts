@@ -158,7 +158,7 @@ export type Compression = "none" | "deflate";
 /**
  * A track's immutable publisher properties, fixed for the lifetime of the track.
  *
- * A producer declares these once from an {@link InfoInit} (via {@link Producer.accept});
+ * A producer declares these once from an {@link InfoInit} (when created);
  * a consumer awaits them via {@link Subscriber.info}
  * (resolved from the wire TRACK_INFO on lite-05+). They map 1:1 onto TRACK_INFO.
  */
@@ -288,10 +288,10 @@ function refreshes(refresh: Refresh): boolean {
 	return refresh.ratio !== null || refresh.interval !== null;
 }
 
-/** An explicitly included or excluded group key. */
+/** An explicitly included or excluded group key. @internal */
 export type Bound = { included: bigint; excluded?: never } | { excluded: bigint; included?: never };
 
-/** Group limits for {@link Subscriber.withRange}; an omitted endpoint is unbounded. */
+/** Group limits for {@link Subscriber.withRange}; an omitted endpoint is unbounded. @internal */
 export interface Groups {
 	/** The first group boundary. */
 	start?: Bound;
@@ -420,8 +420,7 @@ export interface Subscription {
 	 *
 	 * A request to the publisher, aggregated across every live subscriber as the union of their
 	 * ranges, and this subscriber's read filter: it reads only the groups its own ranges cover,
-	 * whatever another subscriber widens the union to. {@link Subscriber.withRange} narrows the
-	 * reads further.
+	 * whatever another subscriber widens the union to.
 	 */
 	ranges?: Range[];
 	/**
@@ -534,8 +533,8 @@ export class Request {
 	}
 
 	/**
-	 * Accept the request, committing the track's immutable {@link Info}, resolved as
-	 * {@link Producer.accept} does. Throws, rejecting the request, if `info` is invalid.
+	 * Accept the request, committing the track's immutable {@link Info}; an omitted `maxAge` is
+	 * zero, the live edge only. Throws, rejecting the request, if `info` is invalid.
 	 */
 	accept(info: InfoInit = {}): Producer {
 		return this.#stage(info).commit();
@@ -551,7 +550,7 @@ export class Request {
 					return producer.accept(info);
 				} catch (err) {
 					// Refused, so its subscribers see the error instead of waiting on an open request.
-					producer.abort(err instanceof Error ? err : new Error(String(err)));
+					hooks.abortTrack(producer, err instanceof Error ? err : new Error(String(err)));
 					throw err;
 				}
 			},
@@ -561,7 +560,7 @@ export class Request {
 	/** Reject the request with the error its subscribers receive. */
 	reject(err: Error): void {
 		this.#pending.delete(this);
-		this.#producer.abort(err);
+		hooks.abortTrack(this.#producer, err);
 	}
 }
 
@@ -1289,8 +1288,6 @@ let ordered_: {
 	nextItem(subscriber: Subscriber): Promise<Item | undefined>;
 	tryItem(subscriber: Subscriber): ItemRecv;
 	readFrame(subscriber: Subscriber): Promise<({ group: bigint; frame: number } & Frame) | undefined>;
-	readString(subscriber: Subscriber): Promise<string | undefined>;
-	readJson(subscriber: Subscriber): Promise<unknown | undefined>;
 };
 
 // A pending request for a group past every key written. Mirrors the Rust `demand::Pending`.
@@ -1429,6 +1426,10 @@ export class Demand {
 // static block.
 let makeSubscriber: (name: string, state: TrackState) => Subscriber;
 
+// The info a producer is built with while its info waits on a request's acceptance or the wire.
+// Not exported, so only this package builds a producer without its info.
+const PENDING: InfoInit = Object.freeze({});
+
 /**
  * The write side of a track, mirroring the Rust `Producer`.
  *
@@ -1438,7 +1439,7 @@ let makeSubscriber: (name: string, state: TrackState) => Subscriber;
  * read cursor. Groups are mirrored into every live subscriber and retained for the
  * idle cache window so a late subscriber can replay groups within its media budget.
  *
- * Obtained from `Broadcast.Producer.createTrack` or constructed directly for an in-process
+ * Obtained from `Broadcast.Producer.createTrack`, or constructed directly for an in-process
  * track.
  */
 export class Producer {
@@ -1594,7 +1595,14 @@ export class Producer {
 	// the payload copy, which no payload reader is ever handed. Fixed before any group.
 	#meta = false;
 
-	constructor(name: string) {
+	/**
+	 * An in-process track named `name`, committing its immutable {@link Info} from `info`; an
+	 * omitted `maxAge` is zero, the live edge only (see {@link InfoInit.maxAge}), so `{}` takes
+	 * every default.
+	 */
+	constructor(name: string, info: InfoInit) {
+		// Plain JavaScript can still omit it, which would otherwise commit the defaults unasked.
+		if (info === undefined) throw new TypeError("Track.Producer needs its info: pass {} for the defaults");
 		checkName(name);
 		this.name = name;
 		// Whatever serves the track reading a request sends it.
@@ -1655,6 +1663,7 @@ export class Producer {
 			skipUnclaimed: (taken) => this.#skipUnclaimed(taken),
 		});
 		this.#account = this.#openAccount(new cache.Pool({ expiry: cache.DEFAULT_EXPIRY }));
+		if (info !== PENDING) this.accept(info);
 	}
 
 	// Open this track's account against `pool`, evicting through this producer's cache.
@@ -1816,6 +1825,7 @@ export class Producer {
 	}
 
 	static {
+		hooks.pendingTrack = (name) => new Producer(name, PENDING);
 		hooks.poolTrack = (producer, pool) => {
 			if (!producer.#account.empty || producer.#state.drops.size > 0)
 				throw new Error("track already caches groups");
@@ -1995,12 +2005,14 @@ export class Producer {
 		};
 		provenOf = (producer) => producer.#proven;
 		hooks.releaseTrack = (producer) => producer.#close(undefined);
+		hooks.abortTrack = (producer, error) => producer.#close(error);
 		hooks.trackReleased = (producer) => producer.#state.closed;
 		hooks.trackFinished = (producer) => producer.#state.end.peek() !== undefined;
 		hooks.onTrackRelease = (producer, listener) => producer.#onRelease.push(listener);
 		hooks.dropTrackGroups = (producer, start, end, hole) => producer.#drop(start, end, hole, true);
 		hooks.skipTrackGroups = (producer, start, end) => producer.#skipReceived(start, end, true);
 		hooks.loseTrackGroups = (producer, start, end) => producer.#lose(start, end);
+		hooks.fillsOwe = (producer, start, end) => producer.#fills.owing(start, end);
 		hooks.hasScopedDrops = (producer) => scopedDrops(producer).length > 0;
 		hooks.appendNext = (producer) => producer.#appendAt(producer.#received);
 		hooks.createEmpty = (producer, key) => producer.#createGroup(key, 0, { replace: true });
@@ -2334,7 +2346,7 @@ export class Producer {
 	}
 
 	/**
-	 * Publisher priority from the committed {@link Info}, or the default before {@link accept}.
+	 * Publisher priority from the committed {@link Info}, or the default while its info is pending.
 	 *
 	 * Higher is served first. Hang publishers set this from `Catalog.PRIORITY` so
 	 * audio outranks video on the wire and in the bandwidth allocator.
@@ -2343,7 +2355,9 @@ export class Producer {
 		return this.#state.info.peek()?.priority ?? DEFAULT_PRIORITY;
 	}
 
-	/** The timescale from the committed {@link Info}: `null` when scale-less, undefined before {@link accept}. */
+	/** The timescale from the committed {@link Info}: `null` when scale-less, undefined while its info is pending. */
+	// Read through `Track.Producer`-typed parameters in @moq/hang and @moq/json, which fallow does not link.
+	// fallow-ignore-next-line unused-class-member
 	get timescale(): Timescale | null | undefined {
 		return this.#state.info.peek()?.timescale;
 	}
@@ -2366,6 +2380,9 @@ export class Producer {
 	/**
 	 * Commit the immutable publisher properties, resolving {@link info}. An omitted `maxAge` is
 	 * zero, the live edge only; see {@link InfoInit.maxAge}. Returns `this`.
+	 *
+	 * @internal Only for a producer made by `hooks.pendingTrack`: every other one commits its
+	 * info when constructed.
 	 */
 	accept(info: InfoInit = {}): this {
 		if (this.#state.closed.peek() !== undefined) return this;
@@ -2378,7 +2395,7 @@ export class Producer {
 				hooks.bindGroupCompression(group, resolved.compression === "deflate");
 			}
 		} catch (err) {
-			this.abort(err instanceof Error ? err : new Error(String(err)));
+			this.#close(err instanceof Error ? err : new Error(String(err)));
 			throw err;
 		}
 		this.#state.info.set(resolved);
@@ -3730,23 +3747,12 @@ export class Producer {
 	}
 
 	/**
-	 * Abort the track and every subscriber, mirroring the error to their open groups. Terminal
-	 * and idempotent.
-	 *
-	 * Subscribers still draining get the finished groups first, then the error. An abort after
-	 * the declared end settled (reached, with every group below it finished) only releases the
-	 * track: readers end cleanly. The groups left behind still age out on the idle cache
-	 * window, so a stale subscriber can't pin them.
-	 */
-	abort(error: Error): void {
-		this.#close(error);
-	}
-
-	/**
 	 * Release this producer. Idempotent.
 	 *
 	 * With an end declared ({@link finish} or {@link finishAt}), the track ends
-	 * there and its subscribers drain to it. Without one, the track aborts: nothing finished it.
+	 * there and its subscribers drain to it. Without one, subscribers end with a `Cancel`
+	 * {@link StreamError}: nothing finished it. The only way to stop a track, mirroring a dropped
+	 * Rust `track::Producer`; refuse a request with an error through `Request.reject` instead.
 	 */
 	close(): void {
 		if (this.#state.end.peek() !== undefined) this.#close(undefined);
@@ -4002,8 +4008,8 @@ export interface WireRecord {
 
 /**
  * A track its producer finished: its end is declared unless it closed first, and it can still
- * take an older group below that end through {@link Finished.requests}, be read, or be aborted or
- * closed, but not append. {@link Producer.finish} returns it,
+ * take an older group below that end through {@link Finished.requests}, be read, or be closed,
+ * but not append. {@link Producer.finish} returns it,
  * mirroring the Rust `track::Finished`; the producer itself still refuses a group at or past the
  * end.
  *
@@ -4023,8 +4029,6 @@ export interface Finished {
 	requests(): Requests;
 	/** Subscribe to this in-process track; see {@link Producer.subscribe}. */
 	subscribe(options?: Subscription): Subscriber;
-	/** Abort the track; see {@link Producer.abort}. */
-	abort(error: Error): void;
 	/** Release the track; see {@link Producer.close}. */
 	close(): void;
 }
@@ -6669,8 +6673,6 @@ export class Subscriber {
 			nextItem: (subscriber) => subscriber.#nextItem(),
 			tryItem: (subscriber) => subscriber.#tryItem(),
 			readFrame: (subscriber) => subscriber.#readFrame(),
-			readString: (subscriber) => subscriber.#readString(),
-			readJson: (subscriber) => subscriber.#readJson(),
 		};
 	}
 
@@ -6723,8 +6725,7 @@ export class Subscriber {
 	}
 
 	/**
-	 * The lowest group this subscriber's ranges name, as resolved here, raised to the start of
-	 * {@link withRange}: undefined while one reaches back to the oldest group still around, or a
+	 * The lowest group this subscriber's ranges name, as resolved here: undefined while one reaches back to the oldest group still around, or a
 	 * live join still waits on the first group from the live feed.
 	 *
 	 * Where a reader that waits on each group in key starts, rather than at whatever arrives
@@ -6745,7 +6746,7 @@ export class Subscriber {
 	}
 
 	/**
-	 * The lowest group at or above `from` this subscriber's ranges and {@link withRange} floor
+	 * The lowest group at or above `from` this subscriber's ranges
 	 * cover, past the starts the publisher declared skipped (see {@link Producer.appendGroup}) and
 	 * those given up for good, undefined when none does: the groups between are never read, so a
 	 * reader waiting on each group in key need not wait for them. A wire before lite-07 forwards
@@ -6780,7 +6781,7 @@ export class Subscriber {
 	}
 
 	/**
-	 * The largest location within {@link withRange}: the current one at first, then each newer
+	 * The largest location: the current one at first, then each newer
 	 * one (skipping any in between), and `undefined` once the track ends.
 	 *
 	 * The largest is the track's newest group at the newest frame (0 while empty), as
@@ -6915,6 +6916,8 @@ export class Subscriber {
 	 * served across route changes, lowering the floor asks the serving route again for the groups
 	 * it newly covers within the subscription's ranges, since the route that delivered them may
 	 * be gone. {@link largest} reports within these bounds.
+	 *
+	 * @internal Wire layers only: a local filter wastes the bandwidth of what it drops.
 	 */
 	withRange(groups: Groups): this {
 		const before = this.#cursor.peek();
@@ -6981,15 +6984,11 @@ export class Subscriber {
 	 * they come in the subscription's {@link Order}: newest first unless `"ascending"`, which
 	 * reads them oldest first.
 	 *
-	 * Honors the range set by {@link withRange}: a group
-	 * beyond the cap stays buffered (not dropped) and is offered once the cap rises, in the same
-	 * order, even after a clean close, without blocking in-range groups that arrive behind it.
 	 * Once the track closes cleanly, a reader with nothing left in range finishes. So does a
 	 * read whose {@link Subscription.ranges} all end, once every group in them was handed out,
 	 * dropped, skipped as stale, or will never arrive, while the track goes on, as in Rust;
 	 * later reads return `undefined` immediately too, and widening the ranges with {@link update}
-	 * reads on without replaying groups already returned. A cap keeping a group out holds it
-	 * open, since the cap may rise.
+	 * reads on without replaying groups already returned.
 	 * A group a live range reached whose presentation time is further behind the live edge than
 	 * that range's {@link Live.max} is skipped. The default subscription's zero takes the live edge.
 	 * The budget remains attached after return, so a pending frame read rejects if a stalled
@@ -7551,8 +7550,7 @@ export class Subscriber {
 	 * {@link recvGroup}.
 	 *
 	 * Returns `undefined` when nothing is deliverable right now, which is not by itself the
-	 * end of the track: a group may still arrive, or one may be parked beyond the
-	 * {@link withRange} cap. Use it to drain what the retained window already holds, where
+	 * end of the track: a group may still arrive. Use it to drain what the retained window already holds, where
 	 * waiting for a key nothing will republish would park forever.
 	 *
 	 * @internal
@@ -8261,20 +8259,6 @@ export class Subscriber {
 		}
 	}
 
-	/** Reads the next frame and decodes it as a UTF-8 string. */
-	async #readString(): Promise<string | undefined> {
-		const next = await this.#readFrame();
-		if (!next) return undefined;
-		return new TextDecoder().decode(next.payload);
-	}
-
-	/** Reads the next frame and parses it as JSON. */
-	async #readJson(): Promise<unknown | undefined> {
-		const next = await this.#readString();
-		if (next === undefined) return undefined;
-		return JSON.parse(next);
-	}
-
 	/**
 	 * Read this track's groups in sequence order instead of arrival order.
 	 *
@@ -8447,7 +8431,7 @@ export class Ordered {
 		return this.#subscriber.subscription;
 	}
 
-	/** The largest location within {@link withRange}; see {@link Subscriber.largest}. */
+	/** The largest location; see {@link Subscriber.largest}. */
 	largest(): Promise<Position | undefined> {
 		return this.#subscriber.largest();
 	}
@@ -8477,6 +8461,8 @@ export class Ordered {
 	 * {@link Subscriber.withRange}. An ordered read never goes back, so lowering the floor
 	 * below a group it already returned offers nothing, not even a gap it passed while the
 	 * range left it out.
+	 *
+	 * @internal Wire layers only: a local filter wastes the bandwidth of what it drops.
 	 */
 	withRange(groups: Groups): this {
 		this.#subscriber.withRange(groups);
@@ -8505,8 +8491,7 @@ export class Ordered {
 	 * Late arrivals (key at or below the last returned) are silently skipped, as is a
 	 * group a live range reached whose every frame is further behind the live edge than its
 	 * {@link Live.max} (the default
-	 * subscription's zero keeps only what nothing newer has superseded). Honors the bounds set by
-	 * {@link withRange}. Like {@link Subscriber.recvGroup}, a read whose ranges all end
+	 * subscription's zero keeps only what nothing newer has superseded). Like {@link Subscriber.recvGroup}, a read whose ranges all end
 	 * finishes once nothing in them is left to deliver; on a local track that includes a key
 	 * below a group the producer created, which this read hands out first. Later reads return `undefined`
 	 * immediately too; widening the ranges with {@link update} reads on above the end the read
@@ -8578,15 +8563,5 @@ export class Ordered {
 	 */
 	readFrame(): Promise<({ group: bigint; frame: number } & Frame) | undefined> {
 		return ordered_.readFrame(this.#subscriber);
-	}
-
-	/** Read the next frame and decode it as a UTF-8 string. */
-	readString(): Promise<string | undefined> {
-		return ordered_.readString(this.#subscriber);
-	}
-
-	/** Read the next frame and parse it as JSON. */
-	readJson(): Promise<unknown | undefined> {
-		return ordered_.readJson(this.#subscriber);
 	}
 }

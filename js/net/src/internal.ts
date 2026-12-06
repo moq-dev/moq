@@ -958,6 +958,11 @@ interface Hooks {
 	datagramRequest: (producer: datagram.Producer, pending: Set<datagram.Request>) => datagram.Request;
 	/** End a received datagram track if its last consumer left. */
 	closeUnusedDatagrams: (producer: datagram.Producer) => boolean;
+	/**
+	 * End a datagram track with `error` for its consumers: a refused request or a session's wire
+	 * reset. Not public, since an accepted track stops only by `close()`. Assigned by `datagram.ts`.
+	 */
+	abortDatagrams: (producer: datagram.Producer, error: Error) => void;
 	/** A datagram track's properties, once accepted. */
 	datagramInfo: (producer: datagram.Producer) => datagram.Info | undefined;
 	/**
@@ -975,6 +980,8 @@ interface Hooks {
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
 	observeDatagrams: (producer: datagram.Producer) => datagram.Consumer;
+	/** A track producer whose info waits on a request's acceptance or the wire, which only {@link Producer.accept} commits. */
+	pendingTrack: (name: string) => Producer;
 	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
 	pendingDatagrams: (name: string) => datagram.Producer;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */
@@ -1004,6 +1011,11 @@ interface Hooks {
 	 * as a dead route. Assigned by `track.ts`.
 	 */
 	releaseTrack: (producer: Producer) => void;
+	/**
+	 * Close a track with `error` for its subscribers: a refused request or a session's wire reset.
+	 * Not public, since an accepted track stops only by {@link Producer.close}. Assigned by `track.ts`.
+	 */
+	abortTrack: (producer: Producer, error: Error) => void;
 	/** Cache a new track's groups into its broadcast's `pool`, before it caches any. Assigned by `track.ts`. */
 	poolTrack: (producer: Producer, pool: Pool) => void;
 	/**
@@ -1055,6 +1067,11 @@ interface Hooks {
 	 * `track.ts`.
 	 */
 	loseTrackGroups: (producer: Producer, start: bigint, end: bigint) => void;
+	/**
+	 * The parts of `[start, end)` a fill out, queued or taken, still owes, in order. Mirrors the Rust
+	 * `Producer::fills_owe`; assigned by `track.ts`.
+	 */
+	fillsOwe: (producer: Producer, start: bigint, end: bigint) => Run[];
 	/** Whether the received feed left a scoped drop that its copy can still recover. */
 	hasScopedDrops: (producer: Producer) => boolean;
 	/**

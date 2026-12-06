@@ -1,8 +1,8 @@
 [workspace]
-# TODO(delete after the 0.22.0 cut): a checkout from before the kuic-sock rename keeps its
-# gitignored fuzz corpus in rs/moq-sock, which the rs/* glob would load as a member with no
-# manifest.
-exclude = ["rs/moq-sock"]
+# TODO(delete after the 0.22.0 cut): a checkout from before the kuic-sock rename or the moq-loc
+# fold into moq-mux keeps its gitignored fuzz corpus in rs/moq-sock or rs/moq-loc, which the
+# rs/* glob would load as a member with no manifest.
+exclude = ["rs/moq-loc", "rs/moq-sock"]
 # Keep source-only members discoverable in Maturin's dependency-pruned archive,
 # including the separately packaged UniFFI generator.
 members = [
@@ -12,7 +12,6 @@ members = [
     "rs/kuic/fuzz",
     "rs/moq-archive/fuzz",
     "rs/moq-auth/fuzz",
-    "rs/moq-loc/fuzz",
     "rs/moq-mux/fuzz",
     "rs/moq-net/fuzz",
     "rs/moq-uring/fuzz",
@@ -39,7 +38,6 @@ default-members = [
     # "rs/moq-gst",   # requires GStreamer
     "rs/moq-hls",
     "rs/moq-json",
-    "rs/moq-loc",
     "rs/moq-msf",
     "rs/moq-net",
     "rs/moq-net-tests",
@@ -136,7 +134,7 @@ kodecs-nvenc = "0.1.0"
 # Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
 kodecs-opus = "0.1.0"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
-kodecs-rtmp = "0.1.0"
+kodecs-rtmp = "0.2.2"
 # Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so
 # moq-video's `capture` and `v4l2` need no libclang or kernel headers. Linux
 # only; an empty stub elsewhere.
@@ -162,7 +160,6 @@ moq-auth = { version = "0.2.1", path = "rs/moq-auth" }
 moq-crypto = { version = "0.0.11", path = "rs/moq-crypto", default-features = false }
 moq-hls = { version = "0.5.11", path = "rs/moq-hls", default-features = false }
 moq-json = { version = "0.5.8", path = "rs/moq-json" }
-moq-loc = { version = "0.2.19", path = "rs/moq-loc" }
 moq-msf = { version = "0.5.1", path = "rs/moq-msf" }
 moq-mux = { version = "0.10.11", path = "rs/moq-mux" }
 moq-net = { version = "0.3.10", path = "rs/moq-net" }
@@ -218,12 +215,12 @@ rcgen = { version = "0.14", default-features = false }
 # default-features off so each consumer picks its own TLS backend and body
 # features; nothing here wants the default native-tls stack.
 reqwest = { version = "0.13", default-features = false }
-rind = { version = "0.4.0", default-features = false }
-rind-jsonwebtoken = "12.0.0"
-rind-object-store = "0.14.4"
-rind-rcgen = "0.14.4"
-rind-rustls = "0.23.4"
-rind-str0m = "0.25.3"
+rind = { version = "0.5.0", default-features = false }
+rind-jsonwebtoken = "12.0.1"
+rind-object-store = "0.14.5"
+rind-rcgen = "0.14.5"
+rind-rustls = "0.23.5"
+rind-str0m = "0.26.0"
 rustc-hash = "2.1.3"
 sd-notify = "0.5"
 send_wrapper = "0.6"
@@ -233,7 +230,7 @@ serde_with = "3"
 slab = "0.4.12"
 socket2 = "0.6"
 # default-features off drops str0m's aws-lc-rs crypto provider; rind-str0m supplies rind's.
-str0m = { version = "0.25", default-features = false }
+str0m = { version = "0.26", default-features = false }
 tempfile = "3"
 thiserror = "2"
 time = "0.3"
@@ -258,11 +255,6 @@ wgpu = "30"
 x11rb = { version = "0.14.0", features = ["randr", "xfixes"] }
 x509-parser = "0.18"
 zeroize = { version = "1", features = ["derive"] }
-
-# One kio, so the ambient clock kodecs-rtmp's sessions read (from crates.io's kio) is the one
-# the gateway and its simulated tests drive.
-[patch.crates-io]
-kio = { path = "rs/kio" }
 
 [profile.dev]
 # Full DWARF is what makes a debug build enormous: the debug `libmoq_ffi.a`
