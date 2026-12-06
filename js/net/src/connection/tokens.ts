@@ -99,7 +99,8 @@ export interface TokenStatus {
 	 * `null` once granted, in band or as the connection credential a dial carried, and an error
 	 * once it ends: the refusal or revocation, `Unsupported` when the session cannot carry it in
 	 * band, the close of a session that never answered the connection credential it carried, or
-	 * the handle's end.
+	 * the handle's end for a token held in band. A dial that fails before it yields a session
+	 * answers nothing here: `answered()` reports it.
 	 */
 	readonly verdict: Error | null | undefined;
 	/** Its own grant on the live session: undefined until the peer grants it in band, while no session is live, and once it ends. */
@@ -169,8 +170,8 @@ export class Held {
 			: this.#entries.get(token);
 		if (!entry) return undefined;
 		const grant = entry.auth?.grant.peek();
-		// Granted on the live session, whatever an earlier one first answered.
-		return { verdict: entry.end ?? (grant ? null : entry.answer), grant };
+		// Granted in band by some session, whatever an earlier one first answered.
+		return { verdict: entry.end ?? (grant || entry.auth?.inband ? null : entry.answer), grant };
 	}
 
 	/** Why the peer ended the first of `tokens` that is held, for good. */

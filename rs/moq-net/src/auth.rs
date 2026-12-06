@@ -189,6 +189,8 @@ struct Entry {
 	answered: Option<Result<Answer>>,
 	/// Why the token ended for good: a peer's refusal or revocation, or the handle's end.
 	ended: Option<Error>,
+	/// Whether any session's peer granted it in band, whatever it first answered.
+	inband: bool,
 }
 
 /// One session's side of a handle.
@@ -485,6 +487,7 @@ impl State {
 			Ok(answer) => {
 				if let Some(token) = self.tokens.get_mut(&id) {
 					token.answered.get_or_insert(Ok(answer));
+					token.inband |= answer == Answer::Granted;
 				}
 				if answer == Answer::Requests {
 					self.unsupported(id);
@@ -527,6 +530,7 @@ impl State {
 				value: token.clone(),
 				answered: None,
 				ended: None,
+				inband: false,
 			},
 		);
 		let answers: Vec<_> = self

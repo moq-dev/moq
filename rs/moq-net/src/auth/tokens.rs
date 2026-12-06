@@ -544,7 +544,8 @@ pub struct TokenStatus {
 	/// once it ends: the refusal or revocation as [`Error::Session`],
 	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) when the session cannot
 	/// carry it in band, the close of a session that never answered the connection credential
-	/// it carried, or the handle's end.
+	/// it carried, or the handle's end for a token held in band. A dial that fails before it
+	/// yields a session answers nothing here: [`answered`](Tokens::answered) reports it.
 	pub verdict: Option<Result<()>>,
 	/// Its own grant on the live session: `None` until the peer grants it in band, while no
 	/// session is live, and once it ends.
@@ -608,8 +609,8 @@ fn held_status(state: &State, id: u64) -> TokenStatus {
 		.get(&id)
 		.and_then(|entry| match (&entry.ended, &entry.answered) {
 			(Some(err), _) => Some(Err(err.clone())),
-			// Granted on the live session, whatever an earlier one first answered.
-			(None, _) if grant.is_some() => Some(Ok(())),
+			// Granted in band by some session, whatever an earlier one first answered.
+			(None, _) if grant.is_some() || entry.inband => Some(Ok(())),
 			(None, Some(Ok(Answer::Granted))) => Some(Ok(())),
 			// Taken only for the requests that name it, and a configured token rides none.
 			(None, Some(Ok(Answer::Requests))) => Some(Err(Error::Stream(crate::StreamError::NotSupported))),
@@ -1387,6 +1388,20 @@ mod tests {
 		session.link.close(lost());
 		assert_eq!(verdict(&set, "primary"), Some(Ok(())));
 		ok(&set);
+	}
+
+	/// A token first taken only for requests, then granted in band, stays granted once that
+	/// session drops: the earlier answer is no longer the latest.
+	#[test]
+	fn a_later_grant_outranks_a_requests_answer() {
+		let set = Tokens::new(tokens(&["primary", "old"]));
+		dial(&set, false, true).lost();
+		assert!(matches!(set.watch(&token("old")).peek().verdict, Some(Err(_))));
+		let session = dial(&set, true, false);
+		session.link.grant(id(&set, "old"), room("room"));
+		session.lost();
+		assert_eq!(verdict(&set, "old"), Some(Ok(())));
+		assert_eq!(grant_of(&set, "old"), None);
 	}
 
 	/// A replaced token stays observable while its grant is held, until its replacement answers.
