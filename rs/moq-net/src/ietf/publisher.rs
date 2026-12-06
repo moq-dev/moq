@@ -283,8 +283,14 @@ impl PrepareFetch {
 					"FETCH relative to Largest Object needs a known publisher edge".into(),
 				));
 			};
-			// The upstream names a newer group whose Object IDs this copy cannot resolve yet.
-			if reported.is_some_and(|reported| reported.group > largest.group) {
+			// A newer reported group can change Largest Object unless we know it finished empty.
+			if reported.is_some_and(|reported| {
+				reported.group > largest.group
+					&& (reported.frame != 0
+						|| !track
+							.peek_group(reported.group)
+							.is_some_and(|group| group.is_finished_empty()))
+			}) {
 				return Err((
 					Error::Stream(StreamError::NotSupported),
 					"FETCH relative to Largest Object needs the upstream group".into(),
@@ -16456,6 +16462,17 @@ mod serve_tests {
 		assert!(matches!(
 			fetch.poll(&waiter, &track),
 			Poll::Ready(Err((Error::Stream(StreamError::NotSupported), _)))
+		));
+
+		group.finish().unwrap();
+		h.track.create_empty(1u64.into()).unwrap().finish().unwrap();
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Ok(PreparedFetch {
+				settled: FetchSettle::Finished(102),
+				..
+			}))
 		));
 	}
 

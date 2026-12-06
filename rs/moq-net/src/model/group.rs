@@ -4480,6 +4480,16 @@ impl Consumer {
 		state.outcome.frames().is_some() && state.range_end.is_none()
 	}
 
+	/// Whether this copy holds a whole group that finished without objects.
+	#[cfg(feature = "async")]
+	pub(crate) fn is_finished_empty(&self) -> bool {
+		let state = self.cursor.state.read();
+		matches!(state.outcome, Outcome::Finished(0, _))
+			&& state.offset == 0
+			&& state.range_end.is_none()
+			&& state.wire().is_none_or(|wire| wire.first_object && wire.last.is_none())
+	}
+
 	#[cfg(feature = "async")]
 	pub(crate) fn wire(&self) -> Option<Wire> {
 		self.cursor.state.read().wire().cloned()
