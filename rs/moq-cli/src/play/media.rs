@@ -3679,7 +3679,12 @@ mod tests {
 
 		let packets = recorder.played();
 		let old_end = packets.iter().filter(|p| p.sample == OLD).map(|p| p.to).max().unwrap();
-		let new_start = packets.iter().filter(|p| p.sample == NEW).map(|p| p.from).min().unwrap();
+		let new_start = packets
+			.iter()
+			.filter(|p| p.sample == NEW)
+			.map(|p| p.from)
+			.min()
+			.unwrap();
 		let gap = new_start.saturating_duration_since(old_end);
 		assert!(gap <= Duration::from_millis(1), "the switch went silent for {gap:?}");
 		assert_eq!(played(&recorder, OLD).0, Duration::from_secs(1));

@@ -464,7 +464,9 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 				producer.createTrack("audio-2", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }),
 			);
 			catalog.set({
-				audio: { renditions: { [id]: Catalog.AudioConfigSchema.parse({ ...audio, ...patch, track: "audio-2" }) } },
+				audio: {
+					renditions: { [id]: Catalog.AudioConfigSchema.parse({ ...audio, ...patch, track: "audio-2" }) },
+				},
 			});
 		},
 		// Serve another broadcast from the next subscription, its timeline starting over.
