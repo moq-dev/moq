@@ -59,8 +59,17 @@ found, still loads the prefix and marks every track it holds; an empty prefix
 gets nothing, since a reader refuses one anyway. A finished prefix is sealed: a later producer on it records nothing,
 as for any `.end`. Dropping the future still stops without markers.
 
-The API shape is open, under `## Waiting`, pending the brainstorm in
-[#10732](https://github.com/moq-dev/moq/issues/10732).
+Decided 2026-12-06 (maintainer,
+[comment](https://github.com/moq-dev/moq/pull/10730#issuecomment-7463248811)):
+✅ a finish handle, `Producer::finisher(&self) -> producer::Finisher`, taken
+before `run()`, whose `finish(self)` asks `run()` to flush and mark; additive,
+matches moq-net's `finish()` on handles, and works from sync code or another
+task (rejected: a finish signal on the builder,
+`Producer::finish_on(self, signal: impl Future<Output = ()>) -> Self`, which
+needs a channel from sync callers; changing `run` to take the signal, which
+breaks every `run()` caller after the cut and would gate `0.22.0`). Dropping
+the `Finisher` without calling `finish` requests nothing. The brainstorm in
+[#10732](https://github.com/moq-dev/moq/issues/10732) fed this pick.
 
 ### `.info` refresh
 
@@ -116,9 +125,12 @@ track's media is visible; keeping the refusal, which makes a lifecycle-expiring
 archive unreadable once its first early-ended track expires). The producer
 always writes `.info` before any other key of its track, so only expiry or
 manual deletion gets here, and the refresh bounds what a track loses to one
-interval of its tail. A skipped track's `.info` can come back, since the
-refresh rewrites an idle track's `.info` before its next object, so each
-refresh rechecks every track it is not serving yet, as `refresh` already does;
+interval of its tail. Decided 2026-12-06 (maintainer, same comment): ✅ a
+skipped track's `.info` can come back, since the producer rewrites an idle
+track's `.info` before its next object, so each refresh rechecks every listed
+track it is not serving yet, as `refresh` already does, at one GET per expired
+track per refresh (rejected: remembering a skipped track, which hides a
+restored track until the reader reopens the archive);
 a track already served when its `.info` expires keeps serving from what it
 read, as its objects expire through the existing pruned path. The producer's
 resume keeps refusing such a track with `Error::NotFound`, since resuming a
@@ -145,17 +157,10 @@ On a paused clock in `producer/tests.rs`, using `mock.rs` for PUT counts:
   (`s3s`) in create-only and `exclusive` mode, so the overwrite is proven on a
   real S3 code path, not only on `InMemory`.
 
-Public API: additive (a finish entry point, and one `Config` field with its
+Public API: additive (`Producer::finisher` with `producer::Finisher::finish`, and one `Config` field with its
 `with_` setter); `Consumer` stops refusing an archive with a track missing its
 `.info`, a behavior change.
 Stored format: none. Wire: none.
-
-## Waiting
-
-- Maintainer: How should a host ask a `moq_archive::Producer` to finish? Today `Producer::run(self)` is the only entry and dropping its future is the only stop; every option keeps `run()` and the drop behavior. The maintainer is brainstorming it in [#10732](https://github.com/moq-dev/moq/issues/10732).
-  - A finish handle (Recommended) - `Producer::finisher(&self) -> producer::Finisher`, taken before `run()`, whose `finish(self)` asks `run()` to flush and mark; additive, matches moq-net's `finish()` on handles, and works from sync code or another task
-  - A finish signal on the builder - `Producer::finish_on(self, signal: impl Future<Output = ()> + Send + 'static) -> Self`, like axum's graceful shutdown; additive and composes with a cancellation token, but a sync caller needs a channel to make a future
-  - Change `run` to take the signal - `run(self, finish: impl Future<Output = ()>)`; one entry point, but breaks every `run()` caller after the cut, so it would move to m2 and gate `0.22.0`
 
 ## Closes
 
