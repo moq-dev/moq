@@ -492,7 +492,7 @@ class ServeState {
 			queue.delete(request);
 		});
 		this.rejected.delete(path);
-		finishRequest(request, unroutable());
+		finishRequest(request);
 	}
 
 	accept(request: Request, front: broadcast.Consumer): void {
@@ -552,16 +552,15 @@ class ServeState {
 
 	close(abort?: Error): void {
 		if (this.closed.peek() !== undefined) return;
-		const err = abort ?? unroutable();
-		this.closed.set(err);
-		this.reset(err);
+		this.closed.set(abort ?? unroutable());
+		this.reset();
 	}
 
 	/**
 	 * Release answers and the requests handlers hold when the publisher identity changes: a
 	 * handler's late answer is for the old one, and the requesters ask the new one again.
 	 */
-	reset(err: Error = unroutable()): void {
+	reset(): void {
 		this.resets++;
 		const queued = [...this.pending.values()];
 		this.pending.clear();
@@ -569,7 +568,7 @@ class ServeState {
 			queue.clear();
 		});
 		for (const request of queued) {
-			finishRequest(request, err);
+			finishRequest(request);
 		}
 		const served = [...this.served];
 		this.served.clear();
@@ -2270,7 +2269,7 @@ let makeFollowing: (
 ) => Following;
 
 let makeRequest: (path: Path.Valid, server: ServeState) => Request;
-let finishRequest: (request: Request, err: Error) => void;
+let finishRequest: (request: Request) => void;
 let setRequestPublisher: (request: Request, publisher: Producer | undefined) => void;
 let jobPending: (request: Request) => boolean;
 let releaseJob: (request: Request) => void;
@@ -3529,10 +3528,9 @@ export class Request {
 		releaseJob = (request) => request.#server.release(request);
 		rejectJob = (request, err) => request.#server.reject(request, err);
 		jobServer = (request) => request.#server;
-		finishRequest = (request, err) => {
+		finishRequest = (request) => {
 			request.#state = "withdrawn";
 			if (request.#unwanted.peek() === undefined) request.#unwanted.set(true);
-			void err;
 		};
 	}
 
