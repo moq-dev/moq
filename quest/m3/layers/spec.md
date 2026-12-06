@@ -74,3 +74,11 @@ draft in [moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)):
   paths, missing source, pictures without canvas, untimed track, unknown
   version, duration strings, out-of-range fields). Keep `hang::catalog` and
   `drafts/draft-lcurley-moq-hang.md` unchanged.
+
+## Waiting
+
+- Maintainer (action): delete the stale upstream branch `quest/m3/layers/spec`
+  (tip `b97b4d8b8a`, the head of the closed inline-catalog
+  [moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)), which still
+  holds this quest's claim so `quest start` refuses it; verify with
+  `git ls-remote origin refs/heads/quest/m3/layers/spec` printing nothing.
