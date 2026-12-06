@@ -19,7 +19,7 @@ Decided 2026-11-27 (maintainer, `/quest-plan`):
   in `drafts/draft-lcurley-moq-hang.md` (rejected: standalone non-hang
   broadcast format; uncataloged fixed track names).
 - ✅ Multimodal schema: standard `hang` audio and optional video renditions,
-  `transcript` text renditions ([format.md](/quest/m3/transcribe/format.md)),
+  `transcript` text renditions ([the hang draft](/drafts/draft-lcurley-moq-hang.md)),
   bounded compressed `moq-json` conversation/event track for text prompts,
   agent text replies, tool calls/results, turn state (`listening`,
   `thinking`, `speaking`), and session/barge-in signals, plus an optional
@@ -80,7 +80,3 @@ Guidance:
 Public API: new wire draft(s) and shared schema/catalog extension types in
 Rust and TypeScript. Wire: additive `hang` catalog extension and agent JSON
 track schemas (older `hang` consumers ignore unknown extension sections).
-
-## Required
-
-- [A structured transcript text format](/quest/m3/transcribe/format.md) - the transcript text rendition format agent broadcasts reuse for live speech

@@ -68,7 +68,7 @@ async fn round(drop_session: bool) -> (Vec<Vec<u8>>, Option<moq_net::Error>) {
 	broadcast.announce().unwrap();
 
 	let subscriber = produce_origin(2);
-	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 	options.server_publish = Some(publisher.consume());
 	options.client_subscribe = Some(subscriber.clone());
 	let MockPair { client, server, .. } = connect_mock(options).await;
@@ -193,7 +193,7 @@ async fn a_finished_track_ends_clean_while_its_session_lives() {
 
 /// Every wire the session-death rule covers: lite before and after the track and
 /// subscribe-response streams, and IETF on its shared and per-request control streams.
-const DEATH_VERSIONS: &[&str] = &["moq-lite-03", "moq-lite-07-wip", "moq-transport-18", "moq-transport-22"];
+const DEATH_VERSIONS: &[&str] = &["moq-lite-03", "moq-lite-07", "moq-transport-18", "moq-transport-22"];
 
 /// The error the publisher's session is aborted with, carried in the close code.
 const DEATH: moq_net::SessionError = moq_net::SessionError::App(7);
@@ -346,7 +346,11 @@ async fn fetch_killed(version: &str, kill: Kill) -> moq_net::Error {
 	let request = dynamic.requested_track().await.expect("the track request arrives");
 	let groups = request.requests();
 	let track = request.accept(timed());
-	let fill = groups.requested_fill().await.expect("the fetch arrives");
+	let fill = groups
+		.requested_fill()
+		.await
+		.expect("the fetch arrives")
+		.expect("a live track");
 
 	match kill {
 		Kill::Death => server.abort(moq_net::Error::Session(DEATH)),
@@ -365,7 +369,7 @@ async fn fetch_killed(version: &str, kill: Kill) -> moq_net::Error {
 /// A FETCH cut off by a clean close ends as a cancelled session, whichever side closed.
 #[kio::test]
 async fn a_session_close_cancels_a_pending_fetch_from_either_side() {
-	for version in ["moq-lite-07-wip"] {
+	for version in ["moq-lite-07"] {
 		for kill in [Kill::RemoteClose, Kill::LocalClose] {
 			let err = kio::clock::timeout(TIMEOUT, fetch_killed(version, kill))
 				.await

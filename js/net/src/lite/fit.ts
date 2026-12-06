@@ -6,7 +6,7 @@
 // through, the relay asks for a covering superset: the narrowest gaps close first, so the fewest
 // unwanted groups are asked for. Each viewer still reads only its own ranges from the copy.
 
-import type { Run } from "../internal.ts";
+import { type Run, runsFrom } from "../internal.ts";
 import { max } from "../util/key.ts";
 import { MAX_MESSAGE_SIZE } from "./message.ts";
 import { type Policy, rangeSize, subscriptionPolicy, varintSize, type WireRange, withPolicy } from "./subscribe.ts";
@@ -114,9 +114,9 @@ function groupSpan(range: WireRange): Span | undefined {
 /**
  * `demand`'s ranges and the `fills` groups, each widened only as far as both must be to fit
  * `budget`, as the same arrays when nothing must. A gap between fills closes across `avoid`,
- * groups the fills leave out on purpose, only once every other gap has. A widened demand range
- * names its groups by time, as the demand's own do, at the most urgent policy among the ranges it
- * covers, so no group goes out later than one of them asked.
+ * sorted, disjoint groups the fills leave out on purpose, only once every other gap has. A
+ * widened demand range names its groups by time, as the demand's own do, at the most urgent
+ * policy among the ranges it covers, so no group goes out later than one of them asked.
  *
  * Throws when even one range per kind of start would not fit, which only a broadcast path or
  * track name filling the message leaves.
@@ -147,7 +147,10 @@ export function fit(
 	const runs = new Spans(
 		fills.map((run) => ({ ...run })),
 		budget,
-		(gap) => avoid.some((run) => run.start < gap.end && gap.start < run.end),
+		(gap) => {
+			const index = runsFrom(avoid, gap.start);
+			return index < avoid.length && avoid[index].start < gap.end;
+		},
 	);
 
 	// The other ranges have no time start, so no gap between them is measured: when even one span per

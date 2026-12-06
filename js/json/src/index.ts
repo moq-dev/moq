@@ -23,6 +23,7 @@
 
 export { deepEqual } from "./diff.ts";
 export { DuplicateKey, MissingSnapshot } from "./error.ts";
+export type { Schema } from "./schema.ts";
 /** Lossy latest-value JSON publishing. */
 export * as Snapshot from "./snapshot/index.ts";
 /** Lossless append-log JSON publishing. */

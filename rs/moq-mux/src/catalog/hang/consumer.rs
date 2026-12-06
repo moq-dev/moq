@@ -519,14 +519,13 @@ mod test {
 	fn a_lost_track_is_a_transport_error() {
 		let track = track_producer(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info());
 		let mut consumer: Consumer = Consumer::new(track.consume());
-		track
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.expect("catalog track should abort");
+		// The helper's broadcast is already gone, so the dropped track is unroutable.
+		drop(track);
 
 		assert!(matches!(
 			consumer.poll_next(&kio::Waiter::noop()),
 			Poll::Ready(Err(crate::Error::Moq(moq_net::Error::Stream(
-				moq_net::StreamError::Cancel
+				moq_net::StreamError::Unroutable
 			))))
 		));
 	}

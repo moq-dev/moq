@@ -10,24 +10,13 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, worker};
 use moq_net::frame::Frame;
 
 use std::net::UdpSocket;
 
 use moq_net::origin;
-use moq_uring::{Config, Error, Worker, quic, udp};
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring session test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-lite-05";
 const PAYLOAD: &[u8] = b"hello over io_uring";
@@ -39,7 +28,7 @@ fn timed() -> moq_net::track::Info {
 
 #[test]
 fn lite_session_over_the_worker() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("session") else { return };
 	let handle = worker.handle();
 
 	// The model and its origins, driven on a tokio thread (see module docs).
@@ -169,7 +158,7 @@ fn lite_session_over_the_worker() {
 /// shape (one socket per worker, every session on it).
 #[test]
 fn two_lite_sessions_share_the_server_socket() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("session") else { return };
 	let handle = worker.handle();
 
 	let (pub_origin, pub_driver) = origin::Producer::new(origin::Config::default());

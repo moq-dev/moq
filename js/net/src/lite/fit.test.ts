@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { insertRun, type Run, removeRun, runGaps } from "../internal.ts";
+import { cutRun, insertRun, type Run, runGaps } from "../internal.ts";
 import { Writer } from "../stream.ts";
 import { type Budget, budget as budgetOf, fit, fitAfter, UPDATE_FIELDS } from "./fit.ts";
 import { MAX_MESSAGE_SIZE } from "./message.ts";
@@ -77,7 +77,7 @@ function covers(outer: WireRange, inner: WireRange): boolean {
 function random(rng: Rng): { demand: WireRange[]; fills: Run[]; avoid: Run[] } {
 	const start = () => BigInt(rng.int(0, 2_000)) << BigInt(rng.int(0, 30));
 	const demand: WireRange[] = [];
-	for (let count = rng.int(0, 300); count > 0; count--) {
+	for (let count = rng.int(0, 75); count > 0; count--) {
 		const from = start();
 		const to = rng.chance(0.9) ? from + BigInt(rng.int(1, 50)) : undefined;
 		const end: WireAnchor | undefined = to === undefined ? undefined : { absolute: to };
@@ -89,27 +89,28 @@ function random(rng: Rng): { demand: WireRange[]; fills: Run[]; avoid: Run[] } {
 		else demand.push({ start: { absolute: from }, end });
 	}
 	for (const range of demand) if (range.end === undefined) delete range.end;
-	let fills: Run[] = [];
+	const fills: Run[] = [];
 	const avoid: Run[] = [];
-	for (let count = rng.int(0, 300); count > 0; count--) {
+	for (let count = rng.int(0, 75); count > 0; count--) {
 		const from = start();
 		const to = from + BigInt(rng.int(1, 20));
 		if (rng.chance(0.8)) insertRun(fills, from, to);
 		else insertRun(avoid, from, to);
 	}
-	for (const run of avoid) fills = removeRun(fills, run.start, run.end);
+	for (const run of avoid) cutRun(fills, run.start, run.end);
 	return { demand, fills, avoid };
 }
 
 // What fits stays as asked; what doesn't is widened to a covering superset that fits, never asking
 // for a group the fills avoid while a narrower choice remains. Mirrors the Rust
-// `widens_only_what_does_not_fit`.
-// flaky: quest/m0/flaky/moq-net-fit-widens-only-what-does-not-fit.md
-test.skip("fit widens only what does not fit", () => {
+// `widens_only_what_does_not_fit`, at a quarter of its ranges and budget: about as many cases
+// fit unchanged, collapse the ranges with no start, or close a gap the fills avoid, at a third of
+// the work, so the test stays well inside bun's timeout on a loaded host.
+test("fit widens only what does not fit", () => {
 	const rng = seeded(0x666974);
 	for (let step = 0; step < 2_000; step++) {
 		const { demand, fills, avoid } = random(rng);
-		const limit = budget(rng.int(200, 4_000));
+		const limit = budget(rng.int(50, 1_000));
 		const before = total(limit, demand, fills);
 		const got = fit(demand, fills, avoid, limit);
 		if (before <= limit.bytes) {

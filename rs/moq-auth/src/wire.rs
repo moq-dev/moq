@@ -322,8 +322,8 @@ impl Grants {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Grant {
-	#[serde(skip_serializing_if = "alias::Role::is_unset")]
-	publish: alias::Role,
+	#[serde(skip_serializing_if = "alias::Publish::is_unset")]
+	publish: alias::Publish,
 	#[serde(skip_serializing_if = "alias::Role::is_unset")]
 	subscribe: alias::Role,
 	#[serde(deserialize_with = "present")]
@@ -349,7 +349,7 @@ pub(crate) struct Grant {
 impl From<crate::Grant> for Grant {
 	fn from(grant: crate::Grant) -> Self {
 		Self {
-			publish: alias::Role(grant.publish),
+			publish: alias::Publish(grant.publish),
 			subscribe: alias::Role(grant.subscribe),
 			root: grant.root,
 			mounts: grant.mounts,
@@ -480,6 +480,93 @@ pub(crate) mod alias {
 	impl<'de> Deserialize<'de> for Role {
 		fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 			Access::deserialize_as::<List, D>(deserializer).map(Role)
+		}
+	}
+
+	/// A grant's publish role: a list, or an object when capped or excluding hidden paths,
+	/// so a relay before 0.22 still reads every grant that names neither.
+	#[derive(Default)]
+	pub(crate) struct Publish(pub(crate) crate::Publish);
+
+	impl Publish {
+		pub(crate) fn is_unset(&self) -> bool {
+			self.0.path.is_empty() && self.0.rate.is_none() && self.0.exclude_hidden.is_empty()
+		}
+	}
+
+	#[derive(Serialize)]
+	struct WrittenPublish<'a> {
+		path: Written<'a>,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		rate: Option<crate::Rate>,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		exclude_hidden: Option<Written<'a>>,
+	}
+
+	// Either of `rate` and `exclude_hidden` may be absent, but not both, so a misspelled one
+	// is refused rather than read as none, as `Access` refuses an object without its cap.
+	// Neither reads `null` as absent. The exclusions are spelled as the publish list is, so
+	// any wildcard but a subtree pattern is refused rather than excluding nothing.
+	#[derive(Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct ReadPublish {
+		path: List,
+		#[serde(default, deserialize_with = "present")]
+		rate: Option<crate::Rate>,
+		#[serde(default, deserialize_with = "present")]
+		exclude_hidden: Option<List>,
+	}
+
+	impl Serialize for Publish {
+		fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+			let publish = &self.0;
+			if publish.rate.is_none() && publish.exclude_hidden.is_empty() {
+				return Written(&publish.path).serialize(serializer);
+			}
+			WrittenPublish {
+				path: Written(&publish.path),
+				rate: publish.rate,
+				exclude_hidden: (!publish.exclude_hidden.is_empty()).then_some(Written(&publish.exclude_hidden)),
+			}
+			.serialize(serializer)
+		}
+	}
+
+	impl<'de> Deserialize<'de> for Publish {
+		fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+			use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+
+			// Dispatch on the shape, so a bad prefix or cap reports its own error rather
+			// than an untagged enum's "matched no variant".
+			struct Visitor;
+			impl<'de> serde::de::Visitor<'de> for Visitor {
+				type Value = Publish;
+
+				fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+					f.write_str(
+						"a list of path prefixes, or an object of a `path` list, a `rate`, and `exclude_hidden`",
+					)
+				}
+
+				fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Publish, A::Error> {
+					let List(path) = List::deserialize(SeqAccessDeserializer::new(seq))?;
+					Ok(Publish(crate::Publish::new(path)))
+				}
+
+				fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Publish, A::Error> {
+					let read = ReadPublish::deserialize(MapAccessDeserializer::new(map))?;
+					if read.rate.is_none() && read.exclude_hidden.is_none() {
+						return Err(serde::de::Error::custom(
+							"a publish object names a `rate` or `exclude_hidden`",
+						));
+					}
+					let publish = crate::Publish::new(read.path.0)
+						.with_rate(read.rate)
+						.with_exclude_hidden(read.exclude_hidden.map(|list| list.0).unwrap_or_default());
+					Ok(Publish(publish))
+				}
+			}
+			deserializer.deserialize_any(Visitor)
 		}
 	}
 

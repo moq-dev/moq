@@ -1,12 +1,12 @@
 import type { Effect } from "@moq/signals";
 import { fullscreenButton, settingsButton } from "@moq/ui";
 import * as DOM from "@moq/ui/dom";
-import type MoqWatch from "../../element";
-import type { UiState } from "../state";
-import { captionsButton } from "./captions-button";
-import { liveBadge } from "./live-badge";
-import { playPauseButton } from "./play-pause";
-import { volumeSlider } from "./volume-slider";
+import type MoqWatch from "../../element.ts";
+import type { UiState } from "../state.ts";
+import { captionsButton } from "./captions-button.ts";
+import { liveBadge } from "./live-badge.ts";
+import { playPauseButton } from "./play-pause.ts";
+import { volumeSlider } from "./volume-slider.ts";
 
 /** The bottom control bar: essentials on the left, settings + fullscreen on the right. */
 export function controlBar(parent: Effect, watch: MoqWatch, state: UiState, player: HTMLElement): HTMLElement {

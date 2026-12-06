@@ -608,7 +608,7 @@ class Model {
 		publisher.routes[slot] = undefined;
 		copy.serving.close();
 		for (const { writer } of copy.groups.values()) if (writer) hooks.abortGroup(writer, routeFailure());
-		copy.track.abort(routeFailure());
+		hooks.abortTrack(copy.track, routeFailure());
 		copy.broadcast.close();
 		if (publisher.live().length === 0) {
 			for (const reader of this.readers) {
@@ -1057,7 +1057,7 @@ class Model {
 		for (const identity of this.identities) {
 			for (const copy of identity.live()) {
 				copy.serving.close();
-				copy.track.abort(routeFailure());
+				hooks.abortTrack(copy.track, routeFailure());
 				copy.broadcast.close();
 			}
 		}

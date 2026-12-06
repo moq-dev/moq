@@ -3,9 +3,9 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Origin, Path, Time } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
-import * as Announce from "./announce";
-import { Broadcast } from "./broadcast";
-import type { AnnounceMode, SourceType } from "./element";
+import * as Announce from "./announce.ts";
+import { Broadcast } from "./broadcast.ts";
+import type { AnnounceMode, SourceType } from "./element.ts";
 
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 async function settle(times = 5): Promise<void> {
@@ -99,7 +99,9 @@ test("a subscriber arriving at announce time sees every rendition in its first c
 	const group = await subscriber.ordered().nextGroup();
 	// Reaching back over every group, the oldest is also the newest: nothing was published before it.
 	expect(group?.start).toBe((await subscriber.largest())?.group);
-	const catalog = (await group?.readJson()) as Catalog.Root;
+	const catalog = (await group
+		?.readFrame()
+		.then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload)))) as Catalog.Root;
 	expect(Object.keys(catalog.video?.renditions ?? {})).toEqual(["video"]);
 	expect(Object.keys(catalog.audio?.renditions ?? {})).toEqual(["audio"]);
 

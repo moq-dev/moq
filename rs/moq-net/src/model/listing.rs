@@ -21,9 +21,8 @@ use std::{
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hashlink::LinkedHashMap;
-
 use super::{BroadcastState, Consumer};
+use crate::model::{ordered::Ordered, slots::Slots};
 use crate::{Error, datagram, track};
 
 /// Which of a broadcast's two namespaces a listed track is in.
@@ -141,11 +140,11 @@ impl Owner {
 #[derive(Default)]
 pub(super) struct ListingState {
 	/// Every listed track, in the order it was listed.
-	live: LinkedHashMap<Key, Entry>,
+	live: Ordered<Key, Entry>,
 	/// The queue of every reader of the current answer.
-	readers: slab::Slab<kio::Shared<Queue>>,
+	readers: Slots<kio::Shared<Queue>>,
 	/// Each owner's reader, by its key in `readers`.
-	owners: HashMap<Owner, usize>,
+	owners: HashMap<Owner, u64>,
 	/// Whether a [`Lister`] exists. While one does, readers wait for its answer to sync.
 	lister: bool,
 	/// Whether the handler's answer has synced.
@@ -159,15 +158,18 @@ impl ListingState {
 	}
 
 	fn each(&self, mut f: impl FnMut(&mut Queue)) {
-		for (_, queue) in &self.readers {
+		for queue in self.readers.values() {
 			f(&mut queue.lock());
 		}
 	}
 
 	/// Start a reader with every listed track queued, ending `owner`'s older one.
-	fn read(&mut self, owner: Option<Owner>) -> (kio::Shared<Queue>, usize) {
-		let mut queue = Queue::default();
-		for (key, entry) in &self.live {
+	fn read(&mut self, owner: Option<Owner>) -> (kio::Shared<Queue>, u64) {
+		let mut queue = Queue {
+			pending: Ordered::with_capacity(self.live.len()),
+			..Default::default()
+		};
+		for (key, entry) in self.live.iter() {
 			queue.pending.insert(key.clone(), Pending::Add(entry.info.clone()));
 		}
 		if self.synced() {
@@ -175,14 +177,16 @@ impl ListingState {
 		}
 		let queue = kio::Shared::new(queue);
 		let key = self.readers.insert(queue.clone());
-		if let Some(older) = owner.and_then(|owner| self.owners.insert(owner, key)) {
-			self.readers.remove(older).lock().end = Some(Err(Error::Stream(crate::StreamError::Cancel)));
+		if let Some(older) = owner.and_then(|owner| self.owners.insert(owner, key))
+			&& let Some(older) = self.readers.remove(older)
+		{
+			older.lock().end = Some(Err(Error::Stream(crate::StreamError::Cancel)));
 		}
 		(queue, key)
 	}
 
-	fn release(&mut self, key: usize, owner: Option<Owner>, queue: &kio::Shared<Queue>) {
-		// A replaced or ended reader already left, and its key may be another's now.
+	fn release(&mut self, key: u64, owner: Option<Owner>, queue: &kio::Shared<Queue>) {
+		// A replaced or ended reader already left.
 		if !self.readers.get(key).is_some_and(|current| current.is_clone(queue)) {
 			return;
 		}
@@ -437,7 +441,7 @@ enum Pending {
 /// One reader's pending changes, keyed by kind and name in the order they happened.
 #[derive(Default)]
 pub(super) struct Queue {
-	pending: LinkedHashMap<Key, Pending>,
+	pending: Ordered<Key, Pending>,
 	sync: SyncPhase,
 	/// How the listing ended for this reader, once it did: its broadcast ended, or a newer
 	/// reader of the same owner replaced it.
@@ -571,7 +575,7 @@ fn removal((kind, name): Key, finished: bool) -> TracksEvent {
 pub struct Tracks {
 	broadcast: Consumer,
 	queue: kio::Shared<Queue>,
-	key: usize,
+	key: u64,
 	owner: Option<Owner>,
 }
 
@@ -607,7 +611,7 @@ impl Consumer {
 	/// Lists the tracks the producer created and any a session answers with, such as a
 	/// relay's copy listing its upstream's. A track served only on
 	/// request is never listed, and listing never requests one. Fails with
-	/// [`Error::Unroutable`] once the broadcast has ended.
+	/// [`StreamError::Unroutable`](crate::StreamError::Unroutable) once the broadcast has ended.
 	pub fn tracks(&self) -> Result<Tracks, Error> {
 		self.list(None)
 	}
@@ -623,7 +627,7 @@ impl Consumer {
 	fn list(&self, owner: Option<Owner>) -> Result<Tracks, Error> {
 		let mut state = self.state.lock();
 		if state.closing {
-			return Err(Error::Unroutable);
+			return Err(Error::Stream(crate::StreamError::Unroutable));
 		}
 		let (queue, key) = state.listing.read(owner);
 		drop(state);
@@ -1042,24 +1046,6 @@ mod tests {
 		assert_eq!(drain(&mut tracks), ["~d:b", "-b"]);
 	}
 
-	/// A listed track asked for again because its producer dropped while read is listed again
-	/// once its handler serves it.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_renewed_track_is_listed_again() {
-		let broadcast = Info::new().produce();
-		let mut requests = broadcast.requests();
-		let consumer = broadcast.consume();
-		let mut tracks = consumer.tracks().unwrap();
-		let track = broadcast.create_track("a", track::Info::timed()).unwrap();
-		let _reader = consumer.track("a").unwrap().subscribe(None).await.unwrap();
-		assert_eq!(drain(&mut tracks), ["synced", "+a"]);
-		drop(track);
-		assert_eq!(drain(&mut tracks), ["-a"]);
-		let _next = requests.assert_request().accept(track::Info::timed());
-		assert_eq!(drain(&mut tracks), ["+a"]);
-	}
-
 	/// Dropping a listed track's producer wakes a listing reader once the broadcast unlocks,
 	/// so an inline executor can look the broadcast up again from the wake.
 	#[test]
@@ -1074,28 +1060,6 @@ mod tests {
 		let waiter = reenter.waiter();
 		assert!(tracks.poll_next(&waiter).is_pending());
 		drop(track);
-		assert!(reenter.woken());
-	}
-
-	/// Accepting a renewal wakes a listing reader once the broadcast unlocks, so an inline
-	/// executor can look the broadcast up again from the wake.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn relisting_wakes_a_reader_after_unlocking() {
-		let broadcast = Info::new().produce();
-		let mut requests = broadcast.requests();
-		let consumer = broadcast.consume();
-		let mut tracks = consumer.tracks().unwrap();
-		let track = broadcast.create_track("a", track::Info::timed()).unwrap();
-		let _reader = consumer.track("a").unwrap().subscribe(None).await.unwrap();
-		drop(track);
-		let request = requests.assert_request();
-		assert_eq!(drain(&mut tracks), ["synced"]);
-
-		let reenter = Reenter::new(&consumer);
-		let waiter = reenter.waiter();
-		assert!(tracks.poll_next(&waiter).is_pending());
-		let _next = request.accept(track::Info::timed());
 		assert!(reenter.woken());
 	}
 
@@ -1321,40 +1285,6 @@ mod tests {
 		assert_eq!(drain(&mut tracks), NONE);
 	}
 
-	/// An abort handle ends a listed track the way its producer's abort does: unlisted, with
-	/// its name free for a new track.
-	#[test]
-	fn an_abort_handle_unlists_the_track_it_ends() {
-		let broadcast = Info::new().produce();
-		let a = broadcast.create_track("a", None).unwrap();
-		let handle = a.abort_handle();
-		let mut tracks = broadcast.consume().tracks().unwrap();
-		assert_eq!(drain(&mut tracks), ["+a", "synced"]);
-		assert!(!handle.is_closed());
-		handle.abort(Error::Stream(crate::StreamError::Cancel));
-		assert!(handle.is_closed());
-		assert_eq!(drain(&mut tracks), ["-a"]);
-		assert!(a.append_empty(crate::Timestamp::unscaled(0)).is_err());
-		let _again = broadcast.create_track("a", None).unwrap();
-		assert_eq!(drain(&mut tracks), ["+a"]);
-	}
-
-	/// An abort handle keeps no track open: once every producer dropped, the track closed and
-	/// the handle does nothing.
-	#[test]
-	fn an_abort_handle_keeps_no_dropped_track_alive() {
-		let broadcast = Info::new().produce();
-		let a = broadcast.create_track("a", None).unwrap();
-		let handle = a.abort_handle();
-		let mut tracks = broadcast.consume().tracks().unwrap();
-		assert_eq!(drain(&mut tracks), ["+a", "synced"]);
-		drop(a);
-		assert!(handle.is_closed());
-		assert_eq!(drain(&mut tracks), ["-a"]);
-		handle.abort(Error::Stream(crate::StreamError::Cancel));
-		assert_eq!(drain(&mut tracks), NONE);
-	}
-
 	#[test]
 	fn a_staged_track_is_listed_until_dropped_uncommitted() {
 		let broadcast = Info::new().produce();
@@ -1447,7 +1377,10 @@ mod tests {
 		let mut tracks = consumer.tracks().unwrap();
 		broadcast.close();
 		assert_eq!(drain(&mut tracks), ["end"]);
-		assert!(matches!(consumer.tracks(), Err(Error::Unroutable)));
+		assert!(matches!(
+			consumer.tracks(),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 	}
 
 	#[test]
@@ -1569,9 +1502,9 @@ mod tests {
 		drop(older);
 		let _b = broadcast.create_track("b", None).unwrap();
 		assert_eq!(drain(&mut newer), ["+b"]);
-		assert_eq!(broadcast.state.lock().listing.readers.len(), 2);
+		assert_eq!(broadcast.state.lock().listing.readers.values().count(), 2);
 		drop(newer);
-		assert_eq!(broadcast.state.lock().listing.readers.len(), 1);
+		assert_eq!(broadcast.state.lock().listing.readers.values().count(), 1);
 		assert!(
 			broadcast.state.lock().listing.owners.len() == 1,
 			"the stranger's entry stays"

@@ -134,7 +134,7 @@ async fn relay(version: moq_net::Version, javascript: Option<bool>) -> anyhow::R
 #[tokio::test]
 async fn max_age_relay_rust() {
 	for version in [
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",
@@ -147,10 +147,10 @@ async fn max_age_relay_rust() {
 }
 
 #[tokio::test]
-#[ignore = "requires Bun; run by just test max-age in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
 async fn max_age_relay_javascript() {
 	for version in [
-		"moq-lite-07-wip",
+		"moq-lite-07",
 		"moq-transport-18",
 		"moq-transport-22",
 		"moq-transport-23",

@@ -2,25 +2,14 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, worker};
 
 use std::net::UdpSocket;
 
 use moq_net::transport::poll::SendStream as _;
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 const PAYLOAD: usize = 512 * 1024;
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring echo test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
 
 async fn drain(recv: &mut quic::web::recv::Stream) -> Vec<u8> {
 	let mut out = Vec::new();
@@ -46,7 +35,7 @@ async fn write_finish(mut send: quic::web::send::Stream, mut buf: &[u8]) {
 
 #[test]
 fn echo_tokio_peer() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("echo") else { return };
 	let handle = worker.handle();
 	let certs = support::certs().expect("certificates");
 
@@ -70,7 +59,7 @@ fn echo_tokio_peer() {
 			.build()
 			.expect("runtime");
 		runtime.block_on(async move {
-			let request = web_transport_proto::ConnectRequest::new(
+			let request = moq_tokio::quic::web::ConnectRequest::new(
 				url::Url::parse(&format!("https://{addr}/echo")).expect("url"),
 			);
 			let session = crate::support::web_connect(request, Default::default())

@@ -19,40 +19,53 @@ pub struct TestRelay {
 	pub url: url::Url,
 }
 
-/// Bind a public test relay on ephemeral loopback ports without TOML or port probes.
+/// The [`Config`] [`test_relay`] starts: ephemeral loopback ports, a generated
+/// certificate, and public access to every path.
 ///
-/// It also accepts the work-in-progress moq-lite-07, for a client that opts in.
-/// It ignores SIGINT and SIGTERM, which reach every relay in a `cargo test`
-/// process, so a sibling test raising one cannot stop it; fire
-/// [`Relay::shutdown_trigger`] instead.
-pub async fn test_relay() -> anyhow::Result<TestRelay> {
+/// Adjust it, such as `stats.enabled = true`, then pass it to [`TestRelay::start`].
+pub fn test_config() -> Config {
 	let mut config = Config::default();
 	config.drain_timeout = Some(std::time::Duration::ZERO.into());
-	config.listen.bind = Some("127.0.0.1:0".parse()?);
-	config.listen.version = std::iter::once("moq-lite-07-wip".parse().map_err(anyhow::Error::msg)?)
-		.chain(moq_net::Versions::default().iter().copied())
-		.collect();
+	config.listen.bind = Some("127.0.0.1:0".parse().expect("valid address"));
 	config.listen.tls.generate = vec!["localhost".into()];
-	config.web.http.listen = Some("127.0.0.1:0".parse()?);
+	config.web.http.listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
 	config.auth.public = vec![moq_auth::Prefix::all()];
+	config
+}
 
-	let relay = Relay::load(config).await?.with_signals(false);
-	let quic = relay.quic_addr().context("relay has no QUIC listener")?;
-	let http = relay.web_addrs().http.expect("HTTP listener was configured");
-	let fingerprint = relay
-		.web()
-		.certificate_fingerprints()
-		.into_iter()
-		.next()
-		.ok_or_else(|| anyhow::anyhow!("test relay generated no certificate"))?;
-	let url = format!("https://{quic}/").parse()?;
-	Ok(TestRelay {
-		relay,
-		quic,
-		http,
-		fingerprint,
-		url,
-	})
+/// Bind a public test relay on ephemeral loopback ports without TOML or port probes.
+///
+/// It ignores SIGINT and SIGTERM, which reach every relay in a `cargo test`
+/// process, so a sibling test raising one cannot stop it; fire
+/// [`Relay::shutdown_trigger`] instead. Start from [`test_config`] with
+/// [`TestRelay::start`] to change the configuration.
+pub async fn test_relay() -> anyhow::Result<TestRelay> {
+	TestRelay::start(test_config()).await
+}
+
+impl TestRelay {
+	/// Load a relay from `config`, which must keep the QUIC and HTTP listeners and the
+	/// generated certificate that [`test_config`] sets. Stats it enables are read through
+	/// [`Relay::stats`].
+	pub async fn start(config: Config) -> anyhow::Result<Self> {
+		let relay = Relay::load(config).await?.with_signals(false);
+		let quic = relay.quic_addr().context("relay has no QUIC listener")?;
+		let http = relay.web_addrs().http.context("relay has no HTTP listener")?;
+		let fingerprint = relay
+			.web()
+			.certificate_fingerprints()
+			.into_iter()
+			.next()
+			.context("relay generated no certificate")?;
+		let url = format!("https://{quic}/").parse()?;
+		Ok(Self {
+			relay,
+			quic,
+			http,
+			fingerprint,
+			url,
+		})
+	}
 }
 
 #[cfg(test)]
@@ -80,5 +93,17 @@ mod tests {
 		assert_eq!(served.trim(), fixture.fingerprint);
 		trigger.start();
 		running.await.expect("run task").expect("run success");
+	}
+
+	#[tokio::test]
+	async fn config_enables_stats() {
+		moq_tokio::crypto::install_default();
+		let off = test_relay().await.expect("load test relay");
+		assert!(!off.relay.stats().registry().is_enabled());
+
+		let mut config = test_config();
+		config.stats.enabled = true;
+		let on = TestRelay::start(config).await.expect("load stats relay");
+		assert!(on.relay.stats().registry().is_enabled());
 	}
 }
