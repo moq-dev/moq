@@ -256,8 +256,8 @@ def sizes(directory):
 
 
 def video_quality(directory):
-    """Each video-quality row's mean and minimum VMAF and worst pop ratio, from its summary."""
-    rows = json.loads((directory / "summary.json").read_text())["rows"]
+    """Each video-quality row's mean and minimum VMAF and worst pop ratio, from run.py's rows.json."""
+    rows = json.loads((directory / "rows.json").read_text())["rows"]
     return checked(
         [
             {"name": f"video-quality/{row}/{column}", "unit": measurement_unit(column), "value": value(number)}

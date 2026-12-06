@@ -782,8 +782,6 @@ jobs:
         run: |
           nix develop --command just test video-quality --enforce --host ubuntu-24.04-arm \
             --report target/bench/video-quality ${PRIVATE:+"$PRIVATE"}
-          nix develop --command just gh benchmark-report video-quality \
-            target/bench/video-quality target/bench/video-quality/report.json
         shell: bash -leo pipefail {0}
         env:
           PRIVATE: ${{ github.ref != 'refs/heads/main' && '--no-private' || '' }}
@@ -793,9 +791,14 @@ jobs:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           # A passing run is kept too: budgets.json is measured from these nights.
           HARNESS_KEEP: 1
+      # The benchmark table records tonight's rows even when a budget breach fails the job.
+      - name: Convert video quality for the benchmark table
+        id: quality-table
+        if: ${{ !cancelled() && hashFiles('target/bench/video-quality/rows.json') != '' }}
+        run: nix develop --command just gh benchmark-report video-quality target/bench/video-quality target/bench/video-quality/report.json
       - name: Record benchmark outcome
         if: ${{ !cancelled() }}
-        run: nix develop --command just gh benchmark-report status "${{ steps.workload.outcome }}" target/bench/video-quality
+        run: nix develop --command just gh benchmark-report status "${{ steps.quality-table.outcome }}" target/bench/video-quality
       - name: Preserve results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -803,13 +806,19 @@ jobs:
           name: bench-video-quality
           path: target/bench/video-quality
           retention-days: 45
-      # Each row's per-frame and per-GoP report and its VMAF plot.
+      # Each row's per-frame and per-GoP report and its VMAF plot. Only reports and plots:
+      # a failed run leaves its clips' raw frames behind, and a private clip's must never
+      # reach this public artifact.
       - name: Keep the run
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: video-quality-run
-          path: ${{ runner.temp }}/moq-test-runs/
+          path: |
+            ${{ runner.temp }}/moq-test-runs/**/*.json
+            ${{ runner.temp }}/moq-test-runs/**/*.svg
+            ${{ runner.temp }}/moq-test-runs/**/*.md
+            ${{ runner.temp }}/moq-test-runs/**/*.log
           retention-days: 45
           if-no-files-found: ignore
 

@@ -16,11 +16,7 @@
 //! cargo run --release -p moq-transcode --features openh264 --example video-quality -- \
 //!     encode --input clip.y4m --output out/ --backend openh264
 //! ```
-#![expect(
-	clippy::disallowed_methods,
-	clippy::disallowed_types,
-	reason = "a harness tool reading files and the host clock"
-)]
+#![expect(clippy::disallowed_methods, reason = "a harness tool reading and writing files")]
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -38,6 +34,10 @@ const SOURCE_BITRATE_SCALE: u64 = 4;
 /// transcoder's shared decode gives up on a group superseded by a second of media, so
 /// pacing well inside that keeps every group, however slowly a rung encodes.
 const LEAD: f64 = 0.5;
+
+/// How long the source waits on a rung that makes no progress before the run fails,
+/// rather than feeding ahead and letting the rung lose groups.
+const STALL: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(usage_rs::Cli)]
 #[usage(bin = "video-quality", unknown_flags = "error", args_override_self = false)]
@@ -477,20 +477,21 @@ async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
 		labels.push(label);
 	}
 
-	// Feed the source no further ahead of the slowest rung than LEAD, and never slower
-	// than real time, so a rung that skips frames cannot stall it.
+	// Feed the source no further ahead of the slowest rung than LEAD, by the rungs'
+	// progress rather than the wall clock, so a slow runner loses no group and every run
+	// scores the same pictures. An encoder-skipped frame does not hold a rung back: the
+	// next picture it decodes, within LEAD, passes it.
 	let lead = (rate.as_f64() * LEAD).ceil() as u64;
-	let start = tokio::time::Instant::now();
 	let mut next = 0u64;
 	while let Some(picture) = input.next()? {
 		if let Some(behind) = next.checked_sub(lead) {
-			let due = start + std::time::Duration::from_micros(micros(next, rate));
-			for receiver in &mut progress {
-				tokio::select! {
-					// A reader that failed reports it when joined below.
-					_ = receiver.wait_for(|latest| latest.is_some_and(|latest| latest >= behind)) => {}
-					() = tokio::time::sleep_until(due) => {}
-				}
+			for (receiver, label) in progress.iter_mut().zip(labels.iter().skip(1)) {
+				// A reader that failed closes its channel and reports why when joined below.
+				let caught_up = receiver.wait_for(|latest| latest.is_some_and(|latest| latest >= behind));
+				tokio::time::timeout(STALL, caught_up)
+					.await
+					.with_context(|| format!("{label} decoded nothing past frame {behind} for {STALL:?}"))?
+					.ok();
 			}
 		}
 		let timestamp = moq_net::Timestamp::from_micros(micros(next, rate))?;

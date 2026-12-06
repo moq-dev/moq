@@ -261,7 +261,7 @@ class ReportTest(unittest.TestCase):
         )
 
     def test_video_quality_records_each_rows_grade(self):
-        (self.root / "summary.json").write_text(
+        (self.root / "rows.json").write_text(
             json.dumps(
                 {
                     "rows": {

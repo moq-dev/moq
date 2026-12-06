@@ -36,6 +36,12 @@ class Frames(unittest.TestCase):
         records = analyze.frames(coded, [0, 1, 3], [90.0, 91.0, 92.0], changes)
         self.assertEqual([record["index"] for record in records], [0, 1, 3])
 
+    def test_a_coded_frame_without_a_picture_fails(self):
+        coded = [{"index": i, "bytes": 10, "keyframe": i == 0} for i in range(3)]
+        changes = [{"source_change": None, "added_change": None}, {"source_change": 1.0, "added_change": 0.5}]
+        with self.assertRaises(ValueError):
+            analyze.frames(coded, [0, 2], [90.0, 92.0], changes)
+
     def test_mismatched_lengths_fail(self):
         coded = [{"index": 0, "bytes": 10, "keyframe": True}]
         with self.assertRaises(ValueError):
@@ -159,7 +165,7 @@ class Budget(unittest.TestCase):
             analyze.budget(nights),
             {
                 "floor": {"vmaf_mean": 91.4, "vmaf_min": 84.0},
-                "ceiling": {"vmaf_pop": 2.4, "flicker_pop": 0.7},
+                "ceiling": {"vmaf_pop": 2.3, "flicker_pop": 0.7},
             },
         )
 

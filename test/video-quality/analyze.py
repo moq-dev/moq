@@ -53,6 +53,10 @@ def frames(coded, decoded, vmaf, changes):
     if decoded != sorted(set(decoded)):
         raise ValueError("decoded frames are out of order or repeated")
     by_index = {frame["index"]: frame for frame in coded}
+    # An encoder-skipped frame has no coded record; a coded frame with no picture was lost.
+    lost = sorted(set(by_index) - set(decoded))
+    if lost:
+        raise ValueError(f"{len(lost)} coded frames decoded to no picture, first {lost[0]}")
     records = []
     for index, score, change in zip(decoded, vmaf, changes):
         frame = by_index.get(index)
@@ -170,11 +174,16 @@ def budget(nights):
     if not nights:
         raise ValueError("a budget needs at least one measured night")
     return {
-        "floor": {key: math.floor((min(n[key] for n in nights) - FLOOR_MARGIN[key]) * 10) / 10 for key in FLOORS},
+        "floor": {key: tenths(min(n[key] for n in nights) - FLOOR_MARGIN[key], math.floor) for key in FLOORS},
         "ceiling": {
-            key: math.ceil((max(n[key] for n in nights) * CEILING_SCALE + CEILING_SLACK) * 10) / 10 for key in CEILINGS
+            key: tenths(max(n[key] for n in nights) * CEILING_SCALE + CEILING_SLACK, math.ceil) for key in CEILINGS
         },
     }
+
+
+def tenths(value, direction):
+    """`value` rounded to 0.1 by `direction`, shedding float error first (2.0 * 1.1 + 0.1 is 2.3000000000000003)."""
+    return direction(round(value * 10, 9)) / 10
 
 
 def caught(numbers, budget):

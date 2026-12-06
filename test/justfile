@@ -188,7 +188,7 @@ audio-quality *args:
 # Score encoded and transcoded video against its source with VMAF.
 [positional-arguments]
 video-quality *args:
-    ./video-quality/run.sh "$@"
+    cd {{ quote(invocation_directory()) }} && {{ quote(source_directory() / "video-quality" / "run.sh") }} "$@"
 
 # Measure 22 push-to-talk presses on the browser defaults over an ideal local path.
 push-to-talk:

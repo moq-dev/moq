@@ -292,7 +292,10 @@ def grade(results, budgets, host):
         if result["step"]:
             # A negative control: the clean row's budget must catch the injected step.
             clean = row.removesuffix("+step")
-            if analyze.caught(result["summary"], rows.get(clean)):
+            if clean not in rows:
+                result["grade"] = f"no budget for {clean}"
+                failures.append(f"{row}: no budget for {clean} to catch the injected step")
+            elif analyze.caught(result["summary"], rows[clean]):
                 result["grade"] = "caught"
             else:
                 result["grade"] = "missed the injected step"
@@ -301,6 +304,13 @@ def grade(results, budgets, host):
         breaches = analyze.grade(result["summary"], rows.get(row))
         result["grade"] = "; ".join(breaches) if breaches else "ok"
         failures += [f"{row}: {breach}" for breach in breaches]
+    if rows is not None:
+        # The transcoder leaves out a rung whose encoder fails to open, so a budgeted
+        # rung of a transcode row that ran must be present to be graded at all.
+        ran = {row.rsplit("/", 1)[0] for row in results if row.startswith("transcode/")}
+        for row in rows:
+            if row.startswith("transcode/") and row.rsplit("/", 1)[0] in ran and row not in results:
+                failures.append(f"{row}: budgeted, but the transcoder produced no such rung")
     return failures
 
 
@@ -361,7 +371,8 @@ def bench(results, path):
         if not result["step"]
     }
     path.mkdir(parents=True, exist_ok=True)
-    (path / "summary.json").write_text(json.dumps({"rows": summary}, indent=2) + "\n")
+    # Not summary.json, which names the run directory's per-row summaries that --measure reads.
+    (path / "rows.json").write_text(json.dumps({"rows": summary}, indent=2) + "\n")
 
 
 def measure(summaries, host):
@@ -373,7 +384,10 @@ def measure(summaries, host):
     """
     nights = {}
     for path in summaries:
-        for row, result in json.loads(path.read_text()).items():
+        runs = json.loads(path.read_text())
+        if "rows" in runs:
+            raise SystemExit(f"{path} is a benchmark report; --measure reads a run directory's summary.json")
+        for row, result in runs.items():
             if not row.endswith("+step"):
                 nights.setdefault(row, []).append(result["summary"])
     budgets = json.loads(BUDGETS.read_text())
