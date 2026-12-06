@@ -157,9 +157,11 @@ cascade layer (Tailwind's utilities included), as the grid above does. Its
 measured playout target behind its fastest arrival, and a duration holds that
 much instead. The group then plays as late as its slowest member needs, so the
 faster ones wait for it. A faster member waits with its video still encoded,
-decoding each frame only within its own delay of its turn, so it holds no more
-decoded pictures than it would alone. Audio follows each member's clock as usual, so unmute
-the one you want to hear.
+decoding each frame only within its own delay of its turn, so once playing it
+holds no more decoded pictures than it would alone. On joining, a decoder that
+needs more input before its first picture may decode up to 16 frames early, so
+the first picture shows at once. Audio follows each member's clock as usual, so
+unmute the one you want to hear.
 
 A member that would have to wait longer than `cap` (10 s by default) to stay in
 step plays alone instead, at its own delay, and carries an `out-of-sync`
