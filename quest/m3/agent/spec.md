@@ -10,6 +10,18 @@ and cross-language JSON parity fixtures for Rust and TypeScript.
 
 ## Plan
 
+Decided 2026-12-06 (maintainer):
+
+- At barge-in, drop the outgoing audio producer without finishing it and
+  remove its rendition from `catalog.json`. Publish the successor
+  `<name>-<n>` only when its first audio is ready. Re-anchor its PTS to
+  the current media time.
+- A declared end or a finished track drains. Withdrawing unfinished
+  audio discards its queued samples. Watch keeps its audio graph warm
+  and re-anchors when a coalesced catalog skips straight to the successor.
+  Native CLI playback keeps following the broadcast after the cut.
+- The Hang rendition lifecycle supplies the interruption signal.
+
 Decided 2026-11-27 (maintainer, `/quest-plan`):
 
 - ✅ Layer directly on `hang` broadcasts and `catalog.json` via a new
