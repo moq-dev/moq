@@ -4316,9 +4316,7 @@ mod tests {
 		let mut consumer = Consumer::new(consumer_track, Wire::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, &[ts(0), ts(10_000)]);
-		track
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
-			.unwrap();
+		drop(track);
 
 		// The groups already here drain before the track's error, as in JS.
 		let mut frames = Vec::new();

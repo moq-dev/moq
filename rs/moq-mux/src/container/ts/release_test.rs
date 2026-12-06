@@ -136,8 +136,8 @@ enum Ending {
 	Finish,
 	/// Silent, as a killed publisher whose route lingers until its session times out.
 	Silent,
-	/// Gone with this error, its route withdrawn, as a relay's lost upstream.
-	Abort(moq_net::Error),
+	/// Dropped unfinished, its route withdrawn, as a relay's lost upstream.
+	Drop,
 }
 
 /// [`republish`] onto the route `options` names at `live` on `origin`, ending as `ending` says.
@@ -217,9 +217,9 @@ fn publish(
 				let _track = track;
 				std::future::pending::<()>().await
 			}
-			Ending::Abort(err) => {
-				track.abort(err.clone()).unwrap();
-				catalog.abort(err);
+			Ending::Drop => {
+				drop(track);
+				drop(catalog);
 			}
 		}
 	});
@@ -593,10 +593,8 @@ async fn a_withdrawn_stitch_target_does_not_discard_old_runs() {
 			.unwrap();
 		kio::clock::sleep(Duration::from_millis(10)).await;
 		second.withdraw();
-		track
-			.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
-			.unwrap();
-		catalog.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+		drop(track);
+		drop(catalog);
 	};
 	let read = async {
 		let mut packets = Vec::new();
@@ -1385,7 +1383,7 @@ async fn an_unstitched_release_stays_on_the_identity_it_started_on() {
 #[tokio::test(start_paused = true)]
 async fn the_same_identity_returning_resumes_the_release() {
 	let identity = moq_net::Identity::random();
-	let gone = Ending::Abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+	let gone = Ending::Drop;
 	let (released, end, head, tail) = follow(identity.clone(), gone, Restart::new(identity), false).await;
 	assert_paced(&released, &[&head, &tail]);
 	assert!(matches!(end, Some(Ok(()))), "the return's finish ends it: {end:?}");
@@ -1398,7 +1396,7 @@ async fn the_same_identity_returning_resumes_the_release() {
 #[tokio::test(start_paused = true)]
 async fn the_same_identity_returning_carries_on_within_the_group_it_was_reading() {
 	let identity = moq_net::Identity::random();
-	let gone = Ending::Abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+	let gone = Ending::Drop;
 	let again = Restart {
 		identity: identity.clone(),
 		after: Duration::from_millis(300),

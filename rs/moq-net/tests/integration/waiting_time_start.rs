@@ -69,7 +69,7 @@ impl Fixture {
 		broadcast.announce().unwrap();
 		let requests = track.requests();
 		let serving = kio::clock::sim::spawn(async move {
-			while let Ok(fill) = requests.requested_fill().await {
+			while let Ok(Some(fill)) = requests.requested_fill().await {
 				if (fill.start().group..fill.end()).contains(&FILLED)
 					&& let Ok(Some(group)) = fill.accept(FILLED, None)
 				{
@@ -243,7 +243,7 @@ async fn a_looked_up_time_start_reads_before_a_held_later_group() {
 	// The handler creates the live group too, above the history it still serves.
 	let writer = requests.clone();
 	let serving = kio::clock::sim::spawn(async move {
-		while let Ok(fill) = requests.requested_fill().await {
+		while let Ok(Some(fill)) = requests.requested_fill().await {
 			if (fill.start().group..fill.end()).contains(&10)
 				&& let Ok(Some(group)) = fill.accept(10, None)
 			{

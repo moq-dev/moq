@@ -8,12 +8,13 @@ const PRIORITY: i8 = i8::MIN;
 
 /// A compressed snapshot track, written only while someone subscribes.
 pub struct Writer<T> {
-	/// `None` once a write failed and closed it, or it finished.
+	/// `None` once a write failed and dropped it, or it finished.
 	track: Option<moq_json::snapshot::Producer<T>>,
 
 	/// The track the snapshot producer writes, for its newest group. The track is scale-less, so a
-	/// write names a key: one past the newest group, where a snapshot opens the next one.
-	inner: moq_net::track::Producer,
+	/// write names a key: one past the newest group, where a snapshot opens the next one. Kept
+	/// past a finish for late subscribers; `None` once [`Self::close`] dropped it.
+	inner: Option<moq_net::track::Producer>,
 }
 
 impl<T: serde::Serialize> Writer<T> {
@@ -30,7 +31,7 @@ impl<T: serde::Serialize> Writer<T> {
 			.ok_or_else(|| hang::Error::Duplicate(name.to_owned()))?;
 		Ok(Self {
 			track: Some(moq_json::snapshot::Producer::new(track.clone(), Default::default())),
-			inner: track,
+			inner: Some(track),
 		})
 	}
 
@@ -45,8 +46,8 @@ impl<T: serde::Serialize> Writer<T> {
 		}
 	}
 
-	/// Publish `value`. A track that refuses a write would refuse every later one, so it is closed
-	/// with the cause, which its subscribers then read, and reported once.
+	/// Publish `value`. A track that refuses a write would refuse every later one, so it is
+	/// dropped, and the cause reported once.
 	///
 	/// Also restates the value in a fresh group when a joiner wants one. Reports are written every
 	/// interval, so checking here answers a joiner within one without a task of its own.
@@ -60,14 +61,13 @@ impl<T: serde::Serialize> Writer<T> {
 		};
 		let next = self
 			.inner
-			.largest()
+			.as_ref()
+			.and_then(|inner| inner.largest())
 			.map_or(0, |largest| largest.group.saturating_add(1));
 		let at = moq_net::Timestamp::unscaled(next);
 		if let Err(err) = refreshed.and_then(|()| track.update(value, at)) {
-			tracing::warn!(%err, "a report track failed; closing it");
-			if let Some(track) = self.track.take() {
-				let _ = track.abort(moq_net::Error::Transport(err.to_string()));
-			}
+			tracing::warn!(%err, "a report track failed; dropping it");
+			self.close();
 		}
 	}
 
@@ -81,11 +81,10 @@ impl<T: serde::Serialize> Writer<T> {
 		}
 	}
 
-	/// Close the track with `err`, so subscribers read why the report ended.
-	fn abort(&mut self, err: moq_net::Error) {
-		if let Some(track) = self.track.take() {
-			let _ = track.abort(err);
-		}
+	/// Drop the track unfinished, both handles included, so it ends rather than staying open.
+	fn close(&mut self) {
+		self.track = None;
+		self.inner = None;
 	}
 }
 
@@ -146,9 +145,9 @@ impl<X: serde::Serialize + Default> Stats<X> {
 		self.tracks.write(&self.snapshot(transport, ext));
 		self.tracks.finish();
 	}
-	/// End the track with the import's failure, as its media tracks end.
-	pub fn abort(&mut self, err: moq_net::Error) {
-		self.tracks.abort(err);
+	/// Drop the track unfinished, as dropping this does, for the catalog that shares it.
+	pub(crate) fn close(&mut self) {
+		self.tracks.close();
 	}
 }
 
@@ -213,8 +212,8 @@ impl Session {
 		self.writer.lock().unwrap().finish(transport, ());
 	}
 
-	pub(crate) fn abort(&self, err: moq_net::Error) {
-		self.writer.lock().unwrap().abort(err);
+	pub(crate) fn close(&self) {
+		self.writer.lock().unwrap().close();
 	}
 }
 

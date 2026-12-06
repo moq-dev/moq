@@ -254,9 +254,9 @@ impl super::WeakEntry for Weak {
 
 /// Writes datagrams to a datagram track.
 ///
-/// Clones share the track. The track ends on [`Self::finish`],
-/// [`Self::abort`], or the last producer dropping, which consumers see as
-/// [`Error::Dropped`].
+/// Clones share the track. The track ends on [`Self::finish`], or the last producer dropping,
+/// which consumers see as [`Error::Dropped`], or [`StreamError::Unroutable`](crate::StreamError::Unroutable) once its broadcast
+/// closed.
 pub struct Producer {
 	name: Arc<str>,
 	info: Info,
@@ -264,6 +264,9 @@ pub struct Producer {
 	stats: stats::Scope,
 	// The value `poll_priority_changed` last returned, or `None` before it returned any.
 	prev: Option<Option<i8>>,
+	// The broadcast the track was created or requested in, whose closing ends a track still
+	// read when its last producer drops with `Unroutable`.
+	home: Option<broadcast::Home>,
 }
 
 impl Producer {
@@ -279,11 +282,18 @@ impl Producer {
 			state: kio::Shared::new(state),
 			stats: stats::Scope::default(),
 			prev: None,
+			home: None,
 		}
 	}
 
 	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {
 		self.stats = scope;
+		self
+	}
+
+	/// Tie the track to `home`, the broadcast it was created in.
+	pub(super) fn homed(mut self, home: broadcast::Home) -> Self {
+		self.home = Some(home);
 		self
 	}
 
@@ -357,8 +367,10 @@ impl Producer {
 		drop(unlist);
 	}
 
-	/// End the track with an error.
-	pub fn abort(self, err: Error) {
+	/// End the track with an error, for a session or relay resetting it on the wire.
+	///
+	/// Publishers stop a track by dropping it instead, which carries no error.
+	pub(crate) fn abort(self, err: Error) {
 		let unlist = self.state.lock().end(Err(err));
 		drop(unlist);
 	}
@@ -433,16 +445,23 @@ impl Clone for Producer {
 			state: self.state.clone(),
 			stats: self.stats.clone(),
 			prev: None,
+			home: self.home.clone(),
 		}
 	}
 }
 
 impl Drop for Producer {
 	fn drop(&mut self) {
+		// Read before the track's lock, which the broadcast's precedes. A broadcast that went
+		// offline sends a reader to another route rather than leaving it on a dropped producer.
+		let err = match self.home.as_ref().is_some_and(|home| home.closing()) {
+			true => Error::Stream(crate::StreamError::Unroutable),
+			false => Error::Dropped,
+		};
 		let mut state = self.state.lock();
 		state.producers -= 1;
 		if state.producers == 0 {
-			let unlist = state.end(Err(Error::Dropped));
+			let unlist = state.end(Err(err));
 			drop(state);
 			drop(unlist);
 		}
@@ -456,17 +475,27 @@ impl Drop for Producer {
 /// Dropping it rejects it with [`Error::Dropped`].
 pub struct Request {
 	producer: Producer,
+	// Handed to the producer once accepted: a request is dropped under its broadcast's lock,
+	// where its producer must not read the broadcast.
+	home: Option<broadcast::Home>,
 }
 
 impl Request {
 	pub(super) fn new(name: Arc<str>) -> Self {
 		Self {
 			producer: Producer::new(name, None),
+			home: None,
 		}
 	}
 
 	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {
 		self.producer = self.producer.with_stats(scope);
+		self
+	}
+
+	/// Tie the track to `home`, the broadcast it was requested in, once accepted.
+	pub(super) fn homed(mut self, home: broadcast::Home) -> Self {
+		self.home = Some(home);
 		self
 	}
 
@@ -506,6 +535,7 @@ impl Request {
 		let mut producer = self.producer;
 		producer.state.lock().info = Some(info);
 		producer.info = info;
+		producer.home = self.home;
 		producer
 	}
 

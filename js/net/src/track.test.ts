@@ -845,7 +845,7 @@ test("a refresh ends with the group or the track", async () => {
 	expect(answered).toEqual({ done: true, error: undefined });
 
 	const closed = watch(subscriber.refresh());
-	producer.abort(new Error("gone"));
+	hooks.abortTrack(producer, new Error("gone"));
 	await flush();
 	expect(closed.error).toEqual(new Error("gone"));
 	// A refresh asked after the close rejects too rather than waiting forever.
@@ -3277,7 +3277,7 @@ test("aborting the track ends a replaced group a reader holds", async () => {
 	expect((await draining?.readFrame())?.payload).toBeDefined();
 
 	hooks.createEmpty(producer, 7n).finish();
-	producer.abort(new Error("gone"));
+	hooks.abortTrack(producer, new Error("gone"));
 	await expect(draining?.readFrame()).rejects.toThrow("gone");
 });
 
@@ -3416,7 +3416,7 @@ test("end is group 0 for an empty track and undefined after an abort", async () 
 
 	const aborted = new TrackProducer("test");
 	const abortedTrack = aborted.subscribe();
-	aborted.abort(new Error("boom"));
+	hooks.abortTrack(aborted, new Error("boom"));
 	expect(hooks.subscriberEnd(abortedTrack)).toBeUndefined();
 });
 
@@ -3862,7 +3862,7 @@ for (const ordered of [false, true]) {
 			expect(track.closed.peek()).toBeUndefined();
 
 			const aborted = new Error("cut off");
-			producer.abort(aborted);
+			hooks.abortTrack(producer, aborted);
 			await expect(receive()).rejects.toThrow("cut off");
 			await expect(received?.readFrame().then(frameText) ?? Promise.resolve()).rejects.toThrow("cut off");
 		} finally {
@@ -3876,7 +3876,7 @@ for (const ordered of [false, true]) {
 test("finished rejects when the track aborts or closes without an end", async () => {
 	const aborted = new TrackProducer("test");
 	const pending = aborted.subscribe().finished();
-	aborted.abort(new Error("boom"));
+	hooks.abortTrack(aborted, new Error("boom"));
 	await expect(pending).rejects.toThrow("boom");
 
 	const producer = new TrackProducer("test");
@@ -4019,7 +4019,7 @@ test("an abort keeps finished groups for a slow reader, then reports it", async 
 	}
 	hooks.appendNext(producer).writeFrame(textFrame("open", Timestamp.fromMillis(2)));
 	const boom = new Error("boom");
-	producer.abort(boom);
+	hooks.abortTrack(producer, boom);
 
 	for (const next of [() => arrival.recvGroup(), () => ordered.nextGroup()]) {
 		for (let i = 0; i < 2; i++) {
@@ -4044,7 +4044,7 @@ test("an abort after the declared end settles ends clean", async () => {
 		group.finish();
 	}
 	producer.finishAt({ group: 2n, frame: 0 });
-	producer.abort(new Error("boom"));
+	hooks.abortTrack(producer, new Error("boom"));
 
 	for (const next of [() => arrival.recvGroup(), () => ordered.nextGroup()]) {
 		expect((await next())?.start).toBe(0n);
@@ -4063,7 +4063,7 @@ test("a settled end survives a late group and an abort", async () => {
 	expect(producer.closed.peek()).toBeNull();
 
 	hooks.createEmpty(producer, 4n);
-	producer.abort(new Error("boom"));
+	hooks.abortTrack(producer, new Error("boom"));
 	expect(producer.closed.peek()).toBeNull();
 	expect((await subscriber.recvGroup())?.start).toBe(5n);
 	// The abort cut nothing the end promised, so the subscriber ends cleanly.
@@ -4108,7 +4108,7 @@ test("a group aborted before the end is declared still holds it once reclaimed",
 	await settle();
 	expect(producer.closed.peek()).toBeUndefined();
 	const abort = new Error("boom");
-	producer.abort(abort);
+	hooks.abortTrack(producer, abort);
 	expect(producer.closed.peek()).toBe(abort);
 });
 
@@ -4141,7 +4141,7 @@ test("a resolved cut releases the end", async () => {
 				else requests.dropGroups(0n, 1n);
 				await settle();
 				expect([resolve, reclaimed, producer.closed.peek()]).toEqual([resolve, reclaimed, null]);
-				producer.abort(new Error("boom"));
+				hooks.abortTrack(producer, new Error("boom"));
 				expect(producer.closed.peek()).toBeNull();
 				requests.close();
 			} finally {
@@ -4191,7 +4191,7 @@ test("a refill short of frame zero leaves the cut", async () => {
 	await settle();
 	expect(producer.closed.peek()).toBeUndefined();
 	const abort = new Error("boom");
-	producer.abort(abort);
+	hooks.abortTrack(producer, abort);
 	expect(producer.closed.peek()).toBe(abort);
 });
 
@@ -4218,7 +4218,7 @@ test("a refill reaching a mid-group end resolves the cut", async () => {
 		}
 		expect(producer.closed.peek()).toBeUndefined();
 		const abort = new Error("boom");
-		producer.abort(abort);
+		hooks.abortTrack(producer, abort);
 		expect(producer.closed.peek()).toBe(abort);
 	}
 });
@@ -4251,7 +4251,7 @@ test("closed reports an abort before the end settles", () => {
 	hooks.appendNext(producer).writeFrame(textFrame("open"));
 	producer.finish();
 	const abort = new Error("boom");
-	producer.abort(abort);
+	hooks.abortTrack(producer, abort);
 	expect(producer.closed.peek()).toBe(abort);
 });
 
@@ -4273,7 +4273,7 @@ test("an ended track's buffered groups age out for a stale subscriber", async ()
 			const group = hooks.appendNext(producer);
 			group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(group.start))));
 			group.finish();
-			if (abort) producer.abort(abort);
+			if (abort) hooks.abortTrack(producer, abort);
 			else {
 				producer.finish();
 				producer.close();
@@ -4298,7 +4298,7 @@ test("an abort leaves a group already taken readable, then reports the abort", a
 	hooks.appendNext(producer).writeFrame(textFrame("held"));
 	const held = [await arrival.recvGroup(), await ordered.nextGroup()];
 	const boom = new Error("boom");
-	producer.abort(boom);
+	hooks.abortTrack(producer, boom);
 
 	for (const group of held) {
 		expect(group?.start).toBe(0n);
@@ -5648,7 +5648,7 @@ test("an abort errors a pending tail short of a group", async () => {
 	const next = reader.recvGroup();
 	expect(await settled(next)).toBe(false);
 
-	producer.abort(new Error("dropped"));
+	hooks.abortTrack(producer, new Error("dropped"));
 	await expect(next).rejects.toThrow("dropped");
 });
 
@@ -5656,7 +5656,7 @@ test("an abort after a full tail ends cleanly", async () => {
 	const { producer, reader, write } = pendingTail(2n);
 	write(1n);
 	write(0n);
-	producer.abort(new Error("dropped"));
+	hooks.abortTrack(producer, new Error("dropped"));
 	expect((await reader.recvGroup())?.start).toBe(1n);
 	expect((await reader.recvGroup())?.start).toBe(0n);
 	expect(await reader.recvGroup()).toBeUndefined();
@@ -5682,7 +5682,7 @@ for (const [waited, clean] of [
 		expect(await settled(next)).toBe(false);
 
 		clock.set(waited);
-		producer.abort(new Error("dropped"));
+		hooks.abortTrack(producer, new Error("dropped"));
 		if (clean) expect(await next).toBeUndefined();
 		else await expect(next).rejects.toThrow("dropped");
 	});
@@ -5718,7 +5718,7 @@ for (const abort of [false, true]) {
 		expect(await settled(next)).toBe(false);
 
 		hooks.dropTrackGroups(producer, 0n, 2n, { reason: "drop" });
-		if (abort) producer.abort(new Error("dropped"));
+		if (abort) hooks.abortTrack(producer, new Error("dropped"));
 		expect(await next).toBeUndefined();
 		if (abort) expect(await reader.closed).toBeNull();
 		else expect(reader.closed.peek()).toBeUndefined();

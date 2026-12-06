@@ -65,9 +65,7 @@ export const JOIN: Net.Clock.Duration;
 export namespace Legacy {
 	export { BufferedRange };
 	export { BufferedRanges };
-	export interface Finished {
-		abort(err: Error): void;
-	}
+	export interface Finished {}
 	export class Format implements Format_1 {
 		constructor(config: AudioConfig | VideoConfig | "audio" | "video" | "data");
 		decode(frame: Uint8Array): Frame[];
@@ -78,7 +76,7 @@ export namespace Legacy {
 	export { Frame };
 	export class Producer {
 		constructor(track: Net.Track.Producer, format: Legacy.Format);
-		abort(err: Error): void;
+		close(): void;
 		cut(end?: Net.Clock.Duration): void;
 		discontinuity(endpoint?: Net.Clock.Duration): void;
 		encode(data: Uint8Array | Legacy.Source, pts: Net.Clock.Duration, keyframe: boolean): void;

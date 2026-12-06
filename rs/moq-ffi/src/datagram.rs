@@ -92,17 +92,15 @@ impl MoqDatagramProducer {
 }
 
 impl Child for MoqDatagramProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		if let Ok(producer) = self.inner.take(|_| Ok(())) {
-			producer.abort(err);
-		}
+		drop(self.inner.take(|_| Ok(())));
 	}
 }
 
 impl Drop for MoqDatagramProducer {
 	fn drop(&mut self) {
-		Child::abort(self, moq_net::Error::Dropped);
+		Child::close(self);
 	}
 }
 
@@ -179,13 +177,11 @@ impl MoqDatagramProducer {
 		Ok(())
 	}
 
-	/// Abort the track with an application error, discarding unread datagrams.
-	pub fn abort(&self, error_code: u16) -> Result<(), MoqError> {
-		let _guard = crate::ffi::enter();
-		self.inner
-			.take(|_| Ok(()))?
-			.abort(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
-		Ok(())
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector: readers end with `Dropped`. Later calls fail with `Closed`;
+	/// closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
 	}
 }
 

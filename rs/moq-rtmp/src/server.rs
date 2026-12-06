@@ -639,12 +639,9 @@ impl<S: Stream> Publish<S> {
 			}
 			// The connection dropped without unpublishing: flush, then close at once.
 			Ok(End::Disconnected) => publisher.close()?,
-			// The pump failed (e.g. the client went silent): abort with the real cause so
-			// subscribers see it instead of a bare drop's Error::Dropped.
-			Err(err) => {
-				publisher.abort(moq_net::Error::Transport(err.to_string()));
-				return Err(crate::Error::session(err));
-			}
+			// The pump failed (e.g. the client went silent): returning drops the publisher's
+			// tracks unfinished.
+			Err(err) => return Err(crate::Error::session(err)),
 		}
 		Ok(())
 	}
@@ -1590,17 +1587,6 @@ impl Publisher {
 		self.route.broadcast().close();
 		Ok(())
 	}
-
-	/// Abort the published tracks with `err` so subscribers see the real cause
-	/// (the client disconnected, a protocol error) rather than a generic
-	/// `Error::Dropped` from the importer being dropped.
-	///
-	/// Consumes the publisher and closes the broadcast.
-	fn abort(self, err: moq_net::Error) {
-		self.catalog.abort(err.clone());
-		self.importer.abort(err);
-		self.route.broadcast().close();
-	}
 }
 
 #[cfg(test)]
@@ -1650,7 +1636,7 @@ mod tests {
 			.is_err()
 		);
 		assert_eq!(start.elapsed(), PUBLISH_IDLE_TIMEOUT);
-		publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		drop(publisher);
 	}
 
 	/// A viewer waiting for its broadcast that floods input owing replies, without reading
@@ -1775,7 +1761,7 @@ mod tests {
 			"127.0.0.1:1935".parse().unwrap(),
 		)
 		.await;
-		publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		drop(publisher);
 		assert!(result.is_err(), "a restarted timestamp domain kept publishing");
 	}
 
@@ -2481,7 +2467,7 @@ mod tests {
 		assert!(video && body.starts_with(&[0x27, 0x01]), "{body:?}");
 		assert!(body.ends_with(OLD_DELTA), "the play left its identity: {body:?}");
 
-		old.abort(moq_net::Error::Transport("connection lost".into()));
+		drop(old);
 		drop(old_catalog);
 		drop(old_route);
 		let played = kio::clock::timeout(Duration::from_secs(5), played)

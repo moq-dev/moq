@@ -178,17 +178,6 @@ impl Publisher {
 		span.in_scope(|| log.finish(&stats));
 		Ok(moq_mux::Linger::new(broadcasts, ended, linger))
 	}
-
-	/// Abort the published tracks with `err` so subscribers see the real cause
-	/// (the SRT caller dropped, a demux error) rather than a generic `Error::Dropped`.
-	///
-	/// Consumes the publisher and closes the broadcasts.
-	pub fn abort(self, err: moq_net::Error) {
-		match self.importer {
-			Importer::One(republish) => republish.abort(err),
-			Importer::All(programs) => programs.abort(err),
-		}
-	}
 }
 
 /// The least delay an egress muxes at, `moq export ts`'s default: the send-ahead that fills a

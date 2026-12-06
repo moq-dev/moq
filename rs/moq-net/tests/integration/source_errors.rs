@@ -158,11 +158,11 @@ async fn track_in_flight_through_a_dead_upstream_is_unroutable() {
 	}
 }
 
-/// #4349: the broadcast is withdrawn under an active subscription, then its track fails
-/// with a specific error. The withdrawal does not disturb the subscription, which ends
-/// with that error.
+/// #4349: the broadcast is withdrawn under an active subscription, then its publisher drops
+/// the track unfinished. The withdrawal does not disturb the subscription, which ends with
+/// the drop rather than the withdrawal.
 #[kio::test]
-async fn withdrawn_broadcast_keeps_the_source_error() {
+async fn withdrawn_broadcast_keeps_the_source_end() {
 	for version in VERSIONS {
 		let setup = relayed(version).await;
 		let track = setup.broadcast.broadcast().create_track("video", timed()).unwrap();
@@ -176,14 +176,14 @@ async fn withdrawn_broadcast_keeps_the_source_error() {
 			.unwrap();
 		setup.broadcast.withdraw();
 		kio::clock::sleep(Duration::from_secs(1)).await;
-		track.abort(Error::Stream(StreamError::App(7))).unwrap();
+		drop(track);
 		let result = kio::clock::timeout(TIMEOUT, async {
 			while sub.recv_group().await?.is_some() {}
 			Ok(())
 		})
 		.await
 		.expect("track end hung");
-		assert_ended(result, StreamError::App(7), version);
+		assert_ended(result, StreamError::Internal, version);
 	}
 }
 

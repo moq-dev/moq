@@ -313,11 +313,10 @@ mod tests {
 		assert_eq!(hosts, ["203.0.113.1 5000".to_string(), format!("2001:db8::1 {bound}")]);
 	}
 
-	/// A session that ends without a DELETE, here one that never connects, ends its tracks
-	/// with the transport cause, so a reader sees the publisher go rather than a producer
-	/// dropped unfinished.
+	/// A session that ends without a DELETE, here one that never connects, drops its tracks
+	/// unfinished rather than ending them cleanly.
 	#[tokio::test(start_paused = true)]
-	async fn a_session_ending_without_a_delete_ends_its_tracks() {
+	async fn a_session_ending_without_a_delete_drops_its_tracks() {
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
 			.await
 			.unwrap();
@@ -345,7 +344,7 @@ mod tests {
 				end => break end.map(|_| ()),
 			}
 		};
-		assert!(matches!(end, Err(moq_net::Error::Transport(_))), "{end:?}");
+		assert!(matches!(end, Err(moq_net::Error::Dropped)), "{end:?}");
 	}
 
 	/// An encoder reconnecting to the same broadcast while its stale session is still

@@ -214,13 +214,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 	};
 
 	// A stop is a publisher leaving on purpose: finish every track before the producers go.
-	// After a failure, abort each with its cause rather than drop it unfinished.
+	// After a failure, drop each unfinished.
 	for track in tracks.drain(..) {
-		// Fails only once the track already ended, which is all either wants.
-		let _ = match &result {
-			Ok(()) => track.finish().map(drop),
-			Err(err) => track.abort(moq_net::Error::Transport(format!("{err:#}"))),
-		};
+		if result.is_ok() {
+			// Fails only once the track already ended, which is all a stop wants.
+			let _ = track.finish();
+		}
 	}
 	// End the session with a close rather than leaving the relay to wait out its idle
 	// timeout, so a stopped publisher is a source ending now.

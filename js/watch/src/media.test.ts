@@ -3,6 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
 import { Effect, Once, Signal } from "@moq/signals";
+import { hooks } from "../../net/src/internal.ts";
 import { nextMedia, subscribeMedia } from "./media.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
@@ -69,7 +70,7 @@ for (const end of [
 		const consumer = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 		try {
 			const pending = nextMedia(consumer, new AbortController().signal);
-			track.abort(end);
+			hooks.abortTrack(track, end);
 			if (end instanceof Moq.Errors.Stream) expect(await pending).toBeUndefined();
 			else await expect(pending).rejects.toBe(end);
 		} finally {

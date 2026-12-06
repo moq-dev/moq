@@ -1005,15 +1005,17 @@ mod test {
 	}
 
 	#[test]
-	fn a_dropped_failed_edit_aborts_the_track() {
+	fn a_dropped_failed_edit_stops_the_producer() {
 		let (mut producer, track) = producer(cfg(false));
 		producer.update(&json!({ "keep": true }), key()).unwrap();
 		let mut subscriber = track.subscribe(None).now_or_never().unwrap().unwrap().ordered();
 
 		*producer.modify(key()).unwrap() = json!({ "big": "x".repeat(crate::MAX_GROUP_BYTES as usize + 1) });
 
-		// The publisher learns the cause at its next edit. The consumer drains the snapshot
-		// that finished, then learns it from the aborted track.
+		// The publisher learns the cause at its next edit. The failure released the track, so the
+		// consumer drains the snapshot that finished and then ends, rather than waiting on a
+		// producer that will never publish again. The helper's broadcast is already gone, so the
+		// reader looks for another route.
 		assert!(matches!(
 			producer.modify(key()),
 			Err(crate::Error::Net(moq_net::Error::Stream(
@@ -1024,9 +1026,27 @@ mod test {
 			subscriber.poll_next_group(&kio::Waiter::noop()),
 			Poll::Ready(Ok(Some(_)))
 		));
+		let end = subscriber.poll_next_group(&kio::Waiter::noop());
+		assert!(
+			matches!(
+				end,
+				Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))
+			),
+			"{:?}",
+			end.map(|end| end.map(|group| group.map(|_| ())))
+		);
+
+		// What the producer still answers reports the released track: a late subscriber reads it as
+		// the first reader did.
+		assert!(producer.demand().closed().now_or_never().is_some());
+		let mut late = producer.consume();
 		assert!(matches!(
-			subscriber.poll_next_group(&kio::Waiter::noop()),
-			Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)))
+			late.poll_recv_group(&kio::Waiter::noop()),
+			Poll::Ready(Ok(Some(_)))
+		));
+		assert!(matches!(
+			late.poll_recv_group(&kio::Waiter::noop()),
+			Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))
 		));
 	}
 

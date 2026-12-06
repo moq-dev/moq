@@ -1240,13 +1240,13 @@ mod tests {
 	}
 
 	/// A sibling's failure still fails the export when its identity goes, whether its media is
-	/// malformed, its track is aborted with a protocol error, or its producers went away
-	/// unfinished: only an orderly shutdown of the identity is the rendition's end.
+	/// malformed or its producers went away unfinished: only an orderly shutdown of the identity
+	/// is the rendition's end.
 	#[tokio::test(start_paused = true)]
 	async fn a_sibling_failure_outlives_its_identity() {
 		use std::time::Duration;
 
-		for failure in ["malformed", "violation", "dropped"] {
+		for failure in ["malformed", "dropped"] {
 			let origin = crate::source::produce_origin();
 			let _catalog = origin.route("a/pub", Default::default()).unwrap();
 			tokio::task::yield_now().await;
@@ -1277,10 +1277,6 @@ mod tests {
 					group
 						.write_frame(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::new())
 						.unwrap();
-					Some((group, track))
-				}
-				"violation" => {
-					track.clone().abort(moq_net::Error::ProtocolViolation).unwrap();
 					Some((group, track))
 				}
 				_ => {

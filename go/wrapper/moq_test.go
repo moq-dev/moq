@@ -652,6 +652,8 @@ func TestWriteDatagramAndLargest(t *testing.T) {
 	if err := track.Finish(); err != nil {
 		t.Fatal(err)
 	}
+	track.Close()
+	track.Close() // closing again does nothing
 	if err := broadcast.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1746,8 +1748,39 @@ func TestUsedCancelKeepsTheTrack(t *testing.T) {
 	}
 }
 
-// TestCloseEndsAnOnDemandTrack closes an idle track, which ends, then one a reader
-// joined after its demand went unwanted, which the broadcast asks for again.
+// requested subscribes to name and returns the request the subscribe makes, with a wait for the
+// subscribe, which answering the request completes.
+func requested(ctx context.Context, t *testing.T, consumer *moq.BroadcastConsumer, dynamic *moq.BroadcastRequests, name string) (*moq.TrackRequest, func() *moq.TrackConsumer) {
+	t.Helper()
+	type subscribed struct {
+		track *moq.TrackConsumer
+		err   error
+	}
+	subscribe := make(chan subscribed, 1)
+	go func() {
+		track, err := consumer.SubscribeTrack(ctx, name, nil)
+		subscribe <- subscribed{track, err}
+	}()
+	request, err := dynamic.RequestedTrack(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := request.Name(); err != nil || got != name {
+		t.Fatalf("request name = %q, %v; want %s", got, err, name)
+	}
+	return request, func() *moq.TrackConsumer {
+		t.Helper()
+		res := <-subscribe
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		return res.track
+	}
+}
+
+// TestCloseEndsAnOnDemandTrack closes an idle track, which ends, then an upfront one a reader
+// joined, which fails the reader, then one a request served while read, which the broadcast asks
+// for again.
 func TestCloseEndsAnOnDemandTrack(t *testing.T) {
 	broadcast, err := moq.NewBroadcastProducer()
 	if err != nil {
@@ -1782,24 +1815,30 @@ func TestCloseEndsAnOnDemandTrack(t *testing.T) {
 		t.Fatalf("untilWanted after Close = %v, want ErrClosed", err)
 	}
 
-	track, err := broadcast.PublishTrack("status", timedInfo())
+	upfront, err := broadcast.PublishTrack("upfront", timedInfo())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if demand, err = track.Demand(); err != nil {
-		t.Fatal(err)
-	}
-	if err := untilWanted(ctx, demand, false); err != nil {
-		t.Fatal(err)
-	}
-	late, err := consumer.SubscribeTrack(ctx, "status", nil)
+	reader, err := consumer.SubscribeTrack(ctx, "upfront", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer reader.Cancel()
+	upfront.Close()
+	if _, err := reader.ReadFrame(ctx); !errors.Is(err, moq.ErrDropped) {
+		t.Fatalf("ReadFrame of a closed upfront track = %v, want ErrDropped", err)
+	}
+
+	request, subscribed := requested(ctx, t, consumer, dynamic, "status")
+	track, err := request.Accept(timedInfo())
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := subscribed()
 	defer late.Cancel()
 	track.Close()
 
-	request, err := dynamic.RequestedTrack(ctx)
+	request, err = dynamic.RequestedTrack(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1823,8 +1862,8 @@ func TestCloseEndsAnOnDemandTrack(t *testing.T) {
 	}
 }
 
-// TestNativeEncodersServeARenewal serves a track asked for again after its encoder was closed
-// while read with an encoder on the request, published with the same options.
+// TestNativeEncodersServeARenewal serves a track asked for again after the encoder serving its
+// request was closed while read with an encoder on the renewal, given the same options.
 func TestNativeEncodersServeARenewal(t *testing.T) {
 	broadcast, err := moq.NewBroadcastProducer()
 	if err != nil {
@@ -1847,13 +1886,10 @@ func TestNativeEncodersServeARenewal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 
-	// Close the producer published as name once a reader joined, returning the request for it.
-	renewal := func(name string, close func()) (*moq.TrackConsumer, *moq.TrackRequest) {
+	// Close the producer serving a request a reader made, returning the renewal for it.
+	renewal := func(name string, subscribed func() *moq.TrackConsumer, close func()) (*moq.TrackConsumer, *moq.TrackRequest) {
 		t.Helper()
-		late, err := consumer.SubscribeTrack(ctx, name, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		late := subscribed()
 		close()
 		request, err := dynamic.RequestedTrack(ctx)
 		if err != nil {
@@ -1878,13 +1914,12 @@ func TestNativeEncodersServeARenewal(t *testing.T) {
 		Input:  moqaudio.EncoderInput{Format: moqaudio.F32SampleFormat(), SampleRate: 48000, Channels: 1},
 		Output: moqaudio.EncoderOutput{Codec: moqaudio.OpusCodec(), FrameDuration: 20 * time.Millisecond},
 	}
-	named := audioOptions
-	named.Track = &mic
-	audio, err := moqaudio.NewProducer(catalog, named)
+	request, subscribed := requested(ctx, t, consumer, dynamic, mic)
+	audio, err := moqaudio.NewRequestedProducer(catalog, request, audioOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
-	late, request := renewal(mic, audio.Close)
+	late, request := renewal(mic, subscribed, audio.Close)
 	if audio, err = moqaudio.NewRequestedProducer(catalog, request, audioOptions); err != nil {
 		t.Fatal(err)
 	}
@@ -1900,13 +1935,12 @@ func TestNativeEncodersServeARenewal(t *testing.T) {
 		Input:  moqvideo.EncoderInput{Format: moqvideo.RgbaPixelFormat(), Width: 320, Height: 240, Framerate: moqvideo.FrameRate{Numerator: 30, Denominator: 1}},
 		Output: moqvideo.EncoderOutput{Codec: moqvideo.H264Codec(), Backend: moqvideo.SoftwareBackend()},
 	}
-	namedVideo := videoOptions
-	namedVideo.Track = &camera
-	video, err := moqvideo.NewProducer(ctx, catalog, namedVideo)
+	request, subscribed = requested(ctx, t, consumer, dynamic, camera)
+	video, err := moqvideo.NewRequestedProducer(ctx, catalog, request, videoOptions)
 	if err != nil {
 		t.Fatal(err)
 	}
-	late, request = renewal(camera, video.Close)
+	late, request = renewal(camera, subscribed, video.Close)
 	if video, err = moqvideo.NewRequestedProducer(ctx, catalog, request, videoOptions); err != nil {
 		t.Fatal(err)
 	}

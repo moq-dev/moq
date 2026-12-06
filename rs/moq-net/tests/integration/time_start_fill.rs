@@ -50,7 +50,7 @@ type Seen = std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>;
 /// Serve [`HISTORY`] for every fill, answering a time start with the newest group at or
 /// below it when `by_time`, and key by key otherwise.
 async fn serve(requests: Requests, by_time: bool, seen: Seen) {
-	while let Ok(fill) = requests.requested_fill().await {
+	while let Ok(Some(fill)) = requests.requested_fill().await {
 		seen.lock().unwrap().push((fill.start().group, fill.floor()));
 		drop(kio::clock::sim::spawn(serve_fill(fill, by_time)));
 	}

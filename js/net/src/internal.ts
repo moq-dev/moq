@@ -958,6 +958,11 @@ interface Hooks {
 	datagramRequest: (producer: datagram.Producer, pending: Set<datagram.Request>) => datagram.Request;
 	/** End a received datagram track if its last consumer left. */
 	closeUnusedDatagrams: (producer: datagram.Producer) => boolean;
+	/**
+	 * End a datagram track with `error` for its consumers: a refused request or a session's wire
+	 * reset. Not public, since an accepted track stops only by `close()`. Assigned by `datagram.ts`.
+	 */
+	abortDatagrams: (producer: datagram.Producer, error: Error) => void;
 	/** A datagram track's properties, once accepted. */
 	datagramInfo: (producer: datagram.Producer) => datagram.Info | undefined;
 	/**
@@ -1004,6 +1009,11 @@ interface Hooks {
 	 * as a dead route. Assigned by `track.ts`.
 	 */
 	releaseTrack: (producer: Producer) => void;
+	/**
+	 * Close a track with `error` for its subscribers: a refused request or a session's wire reset.
+	 * Not public, since an accepted track stops only by {@link Producer.close}. Assigned by `track.ts`.
+	 */
+	abortTrack: (producer: Producer, error: Error) => void;
 	/** Cache a new track's groups into its broadcast's `pool`, before it caches any. Assigned by `track.ts`. */
 	poolTrack: (producer: Producer, pool: Pool) => void;
 	/**
