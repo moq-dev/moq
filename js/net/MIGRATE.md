@@ -269,6 +269,8 @@ A live join (`Track.Live`) starts `min` behind the live edge (`Clock.Duration.ZE
 | `{ groups: { end: { excluded: b } } }` | `{ ranges: [{ end: last }] }`, `last` the last wanted group's start; `excluded: 0n` selected nothing, so drop that subscription |
 | `{ priority: p }` (`0..=255`) | `{ ranges: [{ start: { live: { min: Clock.Duration.ZERO } }, priority: p - 128 }] }` |
 
+A range with a start time, or with only an `end`, asks for history: its groups never go stale, unlike a live join's `max`. To keep a live subscription's age budget above a floor, keep the default live join and skip groups below the floor in your read loop.
+
 A reader reads only its own ranges, whatever another subscriber widens the request to. Change them with `update({ ranges })`, which replaces every range. moq-lite before 07 and moq-transport carry one priority and order per subscription, the most urgent range's, and send a live join as an omitted start under the widest `max`.
 
 ### `setGroups` and `withGroups` are gone ([#6138](https://github.com/moq-dev/moq/pull/6138), [#10682](https://github.com/moq-dev/moq/pull/10682))
@@ -370,7 +372,7 @@ moq-lite-05/06 keep their datagram format and carry both kinds of a name on one 
 
 ### moq-transport datagram tracks
 
-Datagram tracks now work over moq-transport using SUBSCRIBE and OBJECT\_DATAGRAM. A datagram goes out with its timestamp's value as the Group ID and Object ID zero; one received from moq-transport is keyed by its Group ID, in the track's timescale when the peer reports one and untimed otherwise. One upstream subscription serves both kinds of a name, including through relays. Stream and datagram consumers keep only their requested kind; nonzero Object IDs are dropped by datagram consumers. No application API changes are required beyond "Datagrams are their own track kind".
+Datagram tracks now work over moq-transport using SUBSCRIBE and OBJECT\_DATAGRAM. A datagram goes out with its timestamp's value as the Group ID and Object ID zero; one received from moq-transport is keyed by its Group ID, in the track's timescale when the peer reports one and untimed otherwise. One upstream subscription serves both kinds of a name, including through relays, except that a moq-transport publisher whose broadcast holds both kinds of one name answers it with the stream track alone: give the datagram track its own name when moq-transport readers need both. Stream and datagram consumers keep only their requested kind; nonzero Object IDs are dropped by datagram consumers. No application API changes are required beyond "Datagrams are their own track kind".
 
 ### Connections resolve a `Connection.Session` ([#8296](https://github.com/moq-dev/moq/pull/8296), [#8953](https://github.com/moq-dev/moq/pull/8953), [#8954](https://github.com/moq-dev/moq/pull/8954), [#6756](https://github.com/moq-dev/moq/pull/6756), [#8265](https://github.com/moq-dev/moq/pull/8265), [#6669](https://github.com/moq-dev/moq/pull/6669), [#8478](https://github.com/moq-dev/moq/pull/8478), [#9038](https://github.com/moq-dev/moq/pull/9038))
 
