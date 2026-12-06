@@ -18,6 +18,3 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Prune dead agent prose and add executable arch, unsafe, sideEffects, and auth Scope parity lints](/quest/m3/agent-instructions/prune-and-arch-lints.md) - slimmed root `AGENTS.md` in place before wiring `CLAUDE.md`

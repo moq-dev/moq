@@ -267,6 +267,8 @@ def run(action, plan):
         check_import_meta_env,
         lambda: command("python3", "sh/js/playwright.py"),
         lambda: command("bun", "js/common/deps.ts"),
+        # The Rust lint runs the same check, but a JS-only ScopeSchema edit never selects it.
+        lambda: command("python3", "sh/rs/arch.py", "--scope"),
         lambda: scripts("check"),
         check_harnesses,
     ]
