@@ -189,8 +189,10 @@ impl Server {
 	/// keeps reaching it whatever its datagrams look like. [`Self::local_addr`] is
 	/// the shared port's address. Fails if no listening socket is attached to the
 	/// feed yet, or an advertised candidate is invalid. While the feed has no
-	/// listening socket, new sessions are refused and live ones are kept, so a
-	/// replacement listener can take over. Once the feed ends (see
+	/// listening socket on the address it had here, new sessions are refused and
+	/// live ones are kept, so a replacement listener on that address can take over.
+	/// Serve WHIP and WHEP from one fed server per demux: feeds share one queue, so
+	/// a second server would read and drop the first one's datagrams. Once the feed ends (see
 	/// [`WebRtc::poll_recv`](moq_tokio::quic::demux::WebRtc::poll_recv)), every
 	/// session closes and new ones are refused. Must run inside a tokio runtime,
 	/// which reads the feed.

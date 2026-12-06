@@ -354,11 +354,19 @@ impl Mux {
 	/// the credentials (set on the session's [`Rtc`](str0m::Rtc) so the demux's
 	/// ufrag lookup matches), the inbox receiver the session reads from, and a
 	/// [`Registration`] guard the session task must hold for its lifetime. Fails
-	/// once the feed ended, or while it has no listening socket, since ICE could
-	/// not reach the port the answer advertises.
+	/// once the feed ended, or while it has no listening socket on the address the
+	/// mux advertises, since ICE could not reach the port the answer names.
 	pub(crate) fn register(&self) -> Result<(IceCreds, Inbound, Registration)> {
-		if self.feed.as_ref().is_some_and(|feed| !feed.listening()) {
-			return Err(io::Error::new(io::ErrorKind::NotConnected, "the webrtc feed has no listening socket").into());
+		if self
+			.feed
+			.as_ref()
+			.is_some_and(|feed| feed.local_addr() != Some(self.local))
+		{
+			return Err(io::Error::new(
+				io::ErrorKind::NotConnected,
+				"the webrtc feed has no listening socket on its advertised address",
+			)
+			.into());
 		}
 		let creds = IceCreds::new();
 		let (tx, rx) = mpsc::channel(crate::ice::INBOX);
@@ -412,8 +420,8 @@ trait Feed: Transmit {
 	/// once nothing more will arrive.
 	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<(Bytes, SocketAddr)>>;
 
-	/// Whether a listening socket is attached, so a new session's ICE can reach the port.
-	fn listening(&self) -> bool;
+	/// The address of the listening socket attached now, if any.
+	fn local_addr(&self) -> Option<SocketAddr>;
 }
 
 impl Feed for WebRtc {
@@ -421,8 +429,8 @@ impl Feed for WebRtc {
 		WebRtc::poll_recv(self, waiter).map(|datagram| datagram.map(|datagram| (datagram.data, datagram.remote)))
 	}
 
-	fn listening(&self) -> bool {
-		self.local_addr().is_some()
+	fn local_addr(&self) -> Option<SocketAddr> {
+		WebRtc::local_addr(self)
 	}
 }
 
@@ -503,8 +511,6 @@ mod tests {
 	use std::time::Duration;
 
 	use str0m::ice::{StunMessage, TransId};
-
-	use std::sync::atomic::{AtomicBool, Ordering};
 
 	use super::*;
 
@@ -935,7 +941,7 @@ mod tests {
 		inbox: Mutex<mpsc::UnboundedReceiver<(Bytes, SocketAddr)>>,
 		peer: mpsc::Sender<Packet>,
 		pins: Arc<Mutex<Vec<SocketAddr>>>,
-		listening: Arc<AtomicBool>,
+		listening: Arc<Mutex<Option<SocketAddr>>>,
 	}
 
 	/// Unpins its remote when dropped.
@@ -970,8 +976,8 @@ mod tests {
 			self.inbox.lock().unwrap().poll_recv(&mut waiter.context())
 		}
 
-		fn listening(&self) -> bool {
-			self.listening.load(Ordering::Relaxed)
+		fn local_addr(&self) -> Option<SocketAddr> {
+			*self.listening.lock().unwrap()
 		}
 	}
 
@@ -1005,7 +1011,7 @@ mod tests {
 		peer: crate::ice::Agent,
 		pins: Arc<Mutex<Vec<SocketAddr>>>,
 		feed: mpsc::UnboundedSender<(Bytes, SocketAddr)>,
-		listening: Arc<AtomicBool>,
+		listening: Arc<Mutex<Option<SocketAddr>>>,
 	}
 
 	const SHARED: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
@@ -1019,7 +1025,7 @@ mod tests {
 		let (feed, inbox) = mpsc::unbounded_channel();
 		let (to_peer, peer_packets) = mpsc::channel(crate::ice::INBOX);
 		let pins = Arc::new(Mutex::new(Vec::new()));
-		let listening = Arc::new(AtomicBool::new(true));
+		let listening = Arc::new(Mutex::new(Some(SHARED)));
 		let shared = Arc::new(Shared {
 			local: SHARED,
 			inbox: Mutex::new(inbox),
@@ -1137,8 +1143,9 @@ mod tests {
 		assert!(mux.register().is_err(), "an ended feed took a session");
 	}
 
-	/// A feed with no listening socket refuses new sessions and keeps the live
-	/// ones, then takes sessions again once a listener returns.
+	/// A feed with no listening socket on its advertised address refuses new
+	/// sessions and keeps the live ones, then takes sessions again once a listener
+	/// returns there.
 	#[tokio::test(start_paused = true)]
 	async fn a_feed_without_a_listener_refuses_new_sessions() {
 		let Fed {
@@ -1148,14 +1155,16 @@ mod tests {
 			..
 		} = fed();
 
-		listening.store(false, Ordering::Relaxed);
+		*listening.lock().unwrap() = None;
 		assert!(mux.register().is_err(), "a feed with no listener took a session");
+		*listening.lock().unwrap() = Some(SocketAddr::new(SHARED.ip(), SHARED.port() + 1));
+		assert!(mux.register().is_err(), "a listener on another port took a session");
 		assert!(
 			mux.registry.lock().unwrap().by_ufrag.len() == 1,
 			"the refused session registered"
 		);
 
-		listening.store(true, Ordering::Relaxed);
+		*listening.lock().unwrap() = Some(SHARED);
 		mux.register().expect("a replacement listener takes sessions again");
 	}
 }
