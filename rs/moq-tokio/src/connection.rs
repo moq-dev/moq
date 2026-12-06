@@ -1809,12 +1809,7 @@ struct Mirror {
 }
 
 impl Mirror {
-	fn poll(
-		&mut self,
-		out: &Published,
-		waiter: &kio::Waiter,
-		source: impl FnOnce() -> Option<BandwidthConsumer>,
-	) {
+	fn poll(&mut self, out: &Published, waiter: &kio::Waiter, source: impl FnOnce() -> Option<BandwidthConsumer>) {
 		let demand = self.demand.get_or_insert_with(|| out.demand());
 		// Drain every edge, so `waiter` is armed for the next one. Demand can arrive during
 		// retirement, which the next turn of the loop reports.
