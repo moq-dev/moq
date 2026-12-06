@@ -11777,7 +11777,10 @@ async fn raw_reads_follow_a_cold_claim_onto_its_job_and_stay() {
 
 /// Calling `datagrams()` or answering a request with `serve()` on a cold claim does not lock the
 /// broadcast handle onto the claim: both datagrams and stream reads still follow onto the job.
-#[tokio::test(start_paused = true)]
+///
+/// Real time, unlike its neighbors: a datagram's age is stamped on the writer's clock and judged
+/// on the FFI runtime's, so a paused writer would hand the session datagrams already expired.
+#[tokio::test]
 async fn datagrams_and_serve_do_not_settle_a_cold_claim() {
 	let (worker, viewer) = memory_pair("moq-lite-07").await;
 	let claim = worker

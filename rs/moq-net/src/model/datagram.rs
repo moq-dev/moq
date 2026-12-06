@@ -64,7 +64,8 @@ const MAX_BUFFERED_BYTES: usize = 212_992;
 
 /// How long a track holds a datagram after it was written. Long enough for the session's
 /// sender to be scheduled, short enough that a reader that stalled resumes live rather
-/// than queuing stale datagrams ahead of fresh ones.
+/// than queuing stale datagrams ahead of fresh ones. A datagram is stamped on its writer's
+/// ambient clock and aged on its readers', so writers and readers must share one clock.
 const MAX_AGE: Duration = Duration::from_millis(20);
 
 /// What each held datagram costs beyond its payload, so empty payloads are bounded too.
