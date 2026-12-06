@@ -176,7 +176,12 @@ fn monitors() -> Result<Vec<Monitor>, Error> {
 	}
 	.ok()
 	.map_err(|e| error("enumerate monitors", e))?;
+	// What the last readable configuration named each GDI device, and where
+	// the device sat then.
+	static LAST: Mutex<Vec<(String, RECT, Target)>> = Mutex::new(Vec::new());
 	let targets = targets()?;
+	let mut last = LAST.lock().unwrap();
+	let mut named = Vec::new();
 	let mut monitors = Vec::with_capacity(handles.len());
 	for handle in handles {
 		let mut info = MONITORINFOEXW::default();
@@ -188,21 +193,30 @@ fn monitors() -> Result<Vec<Monitor>, Error> {
 		}
 		let device = wide(&info.szDevice);
 		let primary = info.monitorInfo.dwFlags & 1 != 0; // MONITORINFOF_PRIMARY
-		let (id, name) = match targets.get(&device) {
-			Some(target) => (target.id.clone(), target.name.clone()),
+		let rect = info.monitorInfo.rcMonitor;
+		// Denied the configuration, as on the lock screen and UAC's secure
+		// desktop, a device keeps the name it last had while it sits where it
+		// did; one that moved may be another monitor, so it falls back.
+		let target = match &targets {
+			Some(targets) => targets.get(&device).cloned(),
+			None => last
+				.iter()
+				.find(|(known, at, _)| *known == device && *at == rect)
+				.map(|(_, _, target)| target.clone()),
+		};
+		let (id, name) = match target {
+			Some(target) => {
+				named.push((device, rect, target.clone()));
+				(target.id, target.name)
+			}
 			// A display the configuration lists no monitor for still opens by
 			// its GDI name.
 			None => (device.clone(), device.trim_start_matches(r"\\.\").to_string()),
 		};
-		monitors.push((
-			!primary,
-			Monitor {
-				handle,
-				id,
-				name,
-				rect: info.monitorInfo.rcMonitor,
-			},
-		));
+		monitors.push((!primary, Monitor { handle, id, name, rect }));
+	}
+	if targets.is_some() {
+		*last = named;
 	}
 	monitors.sort_by_key(|(secondary, _)| *secondary);
 	Ok(monitors.into_iter().map(|(_, monitor)| monitor).collect())
@@ -229,15 +243,13 @@ struct Target {
 
 /// The output shown on each active GDI device, by the device's name.
 ///
-/// A process denied the display configuration gets the last it read, since
-/// the lock screen and UAC's secure desktop deny it too, and a display's id
-/// should not change while they show. One that never read it, such as in a
-/// Remote Desktop session, gets none, and its displays list by GDI name.
-fn targets() -> Result<HashMap<String, Target>, Error> {
-	static LAST: Mutex<Option<HashMap<String, Target>>> = Mutex::new(None);
+/// `None` when this process may not read the display configuration: in a
+/// Remote Desktop session, or while the lock screen or UAC's secure desktop
+/// shows.
+fn targets() -> Result<Option<HashMap<String, Target>>, Error> {
 	let denied = || {
 		tracing::debug!("the display configuration is not this session's to read now");
-		Ok(LAST.lock().unwrap().clone().unwrap_or_default())
+		Ok(None)
 	};
 	let paths = loop {
 		let (mut path_count, mut mode_count) = (0u32, 0u32);
@@ -322,8 +334,7 @@ fn targets() -> Result<HashMap<String, Target>, Error> {
 		// A mirrored output shows on several monitors; the first names it.
 		targets.entry(device).or_insert(Target { id, name });
 	}
-	*LAST.lock().unwrap() = Some(targets.clone());
-	Ok(targets)
+	Ok(Some(targets))
 }
 
 /// The monitor a [`Display::id`] names, or the main one for `None`.

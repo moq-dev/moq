@@ -563,14 +563,9 @@ impl Observer {
 			if self.windows.contains(&window) {
 				continue;
 			}
-			// SAFETY: the element is valid; the timeout belongs to the element it is set on.
-			unsafe { window.set_messaging_timeout(AX_TIMEOUT) };
-			// SAFETY: `info` points at the signal, which outlives the observer.
-			let followed = WINDOW_NOTIFICATIONS.iter().all(|name| {
-				let error = unsafe { self.observer.add_notification(&window, &CFString::from_str(name), info) };
-				matches!(error, AXError::Success | AXError::NotificationAlreadyRegistered)
-			});
-			match followed {
+			// SAFETY: the observer and window are valid, and `info` points at the
+			// signal, which outlives the observer.
+			match unsafe { follow_window(&self.observer, &window, info) } {
 				true => self.windows.push(window),
 				// Asked again on the next listing.
 				false => tracing::trace!(pid, "could not observe a window"),
@@ -644,12 +639,43 @@ fn sync(
 	}
 }
 
+/// Ask a window for each of [`WINDOW_NOTIFICATIONS`], returning whether every
+/// one is settled: registered, or one the window never sends.
+///
+/// # Safety
+///
+/// `info` must point at the `Signal` that outlives `observer`.
+unsafe fn follow_window(observer: &AXObserver, window: &AXUIElement, info: *mut c_void) -> bool {
+	// SAFETY: the element is valid; the timeout belongs to the element it is set on.
+	unsafe { window.set_messaging_timeout(AX_TIMEOUT) };
+	// Each is asked for on its own, so a refused title doesn't leave a close unheard.
+	let settled: Vec<bool> = WINDOW_NOTIFICATIONS
+		.iter()
+		.map(|name| {
+			// SAFETY: as the caller promises.
+			let error = unsafe { observer.add_notification(window, &CFString::from_str(name), info) };
+			matches!(
+				error,
+				AXError::Success | AXError::NotificationAlreadyRegistered | AXError::NotificationUnsupported
+			)
+		})
+		.collect();
+	settled.into_iter().all(|settled| settled)
+}
+
 unsafe extern "C-unwind" fn window_changed(
-	_: NonNull<AXObserver>,
-	_: NonNull<AXUIElement>,
-	_: NonNull<CFString>,
+	observer: NonNull<AXObserver>,
+	element: NonNull<AXUIElement>,
+	notification: NonNull<CFString>,
 	info: *mut c_void,
 ) {
+	// A new window is followed at once, so a title it takes before the
+	// listing this starts is still heard; the listing keeps it followed.
+	// SAFETY: the callback's arguments are valid for its duration.
+	if unsafe { notification.as_ref() }.to_string() == "AXWindowCreated" {
+		// SAFETY: as above, and `info` is the signal the observer was made with.
+		unsafe { follow_window(observer.as_ref(), element.as_ref(), info) };
+	}
 	// SAFETY: `info` is the `Signal` the observer was registered with, which
 	// outlives every observer.
 	let signal = unsafe { &*(info as *const Signal) };
