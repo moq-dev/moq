@@ -26,7 +26,10 @@ export interface AcceptProps {
 	/** Abort the handshake and release the transport; ignored after acceptance completes. */
 	signal?: AbortSignal;
 
-	/** The only moq-lite version to accept in a `moql` SETUP, instead of the client's first; refused unless the client offers it. */
+	/**
+	 * The only moq-lite version to accept in a `moql` SETUP, refused unless the client offers it.
+	 * Unset, the client's first offer is taken, skipping the work-in-progress lite-08, which only a pin accepts.
+	 */
 	version?: number;
 
 	/**
