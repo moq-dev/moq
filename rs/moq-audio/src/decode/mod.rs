@@ -11,8 +11,8 @@
 //!
 //! [`Options`] keeps subscription and output policy separate from the
 //! lower-level decoder [`Config`], whose [`Backend`] picks the implementation: a
-//! platform decoder first where one takes the track, then software (libopus,
-//! PCM, and symphonia for AAC-LC).
+//! platform decoder first where one takes the track (AudioToolbox on macOS and
+//! iOS), then software (libopus, PCM, and symphonia for AAC-LC).
 
 mod backend;
 mod backpressure;

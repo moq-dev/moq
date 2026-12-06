@@ -53,7 +53,9 @@ impl Decoder {
 	/// it takes the catalog's channel count and applies neither. PCM uses the
 	/// catalog fields directly and requires an absent `description`. AAC reads
 	/// its AudioSpecificConfig; without one, legacy and LOC packets carry ADTS headers,
-	/// while demuxed CMAF samples remain raw.
+	/// while demuxed CMAF samples remain raw. Software decodes AAC-LC in mono or
+	/// stereo; on macOS and iOS, AudioToolbox also decodes HE-AAC, multichannel AAC,
+	/// AC-3, E-AC-3, MP3, and FLAC (whose `description` is its `fLaC` header).
 	pub fn new(catalog: &hang::catalog::AudioConfig, config: &Config) -> Result<Self, Error> {
 		let backend = backend::open(catalog, config)?;
 		let delay = backend.delay();
@@ -109,7 +111,7 @@ impl Decoder {
 	/// returns.
 	///
 	/// A codec that pipelines holds a packet's samples past later packets;
-	/// libopus, PCM, and symphonia ready exactly one output per packet at once.
+	/// libopus, PCM, symphonia, and AudioToolbox ready exactly one output per packet at once.
 	/// Call [`flush`](Self::flush) after the last packet for whatever is still held.
 	///
 	/// An empty Opus packet marks one lost packet and conceals as much audio as the
@@ -309,7 +311,12 @@ pub(crate) mod tests {
 	#[test]
 	fn aac_decodes_a_sine() {
 		let mut decoder = Decoder::new(&aac_catalog(), &Config::default()).unwrap();
-		assert_eq!(decoder.name(), "symphonia");
+		let platform = if cfg!(any(target_os = "macos", target_os = "ios")) {
+			"audiotoolbox"
+		} else {
+			"symphonia"
+		};
+		assert_eq!(decoder.name(), platform);
 		assert_eq!(decoder.sample_rate(), 44_100);
 		assert_eq!(decoder.layout(), Layout::Mono);
 
@@ -337,6 +344,10 @@ pub(crate) mod tests {
 
 		let truncated = &AAC_FRAMES[0][..16];
 		assert!(matches!(decoder.decode(truncated), Err(Error::Decode(_))));
+
+		// A refused packet leaves the decoder usable.
+		let pcm = crate::single(decoder.decode_all(AAC_FRAMES[0]).unwrap()).samples;
+		assert_eq!(pcm.len(), 1024);
 	}
 
 	#[test]

@@ -6,9 +6,9 @@
 //!
 //! [`open`] tries the platform decoders before the software ones, skipping any
 //! that does not advertise the catalog codec, and refuses when none opens the
-//! track. Which backend decodes a codec stays the library's choice. The software tier is libopus for Opus, a passthrough for PCM, and
-//! symphonia for AAC-LC mono and stereo. No platform
-//! decoder is wired in yet.
+//! track. Which backend decodes a codec stays the library's choice. The platform
+//! tier is AudioToolbox on macOS and iOS. The software tier is libopus for Opus,
+//! a passthrough for PCM, and symphonia for AAC-LC mono and stereo.
 
 use hang::catalog::{AudioCodec, AudioConfig};
 
@@ -20,6 +20,8 @@ use crate::{Error, Layout};
 #[path = "../conformance.rs"]
 mod conformance;
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod audiotoolbox;
 mod libopus;
 mod pcm;
 mod symphonia;
@@ -78,7 +80,14 @@ struct Candidate {
 }
 
 /// Operating-system decoders, in priority order.
-const PLATFORM: &[Candidate] = &[];
+const PLATFORM: &[Candidate] = &[
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	Candidate {
+		name: audiotoolbox::NAME,
+		supports: audiotoolbox::supports,
+		open: audiotoolbox::AudioToolbox::open,
+	},
+];
 
 const SOFTWARE: &[Candidate] = &[
 	Candidate {
@@ -106,28 +115,60 @@ pub(crate) fn open(catalog: &AudioConfig, config: &Config) -> Result<Box<dyn Bac
 	select(catalog, candidates(config.backend, PLATFORM, SOFTWARE))
 }
 
+/// A candidate to try, and whether it is a platform decoder.
+struct Attempt<'a> {
+	candidate: &'a Candidate,
+	platform: bool,
+}
+
 /// The candidates `choice` allows, in the order to try them.
 ///
 /// Takes the tiers as arguments so a test can supply stubs instead of whatever
 /// this host compiles in.
-fn candidates<'a>(choice: Choice, platform: &'a [Candidate], software: &'a [Candidate]) -> Vec<&'a Candidate> {
+fn candidates<'a>(choice: Choice, platform: &'a [Candidate], software: &'a [Candidate]) -> Vec<Attempt<'a>> {
+	let software = software.iter().map(|candidate| Attempt {
+		candidate,
+		platform: false,
+	});
 	match choice {
-		Choice::Software => software.iter().collect(),
-		Choice::Auto => platform.iter().chain(software).collect(),
+		Choice::Software => software.collect(),
+		Choice::Auto => platform
+			.iter()
+			.map(|candidate| Attempt {
+				candidate,
+				platform: true,
+			})
+			.chain(software)
+			.collect(),
 	}
 }
 
-fn select(catalog: &AudioConfig, candidates: Vec<&Candidate>) -> Result<Box<dyn Backend>, Error> {
+fn select(catalog: &AudioConfig, attempts: Vec<Attempt>) -> Result<Box<dyn Backend>, Error> {
 	let codec = &catalog.codec;
 	let mut refused = Vec::new();
 
-	for candidate in candidates {
+	for Attempt { candidate, platform } in attempts {
 		if !(candidate.supports)(codec) {
 			continue;
 		}
 		match (candidate.open)(catalog) {
-			Ok(backend) => return Ok(backend),
-			Err(err) => refused.push((candidate.name, err)),
+			Ok(backend) => {
+				// A platform decoder that refuses the track is otherwise invisible, since
+				// `Auto` hands back a working software decoder and says nothing more.
+				if !platform && !refused.is_empty() {
+					let skipped: Vec<String> = refused.iter().map(|(name, err)| format!("{name}: {err}")).collect();
+					tracing::warn!(
+						decoder = candidate.name,
+						skipped = %skipped.join(", "),
+						"no platform audio decoder opened the track, falling back to software"
+					);
+				}
+				return Ok(backend);
+			}
+			Err(err) => {
+				tracing::debug!(decoder = candidate.name, error = %err, "audio decoder unavailable, trying next");
+				refused.push((candidate.name, err));
+			}
 		}
 	}
 
@@ -232,10 +273,28 @@ mod tests {
 		assert_eq!(name, "platform");
 	}
 
+	#[tracing_test::traced_test]
 	#[test]
 	fn auto_falls_back_to_software() {
 		let name = pick(Choice::Auto, &[REFUSING], &[SOFTWARE_STUB]).unwrap();
 		assert_eq!(name, "software");
+
+		logs_assert(
+			|lines: &[&str]| match lines.iter().find(|line| line.contains("falling back to software")) {
+				Some(warning) if warning.contains("refusing: ") && warning.contains("not this track") => Ok(()),
+				Some(warning) => Err(format!("warning does not name the refusal: {warning}")),
+				None => Err("no fallback warning".to_owned()),
+			},
+		);
+	}
+
+	/// Software opening first is the expected path, not a fallback worth a warning.
+	#[tracing_test::traced_test]
+	#[test]
+	fn software_opening_first_does_not_warn() {
+		let name = pick(Choice::Auto, &[PCM_ONLY], &[SOFTWARE_STUB]).unwrap();
+		assert_eq!(name, "software");
+		assert!(!logs_contain("falling back to software"));
 	}
 
 	#[test]

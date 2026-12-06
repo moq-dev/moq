@@ -2,10 +2,14 @@
 
 These short encoded inputs and little-endian interleaved `f32` references exercise
 AAC-LC mono/stereo at 44.1/48 kHz, Opus pre-skip, real speech, stepped frequencies,
-and family-one 5.1 channel order. Tests compare every sample and the exact sample
-count against FFmpeg's independent native AAC/Opus decoders. Tests need no FFmpeg
-installation or network. Every compiled backend participates; currently those are
-Symphonia AAC and the Rust libopus port, with no platform-specific backend.
+and family-one 5.1 channel order, plus what only a platform decoder opens: HE-AAC
+v1 and v2, 5.1 AAC-LC, 5.1 AC-3 and E-AC-3, MP3, and FLAC. Tests compare every
+sample and the exact sample count against FFmpeg's independent native decoders.
+Tests need no FFmpeg installation or network. Every compiled backend participates:
+Symphonia AAC and the Rust libopus port everywhere, and AudioToolbox on macOS and
+iOS. A backend that advertises a vector's codec without a measured bound for it
+must refuse the vector, so symphonia is checked to refuse HE-AAC rather than play
+its core.
 
 ## Recording and license
 
@@ -32,13 +36,25 @@ curl --fail --location https://upload.wikimedia.org/wikipedia/commons/b/bb/Neil_
 nix develop --command python3 rs/moq-audio/src/decode/test_data/generate.py .tmp/apollo11.wav
 ```
 
+The HE-AAC vectors need Apple's encoder, since FFmpeg has no free HE-AAC encoder.
+Regenerate them on macOS from the same source, still decoding the references with
+FFmpeg:
+
+```sh
+nix develop --command python3 rs/moq-audio/src/decode/test_data/generate.py --apple .tmp/apollo11.wav
+```
+
 The script checks the source hash and contains every encode/decode argument.
-Its input-side `-c:a aac` / `-c:a opus` selects FFmpeg's native decoders explicitly.
+Its input-side `-c:a` selects FFmpeg's native decoders explicitly.
 The Opus encoder is libopus, independent of the native reference decoder.
 CMAF uses an empty movie header and one sample per fragment with a default movie
 fragment base. Surround uses MPEG-TS because current CMAF ingest refuses Opus
 channel mapping family one. Its TS path declares no pre-skip; the reference does
 the same. This tests the supported ingest without expanding the container API.
+The 5.1 AC-3 and E-AC-3 vectors ride MPEG-TS, the bridge that carries them; MP3
+rides FLV, as RTMP carries it, since the TS bridge maps MPEG audio to MP2. Each 5.1
+channel carries its own tone, so the waveform comparison pins where the decoder puts
+the center and LFE.
 
 ## Alignment and measured error
 
@@ -47,6 +63,14 @@ pre-skip. Backend tests remove exactly the backend's declared delay. Consumer
 tests decode from each track's first packet, which trims no warmup, so they
 compare against the whole reference. No correlation search, gain fitting, channel permutation,
 or per-run tolerance adjustment is allowed.
+
+AudioToolbox trims its decoders' own latency, which FFmpeg's raw output keeps: 962
+frames of SBR filter banks for HE-AAC, 529 of MP3's synthesis filter, and 256 of the
+AC-3 and E-AC-3 transform overlap. Each such bound skips exactly that many leading
+reference frames. The HE-AAC figure was checked against the source: FFmpeg's output
+sits 962 frames behind the 2112-frame core priming afconvert's edit list declares,
+and AudioToolbox's on it. AudioToolbox also flushes that latency at the end, which
+FFmpeg drops, except for AC-3 and E-AC-3, whose last 32 frames it never returns.
 
 The following maxima were measured on x86-64 Linux with the pinned Nix toolchain,
 across fresh backends and their consumer path. Bounds are the next binary power
@@ -58,6 +82,19 @@ therefore checks frequency, gain, channel ordering and packet history together.
 | AAC (speech and stereo tones, both rates) | 4.933e-8 | 5.868e-7 | 2^-24 | 2^-20 |
 | Opus mono speech | 1.543e-8 | 7.451e-8 | 2^-25 | 2^-23 |
 | Opus 5.1 tones | 8.162e-5 | 2.347e-3 | 2^-13 | 2^-8 |
+
+AudioToolbox, measured on macOS 26 on Apple silicon:
+
+| Family | Maximum RMS error | Maximum peak error | RMS bound | Peak bound |
+| --- | ---: | ---: | ---: | ---: |
+| AAC-LC (speech, stereo tones, 5.1 tones) | 1.336e-3 | 1.044e-2 | 2^-9 | 2^-6 |
+| HE-AAC v1 and v2 speech | 1.401e-7 | 3.118e-6 | 2^-22 | 2^-18 |
+| AC-3 and E-AC-3 5.1 tones | 6.531e-5 | 5.793e-4 | 2^-13 | 2^-10 |
+| MP3 stereo tones | 9.751e-6 | 2.968e-5 | 2^-16 | 2^-15 |
+| FLAC stereo tones | 0 | 0 | 0 | 0 |
+
+AudioToolbox's AAC-LC decoder is an independent implementation and lands about
+40 dB below the speech signal, against symphonia's port of FFmpeg's.
 
 AAC perceptual noise substitution (PNS) synthesizes noise with a pseudo-random
 state. Symphonia's fresh decoder and FFmpeg start with the same seed, but

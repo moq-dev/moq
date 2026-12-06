@@ -1533,8 +1533,9 @@ int main()
 	report("renditions rank like hang");
 
 	// A disabled rendition is never chosen while an enabled one is available, and an
-	// undecodable top rendition (a codec nothing decodes, a layout moq-audio does not decode
-	// it in, or a channel count OBS has no layout for) falls through to the next playable one.
+	// undecodable top rendition (a codec nothing decodes, a profile or layout this platform's
+	// moq-audio does not decode, or a channel count OBS has no layout for) falls through to
+	// the next playable one.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1574,36 +1575,45 @@ int main()
 		flac_audio.codec = "flac";
 		flac_audio.bitrate = 6000000;
 		catalog.audio.emplace("flac", flac_audio);
-		// HE-AAC: moq-ffi takes any AAC, but moq-audio decodes only AAC-LC.
+#if !defined(__APPLE__)
+		// HE-AAC: moq-ffi takes any AAC, but off Apple platforms, which decode it through
+		// AudioToolbox, moq-audio decodes only AAC-LC.
 		auto he_aac_audio = audio;
 		he_aac_audio.codec = "mp4a.40.5";
 		he_aac_audio.description.reset();
 		he_aac_audio.bitrate = 5500000;
 		catalog.audio.emplace("he-aac", he_aac_audio);
+#endif
 		// A recognized codec with a malformed description is also a setup refusal.
 		auto malformed_audio = audio;
 		malformed_audio.description = std::vector<uint8_t>{};
 		malformed_audio.bitrate = 5600000;
 		catalog.audio.emplace("malformed", malformed_audio);
-		// AAC-LC by name, but its description declares SBR, which moq-audio refuses.
+#if !defined(__APPLE__)
+		// AAC-LC by name, but its description declares SBR, which moq-audio refuses off Apple
+		// platforms.
 		auto sbr_audio = audio;
 		sbr_audio.codec = "mp4a.40.2";
 		sbr_audio.description = std::vector<uint8_t>{0x12, 0x10, 0x56, 0xe5, 0x98};
 		sbr_audio.bitrate = 5400000;
 		catalog.audio.emplace("sbr", sbr_audio);
+#endif
 		// Two bytes can still be malformed: this ASC promises a missing explicit sample rate.
 		auto truncated_aac_audio = audio;
 		truncated_aac_audio.codec = "mp4a.40.2";
 		truncated_aac_audio.description = std::vector<uint8_t>{0x17, 0x90};
 		truncated_aac_audio.bitrate = 5450000;
 		catalog.audio.emplace("truncated-aac", truncated_aac_audio);
-		// 5.1 AAC-LC: OBS has the layout, but moq-audio decodes AAC only in mono or stereo.
+#if !defined(__APPLE__)
+		// 5.1 AAC-LC: OBS has the layout, but off Apple platforms moq-audio decodes AAC only
+		// in mono or stereo.
 		auto surround_aac_audio = audio;
 		surround_aac_audio.codec = "mp4a.40.2";
 		surround_aac_audio.description.reset();
 		surround_aac_audio.channel_count = 6;
 		surround_aac_audio.bitrate = 5200000;
 		catalog.audio.emplace("surround-aac", surround_aac_audio);
+#endif
 		auto unplaceable_audio = audio;
 		unplaceable_audio.channel_count = 9;
 		unplaceable_audio.bitrate = 5000000;
