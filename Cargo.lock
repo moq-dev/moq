@@ -4765,7 +4765,7 @@ dependencies = [
  "moq-uring",
  "pem",
  "prometheus-client",
- "qmux 0.7.0",
+ "qmux 0.8.0",
  "rand 0.10.4",
  "rcgen",
  "reqwest",
@@ -4927,7 +4927,7 @@ dependencies = [
  "moq-tokio",
  "notify",
  "pem",
- "qmux 0.7.0",
+ "qmux 0.8.0",
  "rand 0.10.4",
  "rcgen",
  "reqwest",
@@ -6630,7 +6630,7 @@ dependencies = [
 
 [[package]]
 name = "qmux"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "bench-harness",
@@ -6661,7 +6661,7 @@ name = "qmux-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "qmux 0.7.0",
+ "qmux 0.8.0",
 ]
 
 [[package]]
