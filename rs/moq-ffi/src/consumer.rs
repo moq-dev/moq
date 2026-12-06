@@ -232,9 +232,10 @@ pub struct MoqBroadcastConsumer {
 	/// sibling broadcast, and only an origin can fetch one; a standalone broadcast (a local
 	/// producer's `consume`) has none, so such a rendition is unresolvable rather than wrong.
 	pub(crate) origin: Option<moq_net::origin::Consumer>,
-	/// Every read of this broadcast and the siblings its catalog names, sharing one pin per path:
-	/// a cold on-demand claim is followed onto its job until a track answers, and never after.
-	/// `None` for a standalone broadcast.
+	/// Every read of this broadcast shares one pin for its own path: a cold on-demand claim is
+	/// followed onto its job until a track answers, and never after. Sibling references resolve
+	/// per call so rotating catalog siblings are not retained on this handle. `None` for a
+	/// standalone broadcast.
 	source: Option<moq_mux::Source>,
 	pub(crate) driver: Background,
 }
@@ -304,35 +305,10 @@ impl MoqBroadcastConsumer {
 		&self.inner
 	}
 
-	/// Run a synchronous lookup on the broadcast its reads use now (the job a cold claim handed
-	/// off to, once a read followed it there), then hold that broadcast for good once the lookup
-	/// succeeds, so the broadcast's end no longer follows another identity. A failed lookup
-	/// leaves the pin as it was, for a later read to follow the claim.
-	///
-	/// A concurrent read may move the pin while the lookup runs: the lookup then runs once more on
-	/// the broadcast the pin moved onto, which is already held for good, so it never answers from
-	/// a broadcast the reads left.
-	pub(crate) fn with_current<T>(
-		&self,
-		mut lookup: impl FnMut(&moq_net::broadcast::Consumer) -> Result<T, MoqError>,
-	) -> Result<T, MoqError> {
-		let Some(source) = &self.source else {
-			return lookup(&self.inner);
-		};
-		let current = source.broadcast();
-		let value = lookup(&current)?;
-		let settled = source.settle();
-		if settled.is_clone(&current) {
-			return Ok(value);
-		}
-		lookup(&settled)
-	}
-
-	/// Hold the broadcast its reads use now for good and return it, for an answer that commits to
-	/// it before any track is read.
-	pub(crate) fn settle(&self) -> moq_net::broadcast::Consumer {
+	/// The broadcast this handle currently points at, without settling a provisional cold claim.
+	pub(crate) fn current(&self) -> moq_net::broadcast::Consumer {
 		match &self.source {
-			Some(source) => source.settle(),
+			Some(source) => source.broadcast(),
 			None => self.inner.clone(),
 		}
 	}
@@ -372,12 +348,22 @@ impl MoqBroadcastConsumer {
 	}
 
 	/// The binding a catalog rendition's `broadcast` reference names.
+	///
+	/// References to this broadcast's own path share its source pin; sibling references bind
+	/// through a fresh source rooted at the current broadcast so rotating siblings are not
+	/// retained on this handle and still follow a cold sibling claim onto its job.
 	pub(crate) fn binding(&self, reference: Option<&str>) -> Result<moq_mux::Binding, MoqError> {
 		let reference = Self::reference(reference)?;
-		Ok(match &self.source {
-			Some(source) => source.bind(reference.as_ref())?,
+		Ok(match (&self.source, &self.origin) {
+			(Some(source), Some(origin)) => {
+				if source.resolve_reference(reference.as_ref()) == source.resolve_reference(None) {
+					source.bind(None)?
+				} else {
+					moq_mux::Source::pinned(origin.clone(), source.broadcast()).bind(reference.as_ref())?
+				}
+			}
 			// A standalone broadcast has no sibling to name: only its own broadcast resolves.
-			None => match reference.filter(|reference| !reference.is_empty()) {
+			_ => match reference.filter(|reference| !reference.is_empty()) {
 				None => moq_mux::Binding::new(self.inner.clone()),
 				Some(reference) => {
 					return Err(MoqError::UnresolvableBroadcast {
@@ -397,8 +383,12 @@ impl MoqBroadcastConsumer {
 		start: u64,
 		options: Option<moq_net::group::Fetch>,
 	) -> Result<moq_net::group::Consumer, MoqError> {
-		let fetch = binding.open(name, move |_, track| {
-			Ok(track.fetch_group(start, options.clone()).into_inner())
+		let track = name.to_string();
+		let fetch = binding.open(move |broadcast| {
+			Ok(broadcast
+				.track(&track)?
+				.fetch_group(start, options.clone())
+				.into_inner())
 		});
 		self.driver
 			.watch(async {
@@ -495,12 +485,9 @@ impl MoqBroadcastConsumer {
 		self.driver
 			.watch(async {
 				let subscription = subscription.map(moq_net::track::Subscription::try_from).transpose()?;
-				let meta = name.clone();
 				let (_, track) = self
 					.binding(None)?
-					.open(&name, move |broadcast, _| {
-						Ok(broadcast.meta(&meta)?.subscribe(subscription.clone()).into_inner())
-					})
+					.open(move |broadcast| Ok(broadcast.meta(&name)?.subscribe(subscription.clone()).into_inner()))
 					.await?;
 				Ok(Arc::new(MoqMetaConsumer::new(track, self.driver.clone())))
 			})

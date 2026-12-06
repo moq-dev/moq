@@ -287,6 +287,8 @@ enum Snapshot {
 	/// Opening through the broadcast's binding, which follows a cold on-demand claim onto its job.
 	Opening(moq_mux::binding::Open<SnapshotOpening>),
 	Reading(moq_json::snapshot::Consumer<Value>),
+	/// The subscription failed during construction, surfaced on the first read.
+	Failed(moq_mux::Error),
 }
 
 impl Snapshot {
@@ -295,11 +297,17 @@ impl Snapshot {
 		waiter: &kio::Waiter,
 	) -> Poll<Result<&mut moq_json::snapshot::Consumer<Value>, MoqError>> {
 		if let Self::Opening(open) = self {
-			let (_, consumer) = ready!(open.poll_ok(waiter))?;
-			*self = Self::Reading(consumer);
+			match ready!(open.poll_ok(waiter)) {
+				Ok((_, consumer)) => *self = Self::Reading(consumer),
+				Err(err) => {
+					*self = Self::Failed(err.clone());
+					return Poll::Ready(Err(err.into()));
+				}
+			}
 		}
 		match self {
 			Self::Reading(consumer) => Poll::Ready(Ok(consumer)),
+			Self::Failed(err) => Poll::Ready(Err(err.clone().into())),
 			Self::Opening(..) => unreachable!("opened above"),
 		}
 	}
@@ -338,16 +346,22 @@ impl MoqJsonSnapshotConsumer {
 		let _guard = crate::ffi::enter();
 		let config: moq_json::snapshot::consumer::Config = config.map(Into::into).unwrap_or_default();
 		let snapshot = match broadcast.routed_binding()? {
-			Some(binding) => Snapshot::Opening(
-				binding
-					.open(&name, move |_, track| {
+			Some(binding) => {
+				let mut open = binding
+					.open(move |broadcast| {
 						Ok(SnapshotOpening(Some(moq_json::snapshot::Consumer::new(
-							track,
+							broadcast.track(&name)?,
 							config.clone(),
 						))))
 					})
-					.into_inner(),
-			),
+					.into_inner();
+				// Start the subscription now so publisher demand is visible before the first read.
+				match open.poll_ok(&kio::Waiter::noop()) {
+					Poll::Ready(Ok((_, consumer))) => Snapshot::Reading(consumer),
+					Poll::Ready(Err(err)) => Snapshot::Failed(err),
+					Poll::Pending => Snapshot::Opening(open),
+				}
+			}
 			None => Snapshot::Reading(moq_json::snapshot::Consumer::new(broadcast.inner.track(&name)?, config)),
 		};
 		Ok(Arc::new(Self {

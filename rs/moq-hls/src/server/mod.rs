@@ -496,24 +496,23 @@ impl Server {
 			}
 		};
 		// A cold on-demand path resolves through a peer's claim, whose broadcast the job it starts
-		// supersedes: a catalog failing on it asks the path again, and follows another identity
-		// that answers. Each identity is checked before anything is asked of it, and each turn
-		// needs a new one, all within the one deadline. A catalog that still fails is left to the
-		// broadcaster, which retries it. The answered query stays held until the broadcaster
-		// subscribes, which reuses its info.
-		let _catalog = loop {
+		// supersedes: a catalog subscription failing on it asks the path again, and follows another
+		// identity that answers. Each identity is checked before anything is asked of it, and each
+		// turn needs a new one, all within the one deadline. A catalog that still fails is left to
+		// the broadcaster, which retries it; one that succeeds is handed straight to the watcher so
+		// it reads without a second round trip.
+		let catalog = loop {
 			// Refused before subscribing to anything (see `Config::named`).
 			if self.inner.config.named && !named(&broadcast) {
 				return Err(Unserved::Minted);
 			}
-			if let Ok(track) = broadcast.track(hang::Catalog::DEFAULT_NAME) {
-				let resolving = track.info().into_inner();
-				let answer = kio::clock::timeout_at(deadline, kio::wait(|waiter| resolving.poll_ok(waiter))).await;
-				match answer {
-					Ok(Ok(_)) => break Some(resolving),
-					Ok(Err(_)) => {}
-					Err(_) => break None,
-				}
+			let mut subscribing =
+				moq_mux::catalog::Subscribing::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang);
+			let answer = kio::clock::timeout_at(deadline, kio::wait(|waiter| subscribing.poll_ok(waiter))).await;
+			match answer {
+				Ok(Ok(catalog)) => break Some(catalog),
+				Ok(Err(_)) => {}
+				Err(_) => break None,
 			}
 			match kio::clock::timeout_at(deadline, self.inner.origin.request(name, None)).await {
 				Ok(Ok(next)) if next.info().identity != broadcast.info().identity => broadcast = next,
@@ -524,7 +523,7 @@ impl Server {
 		if broadcast.is_closed() {
 			return unserved(Unserved::NotLive);
 		}
-		let followed = Arc::new(Followed::new(self.inner.serve(broadcast.clone())));
+		let followed = Arc::new(Followed::new(self.inner.serve(broadcast.clone(), catalog)));
 
 		{
 			let mut broadcasts = self.inner.broadcasts.lock().unwrap();
@@ -563,14 +562,18 @@ impl Inner {
 	/// Its driver runs on its own task rather than the path's follower: a replaced identity
 	/// keeps serving after the follower that started it moves on, and the driver ends with the
 	/// broadcaster.
-	fn serve(&self, broadcast: moq_net::broadcast::Consumer) -> Broadcaster {
+	fn serve(
+		&self,
+		broadcast: moq_net::broadcast::Consumer,
+		catalog: Option<moq_mux::catalog::Consumer<()>>,
+	) -> Broadcaster {
 		// The path's follower hands out each identity, so the source never moves off this one.
 		let source = moq_mux::Source::pinned(self.origin.consume(), broadcast);
 		let includes = crate::export::include::Sources {
 			origin: self.origin.clone(),
 			named: self.config.named,
 		};
-		let (broadcaster, driver) = Broadcaster::start(source, self.config.export.clone(), Some(includes));
+		let (broadcaster, driver) = Broadcaster::start(source, self.config.export.clone(), Some(includes), catalog);
 		tokio::spawn(driver.run());
 		broadcaster
 	}
@@ -672,7 +675,7 @@ impl Follow {
 						followed.serve(Serving::Minted);
 						continue;
 					}
-					followed.start(inner.serve(broadcast));
+					followed.start(inner.serve(broadcast, None));
 				}
 				Ok(None) => {
 					self.failed = false;

@@ -278,6 +278,7 @@ impl kio::Task for FollowIdentities {
 						broadcast,
 						renditions.clone(),
 						super::Role::Include(self.context.root.consume()),
+						None,
 					));
 					Current::Online(Arc::new(Identity {
 						id,

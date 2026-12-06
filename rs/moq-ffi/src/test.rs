@@ -11671,64 +11671,177 @@ async fn raw_reads_follow_a_cold_claim_onto_its_job_and_stay() {
 	claim.cancel();
 }
 
-/// A synchronous lookup, as `datagrams()` makes, that a concurrent read races by moving the pin
-/// onto the identity that took the path over answers from the broadcast the reads moved onto,
-/// not the one they left, and settles that one.
+/// Calling `datagrams()` or answering a request with `serve()` on a cold claim does not lock the
+/// broadcast handle onto the claim: both datagrams and stream reads still follow onto the job.
 #[tokio::test(start_paused = true)]
-async fn a_lookup_a_read_races_answers_from_where_the_read_moved() {
-	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-	// Driven by hand, so the read below lands inside the lookup with no other task running.
-	let mut driver = std::pin::pin!(moq_net::clock::run(driver));
-	let _old = origin.route("live", Default::default()).unwrap();
-	let consumer = origin.consume();
-	let first = tokio::select! {
-		biased;
-		first = consumer.request("live", None) => first.unwrap(),
-		_ = driver.as_mut() => unreachable!("the origin outlives the test"),
-	};
-	let new = origin.route("live", Default::default()).unwrap();
-	let _late = new.broadcast().create_track("late", None).unwrap();
-	let broadcast = MoqBroadcastConsumer::routed(first.clone(), consumer, crate::ffi::Background::default());
-
-	// A read of a track only the replacement carries.
-	let binding = broadcast
-		.routed_binding()
-		.unwrap()
-		.expect("a routed broadcast binds its path");
-	let mut read = std::pin::pin!(binding.subscribe("late", None));
-	let moved = || match binding.poll_broadcast(&kio::Waiter::noop()) {
-		std::task::Poll::Ready(Ok(pin)) => !pin.is_clone(&first),
-		_ => false,
-	};
-
-	let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-	let mut looked = Vec::new();
-	let answered = broadcast
-		.with_current(|current| {
-			if looked.is_empty() {
-				// The read follows the replacement mid-lookup, moving the pin.
-				for _ in 0..100 {
-					if moved() {
-						break;
-					}
-					let _ = driver.as_mut().poll(&mut cx);
-					let _ = read.as_mut().poll(&mut cx);
+async fn datagrams_and_serve_do_not_settle_a_cold_claim() {
+	let (worker, viewer) = memory_pair("moq-lite-07").await;
+	let claim = worker
+		.publish()
+		.claim("live".into(), MoqRouteOptions::default())
+		.unwrap();
+	let (started, mut jobs) = tokio::sync::mpsc::unbounded_channel();
+	let _handler = {
+		let claim = claim.clone();
+		tokio::spawn(async move {
+			while let Ok(Some(request)) = claim.requested().await {
+				let job = request.route(hidden()).unwrap();
+				let track = job
+					.broadcast()
+					.publish_track("data".into(), Some(timed_info()))
+					.unwrap();
+				let group = track.append_group(frame(us(0), b"job")).unwrap();
+				group.finish().unwrap();
+				let datagrams = job.broadcast().create_datagrams("events".into(), None).unwrap();
+				job.announce().unwrap();
+				if started.send((job, track, datagrams)).is_err() {
+					return;
 				}
-				assert!(moved(), "the read moves the pin");
 			}
-			looked.push(current.clone());
-			Ok(current.clone())
+		})
+	};
+
+	let broadcast = kio::clock::timeout(TIMEOUT, viewer.consume().request("live/cam".into(), None))
+		.await
+		.expect("the path resolves")
+		.unwrap();
+
+	// Opening datagrams before any stream read must neither settle the cold claim nor fail.
+	let datagrams = broadcast.datagrams("events".into()).unwrap();
+
+	// Serving the handle through another claim must also leave its provisional pin movable.
+	let local = MoqOriginProducer::new(MoqOriginConfig::default());
+	let local_claim = local.claim("proxy".into(), MoqRouteOptions::default()).unwrap();
+	let local_consumer = local.consume();
+	let serve_task = {
+		let local_claim = local_claim.clone();
+		let broadcast = broadcast.clone();
+		tokio::spawn(async move {
+			let request = local_claim.requested().await.unwrap().unwrap();
+			request.serve(&broadcast).unwrap();
+		})
+	};
+	let _proxied = kio::clock::timeout(TIMEOUT, local_consumer.request("proxy/cam".into(), None))
+		.await
+		.expect("proxy resolves")
+		.unwrap();
+	serve_task.await.unwrap();
+
+	// Stream reads still follow the cold claim onto its job.
+	let reader = kio::clock::timeout(TIMEOUT, broadcast.subscribe_track("data".into(), None))
+		.await
+		.expect("the subscription answers")
+		.expect("stream read follows the cold claim onto its job");
+	let read = kio::clock::timeout(TIMEOUT, reader.read_frame())
+		.await
+		.expect("the job's frame arrives")
+		.unwrap()
+		.expect("the job's frame");
+	assert_eq!(read.payload, b"job".to_vec());
+
+	// And the datagram consumer opened before the handoff also reads from the job.
+	kio::clock::timeout(TIMEOUT, datagrams.info())
+		.await
+		.expect("datagrams info resolves")
+		.expect("datagrams follow onto the job");
+	let (job, track, dg_producer) = jobs.recv().await.expect("one job started");
+	dg_producer
+		.write(MoqDatagram {
+			timestamp: MoqTimestamp::unscaled(1),
+			payload: b"ping".to_vec(),
 		})
 		.unwrap();
-	assert!(
-		!answered.is_clone(&first),
-		"the lookup answered from the broadcast reads left"
-	);
-	assert!(
-		answered.is_clone(&broadcast.settle()),
-		"the lookup answers from the pin"
-	);
-	assert_eq!(looked.len(), 2, "the lookup ran once more");
+	let received = kio::clock::timeout(TIMEOUT, datagrams.recv())
+		.await
+		.expect("datagram arrives")
+		.unwrap()
+		.expect("a datagram");
+	assert_eq!(received.payload, b"ping");
+
+	drop((reader, datagrams, track, dg_producer));
+	job.broadcast().close().unwrap();
+	job.cancel();
+	claim.cancel();
+	local_claim.cancel();
+}
+
+/// Constructing a routed JSON snapshot consumer starts its subscription immediately so publisher
+/// demand becomes visible before `next()` or `latest()` is awaited.
+#[tokio::test(start_paused = true)]
+async fn routed_json_snapshot_starts_demand_at_construction() {
+	let (publisher, viewer) = memory_pair("moq-lite-07").await;
+	let route = publisher
+		.publish()
+		.route("live".into(), MoqRouteOptions::default())
+		.unwrap();
+	let catalog = MoqMediaCatalogProducer::new(route.broadcast()).unwrap();
+	let track = route
+		.broadcast()
+		.publish_track("status".into(), Some(timed_info()))
+		.unwrap();
+	let demand = track.demand().unwrap();
+	let _snapshot =
+		MoqJsonSnapshotProducer::new(&route.broadcast(), &track, MoqJsonSnapshotConfig { deltas: true }).unwrap();
+	let _ = catalog;
+
+	let remote = kio::clock::timeout(TIMEOUT, viewer.consume().request("live".into(), None))
+		.await
+		.expect("the path resolves")
+		.unwrap();
+	let _consumer = MoqJsonSnapshotConsumer::new(&remote, "status".into(), None).unwrap();
+
+	// Demand must turn true from construction alone, without calling `next()` or `latest()`.
+	while !demand.wanted() {
+		kio::clock::timeout(TIMEOUT, demand.wanted_changed())
+			.await
+			.expect("publisher demand did not activate on construction")
+			.unwrap();
+	}
+}
+
+/// Sibling references resolved through a long-lived broadcast handle are not permanently pinned on
+/// the parent handle, so a sibling that republishes under a new identity is reached on the next
+/// resolution instead of staying stuck on the old one.
+#[tokio::test]
+async fn sibling_resolution_does_not_pin_stale_siblings_on_parent() {
+	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
+	let consumer = origin.consume();
+
+	let catalog = create_announced(&origin, "a/pub");
+	let first_sibling = create_announced(&origin, "a/source");
+	let _first_audio = first_sibling.publish_track("audio".into(), Some(timed_info())).unwrap();
+
+	let broadcast = await_announced(&consumer, "a/pub").await;
+	await_announced(&consumer, "a/source").await;
+
+	let resolved_first = kio::clock::timeout(TIMEOUT, broadcast.resolve(referencing(Some("./source"))))
+		.await
+		.expect("first resolve")
+		.unwrap();
+	kio::clock::timeout(TIMEOUT, resolved_first.subscribe_track("audio".into(), None))
+		.await
+		.expect("first subscribe")
+		.unwrap();
+	drop(resolved_first);
+
+	// Retire the first sibling and announce a replacement at the same sibling path.
+	first_sibling.close().unwrap();
+	let second_sibling = create_announced(&origin, "a/source");
+	let _second_audio = second_sibling
+		.publish_track("audio2".into(), Some(timed_info()))
+		.unwrap();
+
+	let resolved_second = kio::clock::timeout(TIMEOUT, broadcast.resolve(referencing(Some("./source"))))
+		.await
+		.expect("second resolve")
+		.unwrap();
+	kio::clock::timeout(TIMEOUT, resolved_second.subscribe_track("audio2".into(), None))
+		.await
+		.expect("second subscribe")
+		.expect("parent handle should resolve the replacement sibling, not a stale pin");
+
+	catalog.close().unwrap();
+	second_sibling.close().unwrap();
 }
 
 /// A broadcast requested without an identity ends only once nothing serves its path: when the

@@ -377,14 +377,7 @@ impl<T: DeserializeOwned> Consumer<T> {
 	pub async fn from_track(track: moq_net::track::Consumer, config: &JsonConfig) -> crate::Result<Self> {
 		let mode = config.mode.clone();
 		let inner = match &mode {
-			Mode::Snapshot => {
-				let resolving = track.info().into_inner();
-				kio::wait(|waiter| resolving.poll_ok(waiter)).await?;
-				Inner::Snapshot(Box::new(moq_json::snapshot::Consumer::new(
-					resolving.track(),
-					Default::default(),
-				)))
-			}
+			Mode::Snapshot => Inner::Snapshot(Box::new(moq_json::snapshot::Consumer::new(track, Default::default()))),
 			Mode::Stream => {
 				let subscriber = track.subscribe(None).await?;
 				Inner::Stream(Box::new(moq_json::stream::Consumer::new(
@@ -445,17 +438,26 @@ impl crate::catalog::Entry<'_, JsonConfig> {
 		let mode = self.config().mode.clone();
 		let inner = match &mode {
 			Mode::Snapshot => {
-				// A snapshot reads on demand, so it waits only for the track to answer.
-				let (_, track) = binding
-					.open(name, |_, track| {
-						let resolving = track.info().into_inner();
-						Ok(move |waiter: &kio::Waiter| {
-							ready!(resolving.poll_ok(waiter))?;
-							Poll::Ready(moq_net::Result::Ok(resolving.track()))
-						})
+				// Construct the snapshot consumer inside the opener so SUBSCRIBE is pipelined
+				// immediately, without an extra TRACK_INFO round trip and without requiring `T: 'static`.
+				struct Opening<T>(Option<moq_json::snapshot::Consumer<T>>);
+				impl<T: DeserializeOwned> kio::Task for Opening<T> {
+					type Output = crate::Result<moq_json::snapshot::Consumer<T>>;
+
+					fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+						ready!(self.0.as_mut().expect("answers once").poll_info(waiter))?;
+						Poll::Ready(Ok(self.0.take().expect("answers once")))
+					}
+				}
+				let (_, consumer) = binding
+					.open_scoped(|broadcast| {
+						Ok(Opening(Some(moq_json::snapshot::Consumer::new(
+							broadcast.track(name)?,
+							Default::default(),
+						))))
 					})
 					.await?;
-				Inner::Snapshot(Box::new(moq_json::snapshot::Consumer::new(track, Default::default())))
+				Inner::Snapshot(Box::new(consumer))
 			}
 			Mode::Stream => {
 				let (_, track) = binding.subscribe(name, None).await?;
@@ -970,5 +972,66 @@ mod test {
 			read(track.consume(), &config),
 			Err(crate::Error::UnsupportedMode(_))
 		));
+	}
+
+	/// `Consumer::from_track` returns immediately for snapshot mode without blocking on track info.
+	#[tokio::test(start_paused = true)]
+	async fn from_track_snapshot_returns_immediately() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let _requests = broadcast.requests();
+		let track = broadcast.consume().track("status").unwrap();
+		let config = JsonConfig::new(Mode::Snapshot);
+		let consumer = Consumer::<Value>::from_track(track, &config)
+			.now_or_never()
+			.expect("snapshot from_track must return immediately without waiting for info")
+			.expect("snapshot consumer constructs");
+		assert_eq!(consumer.mode(), &Mode::Snapshot);
+	}
+
+	/// `Entry::subscribe` accepts non-`'static` `DeserializeOwned` types and pipelines snapshot
+	/// subscription while following a cold replacement.
+	#[tokio::test(start_paused = true)]
+	async fn snapshot_entry_subscribe_accepts_non_static_type_and_follows() {
+		use std::marker::PhantomData;
+
+		#[derive(serde::Deserialize)]
+		struct Scoped<'a> {
+			n: u32,
+			#[serde(skip)]
+			_scope: PhantomData<&'a ()>,
+		}
+
+		let origin = crate::source::produce_origin();
+		let old = origin.route("live", Default::default()).unwrap();
+		let mut requests = old.broadcast().requests();
+		tokio::task::yield_now().await;
+		let consumer = origin.consume();
+		let first = consumer.request("live", None).await.unwrap();
+
+		let new = origin.route("live", Default::default()).unwrap();
+		let mut new_broadcast = new.broadcast().clone();
+		let new_catalog = crate::catalog::Producer::new(&mut new_broadcast, crate::catalog::Config::default()).unwrap();
+		let mut status = new_catalog
+			.json_snapshot::<Value>(track(&mut new_broadcast, "status"), Config::default())
+			.unwrap();
+		status.update(&json!({ "n": 42 }), new_catalog.clock().now()).unwrap();
+		let cfg = entry(&new_catalog, "status");
+		tokio::task::yield_now().await;
+
+		let source = crate::Source::new(consumer, first);
+		let marker = ();
+		let subscribe = async {
+			let entry = crate::catalog::Entry::new("status", &cfg);
+			let mut reader = entry.subscribe::<Scoped<'_>>(&source).await.unwrap();
+			let value = reader.next().await.unwrap().unwrap();
+			let _ = &marker;
+			value.value.n
+		};
+		let reject_old = async {
+			let req = requests.requested_track().await.unwrap();
+			req.reject(moq_net::Error::Unroutable);
+		};
+		let (n, ()) = tokio::join!(subscribe, reject_old);
+		assert_eq!(n, 42);
 	}
 }

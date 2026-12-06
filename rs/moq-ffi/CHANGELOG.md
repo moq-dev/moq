@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A `MoqBroadcastConsumer`'s catalog, rendition consumers, `subscribe_track`, `subscribe_meta`, `fetch_group`, `MoqJsonSnapshotConsumer`, and `closed` share one pin per path. On a cold on-demand path resolved through a peer's claim, the first read follows the claim onto the job it started and holds the job for good. Until a read answers, `closed` follows the path too, ending once nothing serves it. A broadcast requested with an explicit identity, or handed out by `MoqFollowing`, never moves off it. `resolve` still answers without waiting for a track.
+- A `MoqBroadcastConsumer`'s catalog, rendition consumers, `subscribe_track`, `subscribe_meta`, `fetch_group`, `datagrams`, `MoqJsonSnapshotConsumer`, and `closed` share one pin for its own path. On a cold on-demand path resolved through a peer's claim, the first read that answers follows the claim onto the job it started and holds the job for good. Until a read answers, `closed` follows the path too, ending once nothing serves it. A broadcast requested with an explicit identity, or handed out by `MoqFollowing`, never moves off it. Sibling references resolve per call and follow cold sibling claims onto their job without being retained on the parent handle. `resolve` still answers without waiting for a track.
 - [**breaking**] `MoqVideoEncoderKind` is now `MoqVideoEncoderBackend`, and `MoqVideoEncoderOutput::kind` is now `backend`, matching the Rust API.
 - Native audio and video producers move out of broadcast handles: construct
   `MoqAudioProducer` / `MoqVideoProducer` from the broadcast's catalog, and

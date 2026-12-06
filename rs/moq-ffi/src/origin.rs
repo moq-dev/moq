@@ -659,9 +659,9 @@ impl MoqBroadcastRequest {
 		self.driver.check()?;
 		broadcast.driver.check()?;
 		self.inner.answer(|request| {
-			// Settled as it is answered, so a concurrent read moving the pin can't leave the
-			// answer on a broadcast the handle's reads left.
-			request.serve(broadcast.settle());
+			// Serve the broadcast currently pinned without settling a cold provisional claim, so
+			// later reads on `broadcast` can still follow the claim onto its job.
+			request.serve(broadcast.current());
 			self.driver.check()
 		})
 	}

@@ -173,11 +173,17 @@ impl Broadcaster {
 	/// On a cold on-demand path, resolve the job's broadcast first, as [`Server`](crate::Server)
 	/// does, or follow the path and start one per identity, rather than hand it a claim's.
 	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
-		Self::start(source, config, None)
+		Self::start(source, config, None, None)
 	}
 
-	/// [`new`](Self::new), reading includes from `origin` when given.
-	pub(crate) fn start(source: moq_mux::Source, config: Config, includes: Option<include::Sources>) -> (Self, Driver) {
+	/// [`new`](Self::new), reading includes from `origin` when given and reusing an already-opened
+	/// catalog subscription when the caller probed with it.
+	pub(crate) fn start(
+		source: moq_mux::Source,
+		config: Config,
+		includes: Option<include::Sources>,
+		catalog: Option<catalog::Consumer<()>>,
+	) -> (Self, Driver) {
 		// Its URLs name this broadcast's identity, so the source holds it for good: a cold claim
 		// it would otherwise follow onto its job is served by a broadcaster of the job's own.
 		let broadcast = source.settle();
@@ -197,6 +203,7 @@ impl Broadcaster {
 			broadcast.clone(),
 			renditions.clone(),
 			Role::Root(include.clone().map(Box::new)),
+			catalog,
 		));
 		let broadcaster = Self {
 			broadcast,
@@ -592,8 +599,12 @@ impl WatchCatalog {
 		broadcast: moq_net::broadcast::Consumer,
 		renditions: renditions::Producer,
 		role: Role,
+		catalog: Option<catalog::Consumer<()>>,
 	) -> Self {
-		let state = Self::subscribe(&broadcast);
+		let state = match catalog {
+			Some(consumer) => Watch::Reading { consumer, latest: None },
+			None => Self::subscribe(&broadcast),
+		};
 		Self {
 			source,
 			renditions,

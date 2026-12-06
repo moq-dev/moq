@@ -57,8 +57,9 @@ async fn fetch_group(
 ) -> moq_mux::Result<(moq_net::group::Consumer, Option<moq_net::track::Subscriber>)> {
 	// Through the binding, which follows a cold claim onto its job.
 	if let Some(start) = start {
+		let track = name.to_string();
 		let (_, group) = binding
-			.open(name, move |_, track| Ok(track.fetch_group(start, None).into_inner()))
+			.open(move |broadcast| Ok(broadcast.track(&track)?.fetch_group(start, None).into_inner()))
 			.await?;
 		return Ok((group, None));
 	}

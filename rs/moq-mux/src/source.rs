@@ -20,7 +20,7 @@ type Pins = Arc<Mutex<Table>>;
 #[derive(Default)]
 struct Table {
 	pins: HashMap<moq_net::Path, Pin>,
-	/// Close waits, woken when a pin moves off the broadcast they wait on.
+	/// Waiters woken when a pin moves off the broadcast they wait on.
 	moved: kio::WaiterList,
 }
 
@@ -310,9 +310,7 @@ impl Source {
 		// The catalog track answers through the binding, which settles the broadcast it reads.
 		let (_, catalog) = self
 			.request_catalog()
-			.open(format.track(), move |_, track| {
-				Ok(crate::catalog::Subscribing::<E>::track(track, format))
-			})
+			.open(move |broadcast| Ok(crate::catalog::Subscribing::<E>::new(broadcast, format)))
 			.await?;
 		Ok(catalog)
 	}
@@ -589,25 +587,24 @@ impl Binding {
 		}
 	}
 
-	/// Open track `name` of the bound broadcast with `open`, answered with the broadcast it
-	/// opened on once the returned [`kio::Task`] answers.
+	/// Open on the bound broadcast with `open`, answered with the broadcast it opened on once the
+	/// returned [`kio::Task`] answers.
 	///
-	/// The first track to answer settles the broadcast: every later read of the binding, and of
-	/// its source, answers that broadcast. Until then, a track failing on a broadcast resolved
+	/// The first open to answer settles the broadcast: every later read of the binding, and of
+	/// its source, answers that broadcast. Until then, an open failing on a broadcast resolved
 	/// through a source asks the origin for the path again, and moves the source onto the answer
 	/// when another identity serves it. A reader resolving a cold on-demand path through a
 	/// session gets the claim's broadcast, whose tracks fail once the job the claim started
 	/// announces its own route; this follows it onto the job. When the same identity answers
-	/// again or nothing does, which settles it, the track's own failure is reported. A broadcast
+	/// again or nothing does, which settles it, the open's own failure is reported. A broadcast
 	/// already settled, or bound with [`Binding::new`], reports its failure at once.
 	///
-	/// `open` starts its request on the track at once, so it is pipelined with the broadcast's
-	/// answer rather than waiting for the track's info. Dropping the returned handle drops
-	/// whatever it has in flight.
+	/// `open` starts its request on the broadcast at once, so a track subscription, metadata
+	/// subscription, fetch, or datagram read is pipelined with the broadcast's answer rather than
+	/// waiting for track info. Dropping the returned handle drops whatever it has in flight.
 	pub fn open<P, T, E>(
 		&self,
-		name: &str,
-		open: impl FnMut(&moq_net::broadcast::Consumer, moq_net::track::Consumer) -> crate::Result<P> + Send + 'static,
+		open: impl FnMut(&moq_net::broadcast::Consumer) -> crate::Result<P> + Send + 'static,
 	) -> kio::Pending<Open<P>>
 	where
 		P: kio::Task<Output = Result<T, E>>,
@@ -615,10 +612,24 @@ impl Binding {
 	{
 		kio::Pending::new(Open {
 			binding: self.clone(),
-			name: name.to_string(),
 			lookup: None,
 			open: Box::new(open),
 		})
+	}
+
+	/// [`open`](Self::open) without `'static` on the opener closure, for crate-internal async
+	/// callers whose output type may not be `'static`.
+	#[cfg(feature = "async")]
+	pub(crate) async fn open_scoped<P, T, E>(
+		&self,
+		mut open: impl FnMut(&moq_net::broadcast::Consumer) -> crate::Result<P>,
+	) -> crate::Result<(moq_net::broadcast::Consumer, T)>
+	where
+		P: kio::Task<Output = Result<T, E>>,
+		E: Into<crate::Error>,
+	{
+		let mut lookup = None;
+		kio::wait(|waiter| self.poll_open(&mut lookup, &mut open, waiter)).await
 	}
 
 	/// Subscribe to track `name` of the bound broadcast, answered with the broadcast and the
@@ -628,10 +639,9 @@ impl Binding {
 		name: &str,
 		subscription: impl Into<Option<moq_net::track::Subscription>>,
 	) -> kio::Pending<Open<moq_net::track::Subscribing>> {
+		let name = name.to_string();
 		let subscription = subscription.into();
-		self.open(name, move |_, track| {
-			Ok(track.subscribe(subscription.clone()).into_inner())
-		})
+		self.open(move |broadcast| Ok(broadcast.track(&name)?.subscribe(subscription.clone()).into_inner()))
 	}
 
 	/// Ready once the bound broadcast closes for good, or never resolved.
@@ -662,20 +672,99 @@ impl Binding {
 			};
 			if broadcast.poll_closed(waiter).is_pending() {
 				// Another reader may move the pin off it while it stays open: wait on that too.
-				let mut pins = pinned.pins.lock().expect("pins poisoned");
-				let held = pins
-					.get(&pinned.path)
-					.is_some_and(|pin| pin.broadcast().is_clone(&broadcast));
-				if !held && pins.contains_key(&pinned.path) {
+				if self.pin_moved(&broadcast, waiter) {
 					continue;
 				}
-				waiter.register(&mut pins.moved);
 				return Poll::Pending;
 			}
 			match self.closing(&broadcast) {
 				Closing::Moved => {}
 				Closing::Ended => return Poll::Ready(()),
 				Closing::Asking(requesting) => *closing = Some((broadcast, requesting)),
+			}
+		}
+	}
+
+	/// Register `waiter` for the pin moving off `broadcast`, returning `true` if it already moved.
+	fn pin_moved(&self, broadcast: &moq_net::broadcast::Consumer, waiter: &kio::Waiter) -> bool {
+		let Bound::Path(pinned) = &self.bound else {
+			return false;
+		};
+		let mut pins = pinned.pins.lock().expect("pins poisoned");
+		let held = pins
+			.get(&pinned.path)
+			.is_some_and(|pin| pin.broadcast().is_clone(broadcast));
+		if !held && pins.contains_key(&pinned.path) {
+			return true;
+		}
+		waiter.register(&mut pins.moved);
+		false
+	}
+
+	/// Drive one open step on this binding, shared by [`Open::poll_ok`] and [`Self::open_scoped`].
+	fn poll_open<P, T, E>(
+		&self,
+		lookup: &mut Option<Lookup<P>>,
+		open: &mut (impl FnMut(&moq_net::broadcast::Consumer) -> crate::Result<P> + ?Sized),
+		waiter: &kio::Waiter,
+	) -> Poll<crate::Result<(moq_net::broadcast::Consumer, T)>>
+	where
+		P: kio::Task<Output = Result<T, E>>,
+		E: Into<crate::Error>,
+	{
+		loop {
+			let current = match lookup.take() {
+				Some(current) => current,
+				None => {
+					let broadcast = ready!(self.poll_broadcast(waiter))?;
+					match open(&broadcast) {
+						Ok(pending) => Lookup::Opening { broadcast, pending },
+						Err(error) => match self.failed(broadcast, error)? {
+							Some(asking) => asking,
+							None => continue,
+						},
+					}
+				}
+			};
+			match current {
+				Lookup::Opening { broadcast, mut pending } => match pending.poll(waiter) {
+					Poll::Pending => {
+						// Another reader may move the pin while this stays pending: wake and reopen.
+						if self.pin_moved(&broadcast, waiter) {
+							continue;
+						}
+						*lookup = Some(Lookup::Opening { broadcast, pending });
+						return Poll::Pending;
+					}
+					Poll::Ready(Ok(value)) => {
+						if self.settle(&broadcast) {
+							return Poll::Ready(Ok((broadcast, value)));
+						}
+						// The pin moved while this answered: open on the identity it moved to.
+					}
+					// Poll what follows now, so it registers its wake-up.
+					Poll::Ready(Err(error)) => *lookup = self.failed(broadcast, error.into())?,
+				},
+				Lookup::Asking {
+					from,
+					error,
+					mut requesting,
+				} => {
+					let Poll::Ready(next) = requesting.poll_ok(waiter) else {
+						if self.pin_moved(&from, waiter) {
+							continue;
+						}
+						*lookup = Some(Lookup::Asking {
+							from,
+							error,
+							requesting,
+						});
+						return Poll::Pending;
+					};
+					if let Reasked::Settled = self.reasked(&from, next) {
+						return Poll::Ready(Err(error));
+					}
+				}
 			}
 		}
 	}
@@ -800,14 +889,13 @@ enum Reasked {
 	Settled,
 }
 
-/// Starts one request on a track of a broadcast for [`Open`].
-type OpenFn<P> = Box<dyn FnMut(&moq_net::broadcast::Consumer, moq_net::track::Consumer) -> crate::Result<P> + Send>;
+/// Starts one request on a broadcast for [`Open`].
+type OpenFn<P> = Box<dyn FnMut(&moq_net::broadcast::Consumer) -> crate::Result<P> + Send>;
 
-/// Opens one track through a [`Binding`]: see [`Binding::open`]. Awaited through
+/// Opens one request through a [`Binding`]: see [`Binding::open`]. Awaited through
 /// [`kio::Pending`]; dropping it drops the request it has in flight.
 pub struct Open<P> {
 	binding: Binding,
-	name: String,
 	lookup: Option<Lookup<P>>,
 	open: OpenFn<P>,
 }
@@ -817,60 +905,9 @@ where
 	P: kio::Task<Output = Result<T, E>>,
 	E: Into<crate::Error>,
 {
-	/// The broadcast and the opened value, once the track answers.
+	/// The broadcast and the opened value, once the request answers.
 	pub fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<(moq_net::broadcast::Consumer, T)>> {
-		loop {
-			let current = match self.lookup.take() {
-				Some(current) => current,
-				None => {
-					let broadcast = ready!(self.binding.poll_broadcast(waiter))?;
-					let opened = broadcast
-						.track(&self.name)
-						.map_err(crate::Error::from)
-						.and_then(|track| (self.open)(&broadcast, track));
-					match opened {
-						Ok(pending) => Lookup::Opening { broadcast, pending },
-						Err(error) => match self.binding.failed(broadcast, error)? {
-							Some(asking) => asking,
-							None => continue,
-						},
-					}
-				}
-			};
-			match current {
-				Lookup::Opening { broadcast, mut pending } => match pending.poll(waiter) {
-					Poll::Pending => {
-						self.lookup = Some(Lookup::Opening { broadcast, pending });
-						return Poll::Pending;
-					}
-					Poll::Ready(Ok(value)) => {
-						if self.binding.settle(&broadcast) {
-							return Poll::Ready(Ok((broadcast, value)));
-						}
-						// The pin moved while this answered: open on the identity it moved to.
-					}
-					// Poll what follows now, so it registers its wake-up.
-					Poll::Ready(Err(error)) => self.lookup = self.binding.failed(broadcast, error.into())?,
-				},
-				Lookup::Asking {
-					from,
-					error,
-					mut requesting,
-				} => {
-					let Poll::Ready(next) = requesting.poll_ok(waiter) else {
-						self.lookup = Some(Lookup::Asking {
-							from,
-							error,
-							requesting,
-						});
-						return Poll::Pending;
-					};
-					if let Reasked::Settled = self.binding.reasked(&from, next) {
-						return Poll::Ready(Err(error));
-					}
-				}
-			}
-		}
+		self.binding.poll_open(&mut self.lookup, &mut *self.open, waiter)
 	}
 }
 
@@ -1345,7 +1382,7 @@ mod tests {
 		drop(subscribing);
 		wanted(&mut demand, false).await;
 
-		let mut querying = binding.open("audio", |_, track| Ok(track.info().into_inner()));
+		let mut querying = binding.open(|broadcast| Ok(broadcast.track("audio")?.info().into_inner()));
 		assert!(querying.poll_ok(&kio::Waiter::noop()).is_pending());
 		let audio = kio::clock::timeout(timeout, requests.requested_track())
 			.await
@@ -1365,8 +1402,8 @@ mod tests {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let mut requests = broadcast.requests();
 		let source = announced(&broadcast.consume()).await;
-		let mut querying = source.bind(None).unwrap().open("video", |_, track| {
-			let resolving = track.info().into_inner();
+		let mut querying = source.bind(None).unwrap().open(|broadcast| {
+			let resolving = broadcast.track("video")?.info().into_inner();
 			Ok(move |waiter: &kio::Waiter| {
 				ready!(resolving.poll_ok(waiter))?;
 				Poll::Ready(moq_net::Result::Ok(resolving.track()))
@@ -1777,5 +1814,61 @@ mod tests {
 			.subscribe_track(Some(&rel), "video")
 			.await
 			.expect("dot should resolve to the empty root broadcast");
+	}
+
+	/// A pending open whose old broadcast stays online without answering wakes and reopens on the
+	/// replacement as soon as a concurrent reader moves the shared pin.
+	#[tokio::test(start_paused = true)]
+	async fn a_pending_open_wakes_when_another_reader_moves_the_pin() {
+		let timeout = std::time::Duration::from_secs(5);
+		let origin = produce_origin();
+		let old = origin.route("live", Default::default()).unwrap();
+		let mut requests = old.broadcast().requests();
+		settle().await;
+		let consumer = origin.consume();
+		let first = consumer.request("live", None).await.unwrap();
+		let new = origin.route("live", Default::default()).unwrap();
+		let _slow_new = new.broadcast().create_track("slow", None).unwrap();
+		let _fast_new = new.broadcast().create_track("fast", None).unwrap();
+		settle().await;
+
+		let source = Source::new(consumer, first);
+		let binding = source.bind(None).unwrap();
+
+		// Reader 1 opens "slow" on `old`, whose handler stays online and never answers it.
+		let slow_task = {
+			let binding = binding.clone();
+			tokio::spawn(async move { binding.subscribe("slow", None).await })
+		};
+		let _unanswered_slow = kio::clock::timeout(timeout, requests.requested_track())
+			.await
+			.expect("old receives slow request")
+			.unwrap();
+
+		// Reader 2 opens "fast"; `old`'s handler rejects it, moving the shared pin onto `new`.
+		let fast_task = {
+			let binding = binding.clone();
+			tokio::spawn(async move { binding.subscribe("fast", None).await })
+		};
+		let fast_req = kio::clock::timeout(timeout, requests.requested_track())
+			.await
+			.expect("old receives fast request")
+			.unwrap();
+		fast_req.reject(moq_net::Error::Unroutable);
+
+		let (fast_broadcast, _) = kio::clock::timeout(timeout, fast_task)
+			.await
+			.expect("fast resolves")
+			.unwrap()
+			.expect("fast succeeds on replacement");
+		assert_eq!(fast_broadcast.info().identity, Some(new.identity().clone()));
+
+		// Reader 1 wakes from `old` even though `_unanswered_slow` is still open and unanswered.
+		let (slow_broadcast, _) = kio::clock::timeout(timeout, slow_task)
+			.await
+			.expect("slow wakes when the pin moves")
+			.unwrap()
+			.expect("slow succeeds on replacement");
+		assert_eq!(slow_broadcast.info().identity, Some(new.identity().clone()));
 	}
 }

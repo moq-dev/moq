@@ -728,10 +728,11 @@ impl Producer {
 			let Ok(binding) = source.bind(broadcast.as_ref()) else {
 				continue;
 			};
+			let track_name = track.clone();
 			let owner = self.fanout.spawn(Hold::Opening(
 				binding
-					.open(track, |_, track| {
-						let track = track.unmetered();
+					.open(move |broadcast| {
+						let track = broadcast.track(&track_name)?.unmetered();
 						let subscribing = track.subscribe(moq_net::track::Subscription::default()).into_inner();
 						Ok(Unmetered { track, subscribing })
 					})

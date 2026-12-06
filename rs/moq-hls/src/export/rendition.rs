@@ -201,9 +201,15 @@ impl Handle {
 				Capture::Idle => {
 					let failed = Arc::new(Mutex::new(None));
 					let slot = failed.clone();
+					let track = name.to_string();
 					let opening = self
 						.binding
-						.open(name, move |broadcast, track| {
+						.open(move |broadcast| {
+							// Clear any prior attempt's failure before looking up on a new pin, so
+							// a refused lookup on the replacement never reuses the old broadcast's
+							// failed query.
+							*slot.lock().expect("failed lock poisoned") = None;
+							let track = broadcast.track(&track)?;
 							Ok(Query {
 								broadcast: broadcast.clone(),
 								resolving: Some(track.info().into_inner()),

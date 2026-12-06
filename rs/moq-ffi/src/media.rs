@@ -1973,7 +1973,8 @@ impl MoqMediaCatalogConsumer {
 				// so a refusal of it fails here.
 				let (_, consumer) = broadcast
 					.binding(None)?
-					.open(hang::catalog::Catalog::DEFAULT_NAME, move |_, track| {
+					.open(move |broadcast| {
+						let track = broadcast.track(hang::catalog::Catalog::DEFAULT_NAME)?;
 						let mut consumer = Some(hang::catalog::Consumer::<hang::catalog::Extra>::new(track, delay));
 						Ok(move |waiter: &kio::Waiter| {
 							ready!(consumer.as_mut().expect("answers once").poll_info(waiter))?;

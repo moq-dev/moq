@@ -89,7 +89,7 @@ impl<E: CatalogExt> Subscribing<E> {
 	}
 
 	/// Subscribe to `track`, the catalog track `format` names.
-	pub(crate) fn track(track: moq_net::track::Consumer, format: CatalogFormat) -> Self {
+	fn track(track: moq_net::track::Consumer, format: CatalogFormat) -> Self {
 		let pending = match format {
 			CatalogFormat::Hang => Pending::Hang(Box::new(super::hang::Consumer::new(track))),
 			CatalogFormat::Msf => Pending::Msf(track.subscribe(None).into_inner()),
