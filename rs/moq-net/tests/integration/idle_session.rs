@@ -289,6 +289,29 @@ async fn probe_samples_leave_the_idle_send_estimate_cleared() {
 	}
 }
 
+/// A PROBE sample taken before any send reader clears the setup seed too.
+#[kio::test]
+async fn probe_samples_clear_the_setup_seed() {
+	for version in VERSIONS {
+		let origin = origin();
+		let (pair, mut probe) = viewer(version, &origin, None).await;
+		pair.server_transport.set_stats(MockStats {
+			estimated_send_rate: Some(2_000_000),
+			..STATS
+		});
+		let broadcast = origin.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
+		broadcast.announce().unwrap();
+		assert_eq!(
+			probe.changed().await.unwrap(),
+			Some(Rate::from_bps(2_000_000)),
+			"{version}"
+		);
+
+		let first = pair.server.send_bandwidth().unwrap();
+		assert_eq!(first.peek(), None, "{version}: the setup seed outlived a PROBE sample");
+	}
+}
+
 /// A stats tick reads the transport's wire counters and adds no sampler timer or session wake.
 #[kio::test]
 async fn wire_collection_never_arms_the_idle_sampler() {

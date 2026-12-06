@@ -1103,7 +1103,8 @@ impl Supervisor {
 	/// Take one sample for the readers that asked, and arm the next deadline.
 	///
 	/// Only this publishes the send estimate, so while the sampler idles it stays cleared
-	/// through PROBE-driven samples, which nothing refreshes once PROBE closes.
+	/// (the setup seed included) through PROBE-driven samples, which nothing refreshes
+	/// once PROBE closes.
 	fn sample_demanded(&mut self) {
 		let sample = self.sample();
 		if let Some(producer) = &self.send_bandwidth {
@@ -1150,6 +1151,14 @@ impl Supervisor {
 			// Not into the stats cell: writing it would wake this sampler's own
 			// registration there, and stats readers demand their own samples.
 			self.sample();
+			// Nothing demands the send estimate, so the setup seed is as stale as any
+			// idle sample: clear it so a later reader waits for its own sample.
+			if matches!(self.mode, SamplerMode::Idle)
+				&& let Some(producer) = &self.send_bandwidth
+				&& producer.set(None).is_err()
+			{
+				self.send_bandwidth = None;
+			}
 		}
 	}
 
