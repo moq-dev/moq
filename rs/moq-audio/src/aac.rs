@@ -107,9 +107,11 @@ pub(crate) fn config(
 				)));
 			}
 
+			// What's left to refuse is a channel count with no channelConfiguration, which no
+			// decoder can open, so it stays a capability refusal for backend selection.
 			moq_mux::codec::aac::Config::new(profile, catalog.sample_rate, catalog.channel_count)
 				.encode()
-				.map_err(moq_mux::Error::from)?
+				.map_err(|err| Error::Unsupported(format!("aac config: {err}")))?
 		}
 	};
 
@@ -153,13 +155,15 @@ pub(crate) fn core(description: &[u8]) -> Option<[u8; 2]> {
 			if field(at, 5)? != u64::from(PROFILE_LC) {
 				return None;
 			}
+			// The core's frameLengthFlag (960-sample frames), absent from a truncated config.
+			let frame_length = field(at + 5, 1).unwrap_or(0);
+			Some(((u64::from(PROFILE_LC) << 11 | index << 7 | channels << 3 | frame_length << 2) as u16).to_be_bytes())
 		}
 		// Already the core, up to its frameLengthFlag, unless dependsOnCoreCoder or
 		// extensionFlag says more of its GASpecificConfig follows.
-		2 if field(14, 2)? == 0 => return Some([description[0], description[1]]),
-		_ => return None,
+		2 if field(14, 2)? == 0 => Some([description[0], description[1]]),
+		_ => None,
 	}
-	Some(((u64::from(PROFILE_LC) << 11 | index << 7 | channels << 3) as u16).to_be_bytes())
 }
 
 /// Whether the packets carry ADTS headers: legacy and LOC packets without a
@@ -227,6 +231,12 @@ mod tests {
 		// any profile but AAC-LC before a config is synthesized.
 		let err = description(&catalog(34, 44_100, 2), 34).unwrap_err();
 		assert!(matches!(err, Error::Unsupported(msg) if msg.contains("mp4a.40.34")));
+	}
+
+	#[test]
+	fn an_unmappable_channel_count_is_unsupported() {
+		// Seven channels have no channelConfiguration, so no backend can open them.
+		assert!(matches!(config(&catalog(2, 48_000, 7), 2), Err(Error::Unsupported(_))));
 	}
 
 	#[test]
@@ -298,6 +308,8 @@ mod tests {
 		assert_eq!(core(&[0x2B, 0x11, 0x88, 0x00]), Some([0x13, 0x10]));
 		// HE-AAC v2, the same rates over a mono core.
 		assert_eq!(core(&[0xEB, 0x09, 0x88]), Some([0x13, 0x08]));
+		// HE-AAC v1 over a 960-sample core keeps its frameLengthFlag.
+		assert_eq!(core(&[0x2B, 0x11, 0x8A, 0x00]), Some([0x13, 0x14]));
 		// Backward-compatible SBR after a 22.05 kHz stereo core.
 		assert_eq!(core(&[0x12, 0x10, 0x56, 0xE5, 0x98]), Some([0x12, 0x10]));
 		// Backward-compatible SBR and PS after a 24 kHz mono core.

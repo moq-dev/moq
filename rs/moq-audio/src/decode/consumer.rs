@@ -646,9 +646,12 @@ impl Consumer {
 					return Ok(());
 				}
 				Some(Step::Packet(packet)) if !packet.begun => {
-					packet.begun = true;
-					let packet = packet.clone();
-					self.begin(&packet)?;
+					let held = packet.clone();
+					self.begin(&held)?;
+					// Only once begun: a failed begin is retried on the next read.
+					if let Some(Step::Packet(packet)) = self.steps.front_mut() {
+						packet.begun = true;
+					}
 				}
 				Some(Step::Packet(_)) => {
 					let delay = self.decoder.delay_remaining();
@@ -958,16 +961,17 @@ impl Consumer {
 		// to hand over yet. Read on rather than returning a frame with no samples, which
 		// a caller would otherwise see as audio arriving.
 		let (pcm, timestamp) = self.trim_warmup(pcm, timestamp)?;
-		if pcm.is_empty() {
-			return Ok(());
-		}
-
-		// Looked up where the trimmed frame begins, which trimming can move into a later packet.
+		// Looked up where the trimmed frame begins, which trimming can move into a later
+		// packet, and before the empty check so a wholly trimmed chunk still drops the
+		// spans it passed.
 		let (activity, arrived) = if resampled {
 			self.source_at(timestamp)
 		} else {
 			(activity, packet.arrived)
 		};
+		if pcm.is_empty() {
+			return Ok(());
+		}
 		// Queued rather than returned, so a tail drained at a gap earlier in this
 		// same iteration still comes out first. The next turn of the loop pops it.
 		let frame = self.frame(pcm, timestamp, activity)?;
@@ -999,6 +1003,9 @@ impl Consumer {
 				}
 				Some(_) => return Ok(self.pop().map(Next::Read)),
 				None => match self.ended.as_mut() {
+					// Output a pipelining decoder holds came from packets that arrived before the
+					// failure, so it goes out ahead of the error.
+					Some(Some(_)) if !self.steps.is_empty() => return Ok(Some(Next::Flush)),
 					Some(failed) => return failed.take().map_or(Ok(None), Err),
 					None => None,
 				},
@@ -1250,12 +1257,11 @@ impl Consumer {
 			return Ok(None);
 		};
 		let (pcm, timestamp) = self.trim_warmup(pcm, timestamp)?;
+		// Looked up where the trimmed tail begins, which trimming can move into a later packet.
+		let (activity, arrived) = self.source_at(timestamp);
 		if pcm.is_empty() {
 			return Ok(None);
 		}
-
-		// Looked up where the trimmed tail begins, which trimming can move into a later packet.
-		let (activity, arrived) = self.source_at(timestamp);
 		Ok(Some((self.frame(pcm, timestamp, activity)?, arrived)))
 	}
 
@@ -2441,6 +2447,51 @@ mod tests {
 		);
 	}
 
+	/// Resampled output trimmed away whole as warmup still drops the source spans it
+	/// passed, so a long warmup of small packets keeps no more than a chunk's worth.
+	#[tokio::test(start_paused = true)]
+	async fn trimmed_warmup_drops_its_source_spans() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(500));
+		// 25 packets of 10 ms, all inside the warmup.
+		for packet in 0..25u64 {
+			create_packet(
+				&track,
+				Timestamp::from_micros(1_000_000 + packet * 10_000).unwrap(),
+				[0, 0, 0x80, 0x3e].repeat(480).into(),
+			);
+		}
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				delay: Delay {
+					max: Some(Duration::from_secs(1)),
+					..Delay::default()
+				},
+				output: Output {
+					sample_rate: Some(44_100),
+					..Output::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		// Everything read is warmup, so no frame comes.
+		assert!(
+			kio::clock::timeout(Duration::from_secs(5), consumer.read())
+				.await
+				.is_err()
+		);
+		assert!(consumer.spans.len() <= 2, "{} spans kept", consumer.spans.len());
+	}
+
 	/// Decodes a finished track of `packets` 20 ms Opus packets in one group, from the track's
 	/// start or `joined` mid-stream a second in, keeping the encoder's declared warmup, and
 	/// returns the first frame's stamp and the frames decoded.
@@ -2631,6 +2682,55 @@ mod tests {
 		}
 		super::super::backend::lag::set(None);
 		assert_eq!(stamps, [0, 20_000]);
+	}
+
+	/// A codec that holds output hands over what it holds before a track failure's error.
+	#[tokio::test(start_paused = true)]
+	async fn held_output_flushes_before_a_track_failure() {
+		super::super::backend::lag::set(Some(true));
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let subscriber = broadcast.consume();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
+		);
+		let options = Options {
+			delay: Delay {
+				max: Some(Duration::from_secs(10)),
+				..Delay::default()
+			},
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", options).await.unwrap();
+		// The third packet opens a group that closes the second, and is lost with it open.
+		for index in 0..3 {
+			producer
+				.write(
+					moq_mux::container::Frame::new(
+						Timestamp::from_micros(index * 20_000).unwrap(),
+						vec![0u8; 960 * size_of::<f32>()],
+					)
+					.with_keyframe(true),
+				)
+				.unwrap();
+		}
+		// Dropped unfinished, so the track fails rather than ends, losing the open group.
+		drop(producer);
+
+		let mut stamps = Vec::new();
+		let failed = loop {
+			match consumer.read().await {
+				Ok(Some(Read::Frame(frame))) => stamps.push(frame.timestamp.as_micros().unwrap()),
+				Ok(read) => panic!("unexpected {read:?}"),
+				Err(err) => break err,
+			}
+		};
+		super::super::backend::lag::set(None);
+		assert_eq!(stamps, [0, 20_000], "then {failed}");
 	}
 
 	/// A codec that holds output hands over the last packet before an end at once while

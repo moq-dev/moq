@@ -12,7 +12,7 @@
 //! [`Options`] keeps subscription and output policy separate from the
 //! lower-level decoder [`Config`], whose [`Backend`] picks the implementation: a
 //! platform decoder first where one takes the track (Media Foundation on
-//! Windows, for every AAC profile), then software (libopus, PCM, and symphonia
+//! Windows, for AAC-LC, multichannel included, and HE-AAC v1 and v2), then software (libopus, PCM, and symphonia
 //! for AAC-LC).
 
 mod backend;
