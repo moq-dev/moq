@@ -578,7 +578,7 @@ export class Publisher {
 			}
 			if (selected.kind === "datagram") {
 				track.close();
-				datagramTrack = new TrackProducer(msg.trackName).accept(selected.info);
+				datagramTrack = new TrackProducer(msg.trackName, selected.info);
 				track = hooks.parked(datagramTrack.subscribe(latestAt(fromWire(msg.subscriberPriority))));
 				return datagramTrackInfo(selected.info);
 			}

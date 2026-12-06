@@ -40,7 +40,7 @@ test("group read handles independently replay buffered and future frames", async
 });
 
 test.each(["group", "track"] as const)("%s JSON rejects an empty frame without treating it as EOF", async (kind) => {
-	const producer = new TrackProducer("json");
+	const producer = new TrackProducer("json", {});
 	const subscriber = kind === "track" ? producer.subscribe().ordered() : undefined;
 	const group = kind === "track" ? hooks.createEmpty(producer, 0n) : new GroupProducer(0n);
 	const reader = subscriber ?? group.consume();

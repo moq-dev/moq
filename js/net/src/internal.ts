@@ -980,6 +980,8 @@ interface Hooks {
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
 	observeDatagrams: (producer: datagram.Producer) => datagram.Consumer;
+	/** A track producer whose info waits on a request's acceptance or the wire, which only {@link Producer.accept} commits. */
+	pendingTrack: (name: string) => Producer;
 	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
 	pendingDatagrams: (name: string) => datagram.Producer;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */
@@ -1065,6 +1067,11 @@ interface Hooks {
 	 * `track.ts`.
 	 */
 	loseTrackGroups: (producer: Producer, start: bigint, end: bigint) => void;
+	/**
+	 * The parts of `[start, end)` a fill out, queued or taken, still owes, in order. Mirrors the Rust
+	 * `Producer::fills_owe`; assigned by `track.ts`.
+	 */
+	fillsOwe: (producer: Producer, start: bigint, end: bigint) => Run[];
 	/** Whether the received feed left a scoped drop that its copy can still recover. */
 	hasScopedDrops: (producer: Producer) => boolean;
 	/**

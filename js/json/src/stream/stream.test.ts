@@ -23,7 +23,7 @@ async function drain(track: Track.Subscriber): Promise<number[]> {
 }
 
 test("plaintext roundtrip in order", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	for (let n = 0; n < 5; n++) producer.append({ n }, key());
 	producer.finish();
@@ -137,7 +137,7 @@ for (const compress of [false, true]) {
 }
 
 test("a failed track preserves its error", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer({ track: track.subscribe() });
 	const next = consumer.next();
 	const failure = new Error("source failed");
@@ -148,7 +148,7 @@ test("a failed track preserves its error", async () => {
 test("overlapping reads take turns rather than share the first one's group", async () => {
 	// Run at once, both calls would await the same in-flight `recvGroup`, and the loser would take
 	// the winner's group for a second one and fail a perfectly good log. Rust gets this from `&mut self`.
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const first = consumer.next();
@@ -184,7 +184,7 @@ async function pendingReactions(run: () => Promise<void>): Promise<number> {
 // A blocked read races the frame against the track's next group, which stays pending for the whole
 // log. Racing it per record must not leave a reaction behind on it each time.
 test("blocked reads leave nothing behind on the pending group read", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	const subscriber = track.subscribe();
 	const consumer = new Consumer<Rec>({ track: subscriber });
@@ -264,7 +264,7 @@ for (const compress of [false, true]) {
 }
 
 test("a finished log appends nothing", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
 	producer.finish();
@@ -275,7 +275,7 @@ test("a finished log appends nothing", async () => {
 // Mirrors the Rust `appending_after_finish_fails_without_aborting`: a stale append is refused
 // without turning the completed log into a failed one.
 test("appending after finish fails without failing the log", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
 	producer.finish();
@@ -286,7 +286,7 @@ test("appending after finish fails without failing the log", async () => {
 });
 
 test("closing a producer ends readers short, and a later finish changes nothing", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());
@@ -302,7 +302,7 @@ test("closing a producer ends readers short, and a later finish changes nothing"
 // log, releasing the track so a reader waiting for the first record ends, and every later call
 // reports the cause.
 test("a record that fails to encode ends the log and reports its cause", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<unknown>({ track: track.subscribe() });
 	const producer = new Producer<unknown>({ track });
 	const next = consumer.next();
@@ -314,7 +314,7 @@ test("a record that fails to encode ends the log and reports its cause", async (
 });
 
 test("closing a consumer ends a pending read", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const next = consumer.next();
 	consumer.close();
@@ -324,7 +324,7 @@ test("closing a consumer ends a pending read", async () => {
 });
 
 test("closing a consumer after the track fails still ends a pending read", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const next = consumer.next();
 	track.close();
@@ -333,7 +333,7 @@ test("closing a consumer after the track fails still ends a pending read", async
 });
 
 test("closing a consumer while a buffered record is in flight ends the read", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });
 	const producer = new Producer<Rec>({ track });
 	producer.append({ n: 0 }, key());

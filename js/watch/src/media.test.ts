@@ -66,7 +66,7 @@ for (const end of [
 	new Error("decoder failed"),
 ]) {
 	test(`media subscription end: ${end}`, async () => {
-		const track = new Moq.Track.Producer("test");
+		const track = new Moq.Track.Producer("test", {});
 		const consumer = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 		try {
 			const pending = nextMedia(consumer, new AbortController().signal);
@@ -81,7 +81,7 @@ for (const end of [
 
 // Only the publisher's clean finish says the media ended; its owner closing the reader does not.
 test("media reads a clean finish, but not its own close, as the end", async () => {
-	const track = new Moq.Track.Producer("test");
+	const track = new Moq.Track.Producer("test", {});
 	const finished = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 	const owner = new AbortController();
 	const closed = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });

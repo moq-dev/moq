@@ -11,7 +11,7 @@ import { CatalogProducer, serveCatalog } from "../src/catalog";
 async function measure(tracks: number, viewers: number, clock: Manual) {
 	const scope = new Effect();
 	const catalog = new CatalogProducer();
-	const media = Array.from({ length: tracks }, (_, index) => new Track.Producer(`v${index}`));
+	const media = Array.from({ length: tracks }, (_, index) => new Track.Producer(`v${index}`, {}));
 	catalog.mutate((root) => {
 		root.video = {
 			renditions: Object.fromEntries(

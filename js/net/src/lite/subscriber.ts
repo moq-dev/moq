@@ -2808,6 +2808,8 @@ export class Subscriber {
 	): Promise<void> {
 		let started = false;
 		let finished = false;
+		// Where the SUBSCRIBE_START's answer for the groups below its start ends.
+		let answered: bigint | undefined;
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(stream.reader, this.version);
 			if (!resp) {
@@ -2827,6 +2829,8 @@ export class Subscriber {
 					passing(new NotFound(`group ${groups.start}`)),
 				);
 				onStart(resp.start.start);
+				// After `onStart`, which narrows a time probe's groups to the group it starts.
+				answered = max(groups.start, min(from, groups.end));
 			} else if ("skip" in resp) {
 				// Never produced: final, as the subscription feeding the copy records it.
 				const { start, end } = resp.skip;
@@ -2840,9 +2844,10 @@ export class Subscriber {
 				this.#dropped(entry, start, end);
 				// Final on this subscription, so a stream it overtook is told from one whose gap the grace
 				// gave up on. It says nothing of whether the groups exist, so the fills owing them are
-				// refused for now rather than answered.
+				// refused for now rather than answered. Below its start the SUBSCRIBE_START already
+				// answered them, which a publisher naming them again does not change.
 				entry.tail.drop(start, end);
-				giveUp(start, end, passing(cause));
+				giveUp(max(start, answered ?? start), end, passing(cause));
 			} else if ("end" in resp) {
 				if (finished) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 				finished = true;
@@ -2965,14 +2970,23 @@ export class Subscriber {
 				let refusal: Refusal;
 				if ("old" in resp) {
 					// Stale, recorded under the max age it names it judged under: a reader wider than that
-					// does not settle on it, and asks for the group with a request of its own.
-					hooks.dropTrackGroups(entry.track, start, end, staleHole(resp.old.maxAge, entry.staleCap));
+					// does not settle on it, and asks for the group with a request of its own. A group a
+					// fill asked for is recovered on its own, so the copy does not record it given up
+					// meanwhile. Mirrors the Rust `ServeLoop::apply_response`.
+					const hole = staleHole(resp.old.maxAge, entry.staleCap);
+					for (const given of runGaps(entry.fillGroups, start, end))
+						hooks.dropTrackGroups(entry.track, given.start, given.end, hole);
 					refusal = stale(new StreamError(StreamCode.Old));
 				} else if (!hasSkip(this.version)) {
 					// Before lite-07 a drop carries no code and only ever names staleness, judged under no
-					// budget this side can see: superseded, as it always read. Mirrors the Rust
+					// budget this side can see: superseded, as it always read. A group a fill still owes
+					// is left to the fill's recovery, which asks with no max delay: the publisher answers
+					// both, and which lands first must not decide what the reader gets. Mirrors the Rust
 					// `ServeLoop::apply_response`.
-					hooks.dropTrackGroups(entry.track, start, end, { reason: "old" });
+					// Before lite-05 nothing recovers a fill, so the drop is recorded for it too.
+					const owed = hasTrackStream(this.version) ? hooks.fillsOwe(entry.track, start, end) : [];
+					for (const given of runGaps(owed, start, end))
+						hooks.dropTrackGroups(entry.track, given.start, given.end, { reason: "old" });
 					refusal = stale(new StreamError(StreamCode.Old));
 				} else {
 					// A lite-07 drop is this subscription's alone, which says nothing of whether the groups
