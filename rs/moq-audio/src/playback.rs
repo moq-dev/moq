@@ -49,7 +49,7 @@ use std::sync::Arc;
 
 pub use device::{Device, devices};
 pub use observe::{Gap, Observation, Observer, Stall};
-pub use sink::{Control, Drain, Input, Sink, Write};
+pub use sink::{Control, Drain, Input, Sink, Stats, Write};
 
 #[cfg(all(feature = "capture", feature = "playback"))]
 pub(crate) use driver::Shared;

@@ -18,7 +18,7 @@ comes back once it reconnects.
 | Code | Model |
 | --- | --- |
 | `js/room/src/local.ts` `Local.enabled`, `Local.#screenLive`, `Local.#screenPublished` | `Join`, `Leave`, `Share`, `StopSharing` and the derived `Yours` |
-| `js/room/src/room.ts` `Room.#run`, `Room.#add`, `Room.#remove` | `SeeStart`, `SeeEnd` |
+| `js/room/src/room.ts` `Room.#run`, `Room.#reconcile` | `SeeStart`, `SeeEnd` |
 
 ## Run
 

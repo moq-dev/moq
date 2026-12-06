@@ -33,3 +33,26 @@ func TestClientConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
 		t.Error("a negative race converted, want an error")
 	}
 }
+
+func TestServerConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
+	got, err := ServerConfig{}.ffi()
+	if err != nil {
+		t.Fatalf("ServerConfig{}.ffi() failed: %v", err)
+	}
+	if !reflect.DeepEqual(got, ffi.MoqServerConfig{Implementation: &implementation}) {
+		t.Errorf("ServerConfig{}.ffi() = %+v, want the native defaults", got)
+	}
+}
+
+// A caller's product tokens go ahead of this module's, on both sides.
+func TestImplementationPrefixesCallerTokens(t *testing.T) {
+	want := "myapp/1.2 " + implementation
+	client, err := ClientConfig{Implementation: "myapp/1.2"}.ffi()
+	if err != nil || client.Implementation == nil || *client.Implementation != want {
+		t.Errorf("client implementation = %v, %v; want %q", client.Implementation, err, want)
+	}
+	server, err := ServerConfig{Implementation: "myapp/1.2"}.ffi()
+	if err != nil || server.Implementation == nil || *server.Implementation != want {
+		t.Errorf("server implementation = %v, %v; want %q", server.Implementation, err, want)
+	}
+}

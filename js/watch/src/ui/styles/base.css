@@ -110,6 +110,7 @@
 	color: var(--accent);
 }
 
+/* biome-ignore lint/style/noDescendingSpecificity: Existing rule order is intentional; newly flagged by Biome 2.6.9. */
 .control:disabled {
 	opacity: 0.4;
 	cursor: default;

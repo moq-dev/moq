@@ -68,6 +68,10 @@ which both `Play::accept` and a dial-out `Client::publish` take, never a
 
 - [SRT fork](/quest/m3/srt-fork.md) - the owned SRT stack whose sender this hooks into
 
+## Closes
+
+- [#10162](https://github.com/moq-dev/moq/issues/10162)
+
 ## Related
 
 - [moq-webrtc pacing](/quest/m3/rtc-pacing.md) - the same pacing and retransmit charging on WHEP

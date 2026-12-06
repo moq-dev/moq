@@ -1,5 +1,5 @@
 import { Duration } from "@moq/clock";
-import type { AudioFrame } from "./capture";
+import type { AudioFrame } from "./capture.ts";
 
 /**
  * Scales PCM toward a target level, ramping across samples rather than jumping to it.

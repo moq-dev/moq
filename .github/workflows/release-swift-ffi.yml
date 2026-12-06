@@ -8,7 +8,7 @@ name: Release Swift FFI
 
 on:
   # The tag coordinator supplies shared default-feature artifacts. Manual
-  # calls and Go PR dry-runs still build their own target subset.
+  # calls and Go's dry-runs still build their own target subset.
   workflow_call:
     inputs:
       reuse-native:

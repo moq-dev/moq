@@ -1,6 +1,5 @@
 // Fixture for the C decoder-output contract: `moq_video_decoder_output`
-// selects the decoded CPU pixel format and target size, and accepted requests
-// produce that layout or fail explicitly.
+// selects the decoder, decoded CPU pixel format, and target size.
 //
 // Compiled and run by `just rs c-tests` against this build's generated `moq.h`
 // and `libmoq.a`, linked from outside cargo the way an embedder does, so this
@@ -8,7 +7,7 @@
 //
 //   1. Layout: compile-time asserts pin the struct fields and the pixel-format
 //      discriminants the test below depends on.
-//   2. Refusal: unsupported formats and sizes fail `moq_decode_video`
+//   2. Refusal: unsupported selectors and sizes fail `moq_decode_video`
 //      synchronously, with no session needed (validation runs before anything
 //      is resolved).
 //   3. Behavior: an in-process origin publishes a gray software-H.264 stream
@@ -42,7 +41,11 @@ _Static_assert(offsetof(moq_video_decoder_output, width) == 28, "width moved");
 _Static_assert(offsetof(moq_video_decoder_output, height) == 32, "height moved");
 _Static_assert(offsetof(moq_video_decoder_output, start) == 36, "start moved");
 _Static_assert(offsetof(moq_video_decoder_output, surface) == 40, "surface moved");
-_Static_assert(sizeof(moq_video_decoder_output) == 48, "decoder output size changed");
+_Static_assert(offsetof(moq_video_decoder_output, backend) == 44, "backend moved");
+_Static_assert(offsetof(moq_video_decoder_output, decoder) == 48, "decoder moved");
+_Static_assert(offsetof(moq_video_decoder_output, decoder_len) == 56, "decoder_len moved");
+_Static_assert(sizeof(moq_video_decoder_output) == 64, "decoder output size changed");
+_Static_assert(MOQ_VIDEO_DECODER_BACKEND_AUTO == 0, "auto backend must be the zero default");
 _Static_assert(MOQ_DECODE_READ_FRAME == 0, "frame read discriminant moved");
 _Static_assert(MOQ_DECODE_READ_GAP == 1, "gap read discriminant moved");
 _Static_assert(MOQ_DECODE_READ_END == 2, "end read discriminant moved");
@@ -53,7 +56,7 @@ _Static_assert(MOQ_DECODE_START_LATEST == 1, "latest start discriminant moved");
 // matches on; if they drift, this fixture fails and the header is stale.
 #define MOQ_ERR_INVALID_POINTER -6
 #define MOQ_ERR_INVALID_CODE -15
-#define MOQ_ERR_CATALOG_NOT_FOUND -25
+#define MOQ_ERR_NOT_FOUND -8
 #define MOQ_ERR_INVALID_CONFIG -40
 
 static _Noreturn void fail(const char *fmt, ...) {
@@ -72,14 +75,18 @@ static void ignore_status(void *user_data, int32_t status) {
 
 static void check_refusals(void) {
     // Unknown pixel format.
-    moq_video_decoder_output bad_format = {{0}, 999, 0, 0};
+    moq_video_decoder_output bad_format = {.format = 999};
     if (moq_decode_video(1, 0, &bad_format, NULL, NULL) != MOQ_ERR_INVALID_CODE)
         fail("error: unknown format was not refused with InvalidCode: %s\n", moq_error());
+
+    moq_video_decoder_output bad_backend = {.backend = 999};
+    if (moq_decode_video(1, 0, &bad_backend, NULL, NULL) != MOQ_ERR_INVALID_CODE)
+        fail("error: unknown backend was not refused with InvalidCode: %s\n", moq_error());
 
     // Half-set, odd, and unrepresentable sizes.
     const uint32_t bad_sizes[][2] = {{320, 0}, {0, 240}, {321, 240}, {320, 241}, {UINT32_MAX - 1, UINT32_MAX - 1}};
     for (size_t i = 0; i < sizeof(bad_sizes) / sizeof(bad_sizes[0]); i++) {
-        moq_video_decoder_output bad_size = {{0}, MOQ_VIDEO_PIXEL_FORMAT_I420, bad_sizes[i][0], bad_sizes[i][1]};
+        moq_video_decoder_output bad_size = {.width = bad_sizes[i][0], .height = bad_sizes[i][1]};
         if (moq_decode_video(1, 0, &bad_size, NULL, NULL) != MOQ_ERR_INVALID_CONFIG)
             fail("error: size %ux%u was not refused with InvalidConfig: %s\n", bad_sizes[i][0],
                  bad_sizes[i][1], moq_error());
@@ -90,8 +97,8 @@ static void check_refusals(void) {
         fail("error: null output was not refused with InvalidPointer: %s\n", moq_error());
 
     // A valid request gets past validation and fails on the bogus catalog.
-    moq_video_decoder_output valid = {{0}, MOQ_VIDEO_PIXEL_FORMAT_RGBA, 160, 120};
-    if (moq_decode_video(INT32_MAX, 0, &valid, ignore_status, NULL) != MOQ_ERR_CATALOG_NOT_FOUND)
+    moq_video_decoder_output valid = {.format = MOQ_VIDEO_PIXEL_FORMAT_RGBA, .width = 160, .height = 120};
+    if (moq_decode_video(INT32_MAX, 0, &valid, ignore_status, NULL) != MOQ_ERR_NOT_FOUND)
         fail("error: valid request did not reach catalog lookup: %s\n", moq_error());
 
     fprintf(stderr, "decoder output refusals ok\n");
@@ -252,7 +259,7 @@ int main(void) {
 
     moq_video_encoder_input input = {MOQ_VIDEO_PIXEL_FORMAT_RGBA, WIDTH, HEIGHT, {30000, 1001}};
     moq_video_encoder_output output = {MOQ_VIDEO_CODEC_H264, 0, 0, MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE, NULL, 0};
-    int32_t producer = moq_encode_video((uint32_t)broadcast, &input, &output, NULL);
+    int32_t producer = moq_encode_video((uint32_t)broadcast, NULL, 0, &input, &output, NULL);
     if (producer <= 0) fail("error: moq_encode_video failed: %d (%s)\n", producer, moq_error());
 
     if (moq_encode_video_cut((uint32_t)producer) < 0)
@@ -276,11 +283,22 @@ int main(void) {
     pthread_mutex_unlock(&c.mu);
 
     // The I420 native default, RGBA at native size, and a resized I420.
-    moq_video_decoder_output native_i420 = {{.max_us = 10000000}, MOQ_VIDEO_PIXEL_FORMAT_I420, 0, 0};
+    moq_video_decoder_output native_i420 = {.delay = {.max_unlimited = true}};
     decode_once(&c, catalog, &native_i420, WIDTH, HEIGHT, WIDTH * HEIGHT * 3 / 2, producer);
-    moq_video_decoder_output native_rgba = {{.max_us = 10000000}, MOQ_VIDEO_PIXEL_FORMAT_RGBA, 0, 0};
+    moq_video_decoder_output native_rgba = {
+        .delay = {.max_unlimited = true},
+        .format = MOQ_VIDEO_PIXEL_FORMAT_RGBA,
+        .backend = MOQ_VIDEO_DECODER_BACKEND_SOFTWARE,
+    };
     decode_once(&c, catalog, &native_rgba, WIDTH, HEIGHT, WIDTH * HEIGHT * 4, producer);
-    moq_video_decoder_output small_i420 = {{.max_us = 10000000}, MOQ_VIDEO_PIXEL_FORMAT_I420, 160, 120};
+    moq_video_decoder_output small_i420 = {
+        .delay = {.max_unlimited = true},
+        .width = 160,
+        .height = 120,
+        .backend = MOQ_VIDEO_DECODER_BACKEND_NAMED,
+        .decoder = "openh264",
+        .decoder_len = sizeof("openh264") - 1,
+    };
     decode_once(&c, catalog, &small_i420, 160, 120, 160 * 120 * 3 / 2, producer);
 
     if (moq_consume_catalog_free((uint32_t)catalog) < 0)

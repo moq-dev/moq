@@ -6,7 +6,7 @@
 //! Each reader has a session and copy of its own in front of the relay, so a group it wants
 //! that the relay lacks reaches the relay's copy rather than a Rust copy another reader warmed.
 //!
-//! Needs Bun, so it runs in the interop workflow (`just test relay-fill`).
+//! Needs Bun, so it runs in the interop workflow (`just test js-peers`).
 use moq_net::frame::Frame;
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 
@@ -241,7 +241,7 @@ impl Running {
 
 /// The wire the relay's copy fills over. A moq-lite-05/06 copy serves live media alone and refuses
 /// every fill and FETCH, so there is nothing below its start to test.
-const VERSION: &str = "moq-lite-07-wip";
+const VERSION: &str = "moq-lite-07";
 
 async fn relay() -> anyhow::Result<()> {
 	let version: Version = VERSION.parse().map_err(anyhow::Error::msg)?;
@@ -310,7 +310,7 @@ async fn relay() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires Bun; run by just test relay-fill in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
 #[expect(
 	clippy::disallowed_methods,
 	reason = "the socket watchdog uses host time while the media clock stays frozen"
@@ -337,11 +337,10 @@ fn table_subscription(ask: &serde_json::Value) -> Subscription {
 	let ranges = match ask.get("ranges").and_then(serde_json::Value::as_array) {
 		Some(ranges) => ranges
 			.iter()
-			.map(|range| Range {
-				start: start(range),
-				end: range.get("end").and_then(serde_json::Value::as_u64),
-				order: moq_net::track::Order::Ascending,
-				..Default::default()
+			.map(|range| {
+				Range::from(start(range))
+					.with_end(range.get("end").and_then(serde_json::Value::as_u64))
+					.with_order(moq_net::track::Order::Ascending)
 			})
 			.collect(),
 		None => vec![Range::ALL.with_order(moq_net::track::Order::Ascending)],
@@ -444,7 +443,7 @@ async fn table_case(case: &serde_json::Value, groups: &[u64], frames: u64, warm:
 /// The lite-07 range table through a JavaScript relay's copy under a Rust origin, cold and warm,
 /// as `moq-net`'s `range_table` and `js/net/src/range-table.test.ts` run it within each language.
 #[tokio::test]
-#[ignore = "requires Bun; run by just test relay-fill in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
 async fn relay_fill_range_table() {
 	kio::clock::host_time();
 	let table: serde_json::Value =

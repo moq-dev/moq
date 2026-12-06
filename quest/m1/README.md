@@ -10,13 +10,39 @@ through quests its `Required` names.
 
 ## Plan
 
+Decided 2026-12-05 (maintainer): ✅ cold claim refusal
+([moq-dev/moq#10737](https://github.com/moq-dev/moq/pull/10737)) moves up
+from m3 and starts now, since a downstream pin bump waits on it. It is the
+third exception to the 2026-11-28 rule, after liveness knobs and SRT
+handshake panics below. Decided the same day
+([comment](https://github.com/moq-dev/moq/pull/10737#issuecomment-7442230564)):
+✅ it adds the additive `moq_mux::Binding::poll_track` and moves every
+first-party holder onto it (rejected: an internal-only fix leaving renditions,
+WHEP, and moq-ffi on a warm path; a lite-07 RESOLVE stream). Refined the same
+day after `/quest-advice` (the PR's `Design change:` comments), still additive
+with no wire change: `poll_track` becomes owned, cancel-safe `Binding` openers
+(`open` taking a closure returning a `kio::Task` and `subscribe`, with
+`binding::Open` as the only new public type and no `Binding::track`, `Opener`
+trait, or `opener_mut`) that keep SUBSCRIBE pipelined, plus
+`Binding::poll_closed`. Holders that already follow the path
+(`moq play`, the HLS follower and server, moq-ffi requests by identity and
+follows) take `Source::pinned`, so only bare `request(path)` holders hand off.
+
+Decided 2026-12-01 (maintainer, `/quest-import` of
+[moq-dev/moq#10149](https://github.com/moq-dev/moq/issues/10149)): ✅ a new
+m1 quest, [SRT handshake panics](/quest/m1/srt-handshake-panics.md), turns
+the srt-protocol panics any caller can reach to stop a whole SRT listener
+into refusals, ahead of the [SRT fork](/quest/m3/srt-fork.md)'s trim
+(rejected: leaving them in `srt-fork.md` in m3). It is the second exception
+to the 2026-11-28 rule, after liveness knobs below.
+
 Decided 2026-12-01 (maintainer, `/quest-run`): ✅ a new m1 quest, liveness
 knobs, gated the `0.22.0` cut, so the cut never publishes the unreleased
 soft/hard keep-alive surface, and the claimed
 stale-route demotion ([moq-dev/moq#9838](https://github.com/moq-dev/moq/pull/9838)) builds on it
 ([moq-dev/moq#10130](https://github.com/moq-dev/moq/pull/10130) finished it; (rejected: rescoping
 [moq-dev/moq#9838](https://github.com/moq-dev/moq/pull/9838) to do it). It was
-the one exception to the 2026-11-28 rule below that m1 holds only claimed,
+the first exception to the 2026-11-28 rule below that m1 holds only claimed,
 in-flight work.
 
 Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every Rust landing on `main` gets exact swole instruction counts against the commit before it, within about six hours, from a Nightly batch suite. A rise over 1% is bisected to the PR that landed it and filed as an m0 quest. Anything in m0 blocks every release, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. The release checks run the same suite over the landings no batch has counted yet, so nothing ships uncounted.
+Every Rust landing on `main` is counted within about six hours by a Nightly batch suite, which compares exact swole instruction counts at the ends of the batch's range. A rise over 1% is bisected to the PR that landed it and filed as an m0 quest. A regression offset by an improvement in the same batch goes unnamed. Anything in m0 blocks every release, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. The release checks run the same suite over the landings no batch has counted yet, so nothing ships uncounted.
 
 Non-goals:
 
@@ -15,13 +15,19 @@ Non-goals:
 Decided 2026-12-01 (maintainer, `/quest-plan` of "how useful is swole, and can it identify regressions more easily"):
 
 - ✅ Count in Nightly and block deploys, not merges (rejected: counting in the merge queue, first in the required `build` job and then as a separate queue job, since a count is "not worth blocking a merge to main, but it is worth blocking a deploy"; a post-merge job on a hosted runner, which builds cold; scoping this to kuic in [moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021); dropping it).
-- ✅ The count is a `batch`-tier suite of [moq-dev/moq#10094](https://github.com/moq-dev/moq/pull/10094)'s 6-hour Nightly batches. It bisects inside its range to name the landing (rejected: the weekly tier #10094 planned, whose week-long range needs a long bisect). This supersedes #10094's placement of Instructions under `weekly`.
+- ✅ The count is a `batch`-tier suite of the 6-hour [Nightly batches](/quest/m3/ci/nightly-batch.md), first planned in [moq-dev/moq#10094](https://github.com/moq-dev/moq/pull/10094). It bisects inside its range to name the landing (rejected: the weekly tier #10094 planned, whose week-long range needs a long bisect). This supersedes #10094's placement of Instructions under `weekly`.
 - ✅ The release checks also run the count suite, over its range up to the candidate (rejected: batch only, which can ship the last six hours' landings uncounted).
 - ✅ A quest is filed when any exact row rises more than 1%, or a sampled row rises beyond its spread (rejected: any increase, since most hot-path landings would file a quest only to accept it; per-crate bounds in a config file nobody keeps current).
 - ✅ A count that fails (a bench that won't build, a swole error) fails the suite like any other suite failure.
 - ✅ Anything in m0 blocks every release; see the [questline](/quest/README.md). Accepting a regression or a flake means deleting its m0 quest with the decision recorded (rejected: an accept file that the release check reads; a count-only gate).
 - ✅ Delete `quest/m3/nightly-benchmarks-input.md`: its only consumer was Kixel Quest's bisector (rejected: keeping it for a future wall-clock bisector).
 - ✅ This epic replaces #10021's kuic-only `landing.md`. #10021 keeps its `rs/kuic/AGENTS.md` rule for what a kuic author measures before opening a PR.
+
+Decided 2026-12-06 (maintainer, on [moq-dev/moq#10272](https://github.com/moq-dev/moq/pull/10272#issuecomment-7463268611)):
+
+- ✅ A batch counts its range's ends, so a regression offset by an improvement in the same batch goes unnamed (rejected: counting each landing whose packages the range touched, which multiplies the suite's cost by the range's length).
+- ✅ Only batch runs advance the suite's tested history, so a release-check failure stays red until a batch has counted the landing and filed its m0 quest (rejected: a release-check run counting as tested, where kixel-ai/quest's red-suites filer files nothing for a failure the queue pins on the candidate, so a rerun of the same candidate sees an empty range and passes).
+- ✅ A backport's release check has no accepted-disposition clearing: the accept file stays rejected (rejected: letting an accepted disposition for the exact release-base and candidate pair clear it).
 
 Why, from the evaluation done the same day:
 

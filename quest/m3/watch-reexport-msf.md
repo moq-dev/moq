@@ -24,6 +24,6 @@ widen the public API with this re-export. Additive, so it ships in a patch.
 - No doc-site change: `doc/.vitepress/api/dedupe.ts` already folds any
   `export * as X from "@moq/x"` copy into the owning package.
 
-## Related
+## Closes
 
-- [Text jitter keeps zero](/quest/m3/watch-text-jitter-zero.md) - the other follow-up from the same `toHang` review
+- [#10161](https://github.com/moq-dev/moq/issues/10161)

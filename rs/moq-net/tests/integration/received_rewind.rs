@@ -134,7 +134,7 @@ async fn relay(upstream: &str, downstream: &str) -> (Option<moq_net::Timescale>,
 async fn a_timed_track_keeps_its_timestamps_through_a_relay() {
 	let mut failures = Vec::new();
 	for upstream in ["moq-transport-22", "moq-transport-23"] {
-		for downstream in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+		for downstream in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 			let (timescale, got) = relay(upstream, downstream).await;
 			let ok = match downstream {
 				"moq-lite-06" => {

@@ -13,7 +13,7 @@ import type { TransportParams, WireFormat } from "./frame.ts";
 import * as Frame from "./frame.ts";
 import { DEFAULT_TRANSPORT_PARAMS, usesRecords } from "./frame.ts";
 import { Queue } from "./queue.ts";
-import { RecvStream } from "./recv.ts";
+import { type ReceiveStream, RecvStream } from "./recv.ts";
 import { RecvOpen } from "./recv-open.ts";
 import { BacklogSink, DEFAULT_SEND_ORDER, SendScheduler, type SendSink, WritableStreamSink } from "./scheduler.ts";
 import { SendHalf } from "./send.ts";
@@ -29,34 +29,55 @@ import {
 /** The QMux wire-format versions a caller can advertise. @reexport */
 export type Version = WireFormat;
 
-/** Options for a new outgoing stream. `@types/web` doesn't declare `waitUntilAvailable` yet. */
-export type SendStreamOptions = WebTransportSendStreamOptions & {
+/** Options for a new outgoing stream, the subset of W3C `WebTransportSendStreamOptions` QMux honors. */
+export interface SendStreamOptions {
+	/** Its priority against the session's other streams; higher sends first. */
+	sendOrder?: number;
 	/** Wait for the peer to grant stream credit (the default) instead of rejecting at once. */
 	waitUntilAvailable?: boolean;
-};
+}
 
-/** Configuration for a QMux session. */
+/** How a session closed, the shape of W3C `WebTransportCloseInfo`. */
+export interface CloseInfo {
+	/** The application close code. */
+	closeCode?: number;
+	/** The application close reason. */
+	reason?: string;
+}
+
+/** Configuration for a QMux session. Sizes and counts are non-negative safe integers. */
 export interface Config {
 	/** Max concurrent streams the peer can open, in each direction. */
-	maxStreams?: bigint;
+	maxStreams?: number;
 	/** Connection-level receive window in bytes. */
-	receiveWindow?: bigint;
+	receiveWindow?: number;
 	/** Receive window in bytes for every stream. */
-	streamReceiveWindow?: bigint;
+	streamReceiveWindow?: number;
 	/** Idle timeout, sent as whole milliseconds rounded up, or null to disable it; zero is refused. */
 	idleTimeout?: Duration | null;
 	/** How long `ready` waits for the peer's transport parameters, or null to wait indefinitely;
 	 *  zero is refused. The session closes when it passes. */
 	handshakeTimeout?: Duration | null;
 	/** Maximum QMux Record size in bytes (draft-01). */
-	maxRecordSize?: bigint;
+	maxRecordSize?: number;
 	/** Largest DATAGRAM *frame* (RFC 9221: type + length + payload) we advertise
 	 *  willingness to receive; null disables datagrams. This is a frame size, not a
 	 *  payload size; `Session.datagrams.maxDatagramSize` reports the usable payload
 	 *  (this value less framing overhead). Keep it at or below `maxRecordSize`.
 	 *  Datagrams are a record-framed-draft feature (qmux-01+); this is ignored on
 	 *  qmux-00. Defaults to a full record. */
-	maxDatagramFrameSize?: bigint | null;
+	maxDatagramFrameSize?: number | null;
+}
+
+// `Config` resolved against its defaults, with sizes as the varints they go on the wire as.
+interface Resolved {
+	maxStreams: bigint;
+	receiveWindow: bigint;
+	streamReceiveWindow: bigint;
+	idleTimeout: Duration | null;
+	handshakeTimeout: Duration | null;
+	maxRecordSize: bigint;
+	maxDatagramFrameSize: bigint | null;
 }
 
 /**
@@ -71,42 +92,55 @@ const MIN_IDLE_TIMEOUT = Duration.secs(1);
 const STALE_INTERVALS = 2;
 
 const DEFAULT_CONFIG: Required<Config> = {
-	maxStreams: 100n,
-	receiveWindow: 1_048_576n,
-	streamReceiveWindow: 262_144n,
+	maxStreams: 100,
+	receiveWindow: 1_048_576,
+	streamReceiveWindow: 262_144,
 	idleTimeout: Duration.secs(30),
 	handshakeTimeout: Duration.secs(10),
-	maxRecordSize: Frame.DEFAULT_MAX_RECORD_SIZE,
+	maxRecordSize: Number(Frame.DEFAULT_MAX_RECORD_SIZE),
 	// Fill a full record by default; the record layer bounds the size.
-	maxDatagramFrameSize: Frame.DEFAULT_MAX_RECORD_SIZE,
+	maxDatagramFrameSize: Number(Frame.DEFAULT_MAX_RECORD_SIZE),
 };
 
-function resolveConfig(config?: Config): Required<Config> {
+// A non-negative safe integer is always a valid varint (2^53 < 2^62), so no further range check.
+function size(key: string, value: unknown): bigint {
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+		throw new TypeError(`${key} must be a non-negative safe integer`);
+	}
+	return BigInt(value);
+}
+
+function resolveConfig(config?: Config): Resolved {
 	if (config !== undefined && (config === null || typeof config !== "object" || Array.isArray(config))) {
 		throw new TypeError("config must be an object");
 	}
-	const resolved = { ...DEFAULT_CONFIG };
+	const merged = { ...DEFAULT_CONFIG };
 	for (const key of Reflect.ownKeys(config ?? {})) {
 		if (typeof key !== "string" || !Object.hasOwn(DEFAULT_CONFIG, key)) {
 			throw new TypeError(`Unsupported QMux config setting: ${String(key)}`);
 		}
 		const value = config?.[key as keyof Config];
-		if (value !== undefined) Object.assign(resolved, { [key]: value });
+		if (value !== undefined) Object.assign(merged, { [key]: value });
 	}
-	for (const [key, value] of Object.entries(resolved)) {
-		if (key === "idleTimeout" || key === "handshakeTimeout") {
-			if (value !== null && (!(value instanceof Duration) || value.isZero())) {
-				throw new TypeError(`${key} must be a positive Duration or null`);
-			}
-			if (value !== null && !Number.isSafeInteger(Math.ceil(value.asMillis()))) {
-				throw new TypeError(`${key} exceeds the safe integer millisecond range`);
-			}
-		} else if (key !== "maxDatagramFrameSize" || value !== null) {
-			if (typeof value !== "bigint") throw new TypeError(`${key} must be a bigint`);
-			VarInt.from(value);
+	for (const key of ["idleTimeout", "handshakeTimeout"] as const) {
+		const value = merged[key];
+		if (value !== null && (!Duration.is(value) || value.isZero())) {
+			throw new TypeError(`${key} must be a positive Duration or null`);
+		}
+		if (value !== null && !Number.isSafeInteger(Math.ceil(value.asMillis()))) {
+			throw new TypeError(`${key} exceeds the safe integer millisecond range`);
 		}
 	}
-	if (resolved.maxStreams > Frame.MAX_STREAMS) throw new Error("maxStreams must be at most 2^60");
+	const resolved: Resolved = {
+		maxStreams: size("maxStreams", merged.maxStreams),
+		receiveWindow: size("receiveWindow", merged.receiveWindow),
+		streamReceiveWindow: size("streamReceiveWindow", merged.streamReceiveWindow),
+		idleTimeout: merged.idleTimeout,
+		handshakeTimeout: merged.handshakeTimeout,
+		maxRecordSize: size("maxRecordSize", merged.maxRecordSize),
+		maxDatagramFrameSize:
+			merged.maxDatagramFrameSize === null ? null : size("maxDatagramFrameSize", merged.maxDatagramFrameSize),
+	};
 	if (resolved.maxDatagramFrameSize === 0n) throw new Error("maxDatagramFrameSize must be positive or null");
 	if (resolved.maxRecordSize < Frame.DEFAULT_MAX_RECORD_SIZE) {
 		throw new Error(`maxRecordSize must be at least ${Frame.DEFAULT_MAX_RECORD_SIZE}`);
@@ -114,7 +148,7 @@ function resolveConfig(config?: Config): Required<Config> {
 	return resolved;
 }
 
-function configToTransportParams(config: Required<Config>): TransportParams {
+function configToTransportParams(config: Resolved): TransportParams {
 	return {
 		maxIdleTimeout: BigInt(config.idleTimeout === null ? 0 : Math.ceil(config.idleTimeout.asMillis())),
 		initialMaxData: config.receiveWindow,
@@ -140,13 +174,31 @@ function configToTransportParams(config: Required<Config>): TransportParams {
 
 // Only the session can construct or mutate the datagram transport.
 const datagramsKey = Symbol("Datagrams");
-let makeDatagrams: (send: (data: Uint8Array) => void) => Datagrams;
-let pushDatagram: (datagrams: Datagrams, data: Uint8Array) => void;
-let setMaxDatagramSize: (datagrams: Datagrams, size: number) => void;
-let closeDatagrams: (datagrams: Datagrams, err?: Error) => void;
+let makeDatagrams: (send: (data: Uint8Array) => void) => SessionDatagrams;
+let pushDatagram: (datagrams: SessionDatagrams, data: Uint8Array) => void;
+let setMaxDatagramSize: (datagrams: SessionDatagrams, size: number) => void;
+let closeDatagrams: (datagrams: SessionDatagrams, err?: Error) => void;
 
-/** WebTransport datagrams with a live inbound queue limit and no expiry. */
-class Datagrams implements WebTransportDatagramDuplexStream {
+/** A session's unreliable datagrams, the shape of W3C `WebTransportDatagramDuplexStream`. */
+export interface Datagrams {
+	/** The datagrams the peer sends. */
+	readonly readable: ReadableStream<Uint8Array>;
+	/** The datagrams to send to the peer. */
+	readonly writable: WritableStream<Uint8Array>;
+	/** The largest payload a datagram can carry, or 0 before the peer allows any. */
+	readonly maxDatagramSize: number;
+	/** The inbound queue limit, in datagrams. */
+	incomingHighWaterMark: number;
+	/** Inbound expiry in milliseconds, or null for none. */
+	incomingMaxAge: number | null;
+	/** The outbound queue limit, in datagrams. */
+	outgoingHighWaterMark: number;
+	/** Outbound expiry in milliseconds, or null for none. */
+	outgoingMaxAge: number | null;
+}
+
+/** QMux datagrams with a live inbound queue limit and no expiry. */
+class SessionDatagrams implements Datagrams {
 	/** The datagrams the peer sends. */
 	readonly readable: ReadableStream<Uint8Array>;
 	/** The datagrams to send to the peer. */
@@ -197,7 +249,7 @@ class Datagrams implements WebTransportDatagramDuplexStream {
 	}
 
 	static {
-		makeDatagrams = (send) => new Datagrams(datagramsKey, send);
+		makeDatagrams = (send) => new SessionDatagrams(datagramsKey, send);
 		pushDatagram = (datagrams, data) => datagrams.#push(data);
 		setMaxDatagramSize = (datagrams, size) => {
 			datagrams.#maxDatagramSize = size;
@@ -402,12 +454,13 @@ export interface SendStream extends WritableStream<Uint8Array> {
 }
 
 /** A bidirectional stream whose send half is a {@link SendStream}. */
-export interface BidirectionalStream extends WebTransportBidirectionalStream {
+export interface BidirectionalStream {
+	readonly readable: ReceiveStream;
 	readonly writable: SendStream;
 }
 
 /** Options for opening a QMux Session over WebSocket. */
-export interface SessionOptions extends WebTransportOptions {
+export interface SessionOptions {
 	/** Application-level subprotocols to advertise via `Sec-WebSocket-Protocol`.
 	 *
 	 * Each entry is either:
@@ -455,6 +508,12 @@ export interface SessionOptions extends WebTransportOptions {
 	 *  bandwidth-delay product (RTT × estimated throughput) and adjust it at
 	 *  runtime with {@link Session.setSendBufferSize}. */
 	sendBufferSize?: number;
+
+	/** From W3C `WebTransportOptions`: true throws, since every byte rides a reliable WebSocket. */
+	requireUnreliable?: boolean;
+
+	/** From W3C `WebTransportOptions`: a non-empty list throws, since a WebSocket can't pin certificates. */
+	serverCertificateHashes?: readonly unknown[];
 }
 
 // At least one byte, so a lone frame can always be written; non-finite sizes are a caller bug.
@@ -664,7 +723,7 @@ type End =
 	| { clean: false; cause: Error; send?: { code: number; reason: string } };
 
 /** A `WebTransport` session carried over a WebSocket, for hosts without native WebTransport. */
-export class Session implements WebTransport {
+export class Session {
 	/** The transport label MoQ reports, telling this session apart from native WebTransport. */
 	readonly transport = "websocket";
 	// The transport: a native `WebSocketStream` when the platform has one,
@@ -713,26 +772,26 @@ export class Session implements WebTransport {
 	#readyResolve: () => void;
 	#readyReject: (err: Error) => void;
 	/** Resolves with the close code and reason on a clean close, or rejects with a {@link SessionError}. */
-	readonly closed: Promise<WebTransportCloseInfo>;
-	#closedResolve: (info: WebTransportCloseInfo) => void;
+	readonly closed: Promise<CloseInfo>;
+	#closedResolve: (info: CloseInfo) => void;
 	#closedReject: (err: Error) => void;
 
 	/** Bidirectional streams the peer opens, in arrival order. */
 	readonly incomingBidirectionalStreams: ReadableStream<BidirectionalStream>;
 	#incomingBidirectionalQueue: IncomingStreamQueue<BidirectionalStream>;
 	/** Unidirectional streams the peer opens, in arrival order. */
-	readonly incomingUnidirectionalStreams: ReadableStream<ReadableStream<Uint8Array>>;
-	#incomingUnidirectionalQueue: IncomingStreamQueue<ReadableStream<Uint8Array>>;
+	readonly incomingUnidirectionalStreams: ReadableStream<ReceiveStream>;
+	#incomingUnidirectionalQueue: IncomingStreamQueue<ReceiveStream>;
 
 	readonly #datagrams = makeDatagrams((data) => this.#sendDatagram(data));
 
 	/** Unreliable datagrams sent and received as QMux DATAGRAM frames. */
-	get datagrams(): WebTransportDatagramDuplexStream {
+	get datagrams(): Datagrams {
 		return this.#datagrams;
 	}
 
 	// Flow control state
-	#config: Required<Config>;
+	#config: Resolved;
 	#ourParams: TransportParams;
 	#peerParams: TransportParams = { ...DEFAULT_TRANSPORT_PARAMS };
 	#paramsReceived = false;
@@ -830,7 +889,7 @@ export class Session implements WebTransport {
 		// the caller attaches a handler; real awaiters still observe the rejection.
 		this.ready.catch(() => {});
 
-		const closed = Promise.withResolvers<WebTransportCloseInfo>();
+		const closed = Promise.withResolvers<CloseInfo>();
 		this.closed = closed.promise;
 		this.#closedResolve = closed.resolve;
 		this.#closedReject = closed.reject;
@@ -842,7 +901,7 @@ export class Session implements WebTransport {
 		this.#incomingBidirectionalQueue = new IncomingStreamQueue<BidirectionalStream>();
 		this.incomingBidirectionalStreams = this.#incomingBidirectionalQueue.readable;
 
-		this.#incomingUnidirectionalQueue = new IncomingStreamQueue<ReadableStream<Uint8Array>>();
+		this.#incomingUnidirectionalQueue = new IncomingStreamQueue<ReceiveStream>();
 		this.incomingUnidirectionalStreams = this.#incomingUnidirectionalQueue.readable;
 
 		this.#attach(
@@ -1998,7 +2057,7 @@ export class Session implements WebTransport {
 	}
 
 	/** Close the session with an application code and reason; a no-op once closed. */
-	close(info?: { closeCode?: number; reason?: string }) {
+	close(info?: CloseInfo) {
 		this.#end({ clean: true, code: info?.closeCode ?? 0, reason: info?.reason ?? "", send: true });
 	}
 
@@ -2007,6 +2066,7 @@ export class Session implements WebTransport {
 	 *  set this to roughly the bandwidth-delay product (RTT × estimated
 	 *  throughput) to keep the pipe full while leaving as much queued data as
 	 *  possible reprioritizable by the send scheduler. */
+	// fallow-ignore-next-line unused-class-member
 	setSendBufferSize(bytes: number) {
 		this.#sendBufferSize = sendBufferSize(bytes);
 		this.#wss?.setHighWaterMark?.(this.#sendBufferSize);
@@ -2014,11 +2074,13 @@ export class Session implements WebTransport {
 	}
 
 	/** Always `"default"`: the underlying TCP connection does its own congestion control. */
-	get congestionControl(): WebTransportCongestionControl {
+	// fallow-ignore-next-line unused-class-member
+	get congestionControl(): "default" {
 		return "default";
 	}
 
 	/** Always `"reliable-only"`: datagrams ride the WebSocket, so nothing is unreliable. */
+	// fallow-ignore-next-line unused-class-member
 	get reliability() {
 		return "reliable-only" as const;
 	}

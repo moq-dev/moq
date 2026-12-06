@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 /// An application's catalog extension: a plain serde struct of extra root sections that are
 /// serialized as a flat union with the base media sections.
 ///
-/// Implement it (no methods) on a struct of your own sections, then publish/consume a
-/// [`Catalog<YourExt>`](super::Catalog):
+/// The same trait as [`moq_msf::CatalogExt`], since the extension rides the MSF catalog track too.
+/// It is blanket-implemented, so any struct of your own sections qualifies with no impl; publish
+/// and consume a [`Catalog<YourExt>`](super::Catalog):
 ///
 /// ```
 /// use serde::{Deserialize, Serialize};
@@ -20,16 +21,11 @@ use serde::{Deserialize, Serialize};
 ///     splice_id: u32,
 /// }
 ///
-/// impl hang::catalog::CatalogExt for Scte35Ext {}
+/// let catalog = hang::Catalog::<Scte35Ext>::default();
 /// ```
 ///
 /// The unit type `()` is the no-extension case, so [`Catalog<()>`](super::Catalog) is just the base media catalog.
-///
-/// The same extension rides the MSF catalog track, so this requires [`moq_msf::CatalogExt`];
-/// that trait is blanket-implemented, so one `impl CatalogExt` is still all a caller writes.
-pub trait CatalogExt: moq_msf::CatalogExt {}
-
-impl CatalogExt for () {}
+pub use moq_msf::CatalogExt;
 
 /// The untyped catalog extension: arbitrary top-level JSON sections beyond the base
 /// `video`/`audio`/`text` media sections and shared `archive`, captured and republished verbatim.
@@ -47,8 +43,6 @@ impl CatalogExt for () {}
 #[derive(Serialize, Clone, Default, Debug, PartialEq)]
 #[serde(transparent)]
 pub struct Extra(serde_json::Map<String, serde_json::Value>);
-
-impl CatalogExt for Extra {}
 
 impl<'de> Deserialize<'de> for Extra {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

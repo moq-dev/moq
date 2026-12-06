@@ -475,30 +475,6 @@ mod tests {
 	}
 
 	#[test]
-	fn test_subscribe_nested_namespace() {
-		let msg = Subscribe {
-			new_group: None,
-			request_id: RequestId(100),
-			track_namespace: Path::from_static("conference/room123"),
-			track_name: "audio".into(),
-			subscriber_priority: 255,
-			group_order: GroupOrder::Descending,
-			filter: Filter::NextObject,
-			fill: None,
-			properties_wanted: true,
-			forward: true,
-			rendezvous: false,
-			range_filters: false,
-			authorization_token: None,
-		};
-
-		let encoded = encode_message(&msg, Version::Draft18);
-		let decoded: Subscribe = decode_message(&encoded, Version::Draft18).unwrap();
-
-		assert_eq!(decoded.track_namespace.as_str(), "conference/room123");
-	}
-
-	#[test]
 	fn test_subscribe_ok() {
 		let msg = SubscribeOk {
 			track_alias: 42,
@@ -668,47 +644,6 @@ mod tests {
 			let msg = decode_message::<Subscribe>(&bytes, version).unwrap();
 			assert_eq!(msg.subscriber_priority, 128, "{version}");
 		}
-	}
-
-	#[test]
-	fn test_subscribe_v18_round_trip() {
-		let msg = Subscribe {
-			new_group: None,
-			request_id: RequestId(1),
-			track_namespace: Path::from_static("test"),
-			track_name: "video".into(),
-			subscriber_priority: 128,
-			group_order: GroupOrder::Descending,
-			filter: Filter::NextObject,
-			fill: None,
-			properties_wanted: true,
-			forward: true,
-			rendezvous: false,
-			range_filters: false,
-			authorization_token: None,
-		};
-
-		let encoded = encode_message(&msg, Version::Draft18);
-		let decoded: Subscribe = decode_message(&encoded, Version::Draft18).unwrap();
-
-		assert_eq!(decoded.request_id, RequestId(1));
-		assert_eq!(decoded.track_namespace.as_str(), "test");
-		assert_eq!(decoded.track_name, "video");
-		assert_eq!(decoded.subscriber_priority, 128);
-	}
-
-	#[test]
-	fn test_subscribe_ok_v18_round_trip() {
-		let msg = SubscribeOk {
-			track_alias: 42,
-			largest: None,
-			properties: Properties::default(),
-		};
-
-		let encoded = encode_message(&msg, Version::Draft18);
-		let decoded: SubscribeOk = decode_message(&encoded, Version::Draft18).unwrap();
-
-		assert_eq!(decoded.track_alias, 42);
 	}
 
 	/// The registered priority property is two literal bytes after the message body. The

@@ -100,7 +100,9 @@ async function read(
 				(async () => {
 					try {
 						for (;;) {
-							const frame = await group.readString();
+							const frame = await group
+								.readFrame()
+								.then((frame) => frame && new TextDecoder().decode(frame.payload));
 							if (frame === undefined) break;
 							entry.frames.push(frame);
 						}
@@ -131,7 +133,7 @@ async function fetch(consumer: Moq.Track.Consumer, sequence: bigint): Promise<st
 		try {
 			const group = await consumer.fetchGroup(sequence);
 			for (;;) {
-				const frame = await group.readString();
+				const frame = await group.readFrame().then((frame) => frame && new TextDecoder().decode(frame.payload));
 				if (frame === undefined) return frames;
 				frames.push(frame);
 			}

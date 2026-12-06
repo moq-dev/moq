@@ -13,7 +13,7 @@ use crate::support;
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 // Versions that mark where the initial set ends, so a synced read holds all of it.
-const VERSIONS: &[&str] = &["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"];
+const VERSIONS: &[&str] = &["moq-lite-05", "moq-lite-06", "moq-lite-07"];
 
 /// Long enough, in virtual time, for anything in flight to reach the far side.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -196,7 +196,7 @@ async fn asks_only_about_the_watched_prefix() {
 async fn a_new_session_asks_about_existing_watches() {
 	let subscriber = produce_origin(2);
 	let mut watch = subscriber.consume().scope("b", &Prefixes::all()).unwrap().routes();
-	let lazy = Lazy::with("moq-lite-07-wip", subscriber).await;
+	let lazy = Lazy::with("moq-lite-07", subscriber).await;
 	assert_eq!(synced(&mut watch).await, ["y"]);
 	assert_eq!(lazy.requests(), 1);
 	assert!(!lazy.routes("a/x").await);
@@ -305,7 +305,7 @@ async fn a_broader_request_holds_a_lingering_narrower_open() {
 /// and the narrowing drops only what it uncovers.
 #[kio::test]
 async fn a_swap_edit_retracts_nothing_both_sets_cover() {
-	let lazy = Lazy::new("moq-lite-07-wip").await;
+	let lazy = Lazy::new("moq-lite-07").await;
 	let server = &lazy.pair.server_transport;
 	let mut narrower = lazy.watch("a");
 	assert_eq!(synced(&mut narrower).await, ["x"]);
@@ -465,7 +465,10 @@ async fn an_unwatched_missing_path_is_unroutable_after_sync() {
 		let result = kio::clock::timeout(SETTLE, lazy.subscriber.consume().request("missing", None))
 			.await
 			.expect("the peer synced");
-		assert!(matches!(result, Err(Error::Unroutable)), "{version}");
+		assert!(
+			matches!(result, Err(Error::Stream(moq_net::StreamError::Unroutable))),
+			"{version}"
+		);
 		assert_eq!(lazy.requests(), 1, "{version}");
 		let broadcast = lazy.subscriber.consume().request("a/x", None).await.unwrap();
 		kio::clock::sleep(LINGERED).await;

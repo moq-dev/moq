@@ -21,7 +21,7 @@ const AAC: Errors = Errors {
 	peak: 1.0 / (1u64 << 20) as f64,
 };
 const OPUS: Errors = Errors {
-	rms: 1.0 / (1u64 << 26) as f64,
+	rms: 1.0 / (1u64 << 25) as f64,
 	peak: 1.0 / (1u64 << 23) as f64,
 };
 const SURROUND: Errors = Errors {

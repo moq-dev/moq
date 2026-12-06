@@ -8,7 +8,7 @@ import { ConnectTimeout, error, reason } from "../error.ts";
 import type { Cost } from "../hop.ts";
 import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
-import { Follow } from "../util/observed.ts";
+import { Follow, Observed } from "../util/observed.ts";
 import { after } from "../util/timer.ts";
 import { wireOf } from "../wire.ts";
 import { webTransportDialed } from "./browser.ts";
@@ -27,7 +27,7 @@ import { DISCOVERY_REMOVED } from "./forward.ts";
 import { DEFAULT_HANDOVER, dialed, type Goaway, type Handover, handover, pinnedTransport, target } from "./goaway.ts";
 import { checkCost, connectTimeout } from "./handshake.ts";
 import type { Session } from "./session.ts";
-import { estimates, type Probe } from "./stats.ts";
+import { estimates, type Probe, type Sample } from "./stats.ts";
 import { tick } from "./ticker.ts";
 import { heldOf, Verdict } from "./tokens.ts";
 
@@ -48,7 +48,7 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  *
  * The delays carry jitter, so a fleet of tabs knocked offline together doesn't reconnect in
  * lockstep. Nothing retries until a session to the current URL has been established: the peer
- * accepts the connection credential (its SETUP, or on moq-lite-07-wip the AUTH_OK to the
+ * accepts the connection credential (its SETUP, or on moq-lite-07 the AUTH_OK to the
  * connection's own credential) or drains the session with a GOAWAY, which no refusal sends. On
  * moq-lite 03/04, which answer the credential with nothing, staying up past
  * {@link Backoff.healthy} establishes it too; a version with an answer waits for it however long
@@ -365,6 +365,9 @@ export class Reload {
 	#signals = new Effect();
 
 	// Sampled from the live session; undefined while disconnected or the transport has none.
+	readonly #sample = new Observed<Sample | undefined>(undefined);
+	/** The latest transport sample while a reporter or bandwidth reservation needs it. */
+	readonly sample: Getter<Sample | undefined> = this.#sample;
 	#estimate = new Signal<number | undefined>(undefined);
 
 	/**
@@ -410,7 +413,7 @@ export class Reload {
 	#sequenceHref: string | undefined;
 
 	// The href that exhausted its retry sequence. Survives a page hide/show so resume does
-	// does not restart a sequence that already gave up. Cleared when the URL changes or the
+	// not restart a sequence that already gave up. Cleared when the URL changes or the
 	// loop is disabled.
 	#givenUpHref: string | undefined;
 
@@ -420,7 +423,6 @@ export class Reload {
 	// resume a URL that worked.
 	#establishedHref: string | undefined;
 
-	// Increased by 1 each time to trigger a reload.
 	#tick = new Signal(0);
 
 	// True after the browser freezes or hides the page until it visibly resumes.
@@ -507,15 +509,12 @@ export class Reload {
 		this.viewers = new Viewers(new Derived([this.probe], (probe) => probe?.estimatedRecvRate));
 		this.#signals.cleanup(() => this.viewers.close());
 
-		// The transport has no event for the send-rate estimate, so sample on our
-		// own schedule and skip a tick while the previous snapshot is outstanding.
-		// Only while a reservation reads it: a receive-only or lingering connection
-		// would otherwise snapshot the transport ten times a second for nobody. The
-		// estimate clears with the last reservation, so the next one never reads a
-		// stale figure. A transport that can never report one is not sampled at all.
+		// Share the allocator's poll with report readers. Skip an overlapping request, and
+		// clear the sample when the session changes or the last consumer leaves.
 		this.#signals.run((effect) => {
 			effect.set(this.#estimate, undefined);
-			if (!effect.get(reserved(this.allocator))) return;
+			effect.set(this.#sample, undefined);
+			if (!effect.get(reserved(this.allocator)) && !effect.get(this.#sample.wanted)) return;
 			const connection = effect.get(this.established);
 			if (!connection || !estimates(connection)) return;
 
@@ -524,8 +523,12 @@ export class Reload {
 				if (pending) return;
 				pending = true;
 				try {
-					const stats = await effect.race(connection.stats());
-					if (stats) this.#estimate.set(stats.estimatedSendRate);
+					const at = now();
+					const stats = await effect.race([connection.stats()]);
+					if (stats) {
+						this.#sample.set({ ...stats, at });
+						this.#estimate.set(stats.estimatedSendRate);
+					}
 				} finally {
 					pending = false;
 				}
@@ -548,7 +551,6 @@ export class Reload {
 		});
 
 		this.#url = this.#signals.computed((effect) => effect.get(this.url)?.href);
-		// Create a reactive root so cleanup is easier.
 		this.#signals.run(this.#connect.bind(this));
 	}
 
@@ -714,7 +716,7 @@ export class Reload {
 						const waiting = new AbortController();
 						const waits: unknown[] = [Signal.race(acceptance), connection.closed, connection.draining];
 						if (auth.silent) waits.push(sleep(bar, { signal: waiting.signal }).catch(() => {}));
-						await effect.race(...waits).finally(() => waiting.abort());
+						await effect.race(waits).finally(() => waiting.abort());
 						if (signal.aborted) return;
 					}
 					if (
@@ -735,7 +737,7 @@ export class Reload {
 					const probing = new AbortController();
 					const probe = this.#probe(connection, dialing, probing.signal);
 					const first = await effect
-						.race(connection.closed, connection.draining, probe)
+						.race([connection.closed, connection.draining, probe])
 						.finally(() => probing.abort());
 					// The peer's GOAWAY wins over a probe that got through in the same turn, so its
 					// redirect is never lost.
@@ -836,7 +838,6 @@ export class Reload {
 					this.#deadline = undefined;
 				}
 			} catch (err) {
-				// Treat teardown as cancellation, not a connection failure.
 				if (signal.aborted) return;
 
 				// An ended auth handle refuses every later session, so no retry can recover.
@@ -1236,7 +1237,7 @@ export function pumpAnnounced(effect: Effect, upstream: Announce.Routes, produce
 	effect.cleanup(retract);
 	// A new upstream owes its own initial set, and the retractions of the one before.
 	producer.behind();
-	effect.subscribe(upstream.synced, (synced) => {
+	effect.watch(upstream.synced, (synced) => {
 		if (!synced) producer.behind();
 		else if (upstream.closed.peek() === undefined) producer.synced();
 	});
@@ -1244,7 +1245,7 @@ export function pumpAnnounced(effect: Effect, upstream: Announce.Routes, produce
 	effect.spawn(async () => {
 		try {
 			for (;;) {
-				const entry = await effect.race(upstream.next());
+				const entry = await effect.race([upstream.next()]);
 				if (!entry || !live || producer.closed.peek() !== undefined) break;
 				if (entry.kind === "end" || entry.kind === "offline") active.delete(entry.prefix);
 				else active.set(entry.prefix, entry);

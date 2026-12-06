@@ -17,7 +17,10 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 )]
 mod common;
 
-use common::{Forge, Pair, ServerPackets, Setup, ThreadCpu, ack_frame, datagram_frame, deliver, flush, payload, tick};
+use common::{
+	DatagramsNow, Forge, Pair, ServerPackets, Setup, ThreadCpu, ack_frame, datagram_frame, deliver, flush, payload,
+	tick,
+};
 
 /// Frame bytes that fit one 1452-byte datagram after the header and tag, with room to spare
 /// for only one more small frame, so N frames of `ROOM / N` bytes pack exactly N per packet.
@@ -154,7 +157,7 @@ fn bench_decode(c: &mut Criterion<ThreadCpu>) {
 
 						let conn = pair.server.conn();
 						let mut received = 0;
-						while conn.datagrams().recv().is_some() {
+						while conn.datagrams().recv_now().is_some() {
 							received += 1;
 						}
 						assert_eq!(received, packets * frames, "server dropped datagrams");

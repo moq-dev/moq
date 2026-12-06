@@ -55,8 +55,8 @@ function lifecycle() {
 		close() {
 			publisher.remove();
 			watcher.remove();
-			publisher.signals.close();
-			watcher.signals.close();
+			publisher.close();
+			watcher.close();
 		},
 	};
 }

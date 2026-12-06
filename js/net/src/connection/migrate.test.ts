@@ -406,7 +406,7 @@ test("the connection's tokens ride every session across a GOAWAY", async () => {
 	// Every dial gets a lite-07 session that grants each token it is presented.
 	const relays: { server: WebTransport; tokens: string[]; withdrawn: string[] }[] = [];
 	const stub = function StubWebTransport(dialed: string | URL) {
-		const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+		const pair = createMockTransportPair(Lite.ALPN_07);
 		const relay = { server: pair.server, tokens: [] as string[], withdrawn: [] as string[] };
 		relays.push(relay);
 		void accept({ transport: pair.server, url: new URL(dialed) }).then((session) => {
@@ -432,7 +432,7 @@ test("the connection's tokens ride every session across a GOAWAY", async () => {
 	const reload = new Reload({
 		url,
 		websocket: { enabled: false },
-		versions: [Lite.ALPN_07_WIP],
+		versions: [Lite.ALPN_07],
 		goaway: { handover },
 		backoff: { initial: Duration.millis(1) },
 	});

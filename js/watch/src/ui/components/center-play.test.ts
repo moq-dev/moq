@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { Effect, Signal } from "@moq/signals";
-import type MoqWatch from "../../element";
-import { centerPlay } from "./center-play";
+import type MoqWatch from "../../element.ts";
+import { centerPlay } from "./center-play.ts";
 
-test("hides the play button while the catalog needs a newer player", async () => {
+test("hides the play button while the catalog needs a newer player or audio-only playback fails", async () => {
 	// Effects run asynchronously, so each write to `style.display` resolves the pending wait.
 	let wake = () => {};
 	const written = () => new Promise<void>((resolve) => (wake = resolve));
@@ -31,9 +31,15 @@ test("hides the play button while the catalog needs a newer player", async () =>
 	} as unknown as Document;
 
 	const status = new Signal<"connecting" | "offline" | "loading" | "live" | "error" | "unsupported">("live");
+	const video = {
+		catalog: new Signal<{ renditions: Record<string, unknown> } | undefined>({ renditions: { hd: {} } }),
+		error: new Signal<Error | undefined>(undefined),
+	};
+	const audio = { error: new Signal<Error | undefined>(undefined) };
 	const watch = {
 		controls: { paused: new Signal(true) },
-		video: { source: { out: { error: new Signal(undefined) } } },
+		video: { source: { out: video } },
+		audio: { source: { out: audio } },
 		broadcast: { out: { error: new Signal(undefined), status } },
 	} as unknown as MoqWatch;
 
@@ -51,6 +57,18 @@ test("hides the play button while the catalog needs a newer player", async () =>
 
 		next = written();
 		status.set("live");
+		await next;
+		expect(display).toBe("");
+
+		// Audio that can't play speaks for the broadcast only once there is no video rendition.
+		audio.error.set(new DOMException("no supported audio renditions", "NotSupportedError"));
+		next = written();
+		video.catalog.set({ renditions: {} });
+		await next;
+		expect(display).toBe("none");
+
+		next = written();
+		video.catalog.set({ renditions: { hd: {} } });
 		await next;
 		expect(display).toBe("");
 	} finally {

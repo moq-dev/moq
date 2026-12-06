@@ -2,7 +2,7 @@ import 'package:moq_ffi/moq_ffi.dart';
 
 import 'aliases.dart';
 import 'stream.dart';
-import 'version.dart';
+import 'version.dart' as version;
 
 /// Everything [Server.listen] can be told.
 ///
@@ -32,6 +32,10 @@ final class ListenOptions {
   /// decrypting a capture. Off by default; on without `SSLKEYLOGFILE` fails.
   final bool keylog;
 
+  /// The caller's own product tokens, such as `my-app/1.2`, advertised in
+  /// SETUP ahead of this package's `moq-dart/<version>`.
+  final String? implementation;
+
   /// Origin whose broadcasts are served to incoming sessions. Null gives each
   /// accepted session a fresh one of its own.
   final OriginProducer? publish;
@@ -49,6 +53,7 @@ final class ListenOptions {
     this.versions,
     this.maxStreams,
     this.keylog = false,
+    this.implementation,
     this.publish,
     this.consume,
   });
@@ -59,9 +64,8 @@ final class ListenOptions {
 /// Build one with [Server.listen]. Routes created on the
 /// [ListenOptions.publish] origin are served to incoming sessions, and
 /// [requests] streams each incoming [Request] for the caller to accept or
-/// reject. [close] stops accepting new sessions and
-/// releases the listening socket before it returns; in-flight sessions stay
-/// alive until their handles are dropped or cancelled.
+/// reject. [close] stops accepting new sessions, closes every connection, and
+/// releases the listening socket before it returns.
 final class Server {
   /// The underlying server handle.
   final MoqServer server;
@@ -75,8 +79,9 @@ final class Server {
   ///
   /// Sessions are isolated by default: an omitted [ListenOptions.publish] or
   /// [ListenOptions.consume] origin gives each accepted session its own. Pass
-  /// the same [OriginProducer] as both to relay between sessions, or answer a
-  /// [Request] with `accept(publish:, consume:)` to choose per session.
+  /// the same [OriginProducer], created with [OriginConfig.proxy], as both to
+  /// relay between sessions, or answer a [Request] with
+  /// `accept(publish:, consume:)` to choose per session.
   static Future<Server> listen({
     ListenOptions options = const ListenOptions(),
   }) async {
@@ -93,7 +98,7 @@ final class Server {
           maxStreams: options.maxStreams,
           keylog: options.keylog,
         ),
-        implementation: implementation,
+        implementation: version.implementation(options.implementation),
         publish: options.publish,
         consume: options.consume,
       ),
@@ -127,8 +132,8 @@ final class Server {
   /// Cancelling releases only its pending accept; the server keeps listening.
   Stream<Request> requests() => _Requests(server).cast<Request>();
 
-  /// Stop accepting new sessions and release the native server handle, closing
-  /// the listening socket before it returns so the address can be bound again
+  /// Stop accepting new sessions, close every connection, and release the
+  /// listening socket before returning so the address can be bound again
   /// immediately.
   void close() {
     server.cancel();
