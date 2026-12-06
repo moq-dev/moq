@@ -1,0 +1,32 @@
+# [S] A lite-06 viewer's join through eight relays regains its 12-05 speed
+
+## Goal
+
+`relay_session_join_broadcasts/moq-lite-06/relays=8/publishers=1/broadcasts=1024/viewers=16/watch=1/frame=64`
+returns to its 12-05 speed, or the PR accepts the slowdown with a measured
+reason, so the next `Nightly (Relay session benchmarks)` reports no regression
+here.
+
+## Plan
+
+Found in Nightly [47670396955](https://github.com/moq-dev/moq/actions/runs/47670396955)
+(`20ac31bc18`): +13.2% (rounds +13.2%, +12.5%, +16.1%), paired against
+12-05's `8cdf41b658`. The case is `session_join_*` in
+`rs/moq-net/benches/session/mod.rs`, run through `moq-relay`'s `session`
+bench (`just gh nightly rust-relay`). It times a new viewer connecting and
+resolving a broadcast. No other protocol's join cell moved, so look first at
+the window's lite-05/06-only changes:
+[moq-dev/moq#10791](https://github.com/moq-dev/moq/pull/10791) (`5ab7fb125e`,
+drop deferral covers split-off fills) and
+[moq-dev/moq#10770](https://github.com/moq-dev/moq/pull/10770) (`075ce293ec`,
+a fill's recovery answers a group its subscription drops). Both changed
+`rs/moq-net/src/lite/subscriber.rs` and `model/track/fill.rs`. Next look at
+[moq-dev/moq#10735](https://github.com/moq-dev/moq/pull/10735) (`6e8e6ea43f`,
+`model/origin.rs` claim standby), since eight relays deepen the route chain.
+
+Bisect with paired runs ([Paired comparison](/bench/README.md#paired-comparison),
+`BENCH_BASE=<commit>`) or instruction counts. Then either fix the slowdown,
+or accept it if the culprit traded the time for a correctness fix. Record the
+culprit, the before and after numbers, and the reason in the PR.
+
+Public API: none expected. Wire: none.
