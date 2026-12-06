@@ -1046,7 +1046,7 @@ const FLIGHT_FRAMES: usize = 3_072;
 /// A live group of [`FLIGHT_FRAMES`] on a track with a handler, its live reader at the edge.
 struct Flights {
 	_broadcast: broadcast::Producer,
-	// Dropping the producer stops the track, which would cancel the replays.
+	// Held so the handler keeps serving: the track's last producer leaving ends its fills.
 	_track: track::Producer,
 	pool: moq_net::cache::Pool,
 	requests: track::Requests,
