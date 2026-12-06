@@ -14,7 +14,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit in
 
 Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) lands, liveness (`SubscribeDedup.tla`'s `PROPERTIES` and relay dedup settlement) with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
 
-Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works): ✅ moved to `m3` and gated on `simplify-net-model` ([moq-dev/moq#10826](https://github.com/moq-dev/moq/pull/10826)) and [resume-track-consolidation](/quest/m3/resume-track-consolidation.md) so niche `moq-net/src/model` abstractions are cut before writing `kla` proofs for them (rejected: running in parallel with `simplify-net-model`).
+Decided 2026-12-04 (maintainer, `/quest-plan` on proving MoQ works): ✅ moved to `m3` and gated on `simplify-net-model` ([moq-dev/moq#10826](https://github.com/moq-dev/moq/pull/10826)) and resume-track-consolidation (deleted 2026-12-06 as unimplementable as planned, so that gate is removed; the idea lives on in [moq-dev/moq#10821](https://github.com/moq-dev/moq/issues/10821)) so niche `moq-net/src/model` abstractions are cut before writing `kla` proofs for them (rejected: running in parallel with `simplify-net-model`).
 
 Scope:
 1. Port every safety and liveness rule from `SubscribeAccounting.tla` (including cut `GROUP_END` and plain-reset/WebTransport cases) and `SubscribeDedup.tla` (per-range `Priority`, `Group Order`, `Max Age` demand folding and relay deduplication) onto pure `kla` state machines driven by the real Rust code, asserting witness reachability so rules have teeth.
@@ -30,7 +30,6 @@ Public API: none. Wire: none.
 ## Required
 
 - [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) - checks `SubscribeDedup.tla`'s `PROPERTIES` and relay dedup settlement liveness without TLC
-- [Consolidate moq-net track and resume state machines](/quest/m3/resume-track-consolidation.md) - shapes `Record`/`Misses`/`Delivered` into pure per-key state machines before proving them
 
 ## Closes
 
