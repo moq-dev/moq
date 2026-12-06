@@ -7,6 +7,7 @@ import { Duration, type Instant, now } from "@moq/clock";
 import { type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import { StreamCode, StreamError } from "./error.ts";
 import { hooks } from "./internal.ts";
+import { Queue } from "./queue.ts";
 import { rescale } from "./rescale.ts";
 import { Timescale, type Timestamp } from "./time.ts";
 import { max } from "./util/key.ts";
@@ -77,35 +78,33 @@ class State {
 	changed = new Signal(0);
 	priority = new Signal<number | undefined>(undefined);
 	consumers = new Map<object, number | undefined>();
-	buffer: Stored[] = [];
+	buffer = new Queue<Stored>();
 	bytes = 0;
 	offset = 0n;
 
 	release(): void {
 		this.offset += BigInt(this.buffer.length);
-		this.buffer = [];
+		this.buffer = new Queue();
 		this.bytes = 0;
 	}
 
 	/** Drop the oldest datagrams every consumer has read or that expired, then the oldest over the budget, though never the newest. */
 	trim(at: Instant): void {
-		let dropped = 0;
-		while (dropped < this.buffer.length) {
-			const oldest = this.buffer[dropped];
+		for (;;) {
+			const oldest = this.buffer.first;
+			if (!oldest) return;
 			const gone = oldest.unread === 0 || expired(oldest, at);
-			if (!gone && (this.bytes <= MAX_BYTES || dropped === this.buffer.length - 1)) break;
+			if (!gone && (this.bytes <= MAX_BYTES || this.buffer.length === 1)) return;
+			this.buffer.shift();
 			this.bytes -= cost(oldest);
-			dropped++;
+			this.offset++;
 		}
-		if (dropped === 0) return;
-		this.buffer.splice(0, dropped);
-		this.offset += BigInt(dropped);
 	}
 
 	/** Count a consumer at `cursor` in (`delta` 1) or out (-1) of the held datagrams it has yet to read. */
 	countUnread(cursor: bigint, delta: 1 | -1): void {
 		const start = cursor > this.offset ? Number(cursor - this.offset) : 0;
-		for (let index = start; index < this.buffer.length; index++) this.buffer[index].unread += delta;
+		for (let index = start; index < this.buffer.length; index++) (this.buffer.at(index) as Stored).unread += delta;
 	}
 
 	/** Told as the track ends, before it closes, with whether it finished. */
@@ -371,7 +370,7 @@ export class Consumer {
 			const counted = state.consumers.has(this);
 			let stored: Stored | undefined;
 			for (;;) {
-				const next = state.buffer[Number(this.#cursor - state.offset)];
+				const next = state.buffer.at(Number(this.#cursor - state.offset));
 				if (!next) break;
 				this.#cursor++;
 				if (counted) next.unread--;
