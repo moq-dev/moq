@@ -3971,18 +3971,21 @@ impl<R: Route> Conn<R> {
 					trace!("handshake confirmed");
 				}
 				// `frame::Iter` refuses RFC 10069's frames without multipath, which nothing
-				// negotiates yet
-				Frame::PathAck(_)
-				| Frame::PathAbandon(_)
+				// negotiates yet.
+				//
+				// PATH_ACK is moved out, not just matched. Unless an arm moves out of every variant
+				// that owns heap memory, rustc drops `frame` at the end of each loop through `Frame`'s
+				// out-of-line drop glue, a call that every frame no arm moves out of pays (RESET_STREAM,
+				// MAX_DATA, ...).
+				Frame::PathAck(ack) => return Err(multipath_frame(ack.ty())),
+				Frame::PathAbandon(_)
 				| Frame::PathStatus(_)
 				| Frame::MaxPathId(_)
 				| Frame::PathsBlocked(_)
 				| Frame::PathCidsBlocked { .. }
 				| Frame::NewConnectionId(NewConnectionId { path: Some(_), .. })
 				| Frame::RetireConnectionId(frame::RetireConnectionId { path: Some(_), .. }) => {
-					let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
-					err.frame = Some(frame.ty());
-					return Err(err);
+					return Err(multipath_frame(frame.ty()));
 				}
 			}
 		}
@@ -5297,6 +5300,13 @@ fn min_packet_space(space: SpaceId) -> usize {
 		SpaceId::Data => MIN_SHORT_PACKET_SPACE,
 		SpaceId::Initial | SpaceId::Handshake => MIN_PACKET_SPACE,
 	}
+}
+
+/// The error for a frame of `ty`, one of RFC 10069's, on a connection without multipath
+fn multipath_frame(ty: frame::FrameType) -> TransportError {
+	let mut err = TransportError::PROTOCOL_VIOLATION("multipath frame without multipath");
+	err.frame = Some(ty);
+	err
 }
 
 /// Largest amount of space that could be occupied by a Handshake packet's header

@@ -151,6 +151,10 @@ frame_types! {
 const STREAM_TYS: RangeInclusive<u64> = RangeInclusive::new(0x08, 0x0f);
 const DATAGRAM_TYS: RangeInclusive<u64> = RangeInclusive::new(0x30, 0x31);
 
+/// A decoded frame
+///
+/// `Conn::process_payload` moves out of every variant that owns heap memory, as its last arm
+/// explains: give a new one an arm that does too.
 #[derive(Debug)]
 pub(crate) enum Frame {
 	Padding,
@@ -275,10 +279,7 @@ impl Frame {
 			AckFrequency(_) => FrameType::ACK_FREQUENCY,
 			ImmediateAck => FrameType::IMMEDIATE_ACK,
 			HandshakeDone => FrameType::HANDSHAKE_DONE,
-			PathAck(x) => match x.ecn {
-				None => FrameType::PATH_ACK,
-				Some(_) => FrameType::PATH_ACK_ECN,
-			},
+			PathAck(x) => x.ty(),
 			PathAbandon(_) => FrameType::PATH_ABANDON,
 			PathStatus(x) => x.ty(),
 			MaxPathId(_) => FrameType::MAX_PATH_ID,
@@ -550,6 +551,13 @@ pub(crate) struct PathAck {
 }
 
 impl PathAck {
+	pub(crate) fn ty(&self) -> FrameType {
+		match self.ecn {
+			None => FrameType::PATH_ACK,
+			Some(_) => FrameType::PATH_ACK_ECN,
+		}
+	}
+
 	/// Writes a PATH_ACK of `path`'s packets in `ranges`
 	#[allow(
 		dead_code,
