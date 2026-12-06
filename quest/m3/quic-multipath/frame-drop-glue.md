@@ -3,9 +3,9 @@
 ## Goal
 
 `process_payload` stops calling `Frame`'s out-of-line drop glue for each
-received frame, winning back the cost the frame codecs left on the receive
-path: about 32 instructions a frame, +0.6% to +0.8% on `receive_reset` and
-`receive_stop`
+received frame, winning back most of the cost the frame codecs left on the
+receive path: about 26 of the 32 instructions a frame they added, which
+came to +0.6% to +0.8% on `receive_reset` and `receive_stop`
 ([moq-dev/moq#10451](https://github.com/moq-dev/moq/pull/10451); the
 maintainer accepted it there on 2026-12-03 and moved the fix to per-path
 state). The wire and the public API are unchanged.
@@ -48,8 +48,8 @@ Confirm with callgrind that `process_payload` no longer calls
 the codecs.
 
 Measure per [the epic](/quest/m3/quic-multipath/README.md): no counted row
-more than 1% over the merge-base, the receive rows down by about the cost
-above, and hardware counters read against A/A copies.
+more than 1% over the merge-base, the receive rows down by about 26
+instructions a frame, and hardware counters read against A/A copies.
 
 ## Hosts
 

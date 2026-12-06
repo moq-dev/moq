@@ -28,7 +28,8 @@ signatures twice, so the two stay together here.
 Lift from PR 9897's head `540565525`, leaving out every `R::many` branch,
 `Promote`, `drop_stale_frames`, `PathMap`, and the abandoned-path ACK loops,
 keep out the hot-path splits [the protocol](/quest/m3/quic-multipath/core.md)
-dropped (such as `PathResponses::pop_off_path`/`pop_on_path`), and keep
+dropped (such as the reference's inline/out-of-line split of the
+`PathResponses` pops; keep `main`'s `pop_off_path`/`pop_on_path`), and keep
 what `main` changed since (the `datagram.rs` rename, the simpler keep-alive
 in `arm_keep_alive`/`probe`, and `PathData::delivery`):
 
