@@ -19,7 +19,7 @@ use support::harness::{MockConnectOptions, MockPair, connect_mock};
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 const VERSIONS: &[&str] = &[
-	"moq-lite-07-wip",
+	"moq-lite-07",
 	"moq-transport-18",
 	"moq-transport-22",
 	"moq-transport-23",
@@ -67,7 +67,8 @@ impl Ask {
 			Self::Subscribed(requests) => kio::clock::timeout(TIMEOUT, requests.requested_fill())
 				.await
 				.unwrap_or_else(|_| panic!("{version}: the fill never followed the info"))
-				.unwrap(),
+				.unwrap()
+				.expect("a live track"),
 		}
 	}
 }
@@ -111,7 +112,7 @@ async fn fetch_ahead(
 		.expect("the info request arrives")
 		.unwrap();
 	let requests = request.requests();
-	let ask = match version == "moq-lite-07-wip".parse::<Version>().unwrap() {
+	let ask = match version == "moq-lite-07".parse::<Version>().unwrap() {
 		true => {
 			while request.subscription().is_none() {
 				kio::clock::timeout(TIMEOUT, request.subscription_changed())
@@ -124,7 +125,8 @@ async fn fetch_ahead(
 			kio::clock::timeout(TIMEOUT, requests.requested_fill())
 				.await
 				.unwrap_or_else(|_| panic!("{version}: the FETCH waited for the info"))
-				.unwrap(),
+				.unwrap()
+				.expect("a live track"),
 		),
 	};
 	let held = Held {
@@ -170,7 +172,7 @@ async fn a_refused_info_fails_the_fetch_sent_with_it() {
 	for version in VERSIONS {
 		for relays in [0, 1] {
 			let (request, ask, fetching, _held) = fetch_ahead(version, relays).await;
-			request.reject(Error::NotFound);
+			request.reject(Error::Stream(moq_net::StreamError::NotFound));
 			let res = kio::clock::timeout(TIMEOUT, fetching)
 				.await
 				.unwrap_or_else(|_| panic!("{version}, {relays} relays: the fetch never ended"))

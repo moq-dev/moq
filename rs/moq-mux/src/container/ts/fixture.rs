@@ -3,7 +3,18 @@
 
 use std::collections::HashMap;
 
+use moq_net::Timestamp;
+
 use super::psi;
+use crate::container::Frame;
+
+/// `scte35/bbb5s.ts` remuxed at a constant 400 kb/s (`ffmpeg -i scte35/bbb5s.ts -c copy -muxrate
+/// 400000 -f mpegts bbb5s_cbr.ts`): ffmpeg byte-locks the PCR to the mux rate and fills the rest
+/// with null packets, so the whole-multiplex rate lands in the catalog exactly.
+pub(super) const BBB5S_CBR: &[u8] = include_bytes!("test_data/bbb5s_cbr.ts");
+
+/// The first 771 packets (about 2.9 s, ending mid-PES) of [`BBB5S_CBR`].
+pub(super) const BBB_CBR: &[u8] = BBB5S_CBR.split_at(144_948).0;
 
 /// Builds a transport stream packet by packet.
 #[derive(Default)]
@@ -345,4 +356,95 @@ pub(super) fn mpts(intervals: u64, gop: u64) -> Vec<u8> {
 		mux.fill(0x200, 3).fill(0x201, 1).fill(0x1fff, 1);
 	}
 	mux.bytes()
+}
+
+/// Assert two exporters rendered the same frames from `from` to the end, continuity counters
+/// aside: those number what each process sent, while every other byte has to come from the
+/// broadcast, so this fails if any new field starts being minted per process.
+pub(super) fn assert_same_packets(a: &[Frame], b: &[Frame], from: Timestamp) {
+	let pick = |frames: &[Frame]| -> Vec<Frame> { frames.iter().filter(|f| f.timestamp >= from).cloned().collect() };
+	let (a, b) = (pick(a), pick(b));
+	assert!(b.len() > 20, "not enough overlap to be worth comparing: {}", b.len());
+	assert_eq!(a.len(), b.len(), "exporters rendered a different number of frames");
+	for (a, b) in a.iter().zip(&b) {
+		assert_eq!(a.timestamp, b.timestamp, "compared frames must be the same frame");
+		assert_eq!(
+			a.payload.len(),
+			b.payload.len(),
+			"frame at {:?} rendered to a different size",
+			a.timestamp
+		);
+		assert_eq!(
+			a.payload.len() % 188,
+			0,
+			"frame at {:?} is not packet-aligned",
+			a.timestamp
+		);
+		for (packet, (x, y)) in a.payload.chunks(188).zip(b.payload.chunks(188)).enumerate() {
+			// Only the low nibble of byte 3 is the counter. Compared a packet at a time, then
+			// byte by byte only to name the offset that differs.
+			if x[..3] == y[..3] && (x[3] ^ y[3]) & 0xf0 == 0 && x[4..] == y[4..] {
+				continue;
+			}
+			for (offset, (x, y)) in x.iter().zip(y).enumerate() {
+				assert!(
+					x == y || (offset == 3 && (x ^ y) & 0xf0 == 0),
+					"frame at {:?} differs outside the continuity counter: offset {}, {x:#04x} vs {y:#04x}",
+					a.timestamp,
+					packet * 188 + offset,
+				);
+			}
+		}
+	}
+}
+
+/// Concatenate NALs into a length-prefixed (avc1/hvc1) buffer (4-byte big-endian
+/// length before each), the wire shape of an out-of-band source.
+pub(super) fn length_prefixed(nals: &[&[u8]]) -> bytes::Bytes {
+	let mut buf = bytes::BytesMut::new();
+	for nal in nals {
+		buf.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+		buf.extend_from_slice(nal);
+	}
+	buf.freeze()
+}
+
+/// A 33-bit PTS or DTS field behind its 4-bit `prefix`.
+pub(super) fn clock_field(prefix: u8, ticks: u64) -> [u8; 5] {
+	[
+		prefix << 4 | ((ticks >> 29) & 0x0e) as u8 | 1,
+		(ticks >> 22) as u8,
+		((ticks >> 14) & 0xfe) as u8 | 1,
+		(ticks >> 7) as u8,
+		((ticks << 1) & 0xfe) as u8 | 1,
+	]
+}
+
+/// A PES with an optional header: `marker` is its first flags byte ('10' then scrambling,
+/// priority, alignment, copyright, original), `flags` its second, `fields` the optional
+/// fields those flags name, then `stuffing` bytes of 0xFF.
+pub(super) fn pes_with(
+	stream_id: u8,
+	marker: u8,
+	flags: u8,
+	fields: &[u8],
+	stuffing: usize,
+	payload: &[u8],
+) -> Vec<u8> {
+	let header = fields.len() + stuffing;
+	let mut pes = vec![0, 0, 1, stream_id];
+	pes.extend_from_slice(&((3 + header + payload.len()) as u16).to_be_bytes());
+	pes.extend_from_slice(&[marker, flags, header as u8]);
+	pes.extend_from_slice(fields);
+	pes.resize(pes.len() + stuffing, 0xff);
+	pes.extend_from_slice(payload);
+	pes
+}
+
+/// A PES of a `stream_id` with no optional header (private_stream_2, padding, ...).
+pub(super) fn pes_bare(stream_id: u8, payload: &[u8]) -> Vec<u8> {
+	let mut pes = vec![0, 0, 1, stream_id];
+	pes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+	pes.extend_from_slice(payload);
+	pes
 }

@@ -27,8 +27,8 @@ lab = ["kongest/lab"]
 _quiesce = []
 
 # Exposes the `fuzz/` harness's target bodies, and the plaintext crypto the connection
-# target and the benches run on, through the `fuzz` module. rind keys the endpoint's
-# reset and token secrets. Off by default.
+# target and the benches run on, through the `fuzz` module. Plaintext has no rustls
+# provider, so its token secrets run on rind. Off by default.
 fuzz = ["dep:arbitrary", "sim"]
 
 [dependencies]
@@ -41,13 +41,15 @@ indexmap = { workspace = true }
 kio = { workspace = true }
 kongest = { workspace = true }
 lru-slab = "0.1.2"
-# rind's rustls provider, which the transport crates share.
+# The rustls provider the transport crates share: the process default, installing rind's when none is.
 moq-crypto = { workspace = true, features = ["provider"] }
 qlog = { workspace = true }
 rand = { workspace = true }
+# The Retry integrity tag, which rustls offers no other provider's AES-128 for.
 rind = { workspace = true }
 rustc-hash = { workspace = true }
-rustls = { version = "0.23.5", default-features = false, features = ["std"] }
+# 0.23.33 added the per-path packet key methods RFC 10069 multipath seals with.
+rustls = { version = "0.23.33", default-features = false, features = ["std"] }
 slab = { workspace = true }
 thiserror = { workspace = true }
 tinyvec = { version = "1.1", features = ["alloc"] }
@@ -81,7 +83,8 @@ name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
 required-features = ["fuzz"]
 
-# The benches run on the `fuzz` module's plaintext crypto.
+# The benches run on the `fuzz` module's plaintext crypto, all but the `endpoint` bench's
+# `endpoint_tls` group, which runs the process's rustls provider.
 [[bench]]
 name = "streams"
 harness = false

@@ -25,7 +25,7 @@ const STEP: u64 = 100;
 
 fn write(track: &moq_net::track::Producer, key: u64) {
 	let group = track
-		.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+		.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -59,7 +59,7 @@ async fn read_from_expired(version: &str) -> Vec<u64> {
 	play(&track, 0..1000).await;
 
 	// The relay's own reader pulls the copy from the live edge.
-	let _up = link("moq-lite-07-wip".parse().unwrap(), &publisher, &relay).await;
+	let _up = link("moq-lite-07".parse().unwrap(), &publisher, &relay).await;
 	let local = kio::clock::timeout(TIMEOUT, relay.consume().follow("live", None).unwrap().available())
 		.await
 		.unwrap()
@@ -80,11 +80,7 @@ async fn read_from_expired(version: &str) -> Vec<u64> {
 		.unwrap()
 		.unwrap();
 	let subscription = Subscription::default()
-		.with_ranges([Range {
-			start: moq_net::track::Start::Time(500),
-			end: None,
-			..Default::default()
-		}])
+		.with_ranges([Range::from(moq_net::track::Start::Time(500))])
 		.with_max(Duration::from_secs(60));
 	let mut sub = remote.track("video").unwrap().subscribe(subscription).await.unwrap();
 	play(&track, 2000..3000).await;
@@ -100,7 +96,7 @@ async fn read_from_expired(version: &str) -> Vec<u64> {
 
 #[kio::test]
 async fn an_older_start_on_a_shared_copy_is_fed() {
-	for version in ["moq-lite-07-wip"] {
+	for version in ["moq-lite-07"] {
 		let read = read_from_expired(version).await;
 		// Everything from the oldest group the relay still holds, through the live edge.
 		assert_eq!(

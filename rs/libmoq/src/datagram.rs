@@ -2,7 +2,7 @@
 
 use std::ffi::{c_char, c_void};
 
-use crate::{Error, State, ffi, moq_datagram, moq_string};
+use crate::{Error, State, ffi, moq_string};
 
 /// Fixed publisher properties of a datagram track; zeroed means untimed, priority zero.
 #[repr(C)]
@@ -51,43 +51,17 @@ pub unsafe extern "C" fn moq_publish_datagrams(
 	})
 }
 
-/// Insert a datagram at its explicit sequence; later appends continue past the highest one.
-///
-/// # Safety
-/// `datagram` must point to a record whose payload and timestamp are valid. A NULL timestamp
-/// fails with `MOQ_ERROR_INVALID_POINTER`; on a scale-less track it is the unscaled sequence.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moq_publish_datagrams_insert(producer: u32, datagram: *const moq_datagram) -> i32 {
-	ffi::enter(|| {
-		let producer = ffi::parse_id(producer)?;
-		let datagram = unsafe { datagram.as_ref() }.ok_or(Error::InvalidPointer)?;
-		let payload = unsafe { ffi::parse_slice(datagram.payload, datagram.payload_size)? };
-		let timestamp = unsafe { ffi::parse_timestamp(datagram.timestamp)? };
-		State::lock().publish.datagrams_insert(
-			producer,
-			moq_net::datagram::Datagram {
-				sequence: datagram.sequence,
-				timestamp,
-				payload: bytes::Bytes::copy_from_slice(payload),
-			},
-		)
-	})
-}
-
 /// Finish the datagram track and release its producer; existing readers drain unread datagrams.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_publish_datagrams_finish(producer: u32) -> i32 {
 	ffi::enter(|| State::lock().publish.datagrams_finish(ffi::parse_id(producer)?))
 }
 
-/// Abort the datagram track with an application error and release its producer.
+/// Release the datagram producer without finishing its track: readers end with a drop, and its
+/// demand watchers end with zero. Returns zero, or a negative code if the handle is unknown.
 #[unsafe(no_mangle)]
-pub extern "C" fn moq_publish_datagrams_abort(producer: u32, error_code: u16) -> i32 {
-	ffi::enter(|| {
-		State::lock()
-			.publish
-			.datagrams_abort(ffi::parse_id(producer)?, error_code)
-	})
+pub extern "C" fn moq_publish_datagrams_free(producer: u32) -> i32 {
+	ffi::enter(|| State::lock().publish.datagrams_free(ffi::parse_id(producer)?))
 }
 
 unsafe fn priority(value: Option<i8>, present: *mut bool, out: *mut i8) -> Result<(), Error> {
@@ -131,6 +105,9 @@ pub unsafe extern "C" fn moq_publish_datagrams_demand(
 }
 
 /// Read a datagram demand watcher's current aggregate priority.
+///
+/// Once the track is freed, it reads the priority last delivered to the watcher's callback,
+/// until that callback's terminal call.
 ///
 /// # Safety
 /// `present` and `out` must point to writable values.

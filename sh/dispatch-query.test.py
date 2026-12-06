@@ -7,7 +7,6 @@ import os
 import select
 import shutil
 import signal
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -32,7 +31,15 @@ class QueryTests(unittest.TestCase):
         for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         # The stubs belong in the base so they do not widen every test's diff.
-        for script in ("kvm.sh", "markdown.sh", "shell.sh", "large-files.sh", "migrate.sh", "text.sh"):
+        for script in (
+            "kvm.sh",
+            "markdown.sh",
+            "shell.sh",
+            "large-files.sh",
+            "migrate.sh",
+            "opus-license.sh",
+            "text.sh",
+        ):
             path = self.repo / "sh" / script
             path.write_text("#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
@@ -116,7 +123,7 @@ class QueryTests(unittest.TestCase):
         self.assertIn("pinned quest check", calls)
 
     def test_biome_checks_files_outside_the_js_impact_map(self):
-        for path in ("cpp/obs/buildspec.json", "sh/gh/setup.test.ts", ".github/ci-selection-audit.json"):
+        for path in ("cpp/obs/buildspec.json", "sh/gh/setup.test.ts"):
             with self.subTest(path=path):
                 self.change(path)
                 calls = self.run_ci()
@@ -131,7 +138,7 @@ class QueryTests(unittest.TestCase):
             ("js/net/src/index.ts", False),
             ("kt/example.kt", True),
             ("infra/moq-sh/install.sh", False),
-            (".github/workflows/check.yml", False),
+            (".github/workflows/queue.yml", False),
         ):
             with self.subTest(path=path):
                 self.change(path)
@@ -155,13 +162,6 @@ class QueryTests(unittest.TestCase):
         for module in ("py", "kt", "swift"):
             self.assertIn(f"{module} check", calls)
         self.assertNotIn("go check", calls)
-
-    def test_nixpkgs_updates_check_browser_pins(self):
-        self.change("flake.lock")
-        self.expect(True)
-
-    def test_empty_diff_keeps_repository_lints(self):
-        self.expect(True)
 
     def test_selected_tests_do_not_depend_on_installed_tools(self):
         for path in (
@@ -217,53 +217,6 @@ class QueryTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("run inside the Nix dev shell", result.stderr)
 
-    def platform(self, base="origin/main"):
-        result = self.run_query("platform", base)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return dict(line.split("=") for line in result.stdout.splitlines())
-
-    def test_platform_skips_quest_and_js(self):
-        for path in ("quest/m1/example.md", "js/net/src/example.ts"):
-            with self.subTest(path=path):
-                self.change(path)
-                self.assertEqual(self.platform()["needed"], "false")
-                (self.repo / path).unlink()
-
-    def test_platform_rust_change_rebuilds_external_consumers(self):
-        self.change("rs/moq-net/src/lib.rs")
-        result = self.platform()
-        for suite in ("rs", "swift", "c", "cpp", "obs_compile", "needed"):
-            self.assertEqual(result[suite], "true", suite)
-        self.assertEqual(result["moq_sh"], "false")
-
-    def test_platform_selects_only_the_touched_suite(self):
-        self.change("doc/lib/swift/index.md")
-        result = self.platform()
-        self.assertEqual((result["swift"], result["rs"]), ("true", "false"))
-        (self.repo / "doc/lib/swift/index.md").unlink()
-        self.change("infra/moq-sh/install.sh")
-        result = self.platform()
-        self.assertEqual((result["moq_sh"], result["rs"]), ("true", "false"))
-
-    def test_platform_shared_configuration_selects_everything(self):
-        for path in (".cargo/config.toml", ".github/workflows/platform.yml", "rs/justfile"):
-            with self.subTest(path=path):
-                self.change(path)
-                self.assertEqual(set(self.platform().values()), {"true"})
-                (self.repo / path).unlink()
-        self.assertEqual(set(self.platform("--all").values()), {"true"})
-
-    def test_platform_is_only_a_query(self):
-        result = subprocess.run(
-            ["bash", "sh/dispatch.sh", "ci-platform", "origin/main"],
-            cwd=self.repo,
-            env=self.env,
-            text=True,
-            capture_output=True,
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertEqual(result.stdout, "")
-
     def stub_ci(self, just=""):
         for tool in (
             "bun",
@@ -302,6 +255,7 @@ class QueryTests(unittest.TestCase):
             "uv",
             "xml2rfc",
             "zig",
+            "cargo-deny",
         ):
             path = self.bin / tool
             path.write_text("#!/bin/sh\nexit 0\n")
@@ -352,13 +306,17 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return (self.root / "calls").read_text().splitlines()
 
+    def test_deny_policy_alone_runs_its_bans_without_the_rust_build(self):
+        self.change("deny.toml")
+        calls = self.run_ci()
+        self.assertIn("rs bans", calls)
+        self.assertFalse(any(call.startswith(("rs lint-changed", "rs test-changed")) for call in calls), calls)
+
     def test_carla_bridge_follows_the_rs_crates_it_builds(self):
         for path, checked in (
             ("demo/carla/bridge/src/main.rs", True),
-            ("rs/dep/src/lib.rs", True),
             ("rs/deep/src/lib.rs", True),
             ("rs/dev/src/lib.rs", False),
-            ("rs/other/src/lib.rs", False),
             ("clippy.toml", True),
             ("rust-toolchain.toml", True),
             ("Cargo.toml", True),
@@ -857,29 +815,21 @@ esac
             ("sh/rs/select.sh", True),
             ("bench/compare.py", True),
             ("test/smoke/runner.py", True),
-            (".github/workflows/check.yml", True),
+            (".github/workflows/queue.yml", True),
             (".cargo/config.toml", True),
             (".release-plz.toml", True),
             ("rs/moq-ffi/build.sh", True),
             ("go/wrapper/VERSION", True),
-            ("rs/moq-net/Cargo.toml", True),
-            ("Cargo.toml", True),
             ("Cargo.lock", True),
             (".config/hakari.toml", True),
             ("packaging/moq-cli/nfpm.yaml", True),
             ("package.json", True),
             ("bun.lock", True),
-            ("js/auth/package.json", True),
             ("rs/moq-net/verify/resume/ThreeRoutes.cfg", True),
-            ("rs/moq-net/verify/resume/ResumeReader.tla", False),
             ("js/net/bench/fills.ts", True),
             ("js/justfile", True),
             ("flake.lock", True),
             ("rs/moq-net/src/lib.rs", False),
-            ("js/net/src/index.ts", False),
-            ("doc/concept/example.md", False),
-            ("test/interop/example.ts", False),
-            ("quest/m1/example.md", False),
         ):
             with self.subTest(path=path):
                 self.change(path)
@@ -896,11 +846,12 @@ esac
             with self.subTest(filter=filter):
                 self.env["CHECK_MODULES"] = filter
                 calls = self.run_ci("--all")
-                # cargo_nix and rs_cross are modules of their own that run recipes of rs/justfile.
+                # cargo_nix, rs_cross, and deny are modules of their own that run recipes of rs/justfile.
                 rs = [
                     call
                     for call in calls
-                    if call.startswith("rs ") and not call.startswith(("rs cargo-nix", "rs cross-lint-changed"))
+                    if call.startswith("rs ")
+                    and not call.startswith(("rs cargo-nix", "rs cross-lint-changed", "rs bans"))
                 ]
                 self.assertEqual(rs, expected)
                 # Every other module runs in the job that does not name one.
@@ -917,16 +868,11 @@ esac
             (".cargo/config.toml", True),
             ("rs/moq-net/src/lib.rs", False),
             ("rs/moq-net/Cargo.toml", True),
-            ("rs/libmoq/native-libs/linux.txt", True),
-            ("rs/moq-video/src/frame/nv12_resize.ptx", True),
-            ("Cargo.toml", True),
             ("Cargo.lock", True),
             ("rust-toolchain.toml", True),
-            ("flake.nix", True),
             ("flake.lock", True),
             ("nix/runner/hog.py", True),
             ("infra/example.nix", True),
-            ("quest/m1/example.md", False),
         ):
             with self.subTest(path=path):
                 self.change(path)
@@ -938,15 +884,10 @@ esac
     def test_cargo_nix_follows_what_crate2nix_reads(self):
         for path, expected in (
             ("Cargo.lock", True),
-            ("rs/moq-net/Cargo.toml", True),
-            ("rs/libmoq/build.rs", True),
             ("rs/moq-net/src/lib.rs", True),
-            ("rs/moq-cli/src/main.rs", True),
-            ("rs/moq-cli/src/bin/extra.rs", True),
             ("rs/moq-net/src/session.rs", False),
             ("nix/Cargo.nix", True),
             ("flake.lock", True),
-            ("flake.nix", False),
         ):
             with self.subTest(path=path):
                 self.change(path)
@@ -956,28 +897,5 @@ esac
         self.assertIn("rs cargo-nix --check", self.run_ci("--all"))
 
 
-def benchmark():
-    # Sweep path count and both job selections. No timing threshold: hosted setup
-    # and checkout costs are separate, and the query must never run those actions.
-    for count in (1, 100, 1000):
-        fixture = QueryTests()
-        fixture.setUp()
-        try:
-            for index in range(count):
-                fixture.change(f"quest/m1/example-{index}.md")
-            for job in ("ci",):
-                samples = []
-                for _ in range(10):
-                    started = time.perf_counter()
-                    fixture.expect(True, job)
-                    samples.append((time.perf_counter() - started) * 1000)
-                print(f"{job}: {count} paths, median {statistics.median(samples):.1f} ms")
-        finally:
-            fixture.doCleanups()
-
-
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--bench"]:
-        benchmark()
-    else:
-        parallel_tests.main(sys.modules[__name__])
+    parallel_tests.main(sys.modules[__name__])

@@ -49,16 +49,16 @@ const STALL: std::time::Duration = std::time::Duration::from_secs(10);
 /// Closes the session whose peer stopped reading the stream.
 struct Stall {
 	session: Transport,
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	/// When the stream counts as stalled, and how much it had written when that was set.
-	armed: Option<(crate::time::Deadline, u64)>,
+	armed: Option<(crate::clock::Deadline, u64)>,
 }
 
 impl Stall {
 	/// Ready once the writer made no progress for [`STALL`].
 	fn poll(&mut self, written: u64, waiter: &kio::Waiter) -> Poll<()> {
 		if self.armed.as_ref().is_none_or(|(_, at)| *at != written) {
-			let deadline = crate::time::Deadline::after(&self.runtime, STALL);
+			let deadline = crate::clock::Deadline::after(&self.runtime, STALL);
 			self.armed = Some((deadline, written));
 		}
 		let (deadline, _) = self.armed.as_mut().expect("armed above");
@@ -99,6 +99,8 @@ struct Running {
 	answer: Answer,
 	/// The subscribe permit's epoch last applied.
 	epoch: u64,
+	/// Whether the route layer last heard the peer is stale.
+	stale: bool,
 	stall: Stall,
 	/// Passes before the machine yields, so a busy node cannot hold the task.
 	budget: kio::coop::Budget,
@@ -254,7 +256,7 @@ impl RouteStream {
 		// A routing peer is sent everything and sends anything, so neither grant may
 		// leave part of the tree out.
 		if routing.is_some() && !(answer.whole() && super::routed::whole(&permit)) {
-			return Poll::Ready(Err(Error::Unauthorized));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)));
 		}
 		for (prefix, snapshot) in self.wants.drain(..) {
 			routed.want(prefix, snapshot);
@@ -271,6 +273,7 @@ impl RouteStream {
 			routed,
 			answer,
 			epoch: 0,
+			stale: false,
 			stall: Stall {
 				session: subscriber.session.clone(),
 				runtime: subscriber.runtime.clone(),
@@ -285,8 +288,14 @@ impl Running {
 	fn poll(&mut self, subscriber: &Subscriber, publish: &Publish, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		// A draining peer usually stops announcing, so react to the GOAWAY itself.
 		// Idempotent, since the signal stays set.
-		if subscriber.going_away.poll(waiter).is_ready() {
+		if subscriber.draining.going_away.poll(waiter).is_ready() {
 			self.routed.goaway();
+		}
+		// A stale peer's routes rank as draining until it is heard again, without the
+		// GOAWAY's lasting word to the mesh.
+		while let Poll::Ready(stale) = subscriber.draining.poll_stale(waiter, self.stale) {
+			self.stale = stale;
+			self.routed.stale(stale);
 		}
 		let direction = crate::auth::Direction::Subscribe;
 		while let Poll::Ready(permit) = subscriber.auth.poll_permit(direction, &mut self.epoch, waiter) {

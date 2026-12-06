@@ -52,7 +52,7 @@ Types are spelled without the `Moq` prefix (`Session`, `BroadcastProducer`,
 `Backoff`). Spans cross as a `Duration` (`stats.rtt`), and media times as an
 exact `Timestamp` with `toDuration()`; a track without a timescale has no
 time, so its frames carry `Timestamp.unscaled(groupKey)` instead (a datagram,
-its sequence). This package exports only the generated types its API names;
+its key). This package exports only the generated types its API names;
 depend on `moq_ffi` directly for the rest of the raw bindings.
 
 Flutter Web is not supported. Browser applications should use the TypeScript

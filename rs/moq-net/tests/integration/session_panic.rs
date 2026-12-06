@@ -60,7 +60,7 @@ async fn publish(version: Version, relay: &origin::Producer, hop: u64, name: &st
 	let server = async {
 		let (session, mut driver) = server.accept(now(), server_transport.clone()).await.unwrap();
 		let driver = kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
-			moq_net::time::Driver::poll(&mut driver, now, waiter)
+			moq_net::clock::Driver::poll(&mut driver, now, waiter)
 		}));
 		(session, driver)
 	};
@@ -105,7 +105,7 @@ async fn until(announced: &mut origin::Routes, path: &str, active: bool) {
 
 #[kio::test]
 async fn a_panicking_session_leaves_the_others_serving() {
-	for version in ["moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		let version: Version = version.parse().unwrap();
 		let relay = produce_origin(100);
 		let mut announced = relay.consume().routes();

@@ -55,7 +55,7 @@ async fn prepare(video: Video, payload: &Bytes) -> (moq_mux::Source, impl Stream
 		frames_per_group,
 	} = video;
 	let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-	let driver = tokio::spawn(moq_net::time::run(driver));
+	let driver = tokio::spawn(moq_net::clock::run(driver));
 	let broadcast = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
 	let mut publishers = Vec::new();
@@ -73,13 +73,11 @@ async fn prepare(video: Video, payload: &Bytes) -> (moq_mux::Source, impl Stream
 			.unwrap();
 		for index in 0..frames {
 			publisher
-				.write(Frame {
-					timestamp: timestamp(index),
-					decode: None,
-					duration: Some(Timestamp::from_millis(20).unwrap()),
-					payload: payload.clone(),
-					keyframe: index % frames_per_group == 0,
-				})
+				.write(
+					Frame::new(timestamp(index), payload.clone())
+						.with_keyframe(index % frames_per_group == 0)
+						.with_duration(Some(Timestamp::from_millis(20).unwrap())),
+				)
 				.unwrap();
 		}
 		publishers.push(publisher.finish().unwrap());

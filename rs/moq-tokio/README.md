@@ -42,6 +42,9 @@ session determines its redirect policy; unused pinned fallbacks do not restrict 
 To refresh DNS, resolve and apply your address policy again before creating a new
 connection. Address filtering belongs to the caller.
 
-Transport cryptography always uses rind. TLS setup checks support before using crypto:
+Transport cryptography runs on rustls' process-default crypto provider, installing rind's when
+none is, so install yours before building any config. See `moq_tokio::crypto` for what stays on
+rind. A QUIC dial must run on its endpoint's provider handle. On rind, TLS setup checks support
+before using crypto:
 x86\_64 needs no optional CPU extensions, aarch64 needs NEON, and armv7 is supported.
 Raspberry Pi 4, CM4, and Zero 2 W use rind's paths without aarch64 crypto extensions.

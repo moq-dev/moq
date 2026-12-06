@@ -169,21 +169,24 @@ impl Config {
 	/// Build a [`moq_stats::Producer`] and its [`moq_stats::Publisher`] from this
 	/// config, publishing on `origin`.
 	///
-	/// Returns a no-op producer when [`Self::enabled`] is false, so
-	/// [`Cluster::new`](crate::cluster::Cluster::new) can build one unconditionally,
-	/// keep the producer, and run the publisher on its driver. Fails on a zero
-	/// interval.
+	/// Returns a [disabled](moq_stats::Producer::disabled) producer and no publisher when
+	/// [`Self::enabled`] is false, so [`Cluster::new`](crate::cluster::Cluster::new) can build
+	/// one unconditionally, keep the producer, and run any publisher on its driver. Fails on an
+	/// interval under 1 ms or an empty prefix.
 	pub(crate) fn build(
 		&self,
 		origin: origin::Producer,
-	) -> anyhow::Result<(moq_stats::Producer, moq_stats::Publisher)> {
+	) -> anyhow::Result<(moq_stats::Producer, Option<moq_stats::Publisher>)> {
 		if !self.enabled {
-			return Ok(moq_stats::Producer::new(moq_stats::produce::Config::new())?);
+			return Ok((moq_stats::Producer::disabled(), None));
 		}
 		let prefix: moq_net::Prefix = self.prefix.parse().context("invalid stats.prefix")?;
 		let interval = self.interval();
 		// Checked here too, so the error names the config key.
-		anyhow::ensure!(interval != Some(Duration::ZERO), "stats.interval must be non-zero");
+		anyhow::ensure!(
+			interval.is_none_or(|interval| interval >= Duration::from_millis(1)),
+			"stats.interval must be at least 1ms"
+		);
 		let node = self
 			.node
 			.as_deref()
@@ -194,8 +197,7 @@ impl Config {
 		let linger = self.linger();
 		let roots = self.roots;
 		tracing::info!(%prefix, ?interval, node = ?node, depth, ?linger, roots, "stats publishing enabled");
-		let mut config = moq_stats::produce::Config::new()
-			.with_origin(origin)
+		let mut config = moq_stats::produce::Config::new(origin)
 			.with_prefix(prefix)
 			.with_node(node)
 			.with_depth(depth)
@@ -206,6 +208,7 @@ impl Config {
 		if let Some(linger) = linger {
 			config = config.with_linger(linger);
 		}
-		Ok(moq_stats::Producer::new(config)?)
+		let (producer, publisher) = moq_stats::Producer::new(config)?;
+		Ok((producer, Some(publisher)))
 	}
 }

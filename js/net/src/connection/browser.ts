@@ -25,6 +25,14 @@ export function isWebTransportUserAgentSupported(userAgent: string): boolean {
 	return browser.firefox === undefined || Number(browser.firefox) >= 153;
 }
 
+/**
+ * Whether a dial with these options would race WebTransport: the runtime supports it and the
+ * caller left it enabled. @internal
+ */
+export function webTransportDialed(options?: { enabled?: boolean }): boolean {
+	return options?.enabled !== false && isWebTransportSupported();
+}
+
 /** Returns whether this runtime can connect with WebTransport. */
 export function isWebTransportSupported(): boolean {
 	if (typeof globalThis.WebTransport === "undefined") return false;

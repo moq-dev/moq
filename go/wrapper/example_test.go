@@ -111,6 +111,31 @@ func ExampleClient_Route() {
 	broadcast.Close()
 }
 
+// Publish a stream whose group starts continue across restarts.
+func ExampleNewStableIdentity() {
+	ctx := context.Background()
+
+	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	cam, err := moq.ParseIdentity("cam")
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Raise the epoch on each run, such as from a counter persisted across restarts.
+	var epoch uint64 = 7
+	identity := moq.NewStableIdentity(cam, epoch)
+
+	route, err := client.Route("me/cam", moq.RouteOptions{Identity: &identity})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer route.Cancel()
+}
+
 // Connect with pinned TLS material and read a stats snapshot.
 func ExampleClient_Session_stats() {
 	ctx := context.Background()
@@ -150,7 +175,7 @@ func Example_mediaVideoHint() {
 func ExampleListen() {
 	ctx := context.Background()
 
-	server, err := moq.Listen(ctx, "127.0.0.1:4443", moq.WithTLSGenerate("localhost"))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:4443", TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -162,11 +187,11 @@ func ExampleListen() {
 }
 
 // Serve one broadcast to every session. Without a publish origin, each session gets its own.
-func ExampleWithServerPublishOrigin() {
+func ExampleListen_publish() {
 	ctx := context.Background()
 
 	origin := moq.NewOriginProducer()
-	server, err := moq.Listen(ctx, "127.0.0.1:4443", moq.WithTLSGenerate("localhost"), moq.WithServerPublishOrigin(origin))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:4443", TLS: moq.ServerTLS{Generate: []string{"localhost"}}, Publish: origin})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -188,7 +213,7 @@ func ExampleWithServerPublishOrigin() {
 func ExampleServer_All() {
 	ctx := context.Background()
 
-	server, err := moq.Listen(ctx, "127.0.0.1:4443", moq.WithTLSGenerate("localhost"))
+	server, err := moq.Listen(ctx, moq.ServerConfig{Bind: "127.0.0.1:4443", TLS: moq.ServerTLS{Generate: []string{"localhost"}}})
 	if err != nil {
 		log.Fatal(err)
 	}

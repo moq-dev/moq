@@ -1,6 +1,6 @@
 // A track keeps its timedness end to end: no receive path fills in arrival time, a wire that
-// can't declare a timeline delivers frames scale-less, stamped with their group's key, and
-// lite-05/06, which can't declare a scale-less one, deliver its group keys as milliseconds.
+// can't declare a timeline, or drops its timestamps like lite-05/06, delivers frames scale-less,
+// stamped with their group's key.
 // Mirrors rs/moq-net/tests/integration/untimed.rs.
 import { expect, test } from "bun:test";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
@@ -17,28 +17,26 @@ import { wireOf } from "./wire.ts";
 
 const url = new URL("https://localhost:4443/test");
 
-/** A negotiated wire: the protocol to offer, and an explicit version where no ALPN names one. */
+/** A negotiated wire: the protocol to offer, and an explicit version list where no ALPN names one. */
 interface Wire {
 	name: string;
 	protocol: string;
-	version?: number;
-	/** Whether a timed track arrives timed. */
+	versions?: string[];
+	/** Whether a timed track arrives timed, with per-frame timestamps. */
 	declares: boolean;
-	/** Whether an untimed track arrives timed in milliseconds at its group keys, as on lite-05/06. */
-	keys: boolean;
-	/** Whether a timed track carries per-frame timestamps (false for draft-22's legacy 0x08 shim). */
-	perFrame?: boolean;
 }
 
 const WIRES: Wire[] = [
-	{ name: "lite-01", protocol: "", version: Lite.Version.DRAFT_01, declares: false, keys: false },
-	{ name: "lite-03", protocol: Lite.ALPN_03, declares: false, keys: false },
-	{ name: "lite-04", protocol: Lite.ALPN_04, declares: false, keys: false },
-	{ name: "lite-05", protocol: Lite.ALPN_05, declares: true, keys: true, perFrame: true },
-	{ name: "lite-06", protocol: Lite.ALPN_06, declares: true, keys: true, perFrame: true },
-	{ name: "lite-07-wip", protocol: Lite.ALPN_07_WIP, declares: true, keys: false, perFrame: true },
-	{ name: "ietf-22", protocol: Ietf.ALPN.DRAFT_22, declares: true, keys: false, perFrame: false },
-	{ name: "ietf-23", protocol: Ietf.ALPN.DRAFT_23, declares: true, keys: false, perFrame: true },
+	{ name: "lite-01", protocol: "", versions: ["moq-lite-01"], declares: false },
+	{ name: "lite-03", protocol: Lite.ALPN_03, declares: false },
+	{ name: "lite-04", protocol: Lite.ALPN_04, declares: false },
+	{ name: "lite-05", protocol: Lite.ALPN_05, declares: false },
+	{ name: "lite-06", protocol: Lite.ALPN_06, declares: false },
+	{ name: "lite-07", protocol: Lite.ALPN_07, declares: true },
+	{ name: "ietf-18", protocol: Ietf.ALPN.DRAFT_18, declares: true },
+	{ name: "ietf-20", protocol: Ietf.ALPN.DRAFT_20, declares: true },
+	{ name: "ietf-22", protocol: Ietf.ALPN.DRAFT_22, declares: true },
+	{ name: "ietf-23", protocol: Ietf.ALPN.DRAFT_23, declares: true },
 ];
 
 /**
@@ -50,7 +48,7 @@ async function roundTrip(wire: Wire, timescale: Timescale | undefined, timestamp
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect({ url, transport: pair.client }),
-		accept({ transport: pair.server, url, version: wire.version, publish: origin.consume() }),
+		accept({ transport: pair.server, url, versions: wire.versions, publish: origin.consume() }),
 	]);
 
 	const broadcastRoute = origin.route(Path.from("test"));
@@ -62,7 +60,9 @@ async function roundTrip(wire: Wire, timescale: Timescale | undefined, timestamp
 			if (!request) break;
 			const track = request.accept({ timescale });
 			const [first, ...rest] = timestamps.map((timestamp, i) => ({ payload: new Uint8Array([i]), timestamp }));
-			const group = key === undefined ? track.appendGroup(first) : track.createGroup(first);
+			const writer = key === undefined ? undefined : track.requests();
+			const group = writer ? writer.createGroup(first) : track.appendGroup(first);
+			writer?.close();
 			for (const frame of rest) group.writeFrame(frame);
 			group.finish();
 		}
@@ -95,7 +95,7 @@ async function republish(input: BroadcastConsumer): Promise<BroadcastProducer> {
 				// The same group, so a scale-less frame's key still names it.
 				const first = await group.readFrame();
 				if (!first) continue;
-				const out = video.createGroup(first);
+				const out = video.appendGroup(first);
 				for (let frame = await group.readFrame(); frame; frame = await group.readFrame()) out.writeFrame(frame);
 				out.finish();
 			}
@@ -104,7 +104,7 @@ async function republish(input: BroadcastConsumer): Promise<BroadcastProducer> {
 			video.close();
 		} catch (err) {
 			// An upstream abort goes downstream as an abort, never as a clean end.
-			video.abort(err instanceof Error ? err : new Error(String(err)));
+			hooks.abortTrack(video, err instanceof Error ? err : new Error(String(err)));
 		} finally {
 			copy.close();
 		}
@@ -167,25 +167,24 @@ test("a forwarded untimed track stays untimed", async () => {
 });
 
 for (const wire of WIRES) {
-	test(`${wire.name}: an untimed track arrives ${wire.keys ? "with its keys as milliseconds" : "untimed"}`, async () => {
+	test(`${wire.name}: an untimed track arrives untimed`, async () => {
 		// The track's first group is 0, which each scale-less frame's key names.
 		const key = Timestamp.unscaled(0n);
 		const { info, frames } = await roundTrip(wire, undefined, [key, key]);
 		expect(frames.map((frame) => frame.payload[0])).toEqual([0, 1]);
-		expect(info.timescale).toBe(wire.keys ? Timescale.MILLI : null);
-		for (const frame of frames) expect(frame.timestamp.scale !== undefined).toBe(wire.keys);
+		expect(info.timescale).toBeNull();
+		for (const frame of frames) expect(frame.timestamp.scale).toBeUndefined();
 	});
 
 	// Lite-07 stamps each scale-less frame with its group's start as a bare number, which the
-	// subscriber checks against the GROUP, and lite-05/06 as milliseconds, so a start past 0
-	// tells it apart from no stamp, or a clock, at all.
-	if (wire.name === "lite-07-wip" || wire.keys) {
+	// subscriber checks against the GROUP, so a start past 0 tells it apart from no stamp, or a
+	// clock, at all. Lite-05/06 drop the stamp, and the receiver supplies the same key.
+	if (wire.name === "lite-07" || wire.name === "lite-05" || wire.name === "lite-06") {
 		test(`${wire.name}: an untimed group past 0 arrives stamped with its start`, async () => {
 			const key = Timestamp.unscaled(9n);
 			const { frames } = await roundTrip(wire, undefined, [key, key], 9n);
 			expect(frames.map((frame) => frame.payload[0])).toEqual([0, 1]);
-			const stamped = wire.keys ? Timestamp.fromMillis(9) : key;
-			for (const frame of frames) expect(frame.timestamp).toEqual(stamped);
+			for (const frame of frames) expect(frame.timestamp).toEqual(key);
 		});
 	}
 
@@ -198,10 +197,7 @@ for (const wire of WIRES) {
 
 		if (wire.declares) {
 			expect(info.timescale).toBe(Timescale.MICRO);
-			// A group starts at its first frame, so one carrying no time per frame stamps its start.
-			expect(frames.map((frame) => frame.timestamp?.asMicros())).toEqual(
-				wire.perFrame ? [1_000, 1_234] : [1_000, 1_000],
-			);
+			expect(frames.map((frame) => frame.timestamp?.asMicros())).toEqual([1_000, 1_234]);
 		} else {
 			// No trusted units on the wire, and no arrival time made up in their place: each frame
 			// carries only its group's key.

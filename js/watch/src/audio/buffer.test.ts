@@ -1,10 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { Duration, Instant, now } from "@moq/clock";
+import { Duration, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
-import { AudioBuffer, Backpressure } from "./buffer";
-import type { Init, Message, State } from "./render";
-import { AudioRingBuffer } from "./ring-buffer";
+import { AudioBuffer, Backpressure } from "./buffer.ts";
+import type { Init, Message, State } from "./render.ts";
+import { AudioRingBuffer } from "./ring-buffer.ts";
 
 const HOUR = 60 * 60 * 1000;
 
@@ -166,7 +166,8 @@ describe("AudioBuffer", () => {
 			buffer.insert(0, [new Float32Array(9600)]);
 			const controller = new AbortController();
 			const wait = buffer.wait(10_000_000, controller.signal);
-			await Promise.resolve();
+			// Give a spuriously resolved wait a turn to settle before asserting it is still pending.
+			await yieldNow();
 			expect(Bun.peek.status(wait)).toBe("pending");
 
 			controller.abort();

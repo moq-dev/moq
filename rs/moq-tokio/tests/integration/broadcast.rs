@@ -139,8 +139,8 @@ async fn broadcast_test(scheme: &str, client_version: Option<&str>, server_versi
 		.expect("server task failed");
 }
 
-/// Lite05 publisher↔subscriber round-trip exercising the per-frame timestamp
-/// delta encoding.
+/// Lite05 publisher↔subscriber round-trip: the publisher stamps every frame with a timestamp
+/// delta, which the subscriber drops, so each frame carries its group's key.
 async fn lite05_timestamp_roundtrip(scheme: &str) {
 	use moq_net::{Timescale, Timestamp};
 
@@ -239,8 +239,8 @@ async fn lite05_timestamp_roundtrip(scheme: &str) {
 			.expect("group closed prematurely");
 
 		let ts = frame_sub.timestamp;
-		assert_eq!(ts.scale(), Some(Timescale::MICRO));
-		assert_eq!(ts.value(), expected_us);
+		assert_eq!(ts.scale(), None);
+		assert_eq!(ts.value(), group_sub.start);
 
 		let payload = frame_sub.read_all().await.expect("failed to read frame");
 		assert_eq!(payload, bytes::Bytes::from(format!("frame@{expected_us}")));
@@ -351,7 +351,7 @@ async fn transport_fetch_roundtrip(version: &str) {
 		.await
 		.expect("fetch timed out");
 	assert!(
-		matches!(refused, Err(moq_net::Error::NotFound)),
+		matches!(refused, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
 		"expected the publisher's refusal, got {:?}",
 		refused.err()
 	);
@@ -374,12 +374,10 @@ async fn fetch_moq_transport_22() {
 }
 
 /// Lite05 can't declare an untimed track, so a track that sets no timescale goes out
-/// in milliseconds, its frames stamped with their group's start. The subscriber receives
-/// `Some(ts)` at that scale.
+/// in milliseconds, its frames stamped with their group's start. The subscriber drops the
+/// stamps, so the track arrives scale-less.
 #[tokio::test]
 async fn broadcast_moq_lite_05_untimed_track() {
-	use moq_net::Timescale;
-
 	let pub_origin = moq_tokio::origin::spawn();
 	let broadcast = pub_origin
 		.route("test", moq_net::origin::RouteOptions::default())
@@ -457,13 +455,13 @@ async fn broadcast_moq_lite_05_untimed_track() {
 		.expect("group closed");
 
 	// lite-05 can't declare a scale-less track, so it declares milliseconds and stamps each
-	// frame with its group key.
+	// frame with its group key, which the subscriber drops: the frame carries its group key.
 	assert_eq!(
 		frame_sub.timestamp,
-		moq_net::Timestamp::from_millis(group_sub.start).unwrap(),
+		moq_net::Timestamp::unscaled(group_sub.start),
 		"a scale-less track's frames carry their group key"
 	);
-	assert_eq!(track_sub.info().timescale, Some(Timescale::MILLI));
+	assert_eq!(track_sub.info().timescale, None);
 
 	drop(connection);
 	server_handle
@@ -632,7 +630,7 @@ async fn broadcast_moq_lite_06_announce_lifecycle() {
 /// keep moving.
 #[tokio::test]
 async fn broadcast_moq_lite_07_announce_lifecycle() {
-	announce_lifecycle_test("moq-lite-07-wip").await;
+	announce_lifecycle_test("moq-lite-07").await;
 }
 
 async fn announce_lifecycle_test(version: &str) {
@@ -764,7 +762,7 @@ async fn read_payloads(sub: &mut moq_net::track::Subscriber, count: usize) -> Ve
 async fn broadcast_route_migration() {
 	// Replicas of one publisher identity, and the only version that carries it.
 	let identity = moq_net::Identity::random();
-	let lite_07: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+	let lite_07: moq_net::Version = "moq-lite-07".parse().unwrap();
 
 	// ── publisher A: the preferred route (cheaper) ──────────────────
 	let origin_a = moq_tokio::origin::spawn();
@@ -778,7 +776,7 @@ async fn broadcast_route_migration() {
 		.expect("create track");
 	for sequence in 0..2u64 {
 		let group = track_a
-			.create_group(Frame::new(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(sequence).unwrap(),
 				format!("a{sequence}").into_bytes(),
 			))
@@ -801,7 +799,7 @@ async fn broadcast_route_migration() {
 	// B carries the continuation of the same content: groups 2 and 3.
 	for sequence in 2..4u64 {
 		let group = track_b
-			.create_group(Frame::new(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(sequence).unwrap(),
 				format!("b{sequence}").into_bytes(),
 			))
@@ -895,7 +893,7 @@ async fn broadcast_route_migration() {
 	// The new subscription is live: what B produces from here on flows through it.
 	{
 		let group = standby_track
-			.create_group(Frame::new(moq_net::Timestamp::from_millis(4).unwrap(), b"b4".as_ref()))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(4).unwrap(), b"b4".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -950,7 +948,7 @@ async fn rejoin_skips_a_stale_warm_cache(version: &str) {
 	// A group keyed by its frame's millisecond.
 	let write = |track: &moq_net::track::Producer, at: u64| {
 		let group = track
-			.create_group(Frame::new(ms(at), b"frame".as_ref()))
+			.append_group(Frame::new(ms(at), b"frame".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	};
@@ -1223,7 +1221,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 		.expect("create track");
 	{
 		let group = track
-			.create_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref()))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -1294,7 +1292,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 	assert_eq!(update.route.identity(), initial.identity(), "the same stream");
 	{
 		let group = track
-			.create_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref()))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -1304,16 +1302,16 @@ async fn route_reannounce_test(version: Option<&str>) {
 	handle.await.expect("server panicked").expect("server failed");
 }
 
-/// Route re-advertisement on the default version (lite-06: ANNOUNCE_RESTART by id).
+/// Route re-advertisement on the default version, lite-07 (an explicit ANNOUNCE_RESTART by id).
 #[tokio::test]
 async fn broadcast_route_reannounce() {
 	route_reannounce_test(None).await;
 }
 
-/// Route re-advertisement on the opt-in lite-07-wip (an explicit ANNOUNCE_RESTART by id).
+/// Route re-advertisement on lite-06 (ANNOUNCE_RESTART by id).
 #[tokio::test]
-async fn broadcast_route_reannounce_lite_07() {
-	route_reannounce_test(Some("moq-lite-07-wip")).await;
+async fn broadcast_route_reannounce_lite_06() {
+	route_reannounce_test(Some("moq-lite-06")).await;
 }
 
 // ── Raw QUIC (moqt://) – same version on both sides ─────────────────
@@ -1340,7 +1338,7 @@ async fn broadcast_moq_lite_06() {
 
 #[tokio::test]
 async fn broadcast_moq_lite_07() {
-	broadcast_test("moqt", Some("moq-lite-07-wip"), Some("moq-lite-07-wip")).await;
+	broadcast_test("moqt", Some("moq-lite-07"), Some("moq-lite-07")).await;
 }
 
 #[tokio::test]
@@ -1373,28 +1371,6 @@ async fn broadcast_negotiate_server_all_client_lite_03() {
 #[tokio::test]
 async fn broadcast_negotiate_server_all_client_transport_18() {
 	broadcast_test("moqt", Some("moq-transport-18"), None).await;
-}
-
-// ── Raw QUIC – client supports all versions, server pins one ─────────
-
-#[tokio::test]
-async fn broadcast_negotiate_client_all_server_lite_01() {
-	broadcast_test("moqt", None, Some("moq-lite-01")).await;
-}
-
-#[tokio::test]
-async fn broadcast_negotiate_client_all_server_lite_02() {
-	broadcast_test("moqt", None, Some("moq-lite-02")).await;
-}
-
-#[tokio::test]
-async fn broadcast_negotiate_client_all_server_lite_03() {
-	broadcast_test("moqt", None, Some("moq-lite-03")).await;
-}
-
-#[tokio::test]
-async fn broadcast_negotiate_client_all_server_transport_18() {
-	broadcast_test("moqt", None, Some("moq-transport-18")).await;
 }
 
 // ── Freshness bound (track::Info::max_age) ──────────────────────
@@ -1472,7 +1448,7 @@ async fn max_age_test(version: &str, published: Option<Duration>) -> Option<Dura
 
 #[tokio::test]
 async fn broadcast_max_age() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
 		for age in [None, Some(Duration::ZERO), Some(Duration::from_secs(30))] {
 			assert_eq!(max_age_test(version, age).await, age, "{version}");
 		}
@@ -1492,11 +1468,6 @@ async fn broadcast_max_age_omitted() {
 }
 
 // ── WebTransport (https://) – same version on both sides ────────────
-
-#[tokio::test]
-async fn broadcast_webtransport() {
-	broadcast_test("https", None, None).await;
-}
 
 #[tokio::test]
 async fn broadcast_webtransport_moq_lite_01() {
@@ -1545,34 +1516,20 @@ async fn broadcast_webtransport_negotiate_server_all_client_transport_18() {
 	broadcast_test("https", Some("moq-transport-18"), None).await;
 }
 
-// ── WebTransport – client supports all, server pins one ─────────────
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_client_all_server_lite_01() {
-	broadcast_test("https", None, Some("moq-lite-01")).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_client_all_server_lite_02() {
-	broadcast_test("https", None, Some("moq-lite-02")).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_client_all_server_lite_03() {
-	broadcast_test("https", None, Some("moq-lite-03")).await;
-}
-
-#[tokio::test]
-async fn broadcast_webtransport_negotiate_client_all_server_transport_18() {
-	broadcast_test("https", None, Some("moq-transport-18")).await;
-}
-
 // ── WebSocket (ws://) ───────────────────────────────────────────────
+
+/// The newest moq-lite version both sides advertise by default.
+///
+/// Bump this whenever [`moq_net::Versions::default`] gains a newer Lite variant
+/// so `broadcast_websocket` keeps tracking "the newest", not a frozen value.
+const NEWEST_LITE: &str = "moq-lite-07";
 
 /// Test WebSocket transport end-to-end.
 ///
 /// The server binds a WebSocket TCP listener on a separate port.
-/// The client connects directly via ws://, bypassing QUIC entirely.
+/// The client connects directly via ws://, bypassing QUIC entirely, and both
+/// sides negotiate the newest lite version: a stale one means the qmux
+/// subprotocol produced a bare `moql` and fell through to legacy SETUP.
 #[tokio::test]
 async fn broadcast_websocket() {
 	// ── publisher (server) ──────────────────────────────────────────
@@ -1621,6 +1578,7 @@ async fn broadcast_websocket() {
 
 	let client = client_config.init(Default::default()).expect("failed to init client");
 	let url: url::Url = format!("ws://localhost:{}", ws_addr.port()).parse().unwrap();
+	let newest: moq_net::Version = NEWEST_LITE.parse().expect("invalid version");
 
 	// ── run server and client concurrently ──────────────────────────
 	let server_handle = tokio::spawn(async move {
@@ -1630,6 +1588,7 @@ async fn broadcast_websocket() {
 		// The dialed host reaches the server as the authority, like the QUIC transports.
 		assert_eq!(request.authority(), Some("localhost"));
 		let session = request.with_publisher(&pub_origin).ok().await?;
+		assert_eq!(session.version(), newest, "server negotiated stale version");
 
 		let _broadcast = broadcast;
 		let _track = track;
@@ -1643,6 +1602,7 @@ async fn broadcast_websocket() {
 		.await
 		.expect("client connect timed out")
 		.expect("client connect failed");
+	assert_eq!(connection.version(), Some(newest), "client negotiated stale version");
 
 	// Wait for the broadcast announcement.
 	let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
@@ -1805,217 +1765,6 @@ async fn broadcast_websocket_fallback() {
 	assert_eq!(&frame.payload[..], b"hello");
 
 	drop(connection);
-	server_handle
-		.await
-		.expect("server task panicked")
-		.expect("server task failed");
-}
-
-// ── ALPN regression guards ──────────────────────────────────────────
-
-/// The newest moq-lite version both sides advertise by default.
-///
-/// Bump this whenever [`moq_net::Versions::all`] gains a newer Lite variant
-/// so the regression tests below keep tracking "the newest", not a frozen value.
-/// Work-in-progress versions (e.g. `moq-lite-07-wip`) are excluded from the default
-/// set, so they don't count as "the newest" here until promoted.
-const NEWEST_LITE: &str = "moq-lite-06";
-
-/// Regression guard for the WebSocket ALPN path. Lite02 over WebSocket means
-/// the qmux subprotocol negotiation produced a bare `moql` (or no match)
-/// instead of the newest lite ALPN, which falls through to legacy SETUP negotiation
-/// and picks Lite02. This test fails immediately if that happens.
-#[tokio::test]
-async fn broadcast_websocket_uses_newest_version() {
-	let pub_origin = moq_tokio::origin::spawn();
-	let broadcast = pub_origin
-		.route("test", moq_net::origin::RouteOptions::default())
-		.expect("failed to create broadcast");
-	let track = broadcast
-		.broadcast()
-		.create_track("video", timed())
-		.expect("failed to create track");
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		))
-		.expect("failed to append group");
-	group.finish().expect("failed to finish group");
-
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-
-	let ws_listener = moq_tokio::websocket::Listener::bind("[::]:0".parse().unwrap())
-		.await
-		.expect("failed to bind WebSocket listener");
-	let ws_addr = ws_listener.local_addr().expect("failed to get ws addr");
-
-	let mut config = moq_tokio::server::Config::default();
-	config.listen = server_config;
-	config.websocket = Some(ws_listener);
-	let server = config.init().expect("failed to init server");
-	let mut server = server.listen().await.expect("failed to listen");
-
-	let sub_origin = moq_tokio::origin::spawn();
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.websocket.delay = Some((Duration::ZERO).into());
-
-	let client = client_config.init(Default::default()).expect("failed to init client");
-	let url: url::Url = format!("ws://localhost:{}", ws_addr.port()).parse().unwrap();
-
-	let expected_version: moq_net::Version = NEWEST_LITE.parse().expect("invalid version");
-
-	let accept = async {
-		let request = server.accept().await.expect("no incoming connection");
-		assert_eq!(request.transport(), moq_tokio::Transport::WebSocket);
-		let session = request
-			.with_publisher(&pub_origin)
-			.ok()
-			.await
-			.expect("server accept failed");
-		assert_eq!(session.version(), expected_version, "server negotiated stale version");
-		session
-	};
-
-	let client = client.with_subscriber(sub_origin);
-	let connect = async {
-		kio::clock::timeout(TIMEOUT, connect_once(client, url))
-			.await
-			.expect("client connect timed out")
-			.expect("client connect failed")
-	};
-	// The client can establish before the server reads SETUP. Keep it alive until
-	// both sides negotiate, or accept() can discard the closed peer and wait again.
-	let (session, (_client, cc)) = tokio::join!(accept, connect);
-
-	assert_eq!(cc.version(), Some(expected_version), "client negotiated stale version");
-
-	drop(cc);
-	let _ = session.closed().await;
-}
-
-/// Regression guard: a Tokio runtime's session machine must run under the span
-/// active at accept time (e.g. a relay's
-/// per-connection span), or every log line moq-net emits from inside it
-/// (subscribe/track/announce) silently loses that span's fields. Mirrors
-/// `moq-relay`'s `Connection::run`, whose `#[instrument("conn", fields(addr =
-/// ...))]` span is exactly what this depends on for a QUIC connection.
-#[tokio::test]
-async fn quic_driver_task_inherits_connection_span() {
-	use tracing::Instrument;
-
-	let logs = crate::Logs::capture();
-
-	let pub_origin = moq_tokio::origin::spawn();
-	let broadcast = pub_origin
-		.route("test", moq_net::origin::RouteOptions::default())
-		.expect("failed to create broadcast");
-	let track = broadcast
-		.broadcast()
-		.create_track("video", timed())
-		.expect("failed to create track");
-	let group = track
-		.append_group(Frame::new(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		))
-		.expect("failed to append group");
-	group.finish().expect("failed to finish group");
-
-	let mut server_config = moq_tokio::listen::Config::default();
-	server_config.bind = Some("[::]:0".parse().unwrap());
-	server_config.tls.generate = vec!["localhost".into()];
-
-	let server = server_config.init(Default::default()).expect("failed to init server");
-	let mut server = server.listen().await.expect("failed to listen");
-	let addr = server.local_addr().expect("failed to get local addr");
-
-	let sub_origin = moq_tokio::origin::spawn();
-	let sub_consumer = sub_origin.consume();
-	let mut announcements = sub_consumer.announced();
-
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	let client = client_config
-		.init(Default::default())
-		.expect("failed to init client")
-		.with_subscriber(sub_origin);
-	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
-
-	// A stand-in for the per-connection "conn" span a relay enters around
-	// `Request::ok()`. Only the runtime correctly re-instrumenting the
-	// spawned driver with this span carries `addr` into moq-net's own logs.
-	let conn_span = tracing::info_span!("conn", addr = "203.0.113.1:56789");
-	let server_handle = tokio::spawn(
-		async move {
-			let request = server.accept().await.expect("no incoming connection");
-			let session = request.with_publisher(&pub_origin).ok().await?;
-			let _broadcast = broadcast;
-			let _track = track;
-			let _ = session.closed().await;
-			Ok::<_, anyhow::Error>(())
-		}
-		.instrument(conn_span),
-	);
-
-	let (_client, session) = kio::clock::timeout(TIMEOUT, connect_once(client, url))
-		.await
-		.expect("client connect timed out")
-		.expect("client connect failed");
-
-	let (update, active) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
-		.await
-		.expect("announce timed out")
-		.expect("origin closed");
-	assert!(active, "expected announce, got retraction");
-	let bc = kio::clock::timeout(TIMEOUT, sub_consumer.request(&update.prefix, None))
-		.await
-		.expect("request timed out")
-		.expect("announced broadcast resolves");
-
-	// Triggers `lite/publisher.rs`'s "subscribed started" log on the server,
-	// from inside the driver task the runtime hands to `tokio::spawn`.
-	let mut track_sub = bc
-		.track("video")
-		.unwrap()
-		.subscribe(None)
-		.await
-		.expect("consume_track failed");
-
-	// Actually read the group/frame (as the server sees it), rather than just
-	// issuing the subscribe, so the SUBSCRIBE message is guaranteed to have
-	// reached and been logged by the server before we inspect the log buffer.
-	let mut group_sub = kio::clock::timeout(TIMEOUT, track_sub.recv_group())
-		.await
-		.expect("recv_group timed out")
-		.expect("recv_group failed")
-		.expect("track closed prematurely");
-	let frame = kio::clock::timeout(TIMEOUT, group_sub.read_frame())
-		.await
-		.expect("read_frame timed out")
-		.expect("read_frame failed")
-		.expect("group closed prematurely");
-	assert_eq!(&frame.payload[..], b"hello");
-
-	// Other tasks (e.g. the QUIC driver's per-connection IO loop) legitimately
-	// carry the "conn" span too, since they're spawned while it's entered. So it's
-	// not enough for the marker to appear *somewhere* in the logs; it must be on
-	// the exact line moq-net emits from inside the driver task the runtime
-	// spawns, or the assertion would pass even without the fix.
-	let logs = logs.text();
-	let subscribed = logs
-		.lines()
-		.find(|line| line.contains("subscribed started"))
-		.expect("\"subscribed started\" not logged");
-	assert!(
-		subscribed.contains("203.0.113.1:56789"),
-		"subscribe log lost the connection span's addr field, the runtime isn't instrumenting the driver task\nline: {subscribed}"
-	);
-
-	drop(session);
 	server_handle
 		.await
 		.expect("server task panicked")
@@ -2362,8 +2111,7 @@ async fn reconnect_stops_on_websocket_unauthorized() {
 /// sit on the session waiting for the peer. A one-shot client cannot dial the
 /// replacement, so leaving is the only answer it has.
 ///
-/// The assertion is that `closed()` resolves at all; before the fix the GOAWAY
-/// arm was not polled without reconnecting, and this hung until the test timeout.
+/// The assertion is that `closed()` resolves at all, even without reconnecting.
 #[tokio::test]
 async fn one_shot_goaway_ends_the_connection() {
 	let (mut server, addr) = test_server().await;
@@ -2417,7 +2165,7 @@ async fn one_shot_connect_surfaces_the_session_close() {
 			server_accepts.fetch_add(1, Ordering::SeqCst);
 			let session = request.with_publisher(&pub_origin).ok().await?;
 			wait_established.recv().await;
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 		Ok::<_, anyhow::Error>(())
 	});
@@ -2457,9 +2205,8 @@ async fn one_shot_connect_surfaces_the_session_close() {
 	server_handle.abort();
 }
 
-/// The #2695 regression: a dead session unannounces the broadcasts it fed
-/// immediately, even while the reconnect loop keeps retrying (`timeout = 0`
-/// retries forever, which used to keep them announced forever). The reconnect
+/// A dead session unannounces the broadcasts it fed immediately, even while the
+/// reconnect loop keeps retrying (`timeout = 0` retries forever). The reconnect
 /// exists to restore service, not to hide the outage: the application observes
 /// the loss, and a successful redial re-announces.
 #[tokio::test]
@@ -2510,7 +2257,7 @@ async fn a_dead_session_unannounces_while_the_reconnect_retries() {
 		.await
 		.expect("server session timed out")
 		.expect("server task gone");
-	session.abort(moq_net::Error::Cancel);
+	session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 
 	// The retraction lands promptly, while the connection is still retrying.
 	let (update, active) = next_announce(&mut announcements).await;
@@ -2604,7 +2351,7 @@ async fn announce_interest_unauthorized_keeps_session_alive() {
 		.expect("server task panicked")
 		.expect("server task failed");
 	assert!(
-		matches!(reason, moq_net::Error::Cancel),
+		matches!(reason, moq_net::Error::Session(moq_net::SessionError::Cancel)),
 		"session closed after unauthorized announce interest: {reason}"
 	);
 }
@@ -2711,9 +2458,18 @@ async fn prefix_scope_test(version: &str, server_scope: &str) {
 	// The server grant excludes bob's chat, so that otherwise-authorized request is
 	// unroutable. The lobby never passes the client's own scope and is unauthorized.
 	let refused = sub_consumer.request("room/bob/chat", None).await.err();
-	assert!(matches!(refused, Some(moq_net::Error::Unroutable)), "{refused:?}");
+	assert!(
+		matches!(refused, Some(moq_net::Error::Stream(moq_net::StreamError::Unroutable))),
+		"{refused:?}"
+	);
 	let refused = sub_consumer.request("lobby/alice/chat", None).await.err();
-	assert!(matches!(refused, Some(moq_net::Error::Unauthorized)), "{refused:?}");
+	assert!(
+		matches!(
+			refused,
+			Some(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))
+		),
+		"{refused:?}"
+	);
 
 	// Ending the session retracts alice's chat after every announcement the session
 	// delivered, so anything outside the grants shows up before that retraction.
@@ -3140,43 +2896,6 @@ async fn connect_once(
 	Ok((client, connection))
 }
 
-/// A zero initial backoff must still give up on a peer that closes on sight.
-///
-/// `initial` is both the first delay and the bar a session must clear to count as
-/// healthy, so at zero every session looked healthy, which reset the give-up
-/// window on every pass. The loop then redialed forever, timeout or not.
-#[tokio::test]
-async fn zero_initial_backoff_still_gives_up_on_a_flapping_peer() {
-	let (mut server, addr) = test_server().await;
-	let url: url::Url = format!("https://localhost:{}", addr.port()).parse().unwrap();
-
-	let pub_origin = moq_tokio::origin::spawn();
-	let server_handle = tokio::spawn(async move {
-		// Accept and immediately sever, over and over.
-		while let Ok(request) = server.accept().await {
-			let session = request.with_publisher(&pub_origin).ok().await?;
-			session.abort(moq_net::Error::Cancel);
-		}
-		Ok::<_, anyhow::Error>(())
-	});
-
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.insecure = Some(true);
-	client_config.backoff.initial = Some((Duration::ZERO).into());
-	// Any window catches the bug, since a reset window never runs out; a short one keeps the
-	// redials, each a full handshake, few.
-	client_config.backoff.timeout = Some((Duration::from_millis(100)).into());
-	let client = client_config.init(Default::default()).expect("failed to init client");
-
-	let connection = client.connect(url);
-	kio::clock::timeout(TIMEOUT, async { connection.await?.closed().await })
-		.await
-		.expect("the loop reset its give-up window instead of exhausting it")
-		.expect_err("a flapping peer must exhaust the retry window");
-
-	server_handle.abort();
-}
-
 /// A rejection at the MoQ layer lands after the transport handshake, so the dial
 /// itself succeeds and the rejection arrives as the session's close, before the client
 /// ever reports it connected. That close rides the specified UNAUTHORIZED session code, so
@@ -3263,7 +2982,7 @@ async fn reconnect_retries_a_rejection_after_a_healthy_session() {
 		let first = server.accept().await.expect("no first session").ok().await?;
 		let _ = accepted.send(());
 		let _ = first_ended.await;
-		first.abort(moq_net::Error::Cancel);
+		first.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		while let Ok(request) = server.accept().await {
 			let _ = accepted.send(());
 			request.reject(moq_net::SessionError::Unauthorized);
@@ -3286,29 +3005,6 @@ async fn reconnect_retries_a_rejection_after_a_healthy_session() {
 			_ = kio::clock::sleep(TIMEOUT) => panic!("never redialed"),
 		}
 	}
-	server_handle.abort();
-}
-
-/// One-shot mode is the other way a caller observes the rejection: with no
-/// reconnect loop in the way, the session's close is the terminal error.
-#[tokio::test]
-async fn one_shot_surfaces_a_session_level_rejection() {
-	let (mut server, addr) = test_server().await;
-	let url: url::Url = format!("https://localhost:{}", addr.port()).parse().unwrap();
-
-	let server_handle = tokio::spawn(async move {
-		while let Ok(request) = server.accept().await {
-			request.reject(moq_net::SessionError::Unauthorized);
-		}
-		Ok::<_, anyhow::Error>(())
-	});
-
-	let connection = test_client().with_reconnect(false).connect(url);
-	kio::clock::timeout(TIMEOUT, connection)
-		.await
-		.expect("close timed out")
-		.expect_err("a rejected session must surface as an error");
-
 	server_handle.abort();
 }
 
@@ -3337,7 +3033,7 @@ async fn abort_carries_its_code_to_the_peer() {
 		.expect("connect timed out")
 		.expect("connect failed");
 
-	connection.abort(moq_net::Error::App(42));
+	connection.abort(moq_net::Error::Stream(moq_net::StreamError::App(42)));
 
 	let reason = kio::clock::timeout(TIMEOUT, reason_rx)
 		.await

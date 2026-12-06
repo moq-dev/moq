@@ -10,7 +10,7 @@ use rand::{Rng, RngExt};
 use crate::{
 	Duration, RESET_TOKEN_SIZE, UNIX_EPOCH, Wall,
 	coding::{BufExt, BufMutExt},
-	crypto::{HandshakeTokenKey, HmacKey},
+	crypto::{HandshakeTokenKey, HmacKey, MAX_HMAC_LEN},
 	packet::InitialHeader,
 	server,
 	shared::ConnectionId,
@@ -126,7 +126,12 @@ impl IncomingToken {
 		//
 		// > If the token is invalid, then the server SHOULD proceed as if the client did not have
 		// > a validated address, including potentially sending a Retry packet.
-		let Some(retry) = Token::decode(&*server_config.token_key, &header.token) else {
+		// An attempt only starts on a config with a token key.
+		let Some(retry) = server_config
+			.token_key
+			.as_deref()
+			.and_then(|key| Token::decode(key, &header.token))
+		else {
 			return Ok(unvalidated);
 		};
 
@@ -358,8 +363,10 @@ pub(crate) struct ResetToken([u8; RESET_TOKEN_SIZE]);
 
 impl ResetToken {
 	pub(crate) fn new(key: &dyn HmacKey, id: ConnectionId) -> Self {
-		let mut signature = vec![0; key.signature_len()];
-		key.sign(&id, &mut signature);
+		// Signed on the stack: every connection ID an endpoint issues takes one
+		let mut signature = [0; MAX_HMAC_LEN];
+		let signature = &mut signature[..key.signature_len()];
+		key.sign(&id, signature);
 		// TODO: Server ID??
 		let mut result = [0; RESET_TOKEN_SIZE];
 		result.copy_from_slice(&signature[..RESET_TOKEN_SIZE]);
@@ -400,18 +407,16 @@ impl fmt::Display for ResetToken {
 #[cfg(test)]
 mod test {
 	use super::*;
-	use rind::hkdf;
+	use crate::crypto::provider::TokenKey;
 
 	fn token_round_trip(payload: TokenPayload) -> TokenPayload {
 		let rng = &mut rand::rng();
 		let token = Token::new(payload, rng);
 		let mut master_key = [0; 64];
 		rng.fill_bytes(&mut master_key);
-		let prk = hkdf::Salt::new(&hkdf::HKDF_SHA256, &[])
-			.extract(&master_key)
-			.expect("rind's HKDF never fails");
-		let encoded = token.encode(&prk);
-		let decoded = Token::decode(&prk, &encoded).expect("token didn't decrypt / decode");
+		let key = TokenKey::new(&moq_crypto::provider::rind(), &master_key).unwrap();
+		let encoded = token.encode(&key);
+		let decoded = Token::decode(&key, &encoded).expect("token didn't decrypt / decode");
 		assert_eq!(token.nonce, decoded.nonce);
 		decoded.payload
 	}
@@ -493,9 +498,7 @@ mod test {
 		let mut master_key = [0; 64];
 		rng.fill_bytes(&mut master_key);
 
-		let prk = hkdf::Salt::new(&hkdf::HKDF_SHA256, &[])
-			.extract(&master_key)
-			.expect("rind's HKDF never fails");
+		let key = TokenKey::new(&moq_crypto::provider::rind(), &master_key).unwrap();
 
 		let mut invalid_token = Vec::new();
 
@@ -504,6 +507,6 @@ mod test {
 		invalid_token.put_slice(&random_data);
 
 		// Assert: garbage sealed data returns err
-		assert!(Token::decode(&prk, &invalid_token).is_none());
+		assert!(Token::decode(&key, &invalid_token).is_none());
 	}
 }

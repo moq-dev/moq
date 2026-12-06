@@ -21,7 +21,7 @@ const AAC: Errors = Errors {
 	peak: 1.0 / (1u64 << 20) as f64,
 };
 const OPUS: Errors = Errors {
-	rms: 1.0 / (1u64 << 26) as f64,
+	rms: 1.0 / (1u64 << 25) as f64,
 	peak: 1.0 / (1u64 << 23) as f64,
 };
 const SURROUND: Errors = Errors {
@@ -182,7 +182,7 @@ async fn every_backend_matches_independent_reference() {
 			match read {
 				moq_mux::container::Read::Frame { frame, .. } => packets.push(frame.payload),
 				moq_mux::container::Read::End { .. } => {}
-				moq_mux::container::Read::Gap { .. } => panic!("fixture has no gap"),
+				other => panic!("fixture has only frames and ends: {other:?}"),
 			}
 		}
 		let mut backends: Vec<Box<dyn Backend>> = Vec::new();

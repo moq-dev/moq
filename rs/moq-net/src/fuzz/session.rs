@@ -378,7 +378,7 @@ impl Peer {
 }
 
 /// Run a protocol driver until it ends.
-fn spawn<D: crate::time::Driver + Unpin + 'static>(mut driver: D) -> JoinHandle<()> {
+fn spawn<D: crate::clock::Driver + Unpin + 'static>(mut driver: D) -> JoinHandle<()> {
 	sim::spawn(async move {
 		kio::clock::drive(move |now, waiter| driver.poll(now, waiter)).await;
 	})
@@ -631,7 +631,7 @@ impl Relay {
 					async move {
 						session.closed().await;
 					},
-					kio::clock::drive(move |now, waiter| crate::time::Driver::poll(&mut driver, now, waiter)),
+					kio::clock::drive(move |now, waiter| crate::clock::Driver::poll(&mut driver, now, waiter)),
 				);
 			})
 		};

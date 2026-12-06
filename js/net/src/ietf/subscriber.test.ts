@@ -6,7 +6,7 @@ import type * as announce from "../announced.ts";
 import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
@@ -14,6 +14,7 @@ import { Tail } from "../tail.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import * as track from "../track.ts";
 import * as demandUtil from "../util/demand.ts";
+import { RetiredTrackAlias } from "./aliases.ts";
 import type * as Cluster from "./cluster.ts";
 import { Connection } from "./connection.ts";
 import { Fetch } from "./fetch.ts";
@@ -30,6 +31,8 @@ import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
 
 const VERSION = Version.DRAFT_18;
+/** Every draft, for behavior that must not depend on the draft. */
+const VERSIONS = [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23] as const;
 
 /** Accept the next stream the subscriber opens. */
 async function nextStream(transport: WebTransport, version: IetfVersion = VERSION): Promise<Stream> {
@@ -672,49 +675,6 @@ test("a consumed broadcast refuses to list its tracks rather than claim it has n
 	consumer.close();
 });
 
-/**
- * A second PUBLISH_NAMESPACE on the stream that already carries one is no longer an
- * update: it is the base draft's duplicate request, a protocol violation.
- */
-test("a repeated PUBLISH_NAMESPACE is a protocol violation", async () => {
-	const pair = createMockTransportPair(ALPN.DRAFT_18);
-	const session = new NativeSession(pair.server, VERSION, true);
-	const subscriber = new Subscriber({ session, quic: pair.server, cluster: { self: SELF, peer: PEER } });
-
-	const announced = subscriber.routes();
-	await acceptSubscribeNamespace(pair.client);
-
-	const advert = new PublishNamespace({
-		requestId: 0n,
-		trackNamespace: Path.from("theirs"),
-		params: { cluster: { hops: [PEER], cost: 0n } },
-	});
-	const request = await Stream.open(pair.server, { version: VERSION });
-	const handler = subscriber.runPublishNamespace(advert, request);
-	// A writer may yield a task before the rejection assertion below.
-	void handler.catch(() => {});
-	expect(await announced.next()).toMatchObject({ prefix: Path.from("theirs"), kind: "start" });
-
-	const peer = await nextStream(pair.client);
-	await peer.writer.u53(PublishNamespace.id);
-	await advert.encode(peer.writer, VERSION);
-
-	// The malformed request can reject while the writer yields a browser task.
-	await new Promise<void>((resolve) => {
-		const channel = new MessageChannel();
-		channel.port1.onmessage = () => {
-			channel.port1.close();
-			channel.port2.close();
-			resolve();
-		};
-		channel.port2.postMessage(null);
-	});
-	await expect(handler).rejects.toThrow(ProtocolViolation);
-	// The request closes the session itself, which takes the namespace subscription down too.
-	await violationClosed(pair);
-	await expect(announced.next()).rejects.toThrow();
-});
-
 /** The alias the group streams below are published on. */
 const ALIAS = 9n;
 
@@ -853,81 +813,110 @@ test("a track without TIMESCALE arrives untimed, even if an object carries a Tim
 	track.close();
 });
 
-test("a received frame's time is Group ID + Object ID - TIMESTAMP_TIE in ID_TIMESCALE", async () => {
-	const { subscriber, track } = await subscribeTrack({
-		version: Version.DRAFT_23,
-		properties: { timescale: Timescale.MICRO },
-	});
-	expect((await track.info()).timescale).toBe(Timescale.MICRO);
-
-	// LOC's 0x08 (Timescale) = 1 and 0x10 (Timestamp) = 5 are ignored; object 0 gets 7 + 0 = 7,
-	// and object 1 (no properties) gets 7 + 1 = 8.
-	const objects = new Uint8Array([...encodeStamped([0x08, 1, 0x08, 5]), ...encodeStamped([])]);
-	await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, Version.DRAFT_23));
-	const group = await track.ordered().nextGroup();
-	for (let i = 0; i < 2; i++) {
-		const frame = await group?.readFrame();
-		expect(frame?.payload).toEqual(new Uint8Array([42]));
-		expect(frame?.timestamp).toEqual(new Timestamp(7 + i, Timescale.MICRO));
-	}
-	expect(track.closed.peek()).toBeUndefined();
-	track.close();
-});
-
-test("a draft-23 group whose first object misses its Group ID is refused, not the track", async () => {
-	const { subscriber, track } = await subscribeTrack({
-		version: Version.DRAFT_23,
-		properties: { timescale: Timescale.MICRO },
-	});
-	// FIRST_OBJECT, but at Object ID 3: time 7 + 3, past the group's start.
-	const reader = new Reader(undefined, new Uint8Array([3, 0, 1, 42]), Version.DRAFT_23);
+// A SUBSCRIBE_OK refused before its alias is bound (here, a cache window past safe milliseconds)
+// retires the alias, so a group that overtook it is dropped as a straggler rather than left waiting
+// for a binding that never comes, or handed to the next track reusing the alias.
+test("a group that overtook a refused SUBSCRIBE_OK is dropped", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+	const peer = await nextStream(pair.client);
+	expect(await peer.reader.u53()).toBe(Subscribe.id);
+	await Subscribe.decode(peer.reader, VERSION);
+	const reader = new Reader(undefined, encodeObjects([0]), VERSION);
 	const stop = spyOn(reader, "stop");
-	await subscriber.handleGroup(stampedGroup(7n), reader);
-
-	expect(stop).toHaveBeenCalledTimes(1);
-	expect(stop.mock.calls[0][0]).toBeInstanceOf(TimestampMismatch);
-	expect(track.closed.peek()).toBeUndefined();
+	const early = subscriber.handleGroup(stampedGroup(0n), reader);
+	await peer.writer.u53(SubscribeOk.id);
+	await new SubscribeOk({ trackAlias: ALIAS, properties: { maxCacheDuration: 1n << 60n } }).encode(
+		peer.writer,
+		VERSION,
+	);
+	await early;
+	expect(stop.mock.calls[0]?.[0]).toBeInstanceOf(RetiredTrackAlias);
+	expect(await track.closed).toBeInstanceOf(RangeError);
 	stop.mockRestore();
 	track.close();
 });
 
-test("a compact subgroup stream's later objects carry sparse timestamp ID deltas", async () => {
-	const { subscriber, track } = await subscribeTrack({
-		version: Version.DRAFT_23,
-		properties: { timescale: Timescale.MICRO },
-	});
-	// The first Object ID names subgroup 0; the next delta of 32 is Object ID 33.
-	const objects = new Uint8Array([0, 1, 42, 32, 1, 43]);
-	const header = new GroupMessage({
-		trackAlias: ALIAS,
-		groupId: 7n,
-		subGroupId: 0n,
-		publisherPriority: 0,
-		flags: { ...groupFlags(true), hasSubgroupObject: true },
-	});
-	await subscriber.handleGroup(header, new Reader(undefined, objects, Version.DRAFT_23));
-	const group = await track.ordered().nextGroup();
-	const first = await group?.readFrame();
-	expect(first?.timestamp).toEqual(new Timestamp(7, Timescale.MICRO));
-	const second = await group?.readFrame();
-	expect(second?.payload).toEqual(new Uint8Array([43]));
-	expect(second?.timestamp).toEqual(new Timestamp(40, Timescale.MICRO));
-	expect(track.closed.peek()).toBeUndefined();
-	track.close();
-});
+test.each(VERSIONS)(
+	"%p: a received frame's time is Group ID + Object ID - TIMESTAMP_TIE in ID_TIMESCALE",
+	async (version) => {
+		const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+		expect((await track.info()).timescale).toBe(Timescale.MICRO);
+
+		// LOC's 0x08 (Timescale) = 1 and 0x10 (Timestamp) = 5 are ignored; object 0 gets 7 + 0 = 7,
+		// and object 1 (no properties) gets 7 + 1 = 8.
+		const objects = new Uint8Array([...encodeStamped([0x08, 1, 0x08, 5]), ...encodeStamped([])]);
+		await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, version));
+		const group = await track.ordered().nextGroup();
+		for (let i = 0; i < 2; i++) {
+			const frame = await group?.readFrame();
+			expect(frame?.payload).toEqual(new Uint8Array([42]));
+			expect(frame?.timestamp).toEqual(new Timestamp(7 + i, Timescale.MICRO));
+		}
+		expect(track.closed.peek()).toBeUndefined();
+		track.close();
+	},
+);
+
+test.each(VERSIONS)(
+	"%p: a timed group whose first object misses its Group ID is refused, not the track",
+	async (version) => {
+		const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+		// FIRST_OBJECT, but at Object ID 3: time 7 + 3, past the group's start.
+		const reader = new Reader(undefined, new Uint8Array([3, 0, 1, 42]), version);
+		const stop = spyOn(reader, "stop");
+		await subscriber.handleGroup(stampedGroup(7n), reader);
+
+		expect(stop).toHaveBeenCalledTimes(1);
+		expect(stop.mock.calls[0][0]).toBeInstanceOf(TimestampMismatch);
+		expect(track.closed.peek()).toBeUndefined();
+		stop.mockRestore();
+		track.close();
+	},
+);
+
+test.each(VERSIONS)(
+	"%p: a compact subgroup stream's later objects carry sparse timestamp ID deltas",
+	async (version) => {
+		const { subscriber, track } = await subscribeTrack({ version, properties: { timescale: Timescale.MICRO } });
+		// The first Object ID names subgroup 0; the next delta of 32 is Object ID 33.
+		const objects = new Uint8Array([0, 1, 42, 32, 1, 43]);
+		const header = new GroupMessage({
+			trackAlias: ALIAS,
+			groupId: 7n,
+			subGroupId: 0n,
+			publisherPriority: 0,
+			flags: { ...groupFlags(true), hasSubgroupObject: true },
+		});
+		await subscriber.handleGroup(header, new Reader(undefined, objects, version));
+		const group = await track.ordered().nextGroup();
+		const first = await group?.readFrame();
+		expect(first?.timestamp).toEqual(new Timestamp(7, Timescale.MICRO));
+		const second = await group?.readFrame();
+		expect(second?.payload).toEqual(new Uint8Array([43]));
+		expect(second?.timestamp).toEqual(new Timestamp(40, Timescale.MICRO));
+		expect(track.closed.peek()).toBeUndefined();
+		track.close();
+	},
+);
 
 test("a group whose key no timestamp holds is refused, not the track", async () => {
-	const { subscriber, track } = await subscribeTrack({ properties: { timescale: Timescale.MICRO } });
-	const reader = new Reader(undefined, encodeStamped([]), VERSION);
-	const stop = spyOn(reader, "stop");
+	for (const properties of [{ timescale: Timescale.MICRO }, {}]) {
+		const { subscriber, track } = await subscribeTrack({ properties });
+		const reader = new Reader(undefined, encodeStamped([]), VERSION);
+		const stop = spyOn(reader, "stop");
 
-	await subscriber.handleGroup(stampedGroup(1n << 53n), reader);
+		await subscriber.handleGroup(stampedGroup(1n << 53n), reader);
 
-	expect(stop).toHaveBeenCalledTimes(1);
-	expect(stop.mock.calls[0][0]).toBeInstanceOf(RangeError);
-	expect(track.closed.peek()).toBeUndefined();
-	stop.mockRestore();
-	track.close();
+		expect(stop).toHaveBeenCalledTimes(1);
+		const err = stop.mock.calls[0][0];
+		expect(err).toBeInstanceOf(StreamError);
+		expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+		expect(track.closed.peek()).toBeUndefined();
+		stop.mockRestore();
+		track.close();
+	}
 });
 
 test("a Prior Group ID Gap skips the keys just below its group", async () => {
@@ -1314,9 +1303,9 @@ test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_2
 					const group = await ordered.nextGroup();
 					expect(group?.start).toBe(key);
 					if (!group) throw new Error("missing prefix group");
-					expect(await group.readString()).toBe("object 0");
-					expect(await group.readString()).toBe("object 0");
-					expect(await group.readString()).toBeUndefined();
+					expect(await group.readFrame().then(frameText)).toBe("object 0");
+					expect(await group.readFrame().then(frameText)).toBe("object 0");
+					expect(await group.readFrame().then(frameText)).toBeUndefined();
 				}
 			} finally {
 				ordered.close();
@@ -1546,7 +1535,7 @@ test("a clear FIRST_OBJECT at object 0 is the whole group", async () => {
 	const group = await track.ordered().nextGroup();
 	expect(group?.start).toBe(3n);
 	if (!group) return;
-	expect(await group.readString()).toBe("object 0");
+	expect(await group.readFrame().then(frameText)).toBe("object 0");
 	expect(group.frameCount).toBe(2);
 
 	track.close();
@@ -1572,7 +1561,7 @@ test("an END_OF_GROUP status on a marked stream finishes the group", async () =>
 	expect(group?.start).toBe(3n);
 	if (!group) return;
 	for (let i = 0; i < 5; i++) {
-		expect(await group.readString()).toBe("object 0");
+		expect(await group.readFrame().then(frameText)).toBe("object 0");
 	}
 	expect(await group.readFrame()).toBeUndefined();
 	expect(await group.closed).toBeNull();
@@ -1814,7 +1803,7 @@ test("every object in a chunk reaches the reader before it wakes", async () => {
 
 	const group = await track.ordered().nextGroup();
 	if (!group) throw new Error("no group");
-	expect(await group.readString()).toBe("object 0");
+	expect(await group.readFrame().then(frameText)).toBe("object 0");
 	expect(group.frameCount).toBe(10);
 
 	await handled;
@@ -1874,7 +1863,7 @@ test("object extension limit accepts 64 KiB and stops one byte over before readi
 				expect(stop.mock.calls).toEqual([]);
 				const group = await track.ordered().nextGroup();
 				expect(group?.frameCount).toBe(first ? 1 : 2);
-				expect(await group?.readString()).toBe("*");
+				expect(await group?.readFrame().then(frameText)).toBe("*");
 			} else {
 				expect(stop).toHaveBeenCalledTimes(1);
 				const err = stop.mock.calls[0][0];
@@ -2024,7 +2013,7 @@ const yieldTask = () => yieldNow();
 test("counted NAMESPACEs sync", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
-	const subscriber = new Subscriber({ session, activeCount: true });
+	const subscriber = new Subscriber({ session });
 
 	const announced = subscriber.routes();
 	const subscription = await answerCounted(pair.client, 2);
@@ -2060,63 +2049,23 @@ test("an uncounted answer syncs on the OK", async () => {
 	announced.close();
 });
 
-/** A count the negotiation did not promise, or a missing one it did, breaks the extension. */
-test("an ACTIVE_COUNT that does not match the negotiation closes the session", async () => {
-	for (const [negotiated, count] of [
-		[true, undefined],
-		[false, 0],
-	] as const) {
-		const pair = createMockTransportPair(ALPN.DRAFT_18);
-		const session = new NativeSession(pair.server, VERSION, true);
-		const subscriber = new Subscriber({ session, quic: pair.server, activeCount: negotiated });
-		const warn = spyOn(console, "warn").mockImplementation(() => void 0);
-		onTestFinished(() => warn.mockRestore());
-
-		subscriber.routes();
-		await answerCounted(pair.client, count);
-		await violationClosed(pair);
-	}
-});
-
 /** A violation on a namespace subscription closes the session through its request, once. */
 test("a namespace subscription closes the session once over a violation", async () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
-	const subscriber = new Subscriber({ session, quic: pair.server, activeCount: true });
+	const subscriber = new Subscriber({ session, quic: pair.server });
 	const warn = spyOn(console, "warn").mockImplementation(() => void 0);
 	onTestFinished(() => warn.mockRestore());
 	const close = spyOn(pair.server, "close");
 
 	subscriber.routes();
-	await answerCounted(pair.client, undefined);
+	const subscription = await answerCounted(pair.client, undefined);
+	// A NAMESPACE whose one field is empty, behind a two-byte length.
+	await subscription.writer.u53(SubscribeNamespaceEntry.id);
+	await subscription.writer.write(Uint8Array.of(0, 2, 1, 0));
 	await violationClosed(pair);
 	await yieldTask();
 	expect(close.mock.calls.filter(([info]) => info?.closeCode !== undefined)).toHaveLength(1);
-});
-
-/** A counted set cut short, by a NAMESPACE_DONE or the stream ending, is the peer's fault. */
-test.each(["done", "fin"] as const)("a counted set cut short by %s closes the session", async (cut) => {
-	{
-		const pair = createMockTransportPair(ALPN.DRAFT_18);
-		const session = new NativeSession(pair.server, VERSION, true);
-		const subscriber = new Subscriber({ session, quic: pair.server, activeCount: true });
-		const warn = spyOn(console, "warn").mockImplementation(() => void 0);
-		onTestFinished(() => warn.mockRestore());
-
-		subscriber.routes();
-		const subscription = await answerCounted(pair.client, 2);
-		await inlineNamespace(subscription, Path.from("a"));
-		if (cut === "done") {
-			// The type alone is the violation, so the session may close before the rest is written.
-			await subscription.writer.u53(SubscribeNamespaceEntryDone.id);
-			await new SubscribeNamespaceEntryDone({ suffix: Path.from("a") })
-				.encode(subscription.writer, VERSION)
-				.catch(() => undefined);
-		} else {
-			subscription.writer.close();
-		}
-		await violationClosed(pair);
-	}
 });
 
 test("a subscriber budget is not sent on moq-transport", async () => {

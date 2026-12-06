@@ -80,7 +80,8 @@ An encoder you manage can claim a share of `Client.Session().Allocator()` with
 `Reserve(demand, maxBps)`, using the track's `Demand()`. Keep one reservation and change its ceiling
 with `Update(maxBps)`. Call `Update(0)` before abandoning or replacing it to
 return its share and automatic probe ceiling immediately, even while the track
-stays subscribed. A later update can resume the same claim. While the track
+stays subscribed. A later update can resume the same claim; `Cancel()` releases
+it for good. While the track
 stays open, dropping the Go reference alone leaves release to garbage collection.
 
 A player divides the receive estimate among the broadcasts it watches with
@@ -89,12 +90,15 @@ rendition it would switch to needs; the viewer's `Rate()` is its slice, nil
 while there is no estimate, and `Update(maxBps)` changes the ceiling. The
 session sends the viewers' summed ceilings as its PROBE target, which
 `SetTarget` overrides. Ceilings or a target summing above 2^53 - 1 fail with
-`moq.ErrOutOfRange`. Holding a viewer requests PROBE, so `Close()` it once
-the broadcast stops being watched.
+`moq.ErrOutOfRange`. Holding a viewer requests PROBE, so `Close()` it, or
+`Cancel()` it from another goroutine, once the broadcast stops being watched.
 
-`Listen` gives each accepted session its own origins unless `WithServerPublishOrigin` or
-`WithServerConsumeOrigin` shares one; create routes on a shared publish origin to serve
-them to every session. `WithServerQUIC` takes the same `QUICConfig` as `ClientConfig.QUIC`.
+`Listen` takes a `ServerConfig` mirroring moq-ffi's `MoqServerConfig`, as `ClientConfig`
+does. It gives each accepted session its own origins unless `ServerConfig.Publish` or
+`ServerConfig.Consume` shares one; create routes on a shared publish origin to serve
+them to every session. `ServerConfig.QUIC` takes the same `QUICConfig` as `ClientConfig.QUIC`.
+Both configs take an `Implementation` of your own `name/version` tokens, advertised
+ahead of `moq-go`'s.
 Incoming server requests expose the query-free `Path()` before `Accept()`. It
 is consistent across transports and returns an empty string for the root or
 missing path. `Query()` returns the encoded query and may contain credentials.
@@ -183,8 +187,8 @@ See the package doc for details.
 ## Raw datagrams
 
 Create a separate live track with `BroadcastProducer.CreateDatagrams(name, info)` and
-subscribe with `BroadcastConsumer.Datagrams(name)`. `DatagramProducer.Append(timestamp, payload)`
-assigns a sequence (on a scale-less track, the one `moq.Unscaled(sequence)` names), `Insert(Datagram)` preserves one, and `DatagramConsumer.Recv(ctx)` or
+subscribe with `BroadcastConsumer.Datagrams(name)`. `DatagramProducer.Write(Datagram)`
+keys each datagram by its timestamp (on a scale-less track, a bare `moq.Unscaled(key)`), and `DatagramConsumer.Recv(ctx)` or
 `All(ctx)` reads in arrival order. Stream tracks of the same name are independent.
 Watch aggregate subscriber demand with `Priority()` / `PriorityChanged(ctx, last)`, and
 serve on-demand datagram tracks with `BroadcastRequests.Datagrams()`.

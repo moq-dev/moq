@@ -184,21 +184,21 @@ impl Topology {
 		match trigger {
 			Trigger::Disconnect => {
 				let pair = self.a_to_r.take().unwrap();
-				pair.server.abort(Error::Cancel);
-				pair.client.abort(Error::Cancel);
+				pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			}
 			Trigger::Unannounce => {
 				let pair = self.p_to_a.take().unwrap();
-				pair.server.abort(Error::Cancel);
-				pair.client.abort(Error::Cancel);
+				pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			}
 			Trigger::BetterRoute => {
 				self.direct = Some(link(self.version, &self.publisher, &self.subscriber).await);
 			}
 			Trigger::BetterRouteDies => {
 				let pair = self.direct.take().unwrap();
-				pair.server.abort(Error::Cancel);
-				pair.client.abort(Error::Cancel);
+				pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			}
 		}
 		settle().await;
@@ -454,12 +454,12 @@ async fn route_dies_across_identities(version: &str, trigger: Trigger) {
 
 	match trigger {
 		Trigger::Disconnect => {
-			a_to_r.server.abort(Error::Cancel);
-			a_to_r.client.abort(Error::Cancel);
+			a_to_r.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			a_to_r.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 		Trigger::Unannounce => {
-			p_to_a.server.abort(Error::Cancel);
-			p_to_a.client.abort(Error::Cancel);
+			p_to_a.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			p_to_a.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 		other => panic!("unexpected loss trigger: {other:?}"),
 	}
@@ -467,7 +467,7 @@ async fn route_dies_across_identities(version: &str, trigger: Trigger) {
 	// Inspect the downstream cursor, not R's model: older wires carry end/start,
 	// while lite-07 starts the next identity before ending the last. An in-place
 	// update must fail here.
-	if version.alpn() == "moq-lite-07-wip" {
+	if version.alpn() == "moq-lite-07" {
 		match announced.next().await.expect("announced") {
 			origin::RouteEvent {
 				kind: origin::RouteKind::Restart,
@@ -508,7 +508,7 @@ async fn route_dies_across_identities(version: &str, trigger: Trigger) {
 	);
 	// Older wires carry the switch as an end then a start, which the follower reports as the
 	// path going offline before B.
-	if version.alpn() != "moq-lite-07-wip" {
+	if version.alpn() != "moq-lite-07" {
 		let ended = follow.available().await.expect("the follow stays open");
 		assert!(ended.is_none(), "{version} {trigger:?}: expected the end first");
 	}
@@ -639,7 +639,7 @@ macro_rules! route_change_tests {
 }
 
 route_change_tests! {
-	lite_07: "moq-lite-07-wip",
+	lite_07: "moq-lite-07",
 }
 
 macro_rules! pinned_tests {
@@ -777,8 +777,8 @@ async fn lagging_route_dies(version: Version) {
 	}
 	let group = group.finish().unwrap();
 
-	a_r.server.abort(Error::Cancel);
-	a_r.client.abort(Error::Cancel);
+	a_r.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	a_r.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 	settle().await;
 	for (key, frame) in (2..FRAMES)
 		.map(|frame| (1, frame))
@@ -801,7 +801,7 @@ async fn lagging_route_dies(version: Version) {
 
 #[kio::test]
 async fn lite_resumes_after_a_lagging_route_dies() {
-	lagging_route_dies("moq-lite-07-wip".parse().unwrap()).await;
+	lagging_route_dies("moq-lite-07".parse().unwrap()).await;
 }
 
 /// `P` publishes through the relay `O`, which `M1` and `M2` both pull from, and `E`
@@ -820,7 +820,7 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 	const O_NOTICES: u64 = 6;
 	const E_NOTICES: u64 = 9;
 
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let (p, o, m1, m2, e) = (
 		produce_origin(1),
 		produce_origin(2),
@@ -868,8 +868,8 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 		}
 		group.finish().unwrap();
 		if key == O_NOTICES {
-			o_m1.server.abort(Error::Cancel);
-			o_m1.client.abort(Error::Cancel);
+			o_m1.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			o_m1.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 		if key == E_NOTICES {
 			// Off the group boundary, so no group's age sits on the budget.
@@ -877,8 +877,8 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 			// The groups `O` asks for again reach it newest first, as a congested `P` sends
 			// a descending track.
 			p_o.server_transport.hold_unis();
-			m1_e.server.abort(Error::Cancel);
-			m1_e.client.abort(Error::Cancel);
+			m1_e.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			m1_e.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			kio::clock::sleep(STEP).await;
 			p_o.server_transport.release_unis_by_priority();
 		}
@@ -937,7 +937,7 @@ macro_rules! route_flap_tests {
 }
 
 route_flap_tests! {
-	flaps_lite_07: "moq-lite-07-wip",
+	flaps_lite_07: "moq-lite-07",
 }
 
 /// How the incumbent of a redundant pair goes away.
@@ -995,7 +995,7 @@ async fn redundant_pair_follows_the_next_identity(version: &str, loss: Loss) {
 		for replica in replicas.iter_mut() {
 			let group = replica
 				.track
-				.create_group(Frame::new(replica.track.key_time(key), tagged(replica.name, key, 0)))
+				.append_group(Frame::new(replica.track.key_time(key), tagged(replica.name, key, 0)))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -1012,8 +1012,8 @@ async fn redundant_pair_follows_the_next_identity(version: &str, loss: Loss) {
 	let link = link.unwrap();
 	let kept = match loss {
 		Loss::Unreachable => {
-			link.server.abort(Error::Cancel);
-			link.client.abort(Error::Cancel);
+			link.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			link.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			None
 		}
 		// Keep the session and its origin up: only the broadcast goes.
@@ -1049,7 +1049,7 @@ async fn redundant_pair_follows_the_next_identity(version: &str, loss: Loss) {
 
 #[kio::test]
 async fn redundant_pair_follows_the_next_identity_when_unreachable() {
-	for version in ["moq-lite-07-wip", "moq-lite-06", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-07", "moq-lite-06", "moq-transport-22", "moq-transport-23"] {
 		kio::clock::timeout(
 			TEST_TIMEOUT,
 			redundant_pair_follows_the_next_identity(version, Loss::Unreachable),
@@ -1061,7 +1061,7 @@ async fn redundant_pair_follows_the_next_identity_when_unreachable() {
 
 #[kio::test]
 async fn redundant_pair_follows_the_next_identity_when_the_incumbent_ends() {
-	for version in ["moq-lite-07-wip", "moq-lite-06", "moq-transport-22", "moq-transport-23"] {
+	for version in ["moq-lite-07", "moq-lite-06", "moq-transport-22", "moq-transport-23"] {
 		kio::clock::timeout(
 			TEST_TIMEOUT,
 			redundant_pair_follows_the_next_identity(version, Loss::Ends),
@@ -1119,8 +1119,8 @@ async fn replaced_behind_a_relay(version: &str) {
 			if key == 1 && frame == FRAMES / 2 {
 				let replica = replicas.remove(0);
 				let link = replica.link.as_ref().unwrap();
-				link.server.abort(Error::Cancel);
-				link.client.abort(Error::Cancel);
+				link.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				link.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 				dead = Some(replica);
 				settle().await;
 			}
@@ -1164,7 +1164,7 @@ async fn replaced_under_another_identity_ends_lite_06() {
 
 #[kio::test]
 async fn replaced_under_another_identity_ends_lite_07() {
-	kio::clock::timeout(TEST_TIMEOUT, replaced_behind_a_relay("moq-lite-07-wip"))
+	kio::clock::timeout(TEST_TIMEOUT, replaced_behind_a_relay("moq-lite-07"))
 		.await
 		.expect("timed out");
 }
@@ -1177,7 +1177,7 @@ async fn replaced_under_another_identity_ends_lite_07() {
 /// holds a route to each origin node through `R`, so `D` itself moves to `P2`'s and
 /// refuses it.
 async fn compression_changes_behind_a_relay(compress: bool) {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let identity = moq_net::Identity::random();
 	let relay = produce_origin(3);
 	let downstream = produce_origin(4);
@@ -1229,8 +1229,8 @@ async fn compression_changes_behind_a_relay(compress: bool) {
 		if key == 1 {
 			let replica = replicas.remove(0);
 			let link = replica.link.as_ref().unwrap();
-			link.server.abort(Error::Cancel);
-			link.client.abort(Error::Cancel);
+			link.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			link.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			dead = Some(replica);
 			settle().await;
 		}
@@ -1338,7 +1338,7 @@ async fn producer_replaced(version: &str) {
 
 	// The encoder restarts: the old producer goes away mid-broadcast, and the resumed
 	// subscription asks for the track again.
-	first.abort(Error::Cancel).unwrap();
+	drop(first);
 	let second = kio::clock::timeout(Duration::from_secs(10), producers.next())
 		.await
 		.expect("the track was not requested again")
@@ -1374,7 +1374,7 @@ macro_rules! producer_replaced_tests {
 }
 
 producer_replaced_tests! {
-	replaced_lite_07: "moq-lite-07-wip",
+	replaced_lite_07: "moq-lite-07",
 	replaced_lite_06: "moq-lite-06",
 	replaced_lite_05: "moq-lite-05",
 	replaced_lite_04: "moq-lite-04",

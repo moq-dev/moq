@@ -2,12 +2,13 @@ use bytes::Bytes;
 use rand::RngExt;
 use tracing::{debug, trace, trace_span};
 
-use super::{Connection, SentFrames, spaces::SentPacket};
+use super::{Conn, Route, SentFrames, spaces::SentPacket};
 use crate::{
 	ConnectionId, Instant, TransportError, TransportErrorCode, congestion,
 	connection::ConnectionSide,
 	frame::{self, Close, FrameStruct},
 	packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
+	path,
 };
 
 pub(super) struct PacketBuilder {
@@ -36,7 +37,7 @@ impl PacketBuilder {
 		clippy::too_many_arguments,
 		reason = "private plumbing; a single-use argument struct would only rename the parameters"
 	)]
-	pub(super) fn new(
+	pub(super) fn new<R: Route>(
 		now: Instant,
 		space_id: SpaceId,
 		dst_cid: ConnectionId,
@@ -44,7 +45,7 @@ impl PacketBuilder {
 		buffer_capacity: usize,
 		datagram_start: usize,
 		ack_eliciting: bool,
-		conn: &mut Connection,
+		conn: &mut Conn<R>,
 	) -> Option<Self> {
 		let version = conn.version.wire();
 		// Initiate key update if we're approaching the confidentiality limit
@@ -176,10 +177,10 @@ impl PacketBuilder {
 		self.min_size = Ord::max(self.min_size, self.datagram_start + (min_size as usize) - self.tag_len);
 	}
 
-	pub(super) fn finish_and_track(
+	pub(super) fn finish_and_track<R: Route>(
 		self,
 		now: Instant,
-		conn: &mut Connection,
+		conn: &mut Conn<R>,
 		sent: Option<SentFrames>,
 		buffer: &mut Vec<u8>,
 	) {
@@ -205,11 +206,10 @@ impl PacketBuilder {
 			cap.charge(size.into());
 		}
 		let congestion = (size != 0).then(|| {
-			conn.path.congestion.on_sent(congestion::Sent {
-				now,
-				bytes: size,
-				in_flight: conn.path.in_flight.bytes + u64::from(size),
-			})
+			let sent = congestion::Sent::new(now, size, conn.path.in_flight.bytes + u64::from(size));
+			let mut packet = conn.path.delivery.on_sent(sent);
+			conn.path.congestion.on_sent(sent, &mut packet);
+			packet
 		});
 
 		let packet = SentPacket {
@@ -227,7 +227,6 @@ impl PacketBuilder {
 
 		conn.path.sent(exact_number, packet, &mut conn.spaces[space_id]);
 		conn.stats.path.sent_packets += 1;
-		conn.reset_keep_alive(now);
 		if size != 0 {
 			if ack_eliciting {
 				conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
@@ -249,7 +248,7 @@ impl PacketBuilder {
 	}
 
 	/// Encrypt packet, returning the length of the packet and whether padding was added
-	pub(super) fn finish(self, conn: &mut Connection, now: Instant, buffer: &mut Vec<u8>) -> (usize, bool) {
+	pub(super) fn finish<R: Route>(self, conn: &mut Conn<R>, now: Instant, buffer: &mut Vec<u8>) -> (usize, bool) {
 		let pad = buffer.len() < self.min_size;
 		if pad {
 			trace!("PADDING * {}", self.min_size - buffer.len());
@@ -265,8 +264,11 @@ impl PacketBuilder {
 		buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
 		let encode_start = self.partial_encode.start;
 		let packet_buf = &mut buffer[encode_start..];
-		self.partial_encode
-			.finish(packet_buf, header_crypto, Some((self.exact_number, packet_crypto)));
+		self.partial_encode.finish(
+			packet_buf,
+			header_crypto,
+			Some((path::Id::ZERO, self.exact_number, packet_crypto)),
+		);
 
 		let len = buffer.len() - encode_start;
 		conn.qlog

@@ -17,7 +17,7 @@ use std::{
 use crate::{
 	Error, Identity, Path, lite,
 	route::{
-		self, NodeId,
+		self, NodeName,
 		node::{self, Change, Claim, Msg},
 		relay,
 	},
@@ -54,7 +54,7 @@ struct WireClaim {
 	identity: Identity,
 	claim: Claim,
 	/// The node whose claim it is, once a floor closed the batch that started it.
-	origin: Option<NodeId>,
+	origin: Option<NodeName>,
 	/// The absolute paths the node holds it at (see [`Routed::filing`]): none when the
 	/// session may carry nothing beneath it.
 	filed: Vec<Path>,
@@ -128,12 +128,12 @@ impl Batch {
 /// A claim the node serves through this session.
 struct ServedClaim {
 	/// The node every request names, or `None` when the peer selects.
-	named: Option<NodeId>,
+	named: Option<NodeName>,
 	route: AnnouncedRoute<ServedKey>,
 }
 
 /// A served claim's claimant, its path, and the identity it serves.
-type ServedKey = (NodeId, Path, Identity);
+type ServedKey = (NodeName, Path, Identity);
 
 /// What a closed session leaves in the origin of a claim it served.
 struct Left(crate::origin::Claim);
@@ -159,7 +159,7 @@ fn release(claim: crate::origin::Claim, gone: node::Gone) {
 pub(in crate::lite) struct Routed {
 	stream: Arc<node::Stream>,
 	/// How the origin's node names itself.
-	me: NodeId,
+	me: NodeName,
 	/// The peer forwards and is trusted with the whole tree: it sends routes.
 	routing: bool,
 	/// The permit the session filed under. The node holds the peer's claims only where
@@ -190,9 +190,9 @@ pub(in crate::lite) struct Routed {
 	/// This side finished its stream: it asks for nothing more.
 	silent: bool,
 	/// The node each live Route ID leads to, and the Announce IDs of its claims.
-	routes: HashMap<u64, (NodeId, BTreeSet<u64>)>,
+	routes: HashMap<u64, (NodeName, BTreeSet<u64>)>,
 	/// The live Route ID of each node: the stream carries at most one.
-	named: HashMap<NodeId, u64>,
+	named: HashMap<NodeName, u64>,
 	next_route: u64,
 	claims: HashMap<u64, WireClaim>,
 	/// The claim changes since the last floor.
@@ -320,7 +320,7 @@ impl Routed {
 		link_cost: u64,
 		permit: &crate::auth::Permit,
 		answering: Option<&crate::origin::Consumer>,
-		routing: Option<NodeId>,
+		routing: Option<NodeName>,
 	) -> Result<Self, Error> {
 		let root = subscriber.origin.root().clone();
 		let node = subscriber.origin.route_node();
@@ -487,7 +487,12 @@ impl Routed {
 	/// session serves it or the node's reader lets it go.
 	fn orphan(&mut self) {
 		for ((origin, path, identity), mut served) in self.served.drain() {
-			let unavailable = served.route.route.clone().with_available(false);
+			// No longer any showing's closest way, so it never holds back a live one.
+			let lane = crate::origin::Lane {
+				primary: false,
+				..served.route.route.lane.clone()
+			};
+			let unavailable = served.route.route.clone().with_available(false).with_lane(lane);
 			served.route.update(unavailable);
 			served.route.dynamic.disown();
 			let left = Left(served.route.dynamic.clone());
@@ -821,6 +826,12 @@ impl Routed {
 		self.stream.goaway();
 	}
 
+	/// The peer went unheard for twice its PING interval, or was heard again: what
+	/// it gave ranks below everything else while it is stale.
+	pub(in crate::lite) fn stale(&mut self, stale: bool) {
+		self.stream.stale(stale);
+	}
+
 	/// The session's permit changed. A routing neighbour's must stay whole. For any
 	/// other, a new limit changes which of the peer's claims the node holds, and what
 	/// the peer granted changes the prefixes asked of it.
@@ -828,7 +839,7 @@ impl Routed {
 		if self.routing {
 			return match whole(permit) {
 				true => Ok(()),
-				false => Err(Error::Unauthorized),
+				false => Err(Error::Stream(crate::StreamError::Unauthorized)),
 			};
 		}
 		let same = permit.same_limit(&self.permit);
@@ -992,6 +1003,7 @@ impl Routed {
 			.with_hops(hops)
 			.with_cost(served.cost)
 			.with_via(subscriber.via(None))
+			.with_peer_node(subscriber.peer_node)
 			.with_node(Some(*origin))
 			.with_lane(lane)
 			.with_draining(served.draining)

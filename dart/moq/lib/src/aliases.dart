@@ -30,6 +30,10 @@ typedef Client = MoqClient;
 /// [TokensSet.set].
 typedef Tokens = MoqTokens;
 
+/// The idle timeout each transport uses while `QuicConfig.idleTimeout` is
+/// null.
+typedef IdleTimeouts = MoqIdleTimeouts;
+
 /// Replaces a [Tokens]' credentials under a name Dart allows.
 extension TokensSet on MoqTokens {
   /// Replace the credentials: the next dial presents [tokens], and a live
@@ -79,8 +83,11 @@ typedef OriginConsumer = MoqOriginConsumer;
 /// A requested broadcast not yet answered: serve a held broadcast, route a new one, or reject it.
 typedef BroadcastRequest = MoqBroadcastRequest;
 
-/// How a route advertises itself: hidden until announced, its static cost, and a stable [Identity].
+/// How a route advertises itself: hidden until announced, its static cost, and an optional [StableIdentity].
 typedef RouteOptions = MoqRouteOptions;
+
+/// A continuous stream and its publisher epoch.
+typedef StableIdentity = MoqStableIdentity;
 
 /// A stream of announce events under a prefix.
 typedef AnnounceConsumer = MoqAnnounceConsumer;
@@ -104,8 +111,8 @@ typedef Identity = MoqIdentity;
 /// A route over a prefix: its origin-relative path and route metadata.
 typedef Announce = MoqAnnounce;
 
-/// What an [AnnounceConsumer] yields: [AnnounceEventPresent] or
-/// [AnnounceEventAbsent].
+/// What an [AnnounceConsumer] yields: [AnnounceEventPresent],
+/// [AnnounceEventAbsent], or [AnnounceEventUnknown].
 ///
 /// Another publisher identity taking a path over keeps it present: hold a
 /// [Following] to see the broadcast change.
@@ -117,6 +124,9 @@ typedef AnnounceEventPresent = PresentMoqAnnounceEvent;
 /// No route covers the path any more, whether its origin withdrew it or this
 /// side let go of it; carries its last route.
 typedef AnnounceEventAbsent = AbsentMoqAnnounceEvent;
+
+/// An event kind this version cannot name yet: read past it.
+typedef AnnounceEventUnknown = UnknownMoqAnnounceEvent;
 
 /// The write side of a broadcast: publish tracks into it.
 typedef BroadcastProducer = MoqBroadcastProducer;
@@ -157,7 +167,7 @@ typedef MetaConsumer = MoqMetaConsumer;
 /// One group of a metadata subscription: yields its frames' headers, without their payloads.
 typedef MetaGroup = MoqMetaGroup;
 
-/// A datagram payload with its own sequence and timestamp.
+/// A datagram payload keyed by its timestamp.
 typedef Datagram = MoqDatagram;
 
 /// A payload plus the timestamp it should be presented at.
@@ -169,14 +179,14 @@ typedef FrameHeader = MoqFrameHeader;
 /// An exact media time: `value` units at `scale` units per second.
 ///
 /// A scale-less track has no time, so there `scale` is null and `value` is the
-/// frame's group key (a datagram's sequence), as [Timestamp.unscaled] builds.
+/// frame's group key (a datagram's key), as [Timestamp.unscaled] builds.
 /// Reads return the generated [MoqTimestamp], which this type implements.
 extension type Timestamp._(MoqTimestamp _timestamp) implements MoqTimestamp {
   /// `value` units at `scale` units per second.
   Timestamp({required int value, required int scale})
     : this._(MoqTimestamp(value: value, scale: scale));
 
-  /// The scale-less timestamp at group key `key`, or a datagram's sequence.
+  /// The scale-less timestamp at group key `key`, or a datagram's key.
   Timestamp.unscaled(int key) : this._(MoqTimestamp(value: key, scale: null));
 }
 
@@ -279,7 +289,7 @@ typedef Reservation = MoqReservation;
 typedef Viewers = MoqViewers;
 
 /// One watched broadcast's standing claim on [Viewers]; holding it requests
-/// PROBE, disposing it releases the claim.
+/// PROBE, and `cancel()` or disposing it releases the claim.
 typedef Viewer = MoqViewer;
 
 /// Turns a [Reservation]'s grant into a sender's [RateTarget]; call `update` on every frame.
@@ -318,6 +328,9 @@ typedef ConnectionPhaseMigrating = MigratingMoqConnectionPhase;
 /// The connection has stopped for good; carries the terminal error, if any.
 typedef ConnectionPhaseClosed = ClosedMoqConnectionPhase;
 
+/// A phase this version cannot name yet.
+typedef ConnectionPhaseUnknown = UnknownMoqConnectionPhase;
+
 /// One coherent connection lifecycle snapshot.
 typedef ConnectionState = MoqConnectionState;
 
@@ -337,7 +350,7 @@ typedef ProtocolKind = MoqProtocolKind;
 /// A protocol failure: scope, verbatim wire code, kind, and a diagnostic message.
 typedef ProtocolException = MoqProtocolException;
 
-/// Writes live datagrams with an independent sequence counter and no cache.
+/// Writes live datagrams keyed by their timestamp, with no cache.
 typedef DatagramProducer = MoqDatagramProducer;
 
 /// Reads a live datagram track in arrival order from its own cursor.

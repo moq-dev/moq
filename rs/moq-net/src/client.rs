@@ -1,12 +1,12 @@
 use std::task::{Poll, ready};
 
+use crate::clock::{Deadlines, Instant};
 use crate::driver::Transport;
 use crate::origin;
-use crate::time::{Deadlines, Instant};
 use crate::transport::poll::Session as _;
 use crate::{
 	ALPN_18, ALPN_20, ALPN_22, ALPN_23, ALPN_LITE, ALPN_LITE_03, ALPN_LITE_04, ALPN_LITE_05, ALPN_LITE_06,
-	ALPN_LITE_07_WIP, Consume, Error, NEGOTIATED, Session, Version, Versions,
+	ALPN_LITE_07, Consume, Error, NEGOTIATED, Session, Version, Versions,
 	coding::{self, Encode, Stream},
 	ietf, lite, setup, stats,
 };
@@ -21,14 +21,13 @@ pub struct Client {
 	url: Option<url::Url>,
 	setup_token: Option<setup::Token>,
 	cost: Option<u64>,
-	peer_node: Option<std::num::NonZeroU64>,
+	peer_node: Option<crate::NodeId>,
 	limits: crate::session::Limits,
 	extensions: setup::Extensions,
 	auth: Option<crate::auth::Handle>,
 	allocator: Option<crate::bandwidth::Allocator>,
 	viewers: Option<crate::bandwidth::Viewers>,
 	implementation: Option<String>,
-	keep_alive: Option<crate::transport::KeepAlive>,
 }
 
 impl Client {
@@ -98,16 +97,6 @@ impl Client {
 	/// The registry the next session sends the target of.
 	fn viewers(&self) -> crate::bandwidth::Viewers {
 		self.viewers.clone().unwrap_or_default()
-	}
-
-	/// Probe a quiet peer and report it [`Stale`](crate::transport::Liveness::Stale) through
-	/// [`Session::liveness`] before closing on it; see [`KeepAlive`](crate::transport::KeepAlive).
-	///
-	/// Each session's connect fails with [`Error::KeepAlive`] on a transport that refuses it.
-	/// Without one, a session keeps the transport's own keep-alive and never reports staleness.
-	pub fn with_keep_alive(mut self, keep_alive: crate::transport::KeepAlive) -> Self {
-		self.keep_alive = Some(keep_alive);
-		self
 	}
 
 	/// Restrict which protocol versions to offer, in preference order.
@@ -211,8 +200,8 @@ impl Client {
 	/// Offer the `ietf` extension on moq-lite-07, so a hop between relays carries the
 	/// moq-transport state of a track a moq-transport publisher made. Off by default.
 	///
-	/// Behind the `relay` feature: moq-relay's door for its own links, not an API.
-	#[cfg(feature = "relay")]
+	/// The private `_relay` feature enables this for moq-relay's own links.
+	#[cfg(feature = "_relay")]
 	pub fn with_ietf(mut self, ietf: bool) -> Self {
 		self.extensions.ietf = ietf;
 		self
@@ -264,11 +253,15 @@ impl Client {
 	/// Assign the Node ID this peer's routes are attributed to, overriding the fresh
 	/// per-dial default.
 	///
-	/// A dialed session whose peer declares no Node ID gets a random one for that
-	/// connection, the same way an accepted session does. That keeps a route
-	/// learned from the peer off the session that learned it, and keeps a
-	/// SUBSCRIBE that arrives on it from being routed back to it. An identity the
-	/// peer declares on the wire still wins.
+	/// Every dialed session assigns its peer a Node ID, a random one for that connection
+	/// unless pinned here, the same way an accepted session does. It keeps a route learned
+	/// from the peer off the session that learned it, and keeps a SUBSCRIBE that arrives
+	/// on it from being routed back to it; an identity the peer declares on the wire still
+	/// wins for that. The session reports the assigned id from [`Session::peer_node`], and
+	/// so does [`origin::RouteInfo::peer_node`] on every version for each route the session
+	/// lands, when the subscriber origin is a [`origin::Link::Peer`] or
+	/// [`origin::Link::Upstream`] handle. On the default [`origin::Link::Local`] origin the
+	/// session's routes count as entering here and report `None`.
 	///
 	/// Pass an id only for a peer whose identity the caller has actually
 	/// established. Two dials given the same node are treated as one endpoint:
@@ -277,18 +270,18 @@ impl Client {
 	/// really are one peer reconnecting or running redundant links, and a bug
 	/// otherwise. Derive it from the authenticated identity, never from something
 	/// coarser like the remote address.
-	pub fn with_peer_node(mut self, node: std::num::NonZeroU64) -> Self {
+	pub fn with_peer_node(mut self, node: crate::NodeId) -> Self {
 		self.peer_node = Some(node);
 		self
 	}
 
-	/// The hop this connection attributes the peer to when the peer declares none.
+	/// The node id this connection assigns the peer.
 	///
 	/// A caller-supplied id is stable across dials of this client. Otherwise each
 	/// connection gets a fresh one, matching the per-session default an accepted
 	/// session already has.
-	fn assigned_hop(&self) -> crate::Hop {
-		self.peer_node.map_or_else(crate::Hop::random, crate::Hop::from)
+	fn assigned_node(&self) -> crate::NodeId {
+		self.peer_node.unwrap_or_else(crate::NodeId::random)
 	}
 
 	/// The new session's side of its auth handle: the one from [`with_auth`](Self::with_auth),
@@ -331,9 +324,9 @@ impl Client {
 		runtime: Deadlines,
 		session: Transport,
 		version: lite::Version,
-		peer_node: crate::Hop,
+		peer_node: crate::NodeId,
 	) -> Result<(Session, crate::Driver), Error> {
-		let (publish, subscribe) = self.origins(peer_node);
+		let (publish, subscribe) = self.origins(peer_node.into());
 
 		// Advertise our capabilities (we report what the transport measures, and
 		// probe to the peer's target only with a sender) plus the request path on
@@ -371,7 +364,7 @@ impl Client {
 			setup_stream: None,
 			publish,
 			subscribe,
-			peer_node: Some(peer_node),
+			peer_node,
 			version,
 			our_setup,
 			peer_setup: None,
@@ -385,6 +378,7 @@ impl Client {
 			start.recv_bandwidth,
 			crate::driver::Protocol::Lite(Box::new(start.driver)),
 			crate::session::Handles {
+				peer_node,
 				stats: self.stats.clone(),
 				goaway: start.goaway,
 				auth: start.auth,
@@ -426,11 +420,8 @@ impl Client {
 	/// Start the session the transport's ALPN picks, or begin negotiating moq-lite on a bidi
 	/// SETUP when it picks none.
 	fn start(&self, runtime: Deadlines, session: Transport) -> Result<Connect, Error> {
-		if let Some(keep_alive) = self.keep_alive {
-			session.set_keep_alive(keep_alive).map_err(Error::KeepAlive)?;
-		}
-		let peer_node = self.assigned_hop();
-		let (publish, subscribe) = self.origins(peer_node);
+		let peer_node = self.assigned_node();
+		let (publish, subscribe) = self.origins(peer_node.into());
 
 		let supported = match session.protocol() {
 			Some(alpn @ (ALPN_23 | ALPN_22 | ALPN_20 | ALPN_18)) => {
@@ -456,7 +447,7 @@ impl Client {
 					client: true,
 					publish,
 					subscribe,
-					peer_node: Some(peer_node),
+					peer_node,
 					cost: self.cost,
 					version: draft,
 					path: self.setup_path(session.address()),
@@ -479,6 +470,7 @@ impl Client {
 					None,
 					crate::driver::Protocol::Ietf(protocol),
 					crate::session::Handles {
+						peer_node,
 						stats: self.stats.clone(),
 						goaway,
 						auth,
@@ -492,9 +484,9 @@ impl Client {
 					},
 				))));
 			}
-			Some(alpn @ (ALPN_LITE_05 | ALPN_LITE_06 | ALPN_LITE_07_WIP)) => {
+			Some(alpn @ (ALPN_LITE_05 | ALPN_LITE_06 | ALPN_LITE_07)) => {
 				let version = match alpn {
-					ALPN_LITE_07_WIP => lite::Version::Lite07,
+					ALPN_LITE_07 => lite::Version::Lite07,
 					ALPN_LITE_06 => lite::Version::Lite06,
 					_ => lite::Version::Lite05,
 				};
@@ -565,7 +557,7 @@ impl Client {
 			setup_stream: Some(stream),
 			publish,
 			subscribe,
-			peer_node: Some(peer_node),
+			peer_node,
 			version,
 			// Lite 01/02 continue on the bidi SETUP stream and have no Setup Stream.
 			our_setup: lite::Setup::default(),
@@ -581,6 +573,7 @@ impl Client {
 			start.recv_bandwidth,
 			crate::driver::Protocol::Lite(Box::new(start.driver)),
 			crate::session::Handles {
+				peer_node,
 				stats: self.stats.clone(),
 				goaway: start.goaway,
 				auth: start.auth,
@@ -600,7 +593,7 @@ impl Client {
 struct Negotiation {
 	runtime: Deadlines,
 	session: Transport,
-	peer_node: crate::Hop,
+	peer_node: crate::NodeId,
 	publish: Option<origin::Consumer>,
 	subscribe: Option<origin::Producer>,
 	/// The versions offered in the client SETUP.
@@ -943,8 +936,8 @@ mod tests {
 	}
 
 	impl crate::transport::Metrics for FakeMetrics {
-		fn estimated_send_rate(&self) -> Option<u64> {
-			self.send_rate
+		fn estimated_send_rate(&self) -> Option<crate::bandwidth::Rate> {
+			self.send_rate.map(crate::bandwidth::Rate::from_bps)
 		}
 	}
 
@@ -1040,7 +1033,7 @@ mod tests {
 
 		// Start the returned driver after the handshake completes.
 		let (_session, driver) = client.connect(kio::clock::now(), fake.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 
 		// Verify the client offered every configured moq-lite version over the `moql` SETUP.
 		let mut setup_bytes = Bytes::from(fake.control_writes());
@@ -1189,7 +1182,7 @@ mod tests {
 		let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 		let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
 		assert_eq!(session.version(), Version::lite(lite::Version::Lite04));
 
@@ -1212,7 +1205,7 @@ mod tests {
 		let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 		let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
 		let clone = session.clone();
 
@@ -1222,7 +1215,7 @@ mod tests {
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		assert!(fake.state.close_events.read().is_empty());
 
-		clone.abort(Error::Cancel);
+		clone.abort(Error::Stream(crate::StreamError::Cancel));
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		assert_eq!(fake.state.close_events.read()[0].0, SessionError::Cancel.to_code());
 
@@ -1253,7 +1246,7 @@ mod tests {
 						.tier(Tier::default())
 						.session(crate::stats::SessionInfo::new(crate::Path::from_static("root"))),
 				);
-			let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+			let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 			let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake)).unwrap();
 			session.abort(abort);
 			// One poll closes the transport, the next publishes how it ended.
@@ -1270,7 +1263,7 @@ mod tests {
 
 		// Anything the peer is told is "no error" is a clean close.
 		let (err, failed) = ended(Error::GoingAway);
-		assert!(matches!(err, Error::Cancel), "{err:?}");
+		assert!(matches!(err, Error::Session(SessionError::Cancel)), "{err:?}");
 		assert_eq!(failed, Failures::default());
 	}
 
@@ -1289,12 +1282,12 @@ mod tests {
 					.tier(Tier::default())
 					.session(crate::stats::SessionInfo::new(crate::Path::from_static("root"))),
 			);
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 		let task = Transport::new(FakeSession::new(Some(ALPN_LITE_04), Vec::new()));
 		let (session, mut driver) =
 			futures::executor::block_on(client.connect_boxed(runtime.now(), task.clone())).unwrap();
 		task.close(SessionError::ProtocolViolation.to_code(), "malformed");
-		session.abort(Error::App(7));
+		session.abort(Error::Stream(crate::StreamError::App(7)));
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		let err = futures::executor::block_on(session.closed());
@@ -1315,13 +1308,16 @@ mod tests {
 		for polled in [false, true] {
 			let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
 			let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
-			let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+			let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 			let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake)).unwrap();
 			if polled {
 				assert!(driver.poll(runtime.now(), &kio::Waiter::noop()).is_ok());
 			}
 			drop(driver);
-			assert!(matches!(futures::executor::block_on(session.closed()), Error::Cancel));
+			assert!(matches!(
+				futures::executor::block_on(session.closed()),
+				Error::Session(SessionError::Cancel)
+			));
 		}
 	}
 
@@ -1329,7 +1325,7 @@ mod tests {
 	fn driver_panic_is_published_before_the_executor_drops_it() {
 		let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 		let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
 		fake.state
 			.panic_on_poll
@@ -1364,7 +1360,7 @@ mod tests {
 
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 		let (session, driver) = client.connect(kio::clock::now(), fake.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 
 		// The construction-time snapshot, before the machine sampled anything.
 		assert_eq!(
@@ -1394,7 +1390,7 @@ mod tests {
 
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 		let (session, driver) = client.connect(kio::clock::now(), fake.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		assert!(
 			session.send_bandwidth().is_none(),
 			"no send-rate estimate, so nothing samples on its own"
@@ -1402,7 +1398,7 @@ mod tests {
 
 		fake.set_sent_bytes(4242);
 
-		session.abort(Error::Cancel);
+		session.abort(Error::Stream(crate::StreamError::Cancel));
 		session.closed().await;
 
 		assert_eq!(
@@ -1428,7 +1424,7 @@ mod tests {
 			Some(crate::bandwidth::Rate::from_bps(1_000_000)),
 			"the estimate is readable before the sampler first runs"
 		);
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 
 		assert_eq!(
 			bandwidth.changed().await.unwrap(),
@@ -1466,7 +1462,7 @@ mod tests {
 
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 		let (session, driver) = client.connect(kio::clock::now(), fake.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		let bandwidth = session.allocator();
 
 		let (_watched_broadcast, watched) = reservable();
@@ -1494,7 +1490,7 @@ mod tests {
 		let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new()).with_probe();
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 		let (session, driver) = client.connect(kio::clock::now(), fake.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		let bandwidth = session.allocator();
 
 		let (_broadcast, track) = reservable();
@@ -1525,15 +1521,15 @@ mod tests {
 
 		let first = FakeSession::new(Some(ALPN_LITE_04), Vec::new()).with_probe();
 		let (session, driver) = client.connect(kio::clock::now(), first.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		probes_to(&first, 4_000_000).await;
-		session.abort(Error::Cancel);
+		session.abort(Error::Stream(crate::StreamError::Cancel));
 		session.closed().await;
 		drop(session);
 
 		let second = FakeSession::new(Some(ALPN_LITE_04), Vec::new()).with_probe();
 		let (_session, driver) = client.connect(kio::clock::now(), second.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		probes_to(&second, 4_000_000).await;
 
 		reserved.update(crate::bandwidth::Rate::from_bps(3_000_000));

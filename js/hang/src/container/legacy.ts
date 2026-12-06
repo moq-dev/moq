@@ -4,10 +4,10 @@ import { Time } from "@moq/net";
 export type { BufferedRange, BufferedRanges, Frame } from "./types.ts";
 
 import { Duration } from "@moq/clock";
+import * as Aac from "../catalog/aac.ts";
+import { Hex } from "../catalog/hex.ts";
 import type { AudioConfig, VideoConfig } from "../catalog/index.ts";
-import * as Aac from "../util/aac.ts";
-import * as Hex from "../util/hex.ts";
-import * as Opus from "../util/opus.ts";
+import * as Opus from "../catalog/opus.ts";
 import type { Format as ContainerFormat } from "./format.ts";
 import type { Frame } from "./types.ts";
 
@@ -121,7 +121,7 @@ export function encodeFrame(source: Uint8Array | Source, timestamp: Duration): U
 // or absent refuses it. Mirrors the Rust `moq_mux::start`.
 function keyOf(track: Moq.Track.Producer, timestamp: number): bigint {
 	const scale = track.timescale;
-	if (!scale) throw new Moq.Error.TimestampMismatch();
+	if (!scale) throw new Moq.Errors.TimestampMismatch();
 	return BigInt(Time.floorAt(Time.Timestamp.fromMicros(timestamp), scale));
 }
 
@@ -149,13 +149,8 @@ function micros(timestamp: Duration): number {
  * {@link Producer.finish} returns it, mirroring the Rust `container::Finished`; the producer itself
  * still refuses a frame after the finish.
  */
-export interface Finished {
-	/**
-	 * Mirrors the Rust `container::Finished::abort`, and like it changes nothing a reader sees: every
-	 * group finished, so readers still draining get the rest of the track and its clean end, not `err`.
-	 */
-	abort(err: Error): void;
-}
+// biome-ignore lint/suspicious/noEmptyInterface: nothing is left to call once the track is released.
+export interface Finished {}
 
 /** Writes legacy-container frames into a MoQ track, starting a new group on each keyframe. */
 export class Producer {
@@ -271,12 +266,9 @@ export class Producer {
 		const payload = encodeFrame(data, Duration.micros(timestamp));
 		if (opens) {
 			this.#close(timestamp);
-			// A track's first group says nothing came before it, so a reader can tell it is the first.
-			if (this.#track.largest() === undefined) {
-				const start = keyOf(this.#track, timestamp);
-				if (start > 0n) this.#track.skipGroups(0n, start);
-			}
-			// It starts past every frame written, so its transport time is its own.
+			// It starts past every frame written, so its transport time is its own. Appended, it skips
+			// every start below it never produced: the first group says nothing came before it, so a
+			// reader can tell it is the first.
 			this.#group = this.#track.appendGroup({ payload, timestamp: Time.Timestamp.fromMicros(timestamp) });
 			this.#floor = this.#start;
 			this.#ceiling = this.#newest;
@@ -431,13 +423,13 @@ export class Producer {
 	}
 
 	/**
-	 * Abort the current group and the track with `err`, which readers see in place of a clean end. A
+	 * Give up the current group and release the track unfinished, so readers see it end short. A
 	 * no-op after {@link finish}: the track is already complete.
 	 */
 	// fallow-ignore-next-line unused-class-member
-	abort(err: Error) {
-		this.#group?.abort(err);
+	close() {
+		this.#group?.abort();
 		this.#group = undefined;
-		this.#track.abort(err);
+		this.#track.close();
 	}
 }

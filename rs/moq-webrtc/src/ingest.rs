@@ -44,14 +44,6 @@ impl IngestSink {
 	}
 }
 
-/// Dropped before the session ends, as when the pull's future is cancelled at shutdown, the sink
-/// aborts its tracks instead of leaving them unfinished. A finished or aborted sink has nothing left.
-impl Drop for IngestSink {
-	fn drop(&mut self) {
-		session::MediaSink::abort(self, moq_net::Error::Cancel);
-	}
-}
-
 impl session::MediaSink for IngestSink {
 	fn on_track(
 		&mut self,
@@ -102,11 +94,6 @@ impl session::MediaSink for IngestSink {
 		let shifted = self.timebase.shift(pts)?.as_micros().map_err(moq_mux::Error::from)?;
 		frame.timestamp_us = u64::try_from(shifted).map_err(|_| moq_mux::Error::from(moq_net::TimeOverflow))?;
 		self.bridges.push(mid, frame)
-	}
-
-	fn abort(&mut self, err: moq_net::Error) {
-		self.catalog.clone().abort(err.clone());
-		self.bridges.abort(err);
 	}
 
 	fn finish(&mut self) -> Result<moq_net::broadcast::Producer> {
@@ -285,10 +272,10 @@ mod tests {
 		);
 	}
 
-	/// Dropping a sink before its session ends, as when shutdown cancels a pull, aborts its
-	/// tracks and the catalog rather than leaving them to warn as dropped unfinished.
+	/// Dropping a sink before its session ends, as when shutdown cancels a pull, drops its
+	/// tracks unfinished.
 	#[tokio::test]
-	async fn a_dropped_sink_aborts_its_tracks() {
+	async fn a_dropped_sink_drops_its_tracks() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
@@ -300,6 +287,6 @@ mod tests {
 
 		drop(sink);
 		drop(catalog);
-		assert!(matches!(track.recv_group().await, Err(moq_net::Error::Cancel)));
+		assert!(matches!(track.recv_group().await, Err(moq_net::Error::Dropped)));
 	}
 }

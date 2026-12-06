@@ -23,7 +23,7 @@
 //! `openh264` feature providing H.264 software fallback, which a GPU-less host needs. On an NVIDIA GPU the whole pipeline is
 //! GPU-resident: NVDEC decodes and scales in hardware and NVENC encodes the
 //! CUDA frame in place, with no CPU copies. macOS and Windows also resize on
-//! the GPU; set [`Config::resize`]'s output to `Output::Cpu` to decode to CPU
+//! the GPU; set [`Config::output`] to `Output::Cpu` to decode to CPU
 //! pixels and resize there.
 
 #![warn(missing_docs)]
@@ -39,6 +39,8 @@ mod pipeline;
 mod rung;
 #[cfg(test)]
 mod testing;
+
+use moq_mux::catalog::Stream as _;
 
 pub use config::{Config, Decoder, Encoder, Sessions};
 pub use ladder::{Ladder, Rung};
@@ -131,7 +133,7 @@ impl Transcoder {
 		// The source catalog drives everything; wait for a snapshot with a usable
 		// video rendition (the first may precede the source publishing its video),
 		// and for its track's timescale, which a newer snapshot supersedes.
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(source.track(hang::Catalog::DEFAULT_NAME)?);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(source.track(hang::Catalog::DEFAULT_NAME)?);
 		let mut decoders = catalog::Decoders::new(config.decoder());
 		let prologue = async {
 			let mut next = catalogs.next().await?;
@@ -165,7 +167,7 @@ impl Transcoder {
 		// wait on their own.
 		let (source_name, source_config, scale, mut snapshot) = tokio::select! {
 			result = prologue => result?,
-			() = source.closed() => return Err(moq_net::Error::Cancel.into()),
+			() = source.closed() => return Err(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
 		};
 		// The ladder, the shared decode behind it, and the rungs serving off it.
 		// Resolved again on every source catalog snapshot, so a source that resizes
@@ -209,7 +211,7 @@ impl Transcoder {
 					};
 					match rung {
 						Some(rung) => { tasks.spawn(rung::serve(rung, request)); }
-						None => request.reject(moq_net::Error::NotFound),
+						None => request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 					}
 				},
 				update = catalogs.next(), if !ended => match update {
@@ -289,14 +291,6 @@ impl Moving {
 	}
 }
 
-impl Drop for Transcoder {
-	fn drop(&mut self) {
-		// The owner exists before `run` is polled. A cancelled prologue must end the
-		// already registered catalog too. Abort preserves an earlier clean finish or error.
-		self.derived.abort(moq_net::Error::Cancel);
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use moq_net::frame::Frame;
@@ -305,10 +299,10 @@ mod tests {
 	use crate::testing::{self, *};
 
 	/// Constructing a transcoder registers its catalog synchronously, so even an unpolled
-	/// run future owns published state that must end deliberately when abandoned. The
+	/// run future owns published state, which it drops unfinished when abandoned. The
 	/// output itself stays open while the caller holds it.
 	#[tokio::test(start_paused = true)]
-	async fn an_unpolled_run_cancels_its_registered_catalog() {
+	async fn an_unpolled_run_drops_its_registered_catalog() {
 		let source = moq_net::broadcast::Info::new().produce();
 		let output = moq_net::broadcast::Info::new().produce();
 		let consumer = output.consume();
@@ -320,7 +314,7 @@ mod tests {
 			.await
 			.unwrap();
 		drop(transcoder.run());
-		assert!(matches!(catalog.recv_group().await, Err(moq_net::Error::Cancel)));
+		assert!(matches!(catalog.recv_group().await, Err(moq_net::Error::Dropped)));
 		assert!(
 			!consumer.is_closed(),
 			"the caller's handle decides the output's lifetime"
@@ -356,7 +350,7 @@ mod tests {
 
 		fn publish(&mut self, width: u32, height: u32, description: Option<bytes::Bytes>) {
 			let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-				inline: true,
+				in_band: true,
 				profile: 0x42,
 				constraints: 0,
 				level: 30,
@@ -368,7 +362,7 @@ mod tests {
 			video.description = description;
 			self.size = (width, height);
 
-			let mut guard = self.catalog.modify(self.catalog.next_timestamp()).unwrap();
+			let mut guard = self.catalog.modify(None).unwrap();
 			guard.video = hang::catalog::Video::default();
 			guard.video.insert("video", video).unwrap();
 		}
@@ -422,7 +416,7 @@ mod tests {
 		/// Publish a catalog advertising `clock` and a picture of `width` x `height`.
 		fn publish(&mut self, clock: Option<hang::catalog::Clock>, width: u32, height: u32) {
 			let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-				inline: true,
+				in_band: true,
 				profile: 0x42,
 				constraints: 0,
 				level: 30,
@@ -461,7 +455,7 @@ mod tests {
 		source: &RawSource,
 	) -> (
 		tokio::task::JoinHandle<Result<(), Error>>,
-		moq_mux::catalog::hang::Consumer<()>,
+		moq_mux::catalog::Consumer<()>,
 	) {
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
@@ -481,7 +475,7 @@ mod tests {
 		let transcoder = Transcoder::new(source.broadcast.consume(), output, config).unwrap();
 		let track = consumer.track(hang::Catalog::DEFAULT_NAME).unwrap();
 		let transcoder = tokio::spawn(transcoder.run());
-		(transcoder, moq_mux::catalog::hang::Consumer::<()>::new(track))
+		(transcoder, moq_mux::catalog::Consumer::<()>::hang(track))
 	}
 
 	/// A source catalog with no `sync.clock` is mirrored as is, with no wall clock invented for the
@@ -563,7 +557,7 @@ mod tests {
 	/// Read derived catalog snapshots until one satisfies `ready`, so a test
 	/// doesn't race the transcoder's own catalog writes.
 	async fn await_catalog(
-		catalogs: &mut moq_mux::catalog::hang::Consumer<()>,
+		catalogs: &mut moq_mux::catalog::Consumer<()>,
 		ready: impl Fn(&moq_mux::catalog::hang::Catalog) -> bool,
 	) -> moq_mux::catalog::hang::Catalog {
 		await_timed(catalogs, ready).await.value
@@ -571,7 +565,7 @@ mod tests {
 
 	/// [`await_catalog`], with the timestamp the update was published at.
 	async fn await_timed(
-		catalogs: &mut moq_mux::catalog::hang::Consumer<()>,
+		catalogs: &mut moq_mux::catalog::Consumer<()>,
 		ready: impl Fn(&moq_mux::catalog::hang::Catalog) -> bool,
 	) -> moq_json::Timed<moq_mux::catalog::hang::Catalog> {
 		loop {
@@ -587,7 +581,7 @@ mod tests {
 		let track = loop {
 			match consumer.track(name) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("track {name}: {err}"),
 			}
 		};
@@ -652,7 +646,7 @@ mod tests {
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 
 		let mut video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -661,16 +655,11 @@ mod tests {
 		video.coded_height = Some(240);
 		video.bitrate = Some(1_000_000);
 		video.framerate = Some(30.0);
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.insert("video", video)
-			.unwrap();
+		catalog.modify(None).unwrap().video.insert("video", video).unwrap();
 
 		let track = broadcast.create_track("video", info).unwrap();
 		for sequence in 0..groups {
-			let group = media_group(&track, Open::Create, testing::frames(sequence * frames, frames));
+			let group = media_group(&track, Open::Append, testing::frames(sequence * frames, frames));
 			group.finish().unwrap();
 		}
 
@@ -722,7 +711,7 @@ mod tests {
 		}
 
 		for sequence in 0..3 {
-			let group = media_group(&source._track, Open::Create, frames(sequence * 5, 5));
+			let group = media_group(&source._track, Open::Append, frames(sequence * 5, 5));
 			let timestamps: Vec<_> = (0..5).map(|index| (sequence * 5 + index) * FRAME).collect();
 			group.finish().unwrap();
 
@@ -823,7 +812,7 @@ mod tests {
 		}
 
 		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -836,7 +825,7 @@ mod tests {
 	#[cfg(feature = "vaapi")]
 	fn vaapi_decoder_available() -> bool {
 		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -877,7 +866,7 @@ mod tests {
 		let track = loop {
 			match consumer.track("video/120p") {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("rung track: {err}"),
 			}
 		};
@@ -957,7 +946,7 @@ mod tests {
 		let track = loop {
 			match consumer.track("video/120p") {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("rung track: {err}"),
 			}
 		};
@@ -1005,11 +994,11 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p") && snapshot.video.renditions.contains_key("video/60p")
 		})
@@ -1062,11 +1051,11 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1119,11 +1108,11 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1132,7 +1121,11 @@ mod tests {
 		// A past group, the only demand on the rung.
 		let rung = consumer.track("video/120p").unwrap();
 		let fetching = rung.fetch_group(7, None);
-		let request = source_fetches.requested_fill().await.expect("the source track closed");
+		let request = source_fetches
+			.requested_fill()
+			.await
+			.expect("the source track closed")
+			.expect("a live track");
 		let mut group = request.accept(7, None).unwrap().expect("a fresh group");
 		write_keyframe(&mut group);
 		group.finish().unwrap();
@@ -1158,7 +1151,7 @@ mod tests {
 		let source_fetches = source._track.requests();
 		// The live edge, left open: a live encode that opened its copy would hold the session
 		// until it ends, which it never does here.
-		let live = media_group(&source._track, Open::Create, frames(9, 1));
+		let live = media_group(&source._track, Open::Create(&source_fetches), frames(9, 1));
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
@@ -1181,26 +1174,23 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
 		.await;
 
-		let past = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-			start: moq_net::track::Start::Time(3),
-			end: Some(4),
-			..Default::default()
-		}]);
+		let past = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(3)).with_end(4)]);
 		let rung = consumer.track("video/120p").unwrap();
 		let _subscriber = rung.subscribe(past).await.unwrap();
 
 		tokio::spawn(async move {
-			while let Ok(request) = source_fetches.requested_fill().await {
+			while let Ok(Some(request)) = source_fetches.requested_fill().await {
 				let mut group = request
 					.accept(request.start().group, None)
 					.unwrap()
@@ -1252,26 +1242,23 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
 		.await;
 
-		let past = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
-			start: moq_net::track::Start::Time(3),
-			end: Some(4),
-			..Default::default()
-		}]);
+		let past = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(3)).with_end(4)]);
 		let rung = consumer.track("video/120p").unwrap();
 		let _subscriber = rung.subscribe(past).await.unwrap();
 
 		tokio::spawn(async move {
-			while let Ok(request) = source_fetches.requested_fill().await {
+			while let Ok(Some(request)) = source_fetches.requested_fill().await {
 				let mut group = request
 					.accept(request.start().group, None)
 					.unwrap()
@@ -1328,9 +1315,8 @@ mod tests {
 		// A viewer who came and went leaves its rung idle.
 		drop(subscribe(&consumer, "video/60p").await);
 		let mut rung = subscribe(&consumer, "video/120p").await;
-		let mut catalogs =
-			moq_mux::catalog::hang::Consumer::<()>::new(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
-		let group = media_group(&source._track, Open::Create, frames(0, 1));
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
+		let group = media_group(&source._track, Open::Append, frames(0, 1));
 		let mut output = rung.recv_group().await.unwrap().expect("the rung's first group");
 
 		// The source ends its catalog while its media is still mid-group.
@@ -1391,11 +1377,11 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		// The catalog track exists from the start but may open empty; the rung
 		// appears once the transcoder has read the source catalog.
 		let derived = loop {
@@ -1482,7 +1468,7 @@ mod tests {
 					video.track = Some("video".to_string());
 					catalog.video.renditions.insert("main".to_string(), video);
 				},
-				source.catalog.next_timestamp(),
+				None,
 			)
 			.unwrap();
 
@@ -1506,11 +1492,11 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1640,11 +1626,11 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 
 		let derived = await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
@@ -1672,13 +1658,14 @@ mod tests {
 		assert_eq!(replacement.coded_width, Some(160));
 		assert_eq!(replacement.coded_height, Some(120));
 
-		// The retired name aborts rather than finishing: its source did not finish.
+		// The retired name is refused rather than finished: its source did not finish. Dropped
+		// while read, it is asked for again, and the ladder no longer serves it.
 		let ended = kio::clock::timeout(std::time::Duration::from_secs(5), retired.recv_group())
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Cancel)),
-			"a retired rung aborts, since only a source finish ends it: {:?}",
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"a retired rung is refused as NotFound, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 
@@ -1724,11 +1711,11 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 
 		let derived = await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/360p")
@@ -1773,13 +1760,14 @@ mod tests {
 		);
 
 		// The retired rung ends its track, so a subscriber reselects rather than
-		// stalling. It aborts, since its source did not finish.
+		// stalling. It is refused as NotFound, since its source did not finish and the ladder no
+		// longer serves its name.
 		let ended = kio::clock::timeout(std::time::Duration::from_secs(5), retired.recv_group())
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Cancel)),
-			"a retired rung aborts, since only a source finish ends it: {:?}",
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"a retired rung is refused as NotFound, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 
@@ -1810,7 +1798,7 @@ mod tests {
 	#[tokio::test]
 	async fn retirement_rides_out_an_open_live_group() {
 		let mut source = source_catalog(320, 240);
-		let group = media_group(&source._track, Open::Create, frames(0, 1));
+		let group = media_group(&source._track, Open::Append, frames(0, 1));
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
@@ -1832,11 +1820,11 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1905,11 +1893,11 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -1983,11 +1971,11 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2009,7 +1997,11 @@ mod tests {
 
 		// The rung's fetch task is now inside its source read, which is upstream of
 		// both its decoder and the `FillGroups::accept` that claims output group 7.
-		let request = source_fetches.requested_fill().await.expect("the source track closed");
+		let request = source_fetches
+			.requested_fill()
+			.await
+			.expect("the source track closed")
+			.expect("a live track");
 		assert_eq!(request.start().group, 7);
 
 		// Retire the rung with the fetch parked there, and let the retirement land
@@ -2074,11 +2066,11 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2092,7 +2084,8 @@ mod tests {
 		let mut abandoned = kio::clock::timeout(std::time::Duration::from_secs(5), source_fetches.requested_fill())
 			.await
 			.expect("the fetch never reached the source")
-			.expect("the source track closed");
+			.expect("the source track closed")
+			.expect("a live track");
 		assert_eq!(abandoned.start().group, 7);
 
 		// Leave before a single source frame exists. Encoding can only happen
@@ -2110,7 +2103,8 @@ mod tests {
 		let fresh = kio::clock::timeout(std::time::Duration::from_secs(5), source_fetches.requested_fill())
 			.await
 			.expect("the retry never fetched the source")
-			.expect("the source track closed");
+			.expect("the source track closed")
+			.expect("a live track");
 		assert_eq!(fresh.start().group, 7);
 		drop(abandoned);
 
@@ -2152,7 +2146,7 @@ mod tests {
 		let _source_fetches = source._track.requests();
 
 		// Two frames, so the output's largest moves once both are encoded.
-		let group = media_group(&source._track, Open::Create, frames(0, 2));
+		let group = media_group(&source._track, Open::Append, frames(0, 2));
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
@@ -2174,11 +2168,11 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2228,7 +2222,7 @@ mod tests {
 			// demand for as long as the caller holds it and nothing else serves it.
 			let _source_fetches = source._track.requests();
 
-			let group = media_group(&source._track, Open::Create, frames(0, 2));
+			let group = media_group(&source._track, Open::Append, frames(0, 2));
 
 			let config = Config {
 				ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
@@ -2250,11 +2244,11 @@ mod tests {
 			let catalog = loop {
 				match consumer.track(hang::Catalog::DEFAULT_NAME) {
 					Ok(track) => break track,
-					Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+					Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
-			let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+			let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 			await_catalog(&mut catalogs, |snapshot| {
 				snapshot.video.renditions.contains_key("video/120p")
 			})
@@ -2272,7 +2266,7 @@ mod tests {
 
 			// Queue the next source group first, so it is waiting for the live
 			// path by the time it sees the demand go.
-			let _next = media_group(&source._track, Open::Create, frames(2, 1));
+			let _next = media_group(&source._track, Open::Append, frames(2, 1));
 			drop(fetching);
 
 			// Race the two outcomes rather than bound the wait: the decoder and
@@ -2331,11 +2325,11 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2372,7 +2366,7 @@ mod tests {
 		assert!(max.is_some(), "the feed asks for its publisher's history");
 
 		// The live path opens output group 0 on the source's first frame.
-		let lost = media_group(&source._track, Open::Create, frames(0, 2));
+		let lost = media_group(&source._track, Open::Append, frames(0, 2));
 		let rung = consumer.track("video/120p").unwrap();
 		let mut edge = rung.clone();
 		while edge.largest().await.map(|position| (position.group, position.frame)) != Some((0, 1)) {}
@@ -2380,7 +2374,7 @@ mod tests {
 		// The group is lost before its end. The rung aborts its copy right away
 		// rather than at a next group that may never come, and never finishes it
 		// short: a group name always means the same content.
-		lost.abort(moq_net::Error::Old).unwrap();
+		lost.abort();
 		let partial = async {
 			let mut partial = rung.fetch_group(0, None).await?;
 			while partial.read_frame().await?.is_some() {}
@@ -2389,7 +2383,7 @@ mod tests {
 		assert!(partial.await.is_err(), "the lost group was finished short");
 
 		// The next group arrives whole.
-		let next = media_group(&source._track, Open::Create, frames(2, 2));
+		let next = media_group(&source._track, Open::Append, frames(2, 2));
 		next.finish().unwrap();
 
 		loop {
@@ -2436,11 +2430,11 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2461,7 +2455,7 @@ mod tests {
 		reach(0).await;
 		let lost = media_group(&source._track, Open::Append, frames(60, 2));
 		reach(60 * FRAME).await;
-		lost.abort(moq_net::Error::Old).unwrap();
+		lost.abort();
 		let last = media_group(&source._track, Open::Append, frames(150, 2));
 		last.finish().unwrap();
 		reach(150 * FRAME).await;
@@ -2522,11 +2516,11 @@ mod tests {
 			let track = loop {
 				match consumer.track(hang::Catalog::DEFAULT_NAME) {
 					Ok(track) => break track,
-					Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+					Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
-			let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+			let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 			await_catalog(&mut catalogs, |snapshot| {
 				snapshot.video.renditions.contains_key("video/120p")
 			})
@@ -2575,11 +2569,11 @@ mod tests {
 			let track = loop {
 				match consumer.track(hang::Catalog::DEFAULT_NAME) {
 					Ok(track) => break track,
-					Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+					Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 					Err(err) => panic!("catalog track: {err}"),
 				}
 			};
-			let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+			let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 			await_catalog(&mut catalogs, |snapshot| {
 				snapshot.video.renditions.contains_key("video/120p")
 			})
@@ -2653,11 +2647,11 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2668,7 +2662,7 @@ mod tests {
 		moved.track = Some("withheld".into());
 		source
 			.catalog
-			.modify(source.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -2706,7 +2700,7 @@ mod tests {
 		moved.track = Some("withheld".into());
 		source
 			.catalog
-			.modify(source.catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -2771,11 +2765,11 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		await_catalog(&mut catalogs, |snapshot| {
 			snapshot.video.renditions.contains_key("video/120p")
 		})
@@ -2808,8 +2802,8 @@ mod tests {
 			.await
 			.expect("the retired rung never ended its track");
 		assert!(
-			matches!(ended, Err(moq_net::Error::Cancel)),
-			"a retired rung aborts, since only a source finish ends it: {:?}",
+			matches!(ended, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+			"a retired rung is refused as NotFound, since only a source finish ends it: {:?}",
 			ended.as_ref().err()
 		);
 		subscribe(&consumer, "video/120p.2").await;
@@ -2833,7 +2827,7 @@ mod tests {
 			profile_space: 0,
 			profile_idc: 1,
 			profile_compatibility_flags: [0x60, 0, 0, 0],
-			tier_flag: false,
+			tier: hang::catalog::Tier::Main,
 			level_idc: 120,
 			constraint_flags: [0x90, 0, 0, 0, 0, 0],
 		});
@@ -2842,7 +2836,7 @@ mod tests {
 		hevc.bitrate = Some(6_000_000);
 
 		let mut avc = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -2851,7 +2845,7 @@ mod tests {
 		avc.coded_height = Some(360);
 		avc.bitrate = Some(1_000_000);
 
-		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		let mut guard = catalog.modify(None).unwrap();
 		guard.video.insert("hevc", hevc).unwrap();
 		guard.video.insert("avc", avc).unwrap();
 		guard.commit().unwrap();
@@ -2896,11 +2890,11 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		let derived = await_catalog(&mut catalogs, |snapshot| !snapshot.video.renditions.is_empty()).await;
 
 		// Sized against the 640x360 H.264 rendition: no room for 720p, and 120p is
@@ -2982,11 +2976,11 @@ mod tests {
 		let track = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(track);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 		catalogs.next().await.unwrap().unwrap();
 
 		// Drop the source: the catalog track ends and the broadcast closes, so
@@ -3020,11 +3014,11 @@ mod tests {
 		let catalog = loop {
 			match consumer.track(hang::Catalog::DEFAULT_NAME) {
 				Ok(track) => break track,
-				Err(moq_net::Error::NotFound) => tokio::task::yield_now().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)) => tokio::task::yield_now().await,
 				Err(err) => panic!("catalog track: {err}"),
 			}
 		};
-		let mut catalogs = moq_mux::catalog::hang::Consumer::<()>::new(catalog);
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(catalog);
 		await_catalog(&mut catalogs, |snapshot| !snapshot.video.renditions.is_empty()).await;
 
 		source.broadcast.close();
@@ -3037,7 +3031,7 @@ mod tests {
 	}
 
 	/// A rung finishes only when its source track finishes. Any other end, here
-	/// the source aborting, aborts the rung: a finish would declare an end that a
+	/// the source dropping, drops the rung: a finish would declare an end that a
 	/// later serve of the same name, starting over, could fall below.
 	#[tokio::test(start_paused = true)]
 	async fn a_rung_finishes_only_with_its_source() {
@@ -3061,11 +3055,11 @@ mod tests {
 			let transcoder = tokio::spawn(run(source.broadcast.consume(), output, config));
 
 			let mut rung = subscribe(&consumer, "video/120p").await;
-			let group = media_group(&source._track, Open::Create, frames(0, 1));
+			let group = media_group(&source._track, Open::Append, frames(0, 1));
 			group.finish().unwrap();
 			match finish {
 				true => drop(source._track.clone().finish().unwrap()),
-				false => source._track.clone().abort(moq_net::Error::Cancel).unwrap(),
+				false => drop(source._track),
 			}
 
 			let ended = loop {
@@ -3077,8 +3071,9 @@ mod tests {
 			match finish {
 				true => assert!(ended.is_ok(), "a finished source finishes the rung"),
 				false => assert!(
-					matches!(ended, Err(moq_net::Error::Cancel)),
-					"an aborted source aborts the rung"
+					ended.is_err(),
+					"a dropped source drops the rung: {:?}",
+					ended.map(|_| ())
 				),
 			}
 			transcoder.abort();

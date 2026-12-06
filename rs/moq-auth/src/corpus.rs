@@ -95,7 +95,7 @@ fn tokens() {
 		let token = match (case.token, case.payload) {
 			(Some(token), None) => token,
 			(None, Some(payload)) => {
-				let mut header = jsonwebtoken::Header::new(key.algorithm.into());
+				let mut header = jsonwebtoken::Header::new(key.algorithm.jwt());
 				header.kid = key.kid.as_ref().map(ToString::to_string);
 				jsonwebtoken::encode(&header, &payload, key.to_encoding_key().unwrap()).unwrap()
 			}

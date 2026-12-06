@@ -84,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
 				.reserve_track("video")
 				.context("the track already exists")?,
 			catalog.reserve(),
-			moq_mux::import::VideoInit::new(moq_mux::import::VideoFormat::H264, Vec::new()),
+			moq_mux::import::VideoInit::new(moq_mux::import::StreamFormat::H264, Vec::new()),
 		)?;
 		let mut data = Vec::new();
 		stdin.read_to_end(&mut data).await?;
@@ -157,8 +157,8 @@ async fn main() -> anyhow::Result<()> {
 							count += 1;
 						}
 					}
-					moq_mux::container::Read::Gap { .. } => anyhow::bail!("gap in finished tail"),
 					moq_mux::container::Read::End { .. } => {}
+					other => anyhow::bail!("unexpected read in finished tail: {other:?}"),
 				}
 			}
 			ensure!(count == args.frames, "wrong finished tail: {count} frames");
@@ -182,7 +182,7 @@ async fn main() -> anyhow::Result<()> {
 			let mut track = health.track("live")?.subscribe(None).await?;
 			let mut group = track.recv_group().await?.context("no health group")?;
 			let frame = group.read_frame().await?.context("no health frame")?;
-			// Its timestamp goes unchecked: lite-05/06 declare an untimed track in milliseconds.
+			// Its timestamp is not checked: lite-05/06 carry no media time.
 			ensure!(frame.payload.as_ref() == b"session-alive", "health payload");
 			ensure!(
 				group.read_frame().await?.is_none() && track.recv_group().await?.is_none(),

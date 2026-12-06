@@ -1,7 +1,8 @@
-//! Endpoint routing: dispatching short header datagrams to the connection that owns their CID.
+//! Endpoint handshakes, routing short header datagrams to the connection that owns their CID, and
+//! real TLS.
 //!
-//! Only `Endpoint::handle` is timed; the routed event is dropped before the connection sees it,
-//! so the same datagrams replay every iteration.
+//! Routing times only `Endpoint::handle`; the routed event is dropped before the connection sees
+//! it, so the same datagrams replay every iteration.
 
 use std::hint::black_box;
 
@@ -15,7 +16,7 @@ use kuic::endpoint::{DatagramEvent, Received};
 )]
 mod common;
 
-use common::{Pair, Setup, ThreadCpu};
+use common::{Pair, Setup, StreamsNow, ThreadCpu, WriteNow};
 
 /// Datagrams dispatched per iteration, drawn across every CID the server issued.
 const BATCH: usize = 1024;
@@ -95,9 +96,84 @@ fn route(connections: usize, cids: usize) -> (Pair, Vec<BytesMut>) {
 	(pair, datagrams)
 }
 
+fn bench_handshake(c: &mut Criterion<ThreadCpu>) {
+	const HANDSHAKES: usize = 64;
+	let mut group = c.benchmark_group("endpoint_handshake");
+	group.throughput(Throughput::Elements(HANDSHAKES as u64));
+	group.bench_function("plaintext", |b| {
+		// Start each handshake from fresh endpoints. Return the pairs so their drop is untimed.
+		b.iter_batched(
+			|| (),
+			|()| std::array::from_fn::<_, HANDSHAKES, _>(|_| Pair::new(Setup::default())),
+			BatchSize::PerIteration,
+		);
+	});
+	group.finish();
+}
+
+/// TLS 1.3 on the process's rustls provider: handshakes, and full 1-RTT packets sealed and opened
+/// on a warmed connection, since the other benches run plaintext crypto.
+fn bench_tls(c: &mut Criterion<ThreadCpu>) {
+	const HANDSHAKES: usize = 16;
+	const WARM: usize = 64;
+	const COUNTED: usize = 16;
+	let setup = || Setup {
+		tls: true,
+		..Setup::default()
+	};
+	let mut group = c.benchmark_group("endpoint_tls");
+	group.throughput(Throughput::Elements(HANDSHAKES as u64));
+	group.bench_function("handshake", |b| {
+		// Each pair builds its own configs, so no handshake resumes a session an earlier one cached.
+		b.iter_batched(
+			|| (),
+			|()| std::array::from_fn::<_, HANDSHAKES, _>(|_| Pair::new(setup())),
+			BatchSize::PerIteration,
+		);
+	});
+	// Streams of full packets, the 16 of 64 KiB `send_write_counted` sends on plaintext crypto
+	// (there in 16 KiB writes), so sealing and opening them is most of what is counted.
+	let data = bytes::Bytes::from(vec![0x5a; 64 << 10]);
+	let mut pair = None;
+	group.throughput(Throughput::Bytes((COUNTED * data.len()) as u64));
+	group.bench_function("one_rtt", |b| {
+		let pair = pair.get_or_insert_with(|| {
+			let mut pair = Pair::new(setup());
+			for _ in 0..WARM {
+				stream(&mut pair, &data);
+			}
+			// A connection's first key update comes within its first 1000 1-RTT packets, at a count
+			// its seed picks (`key_phase_size`), so warm well past it to keep it out of the count.
+			let sent = pair.client().stats().path.sent_packets;
+			assert!(sent > 2000, "warmed by only {sent} packets");
+			pair
+		});
+		// CodSpeed counts one call, so put the steady-state loop inside it.
+		b.iter(|| {
+			for _ in 0..COUNTED {
+				stream(pair, &data);
+			}
+		});
+	});
+	group.finish();
+}
+
+/// Send `data` on a stream of its own and wait for the server to read it all
+fn stream(pair: &mut Pair, data: &bytes::Bytes) {
+	let target = pair.server.received.finished + 1;
+	let conn = pair.client();
+	let id = conn.streams().open_now(kuic::stream::Dir::Uni, Default::default());
+	let mut stream = conn.send_stream(id);
+	assert_eq!(stream.write_now(&mut data.clone()), data.len());
+	stream.finish().unwrap();
+	stream.release();
+	pair.drive_until(|pair| pair.server.received.finished >= target);
+	pair.settle();
+}
+
 criterion_group! {
 	name = benches;
 	config = common::config();
-	targets = bench_route
+	targets = bench_route, bench_handshake, bench_tls
 }
 criterion_main!(benches);

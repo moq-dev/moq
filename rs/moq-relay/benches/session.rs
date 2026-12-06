@@ -74,9 +74,9 @@ impl Backend for Relay {
 	fn relay(id: u64, capacity: Option<u64>) -> (Node, cache::Pool) {
 		let mut config = moq_relay::cache::Config::default();
 		// Only the swept capacity bounds the pool, not the machine's free memory.
-		config.headroom = Some("0".to_string());
+		config.headroom = Some(moq_relay::Size::NONE);
 		if std::env::var_os("SESSION_EXPIRY_ONLY").is_none() {
-			config.capacity = capacity.map(|capacity| capacity.to_string());
+			config.capacity = capacity.map(moq_relay::Size::from);
 		}
 		let cache = config.init().unwrap();
 		let pool = cache.pool.clone();
@@ -127,7 +127,7 @@ impl Backend for Relay {
 				.with_solicit(extensions.solicit)
 				.with_ietf(extensions.ietf);
 			let handshake = server
-				.handshake(moq_net::time::Instant::now(), server_link)
+				.handshake(moq_net::clock::Instant::now(), server_link)
 				.await
 				.unwrap();
 			Connection::accepted(Accepted::new(handshake, moq_auth::Transport::Quic), cluster, auth)
@@ -156,10 +156,10 @@ impl Backend for Relay {
 			client = client.with_subscriber(subscribe);
 		}
 		let (client, driver) = client
-			.connect(moq_net::time::Instant::now(), client_link)
+			.connect(moq_net::clock::Instant::now(), client_link)
 			.await
 			.unwrap();
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		Pair {
 			client,
 			server_transport,

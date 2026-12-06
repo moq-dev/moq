@@ -25,7 +25,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// 48 MiB of 16 KiB frames: half again the live tail.
 const FRAMES: u32 = 3_000;
 
-const VERSIONS: &[&str] = &["moq-lite-07-wip"];
+const VERSIONS: &[&str] = &["moq-lite-07"];
 
 /// Frame `index`: 16 KiB naming its index.
 fn numbered(index: u32) -> Bytes {
@@ -86,7 +86,7 @@ async fn write_paced(
 /// whole group, so each fill finishes after its last frame.
 fn serve(requests: track::Requests, written: Arc<AtomicU64>, ended: Arc<AtomicU64>, finish: bool) {
 	drop(kio::clock::sim::spawn(async move {
-		while let Ok(fill) = requests.requested_fill().await {
+		while let Ok(Some(fill)) = requests.requested_fill().await {
 			let start = fill.start();
 			let mut group = fill.accept(start.group, None).expect("accept").expect("a fresh group");
 			let mut demand = group.demand();

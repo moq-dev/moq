@@ -220,10 +220,10 @@ impl MediaCodec {
 		reader
 			.set_image_listener(Box::new(move |_| ready.notify()))
 			.map_err(|e| reader_err("register the image listener", e))?;
-		// `HardwareBuffer::buffer` acquires an extra reference for the caller.
-		// Android requires a removal listener whenever that can happen. The owned
-		// reference already keeps the allocation alive, so there is no cleanup to
-		// perform in the notification itself.
+		// A consumer may `AHardwareBuffer_acquire` the handle `HardwareBuffer::buffer`
+		// lends, and Android requires a removal listener whenever that can happen.
+		// The consumer's reference already keeps the allocation alive, so there is
+		// no cleanup to perform in the notification itself.
 		reader
 			.set_buffer_removed_listener(Box::new(|_, _| {}))
 			.map_err(|e| reader_err("register the buffer removal listener", e))?;
@@ -379,7 +379,7 @@ impl MediaCodec {
 					// unit whose exact timestamp the picture gets back.
 					let timestamp = self.submitted.restore(nanos.max(0) as u64 / 1_000)?;
 					let (left, top, width, height) = image_size(&image)?;
-					let buffer = HardwareBuffer::new(self.reader.clone(), image, left, top, width, height);
+					let buffer = HardwareBuffer::new(self.reader.clone(), image, left, top, width, height)?;
 					self.ready
 						.push_back(Frame::new(timestamp, Surface::HardwareBuffer(buffer)));
 				}

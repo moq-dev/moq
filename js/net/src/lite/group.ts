@@ -78,11 +78,6 @@ function malformed(message: string, cause?: unknown): StreamError {
 	return new StreamError(StreamCode.MalformedTrack, { message, cause });
 }
 
-/** Decode an unsigned zigzag varint back to a signed delta (mirrors Rust `varint::unzigzag`). */
-function unzigzag(v: bigint): bigint {
-	return (v >> 1n) ^ -(v & 1n);
-}
-
 /** A decoded frame, whose payload may still be a stored slice or follow on the stream. */
 export interface WireFrame extends WirePayload {
 	/** The declared plain size on a compressed track. */
@@ -116,8 +111,8 @@ export interface FrameFormat {
 	compress?: boolean;
 	/**
 	 * Whether every frame leads with its `Payload Length`, the payload size plus one (lite-07),
-	 * rather than ending its header with the size. Lite-07 also carries unsigned timestamp deltas,
-	 * where earlier versions zigzag a signed one.
+	 * rather than ending its header with the size. Lite-07 also carries unsigned timestamp deltas;
+	 * earlier versions carry zigzag ones that a receiver reads and drops.
 	 */
 	lengthFirst?: boolean;
 	/**
@@ -137,7 +132,7 @@ export interface FrameFormat {
  * On lite-07 frame 0 carries no delta, sitting at the group's `start`; every other delta is an
  * unsigned offset from the prior frame, or from `start` for a stream that begins later, and
  * GROUP_END's End counts from the last frame's timestamp, or from `start` when the stream carried
- * none. Before lite-07 every delta is zigzagged, the first from 0. Mirrors the Rust `FrameIngest`.
+ * none. Before lite-07 every delta is read and dropped: a publisher may stamp send times there. Mirrors the Rust `FrameIngest`.
  */
 export function frameDecoder({
 	scale,
@@ -152,6 +147,8 @@ export function frameDecoder({
 	let prevTs = lengthFirst ? start : 0n;
 	// Lite-07's frame 0 sits at the group's start, so it carries no delta.
 	let implicit = lengthFirst && frameStart === 0;
+	// Before lite-07 a delta may be a send time rather than media time, so it is read and dropped.
+	const dropped = !lengthFirst;
 	return (c) => {
 		let size = 0;
 		if (lengthFirst) {
@@ -165,7 +162,7 @@ export function frameDecoder({
 			}
 			size = length - 1;
 		}
-		const delta = timescale === undefined || implicit ? 0n : lengthFirst ? c.u62() : unzigzag(c.u62());
+		const delta = timescale === undefined || implicit ? 0n : c.u62();
 		const inflated = compress && !meta ? c.u53() : undefined;
 		if (!lengthFirst) size = c.u53();
 		// A compressed frame is stored whole; a plain one past a segment streams in after this,
@@ -176,7 +173,7 @@ export function frameDecoder({
 		const header = meta || undefined;
 		// Commit the delta only after the last read: an incomplete decode gets retried.
 		implicit = false;
-		if (timescale === undefined) return { size, payload, inflated, header };
+		if (timescale === undefined || dropped) return { size, payload, inflated, header };
 		prevTs += delta;
 		return { size, payload, inflated, header, timestamp: new Time.Timestamp(toNumber(prevTs), timescale) };
 	};

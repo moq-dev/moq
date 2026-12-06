@@ -226,11 +226,10 @@ fn run(preset: &Preset, candidate: &Candidate, seed: u64, competing: bool) -> Ou
 				flow.read.resize(bin + 1, 0);
 			}
 			let mut stream = pair.server_recv(flow.server, id);
-			let mut chunks = stream.read().unwrap();
+			let mut chunks = stream.test_reader();
 			while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
-				flow.read[bin] += chunk.bytes.len() as u64;
+				flow.read[bin] += chunk.len() as u64;
 			}
-			chunks.finalize();
 		}
 
 		if now >= start.saturating_add(END) {

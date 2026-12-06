@@ -4,7 +4,7 @@
  * Creates paired client/server transports connected by in-memory streams.
  */
 
-import { Duration } from "@moq/clock";
+import { Duration, sleep } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import type { Getter } from "@moq/signals";
 import { Consumer as BroadcastConsumer } from "./broadcast.ts";
@@ -13,6 +13,16 @@ import type { Frame } from "./group.ts";
 import type { SendStream } from "./stream.ts";
 import { Timestamp } from "./time.ts";
 
+/** A frame's payload decoded as UTF-8, or `undefined` at the end of what was read. */
+export function frameText(frame: { payload: Uint8Array } | undefined): string | undefined {
+	return frame && new TextDecoder().decode(frame.payload);
+}
+
+/** A frame's payload parsed as JSON, or `undefined` at the end of what was read. */
+export function frameJson(frame: { payload: Uint8Array } | undefined): unknown {
+	const text = frameText(frame);
+	return text === undefined ? undefined : JSON.parse(text);
+}
 /** A UTF-8 text frame stamped `timestamp` (now by default), for a test writing to a timed track. */
 export function textFrame(text: string, timestamp = Timestamp.now()): Frame {
 	return { payload: new TextEncoder().encode(text), timestamp };
@@ -86,8 +96,24 @@ function onWire(reason: unknown, message: string): Error {
 function newStream(
 	streams: StreamSet,
 	held: Held,
+	latency?: Duration,
 ): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } {
 	let reader!: ReadableStreamDefaultController<Uint8Array>;
+	// On a link with latency each write, close and reset lands that long after it was made, in
+	// order, since timers of one duration fire in the order they were armed.
+	const land = (op: () => void) => {
+		if (!latency) {
+			op();
+			return;
+		}
+		void sleep(latency).then(() => {
+			try {
+				op();
+			} catch {
+				// The stream ended meanwhile.
+			}
+		});
+	};
 	let writer!: WritableStreamDefaultController;
 	// Set once either side ends early, so a write waiting on a full reader gives up.
 	let ended = false;
@@ -130,6 +156,11 @@ function newStream(
 					held.queue.push(() => reader.enqueue(copy));
 					return;
 				}
+				if (latency) {
+					// In flight, as through a deep buffer: the writer never waits on the reader.
+					land(() => reader.enqueue(copy));
+					return;
+				}
 				reader.enqueue(copy);
 				// Backpressure: wait for the reader to drain, as a TransformStream would.
 				while (!ended && (reader.desiredSize ?? 0) <= 0) {
@@ -140,10 +171,10 @@ function newStream(
 			},
 			close() {
 				if (held.queue) held.queue.push(() => reader.close());
-				else reader.close();
+				else land(() => reader.close());
 			},
 			abort(reason) {
-				reader.error(onWire(reason, "reset stream"));
+				land(() => reader.error(onWire(reason, "reset stream")));
 			},
 		},
 		WRITABLE_STRATEGY,
@@ -215,6 +246,9 @@ export class MockTransport implements WebTransport {
 
 	// While set, each uni stream this side opens holds its own data, oldest first.
 	#heldUnis?: Held[];
+
+	// How long stream data takes to reach the peer, in each direction.
+	#latency?: Duration;
 
 	constructor(
 		protocol: string,
@@ -352,9 +386,10 @@ export class MockTransport implements WebTransport {
 		if (held) deliver(held);
 	}
 
-	setPeer(peer: MockTransport) {
+	setPeer(peer: MockTransport, latency?: Duration) {
 		this.#peer = peer;
 		this.#streams = peer.#streams;
+		this.#latency = latency;
 	}
 
 	async createBidirectionalStream(options?: WebTransportSendStreamOptions): Promise<WebTransportBidirectionalStream> {
@@ -362,8 +397,8 @@ export class MockTransport implements WebTransport {
 		if (!peer) throw new Error("no peer");
 
 		// One stream for each direction
-		const c2s = newStream(this.#streams, this.#held);
-		const s2c = newStream(this.#streams, peer.#held);
+		const c2s = newStream(this.#streams, this.#held, this.#latency);
+		const s2c = newStream(this.#streams, peer.#held, this.#latency);
 
 		// Local side: writes to c2s, reads from s2c
 		const local = {
@@ -395,7 +430,7 @@ export class MockTransport implements WebTransport {
 			held = { queue: [] };
 			this.#heldUnis.push(held);
 		}
-		const c2s = newStream(this.#streams, held);
+		const c2s = newStream(this.#streams, held, this.#latency);
 
 		// Record before handing the peer its end, so a peer that waits for the stream to arrive
 		// always finds it here.
@@ -504,6 +539,12 @@ export interface MockTransportOptions {
 
 	/** The snapshot `getStats()` resolves with on both transports (default empty). */
 	stats?: TransportStats;
+
+	/**
+	 * How long stream data, ends and resets take to reach the peer, each way, on the installed
+	 * clock (default none). Datagrams and the session's own close stay immediate.
+	 */
+	latency?: Duration;
 }
 
 /**
@@ -525,7 +566,7 @@ export function createMockTransportPair(
 		client.stats = { ...options.stats };
 		server.stats = { ...options.stats };
 	}
-	client.setPeer(server);
-	server.setPeer(client);
+	client.setPeer(server, options?.latency);
+	server.setPeer(client, options?.latency);
 	return { client, server };
 }

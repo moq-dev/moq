@@ -214,14 +214,14 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 ///
 /// Both waits share one bound, or an unannounced broadcast, or an announced-but-catalog-less
 /// one, would park the handler forever. No route by the deadline is
-/// [`moq_net::Error::Unroutable`], so the WHEP client sees a 404 and retries (typical).
+/// [`moq_net::StreamError::Unroutable`], so the WHEP client sees a 404 and retries (typical).
 async fn resolve(subscriber: &moq_net::origin::Consumer, path: moq_net::Path) -> Result<EgressSource> {
 	let deadline = kio::clock::now().saturating_add(CATALOG_TIMEOUT);
 	let mut following = subscriber.follow(path, None)?;
 	let broadcast = kio::clock::timeout_at(deadline, following.available())
 		.await
-		.map_err(|_| Error::Moq(moq_net::Error::Unroutable))??
-		.ok_or(Error::Moq(moq_net::Error::Unroutable))?;
+		.map_err(|_| Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))??
+		.ok_or(Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))?;
 	kio::clock::timeout_at(
 		deadline,
 		EgressSource::new(moq_mux::Source::new(subscriber.clone(), broadcast)),
@@ -235,8 +235,11 @@ fn status_for(err: &Error) -> StatusCode {
 	match err {
 		Error::InvalidSdp(_) | Error::InvalidPath(_) => StatusCode::BAD_REQUEST,
 		Error::UnsupportedCodec(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-		Error::Moq(moq_net::Error::Unauthorized) => StatusCode::UNAUTHORIZED,
-		Error::Moq(moq_net::Error::NotFound | moq_net::Error::Unroutable) => StatusCode::NOT_FOUND,
+		Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => StatusCode::UNAUTHORIZED,
+		Error::Moq(
+			moq_net::Error::Stream(moq_net::StreamError::NotFound)
+			| moq_net::Error::Stream(moq_net::StreamError::Unroutable),
+		) => StatusCode::NOT_FOUND,
 		_ => StatusCode::INTERNAL_SERVER_ERROR,
 	}
 }
@@ -343,7 +346,7 @@ mod tests {
 			.await
 			.expect("sync timed out");
 		assert!(
-			matches!(missing, Err(moq_net::Error::Unroutable)),
+			matches!(missing, Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))),
 			"the missing path resolved"
 		);
 

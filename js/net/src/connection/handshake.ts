@@ -12,6 +12,18 @@ import { wireOf } from "../wire.ts";
 /** Default bound on a connection attempt, including its SETUP exchange. @internal */
 export const DEFAULT_TIMEOUT = Duration.millis(30_000);
 
+/**
+ * A connect or accept `timeout` option: the default when omitted, `null` to wait forever. A
+ * zero timeout could never finish, so it throws a `RangeError`.
+ *
+ * @internal
+ */
+export function connectTimeout(timeout: Duration | null | undefined): Duration | null {
+	if (timeout === undefined) return DEFAULT_TIMEOUT;
+	if (timeout?.isZero()) throw new RangeError("timeout must be positive or null");
+	return timeout;
+}
+
 /** The price and rank a session puts on its link: the `cost` option, and its `consume` origin's priority. */
 export interface Link {
 	cost?: Cost;
@@ -54,20 +66,16 @@ export async function exchangeSetup(
 		client,
 		token,
 		cost,
-		solicit = true,
 	}: {
 		client: boolean;
 		token?: Uint8Array;
 		/** Our price for this link, declared as RELAY_COST and winning over the peer's. */
 		cost?: Cost;
-		/** Declare MoQ Solicit. `false` only in a test acting as a peer without it. */
-		solicit?: boolean;
 	},
 ): Promise<{
 	control: Stream;
 	early: Reader[];
 	solicit: boolean | undefined;
-	declaredSolicit: boolean;
 	hidden: boolean;
 	activeCount: boolean;
 	cluster: Ietf.Cluster.Hops;
@@ -76,7 +84,7 @@ export async function exchangeSetup(
 }> {
 	const params = new Ietf.SetupOptions();
 	Ietf.implementationIntoSetup(params, implementation);
-	if (solicit) Ietf.solicitIntoSetup(params);
+	Ietf.solicitIntoSetup(params);
 	Ietf.hiddenIntoSetup(params);
 	Ietf.activeCountIntoSetup(params);
 	// Only a client presents a connection credential.
@@ -108,7 +116,6 @@ export async function exchangeSetup(
 		control: new Stream({ writer, reader: received.reader }),
 		early: received.early,
 		solicit: received.solicit,
-		declaredSolicit: solicit,
 		hidden: received.hidden,
 		activeCount: received.activeCount,
 		cluster: { self, peer: received.cluster },

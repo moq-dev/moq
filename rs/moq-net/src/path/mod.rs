@@ -72,6 +72,32 @@ pub enum Error {
 	/// A `\` before anything but `\` or `/`, which would give one namespace field several spellings.
 	#[error(r"path contains a `\` that escapes neither `\` nor `/`")]
 	InvalidEscape,
+
+	/// More segments than [`Path::MAX_PARTS`].
+	#[error("path has more than {} segments", Path::MAX_PARTS)]
+	TooDeep,
+
+	/// A `*`, which no [`Prefix`] can name, so the path could never be listed or granted on
+	/// its own. Refused where a broadcast or route is published.
+	#[error("path contains a `*`")]
+	Wildcard,
+
+	/// A literal `.` or `..` segment. Refused where a broadcast or route is published.
+	#[error("path contains a navigation segment")]
+	Navigation,
+}
+
+// How many segments `s` has; an escaped `/` splits none.
+fn segments(s: &str) -> usize {
+	if s.is_empty() { 0 } else { parts(s).count() }
+}
+
+// A resolved path's segment bound, which a `Relative` (holding `..` steps) is exempt from.
+fn bound_depth(s: &str) -> Result<(), Error> {
+	match segments(s) > Path::MAX_PARTS {
+		true => Err(Error::TooDeep),
+		false => Ok(()),
+	}
 }
 
 // A path is refused rather than normalized, so each one has exactly one spelling.
@@ -170,9 +196,17 @@ impl Path {
 	///
 	/// The empty string is the root path. Anything else must be non-empty segments joined
 	/// by `/`: a leading, trailing, or doubled `/` fails with [`Error::EmptySegment`], a `\`
-	/// before anything but `\` or `/` with [`Error::InvalidEscape`], and a string longer
-	/// than [`Path::MAX_BYTES`] with [`Error::TooLong`].
+	/// before anything but `\` or `/` with [`Error::InvalidEscape`], a string longer
+	/// than [`Path::MAX_BYTES`] with [`Error::TooLong`], and one deeper than
+	/// [`Path::MAX_PARTS`] with [`Error::TooDeep`].
 	pub fn new(s: &str) -> Result<Self, Error> {
+		let path = Self::any_depth(s)?;
+		bound_depth(s)?;
+		Ok(path)
+	}
+
+	// `new` without the depth bound, for a `Relative`'s `..` steps.
+	fn any_depth(s: &str) -> Result<Self, Error> {
 		validate(s)?;
 		Ok(Self(Repr::copy_bounded(s)))
 	}
@@ -183,7 +217,7 @@ impl Path {
 	///
 	/// If the literal is not a valid path.
 	pub fn from_static(s: &'static str) -> Self {
-		if let Err(err) = validate(s) {
+		if let Err(err) = validate(s).and_then(|()| bound_depth(s)) {
 			panic!("invalid path literal {s:?}: {err}");
 		}
 		Self(Repr::Static(s))
@@ -354,7 +388,7 @@ impl Path {
 
 	/// Join this path with another path component.
 	///
-	/// Fails if the result is longer than [`Path::MAX_BYTES`].
+	/// Fails if the result is longer than [`Path::MAX_BYTES`] or deeper than [`Path::MAX_PARTS`].
 	///
 	/// # Examples
 	/// ```
@@ -390,6 +424,9 @@ impl Path {
 		if len > Self::MAX_BYTES {
 			return Err(Error::TooLong);
 		}
+		if segments(a) + segments(b) > Self::MAX_PARTS {
+			return Err(Error::TooDeep);
+		}
 		if len <= INLINE {
 			let mut buf = [0; INLINE];
 			buf[..a.len()].copy_from_slice(a.as_bytes());
@@ -420,7 +457,7 @@ impl Path {
 	/// [`Relative::new`] strips redundant `.` segments, but preserves a lone `.` so it can
 	/// reference the base's parent.
 	///
-	/// Fails if the result is longer than [`Path::MAX_BYTES`].
+	/// Fails if the result is longer than [`Path::MAX_BYTES`] or deeper than [`Path::MAX_PARTS`].
 	///
 	/// # Examples
 	/// ```
@@ -666,8 +703,10 @@ impl Display for Path {
 impl From<Error> for DecodeError {
 	fn from(err: Error) -> Self {
 		match err {
-			Error::TooLong => DecodeError::BoundsExceeded,
-			Error::EmptySegment | Error::InvalidEscape => DecodeError::InvalidValue,
+			Error::TooLong | Error::TooDeep => DecodeError::BoundsExceeded,
+			Error::EmptySegment | Error::InvalidEscape | Error::Wildcard | Error::Navigation => {
+				DecodeError::InvalidValue
+			}
 		}
 	}
 }
@@ -675,7 +714,7 @@ impl From<Error> for DecodeError {
 impl From<Error> for crate::Error {
 	fn from(err: Error) -> Self {
 		match err {
-			Error::TooLong => crate::Error::BoundsExceeded(crate::BoundsExceeded),
+			Error::TooLong | Error::TooDeep => crate::Error::BoundsExceeded(crate::BoundsExceeded),
 			err => crate::Error::Path(err),
 		}
 	}
@@ -685,6 +724,7 @@ impl<'a, V> Decode<'a, V> for Path {
 	fn decode(r: &mut Decoder<'a>, _: V) -> Result<Self, DecodeError> {
 		// Borrowed from the wire bytes, so the path's own copy is the only one.
 		let path = Path::new(r.str()?)?;
+		// TEMPORARY MIGRATION (see `Path::depth`): an escaped `/` counts here too.
 		if path.depth() > Path::MAX_PARTS {
 			return Err(DecodeError::BoundsExceeded);
 		}
@@ -694,6 +734,7 @@ impl<'a, V> Decode<'a, V> for Path {
 
 impl<V> Encode<V> for Path {
 	fn encode(&self, w: &mut Encoder<'_>, _: V) -> Result<(), EncodeError> {
+		// TEMPORARY MIGRATION (see `Path::depth`): an escaped `/` counts here too.
 		if self.depth() > Path::MAX_PARTS {
 			return Err(EncodeError::BoundsExceeded);
 		}
@@ -774,12 +815,14 @@ impl Relative {
 	/// Fails like [`Path::new`] on a string that is not a valid path, and strips redundant
 	/// `.` segments from one that is. See the type-level doc for the full rules.
 	pub fn new(s: &str) -> Result<Self, Error> {
-		let path = Path::new(s)?;
+		// Unbounded in depth: `..` steps between two valid paths can pass `Path::MAX_PARTS`,
+		// and only the path it resolves to is held to it.
+		let path = Path::any_depth(s)?;
 		if !path.parts().any(|seg| seg == ".") {
 			return Ok(Self(path));
 		}
 		// Dropping whole segments leaves a valid path no longer than this one.
-		Ok(Self(Path::new(&normalize_relative_segments(&path))?))
+		Ok(Self(Path::any_depth(&normalize_relative_segments(&path))?))
 	}
 
 	/// The normalized path as a string slice.
@@ -1084,6 +1127,34 @@ mod tests {
 	}
 
 	#[test]
+	fn test_max_parts() {
+		let segments = |n: usize| vec!["a"; n].join("/");
+		let deepest = segments(Path::MAX_PARTS);
+		let deeper = segments(Path::MAX_PARTS + 1);
+
+		// Every absolute constructor accepts the limit and refuses one segment more.
+		assert_eq!(Path::new(&deepest).unwrap().depth(), Path::MAX_PARTS);
+		assert_eq!(Path::new(&deeper), Err(Error::TooDeep));
+		assert_eq!(Path::try_from(deeper.clone()), Err(Error::TooDeep));
+
+		// Joins and resolution can outgrow both sides.
+		let half = Path::new(&segments(Path::MAX_PARTS / 2)).unwrap();
+		assert_eq!(half.join(&half).unwrap().depth(), Path::MAX_PARTS);
+		assert_eq!(half.join(&Path::new(&deepest).unwrap()), Err(Error::TooDeep));
+		let base = Path::new(&deepest).unwrap();
+		assert_eq!(base.resolve(&Relative::new("b/c").unwrap()), Err(Error::TooDeep));
+		assert_eq!(base.try_resolve(&Relative::new("b/c").unwrap()), None);
+
+		// A relative reference between two 18-part paths walks up and down past the limit,
+		// so only the path it resolves to is bounded.
+		let from = Path::new(&format!("{}/x", segments(17))).unwrap();
+		let to = Path::new(&vec!["b"; 18].join("/")).unwrap();
+		let rel = to.relative(&from).expect("a reference between valid paths");
+		assert!(rel.as_str().split('/').count() > Path::MAX_PARTS);
+		assert_eq!(from.resolve(&rel), Ok(to));
+	}
+
+	#[test]
 	fn test_max_bytes() {
 		let longest = "a".repeat(Path::MAX_BYTES);
 		let longer = format!("{longest}b");
@@ -1157,16 +1228,13 @@ mod tests {
 			.join("/");
 		let too_deep = format!("{ok}/extra");
 
-		// Encode enforces the limit.
+		// No path past the limit exists to encode.
 		let mut buf = Vec::new();
 		Path::new(&ok)
 			.unwrap()
 			.encode(&mut Encoder::new(&mut buf, Version::Lite04.into()), Version::Lite04)
 			.unwrap();
-		assert!(matches!(
-			Path::new(&too_deep).unwrap().encode_bytes(Version::Lite04),
-			Err(EncodeError::BoundsExceeded)
-		));
+		assert_eq!(Path::new(&too_deep).err(), Some(Error::TooDeep));
 
 		// Decode round-trips at the limit.
 		let decoded =
@@ -1271,74 +1339,33 @@ mod tests {
 	}
 
 	#[test]
-	fn test_resolve_replaces_base_name() {
-		let base = Path::from_static("a/b");
-		assert_eq!(base.resolve(&Relative::new("c").unwrap()).unwrap().as_str(), "a/c");
-		assert_eq!(base.resolve(&Relative::new("c/d").unwrap()).unwrap().as_str(), "a/c/d");
-		assert_eq!(
-			Path::from_static("foo.hang/catalog.pro")
-				.resolve(&Relative::new("./transcode.pro").unwrap())
-				.unwrap()
-				.as_str(),
-			"foo.hang/transcode.pro"
-		);
-	}
-
-	#[test]
-	fn test_resolve_empty_rel_returns_base() {
-		let base = Path::from_static("a/b");
-		assert_eq!(base.resolve(&Relative::new("").unwrap()).unwrap().as_str(), "a/b");
-	}
-
-	#[test]
-	fn test_resolve_single_dotdot() {
-		let base = Path::from_static("a/b/c");
-		assert_eq!(base.resolve(&Relative::new("../d").unwrap()).unwrap().as_str(), "a/d");
-		assert_eq!(base.resolve(&Relative::new("..").unwrap()).unwrap().as_str(), "a");
-	}
-
-	#[test]
-	fn test_resolve_multiple_dotdot() {
-		let base = Path::from_static("a/b/c");
-		assert_eq!(base.resolve(&Relative::new("../../x").unwrap()).unwrap().as_str(), "x");
-		assert_eq!(
-			base.resolve(&Relative::new("../../../x").unwrap()).unwrap().as_str(),
-			"x"
-		);
-	}
-
-	#[test]
-	fn test_resolve_dotdot_clamps_at_root() {
-		let base = Path::from_static("a");
-		// Excess `..` clamps at the root instead of escaping it.
-		assert_eq!(
-			base.resolve(&Relative::new("../../../foo").unwrap()).unwrap().as_str(),
-			"foo"
-		);
-		assert_eq!(base.resolve(&Relative::new("..").unwrap()).unwrap().as_str(), "");
-	}
-
-	#[test]
-	fn test_resolve_empty_base() {
-		let base = Path::empty();
-		assert_eq!(base.resolve(&Relative::new("foo").unwrap()).unwrap().as_str(), "foo");
-		assert_eq!(base.resolve(&Relative::new("..").unwrap()).unwrap().as_str(), "");
-	}
-
-	#[test]
-	fn test_resolve_dot_names_parent() {
-		let base = Path::from_static("a/b");
-		assert_eq!(base.resolve(&Relative::new(".").unwrap()).unwrap().as_str(), "a");
-		assert_eq!(base.resolve(&Relative::new("./c").unwrap()).unwrap().as_str(), "a/c");
-		assert_eq!(base.resolve(&Relative::new("./../c").unwrap()).unwrap().as_str(), "c");
-	}
-
-	#[test]
-	fn test_resolve_self_reference_via_sibling_name() {
-		// Naming the base within its parent yields the base unchanged, which lets the
-		// caller compare resolved == base to detect a self-reference.
-		let base = Path::from_static("a/b");
-		assert_eq!(base.resolve(&Relative::new("./b").unwrap()).unwrap().as_str(), "a/b");
+	fn test_resolve() {
+		for (base, rel, want) in [
+			// A relative path replaces the base's last segment.
+			("a/b", "c", "a/c"),
+			("a/b", "c/d", "a/c/d"),
+			("foo.hang/catalog.pro", "./transcode.pro", "foo.hang/transcode.pro"),
+			("a/b", "", "a/b"),
+			("a/b/c", "../d", "a/d"),
+			("a/b/c", "..", "a"),
+			("a/b/c", "../../x", "x"),
+			// Excess `..` clamps at the root instead of escaping it.
+			("a/b/c", "../../../x", "x"),
+			("a", "../../../foo", "foo"),
+			("a", "..", ""),
+			("", "foo", "foo"),
+			("", "..", ""),
+			// `.` names the base's parent.
+			("a/b", ".", "a"),
+			("a/b", "./c", "a/c"),
+			("a/b", "./../c", "c"),
+			// Naming the base within its parent yields the base unchanged, which lets the
+			// caller compare resolved == base to detect a self-reference.
+			("a/b", "./b", "a/b"),
+		] {
+			let resolved = p(base).resolve(&Relative::new(rel).unwrap()).unwrap();
+			assert_eq!(resolved.as_str(), want, "{base} + {rel}");
+		}
 	}
 
 	#[test]

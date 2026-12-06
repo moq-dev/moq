@@ -333,7 +333,7 @@ async fn a_relay_serves_a_bounded_read_of_history_without_subscribing_upstream()
 fn write_group(track: &moq_net::track::Producer, key: u64) {
 	let mut frames = frames(key).into_iter();
 	let mut group = track
-		.create_group(Frame::new(track.key_time(key), frames.next().unwrap()))
+		.append_group(Frame::new(track.key_time(key), frames.next().unwrap()))
 		.unwrap();
 	for frame in frames {
 		group.write_frame(Frame::new(group.at_start(), frame)).unwrap();
@@ -556,7 +556,7 @@ async fn a_resumed_bounded_subscription_reads_below_the_answered_edge() {
 /// absolute start on every draft, draft 18 included.
 #[kio::test]
 async fn a_resumed_bounded_subscription_keeps_its_cached_start() {
-	let versions = support::keyed_versions();
+	let versions = support::every_version();
 	for max_age in [None, Some(Duration::from_secs(30))] {
 		for version in versions.iter().copied() {
 			kio::clock::timeout(TIMEOUT, async {
@@ -614,8 +614,8 @@ async fn a_relay_accounts_for_every_group_in_multi_group_history() {
 	for (upstream, downstream) in [
 		("moq-transport-18", "moq-transport-22"),
 		("moq-transport-22", "moq-transport-22"),
-		("moq-transport-18", "moq-lite-07-wip"),
-		("moq-transport-22", "moq-lite-07-wip"),
+		("moq-transport-18", "moq-lite-07"),
+		("moq-transport-22", "moq-lite-07"),
 	] {
 		let copy = fetched_copy(upstream.parse().unwrap(), downstream.parse().unwrap()).await;
 		let subscription = moq_net::track::Subscription::default()

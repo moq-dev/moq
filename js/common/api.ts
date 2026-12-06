@@ -115,14 +115,10 @@ async function reports(dir: string, declarations: string, check: boolean): Promi
 		);
 
 		const app = await Application.bootstrap({
-			entryPoints: [...entries.keys()],
-			entryPointStrategy: "resolve",
 			tsconfig: join(root, "tsconfig.json"),
 			alwaysCreateEntryPointModule: true,
 			readme: "none",
 			excludePrivate: true,
-			// The report checks its own compiler errors, in this package's files alone.
-			skipErrorChecking: true,
 			validation: { notExported: false, invalidLink: false, invalidPath: false, rewrittenLink: false },
 			// Comments are not part of the API; the reference checks them.
 			logLevel: "Error",
@@ -270,7 +266,22 @@ async function reports(dir: string, declarations: string, check: boolean): Promi
 			}
 			context.setActiveProgram(undefined);
 		});
-		const project = await app.convert();
+		// The program TypeDoc would build from the tsconfig, but sharing the parsed standard library.
+		// TypeDoc's own error checking never runs: the report checks its own compiler errors, in this
+		// package's files alone.
+		const options = app.options.getCompilerOptions(app.logger);
+		const program = ts.createProgram({
+			rootNames: app.options.getFileNames(),
+			options,
+			host: compilerHost(options),
+		});
+		const project = app.converter.convert(
+			[...entries.keys()].map((file) => {
+				const sourceFile = program.getSourceFile(file);
+				if (!sourceFile) throw new Error(`${file} is not in the program`);
+				return { displayName: entries.get(file) ?? file, sourceFile, program };
+			}),
+		);
 		for (const [reflection, name] of computed) reflection.name = name;
 		if (!project || app.logger.hasErrors()) {
 			throw new Error(`TypeDoc failed on ${manifest.name}`);
@@ -302,21 +313,29 @@ async function reports(dir: string, declarations: string, check: boolean): Promi
 }
 
 type Program = Context["programs"][number];
+type CompilerOptions = ReturnType<Program["getCompilerOptions"]>;
+type SourceFile = NonNullable<ReturnType<Program["getSourceFile"]>>;
+interface CompilerHost {
+	getSourceFile(fileName: string, ...rest: unknown[]): SourceFile | undefined;
+}
 type TsSymbol = ReturnType<Context["resolveAliasedSymbol"]>;
 // \`convertType\`'s last overload takes the type and the node it was written as.
 type TypeNode = NonNullable<Parameters<Converter["convertType"]>[2]>;
 
-// The TypeScript TypeDoc compiles with, for its diagnostics, node flags, and module resolution.
+// The TypeScript TypeDoc compiles with, for its programs, diagnostics, node flags, and module resolution.
 const ts: {
 	flattenDiagnosticMessageText(text: unknown, newline: string): string;
 	getCombinedNodeFlags(node: unknown): number;
 	resolveModuleName(
 		name: string,
 		containingFile: string,
-		options: ReturnType<Program["getCompilerOptions"]>,
+		options: CompilerOptions,
 		host: unknown,
 	): { resolvedModule?: { resolvedFileName: string } };
 	sys: unknown;
+	createCompilerHost(options: CompilerOptions): CompilerHost;
+	createProgram(input: { rootNames: readonly string[]; options: CompilerOptions; host: CompilerHost }): Program;
+	getDefaultLibFilePath(options: CompilerOptions): string;
 	NodeFlags: { Const: number };
 	SymbolFlags: { Module: number; Value: number };
 	SyntaxKind: {
@@ -328,6 +347,28 @@ const ts: {
 	};
 	forEachChild<T>(node: TypeNode, visit: (child: TypeNode) => T | undefined): T | undefined;
 } = createRequire(import.meta.resolve("typedoc"))("typescript");
+
+// The standard library as parsed once per process, by file and parse options. Each report compiles
+// a fresh program, where parsing the library is most of the work; the compiler binds a shared file
+// only once, as its language service does.
+const libraries = new Map<string, SourceFile>();
+
+// A compiler host that reads the standard library from `libraries`.
+function compilerHost(options: CompilerOptions): CompilerHost {
+	const host = ts.createCompilerHost(options);
+	const read = host.getSourceFile.bind(host);
+	const lib = dirname(ts.getDefaultLibFilePath(options));
+	host.getSourceFile = (fileName, ...rest) => {
+		if (dirname(fileName) !== lib) return read(fileName, ...rest);
+		const key = `${fileName}\0${JSON.stringify(rest[0])}`;
+		const cached = libraries.get(key);
+		if (cached) return cached;
+		const file = read(fileName, ...rest);
+		if (file) libraries.set(key, file);
+		return file;
+	};
+	return host;
+}
 
 // Whether a written type names no value with `typeof`, and TypeDoc can convert it as written.
 function literal(node: TypeNode): boolean {

@@ -1,14 +1,15 @@
+import * as Browser from "@moq/browser";
 import { Duration, now, wall } from "@moq/clock";
-import * as Util from "@moq/hang/util";
+import * as Catalog from "@moq/hang/catalog";
 import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import { hosted } from "../assets";
-import { Fanout } from "../fanout";
-import * as MediaClock from "../media-clock";
-import { follow } from "../media-timeline";
+import { hosted } from "../assets.ts";
+import { Fanout } from "../fanout.ts";
+import * as MediaClock from "../media-clock.ts";
+import { follow } from "../media-timeline.ts";
 // A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
 import CaptureWorklet from "./capture-worklet.ts?worklet";
-import { Stamper } from "./drift";
-import { isSampleSource, normalizeSource, type SampleSource, type Source, type SourceConfig } from "./types";
+import { Stamper } from "./drift.ts";
+import { isSampleSource, normalizeSource, type SampleSource, type Source, type SourceConfig } from "./types.ts";
 
 /** A chunk of planar PCM, timestamped against the shared wall clock. */
 export interface AudioFrame {
@@ -77,8 +78,8 @@ export type CaptureOutput = {
 	format: Getter<Format | undefined>;
 
 	// The head of the Web Audio graph, when there is one, so callers can tap the raw capture.
-	// Its context renders to no device where the browser supports `sinkId`, so nothing connected to
-	// its destination is heard. Undefined for decoded samples, which never touch Web Audio.
+	// On Windows and desktop Linux, its context renders to no device where the browser supports
+	// `sinkId`, so nothing connected to its destination is heard there. Undefined for decoded samples, which never touch Web Audio.
 	root: Getter<AudioNode | undefined>;
 };
 
@@ -193,22 +194,22 @@ export class Capture {
 
 		// The worklet delivers samples one render callback at a time, and a device's callback can be long:
 		// Chromium on PipeWire renders 2048 samples (43 ms) per callback even at "interactive", so 60 ms
-		// frames left 36-94 ms apart. Nothing here is audible, so render to no device, which Chromium 155+
-		// paces every 10 ms. Older Chromium paces it at the default device's callback size, as before, and
-		// a browser without `sinkId` ignores it and keeps the default device.
+		// frames left 36-94 ms apart. Nothing here is audible, so where it keeps real time, render to no
+		// device, which Chromium 155+ paces every 10 ms. Older Chromium paces it at the default device's
+		// callback size, and a browser without `sinkId` ignores it and keeps the default device.
 		// Don't lower latencyHint instead: at 128 samples, a busy host misses callbacks and the capture
 		// clock falls behind.
-		const options: AudioContextOptions & { sinkId: { type: "none" } } = {
+		const options: AudioContextOptions & { sinkId?: { type: "none" } } = {
 			latencyHint: "interactive",
 			sampleRate,
-			sinkId: { type: "none" },
+			...(silentSinkKeepsTime(navigator.userAgent) ? { sinkId: { type: "none" } } : {}),
 		};
 		const context = new AudioContext(options);
 		effect.cleanup(() => context.close());
 
 		// Nothing guarantees a gesture has happened yet: a pre-granted microphone reaches here on page
 		// load. A context built then starts suspended and renders nothing until one arrives.
-		const running = Util.Gesture.unlock(effect, context);
+		const running = Browser.Gesture.unlock(effect, context);
 
 		// A context starts suspended even after a gesture, until it resumes a moment later; only one
 		// still waiting on the page's first gesture may wait indefinitely.
@@ -231,12 +232,12 @@ export class Capture {
 			// result, not `context.state`, because `AudioContext.close()` only flips `.state` to "closed"
 			// synchronously on Chrome (Firefox/Safari report "suspended").
 			try {
-				const ok = await effect.race(
+				const ok = await effect.race([
 					CaptureWorklet(hosted.url).then(async (url) => {
 						await context.audioWorklet.addModule(url);
 						return true;
 					}),
-				);
+				]);
 				if (ok) loaded.set(true);
 			} catch (err) {
 				this.#fail(effect);
@@ -350,6 +351,14 @@ function planar(): TransformStream<AudioData, AudioFrame> {
 	});
 }
 
+// Whether a context rendering to no device keeps real time on this platform. Chromium on macOS runs
+// one at about a quarter speed (0.23-0.28x of wall time, Chrome 156-158 on macOS 27.2), starving the
+// worklet of samples, while the default device keeps time. Real time is only measured on Windows and
+// desktop Linux, so every other platform keeps the default device. Android reports Linux too.
+function silentSinkKeepsTime(userAgent: string): boolean {
+	return userAgent.includes("Windows NT") || (userAgent.includes("Linux") && !userAgent.includes("Android"));
+}
+
 // getConstraints() echoes the constraints applied via getUserMedia, which (unlike getSettings)
 // survives the macOS mono->stereo misreport. Returns the requested channel count, if any.
 function requestedChannelCount(track: MediaStreamTrack): number | undefined {
@@ -367,5 +376,5 @@ function requestedChannelCount(track: MediaStreamTrack): number | undefined {
 // we would, and which keeps the catalog off a rate Opus cannot decode.
 function pickCaptureRate(reported: number | undefined): number {
 	if (reported === undefined || !Number.isFinite(reported) || reported <= 0) return DEFAULT_SAMPLE_RATE;
-	return Util.Opus.supportsRate(reported) ? reported : DEFAULT_SAMPLE_RATE;
+	return Catalog.Opus.supportsRate(reported) ? reported : DEFAULT_SAMPLE_RATE;
 }

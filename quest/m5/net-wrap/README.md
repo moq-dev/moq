@@ -15,7 +15,7 @@ Compression is not a wrapper: it moves into moq-net as a track flag
 moq-flate, so moq-flate is out of scope.
 
 Non-goals:
-- A runtime seam: libraries poll and spawn nothing ([the remaining library spawns](/quest/m4/spawn-audit.md)).
+- A runtime seam: libraries poll and spawn nothing ([the remaining library spawns](/quest/m3/spawn-audit.md)).
 - The transport seam: custom transports implement moq-net's `transport::poll` traits, including both native WebTransport backends.
 
 ## Plan
@@ -42,7 +42,7 @@ and its trait-versus-bridge comparison:
   to moq-net, not the other way around: `moq_e2ee::Error` converts into
   `moq_net::Error`.
 - **Datagrams follow the datagram types.** Datagram tracks have their own
-  producer and consumer types (`datagram::Producer::append` and `insert`,
+  producer and consumer types (`datagram::Producer::write`,
   `datagram::Consumer::poll_info` and `poll_recv`), so the traits mirror
   those types rather than stream tracks.
 - **Terminal propagation crosses the wrapper.** Finish, typed aborts (such

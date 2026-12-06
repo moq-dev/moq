@@ -174,7 +174,6 @@ export class Clock {
 	owner?: Part;
 
 	constructor(props?: SyncProps) {
-		if (props && "buffer" in props) throw new Error("Watch.Sync: `buffer` was renamed to `lookahead`");
 		this.in = {
 			delay: getter(props?.delay ?? ("auto" as Delay)),
 			lookahead: getter(props?.lookahead ?? Duration.ZERO),
@@ -562,7 +561,7 @@ export class Sync {
 		const mode = effect.get(this.in.delay);
 
 		let delay = Duration.ZERO;
-		if (mode instanceof Duration) {
+		if (Duration.is(mode)) {
 			delay = mode;
 		} else if (mode === "auto") {
 			for (const { props } of effect.get(this.#clock.parts)) {

@@ -8,7 +8,7 @@ import { Producer as GroupProducer } from "./group.ts";
 import { hooks } from "./internal.ts";
 import { Connection as LiteConnection } from "./lite/connection.ts";
 import { ALPN_03, ALPN_04, Version } from "./lite/version.ts";
-import { createMockTransportPair } from "./mock.ts";
+import { createMockTransportPair, frameJson, frameText } from "./mock.ts";
 import { Timestamp } from "./time.ts";
 import { Producer as TrackProducer } from "./track.ts";
 
@@ -18,16 +18,16 @@ test("group read handles independently replay buffered and future frames", async
 	const payload = (text: string) => ({ payload: new TextEncoder().encode(text), timestamp: Timestamp.unscaled(0n) });
 	try {
 		group.writeFrame(payload("a"));
-		expect(await first.readString()).toBe("a");
+		expect(await first.readFrame().then(frameText)).toBe("a");
 		const second = group.consume();
 		try {
 			expect(second.tryReadFrame()?.payload).toEqual(payload("a").payload);
 			group.writeFrame(payload("b"));
-			expect(await second.readString()).toBe("b");
-			expect(await first.readString()).toBe("b");
+			expect(await second.readFrame().then(frameText)).toBe("b");
+			expect(await first.readFrame().then(frameText)).toBe("b");
 			first.close();
 			group.writeFrame(payload("c"));
-			expect(await second.readString()).toBe("c");
+			expect(await second.readFrame().then(frameText)).toBe("c");
 			group.finish();
 			expect(await second.readFrame()).toBeUndefined();
 		} finally {
@@ -40,7 +40,7 @@ test("group read handles independently replay buffered and future frames", async
 });
 
 test.each(["group", "track"] as const)("%s JSON rejects an empty frame without treating it as EOF", async (kind) => {
-	const producer = new TrackProducer("json");
+	const producer = new TrackProducer("json", {});
 	const subscriber = kind === "track" ? producer.subscribe().ordered() : undefined;
 	const group = kind === "track" ? hooks.createEmpty(producer, 0n) : new GroupProducer(0n);
 	const reader = subscriber ?? group.consume();
@@ -54,9 +54,9 @@ test.each(["group", "track"] as const)("%s JSON rejects an empty frame without t
 	producer.finish();
 	producer.close();
 	try {
-		await expect(reader.readJson()).rejects.toThrow(SyntaxError);
-		for (const value of [null, false, 0, ""]) expect(await reader.readJson()).toBe(value);
-		expect(await reader.readJson()).toBeUndefined();
+		await expect(reader.readFrame().then(frameJson)).rejects.toThrow(SyntaxError);
+		for (const value of [null, false, 0, ""]) expect(await reader.readFrame().then(frameJson)).toBe(value);
+		expect(await reader.readFrame().then(frameJson)).toBeUndefined();
 	} finally {
 		reader.close();
 	}
@@ -161,7 +161,7 @@ test("zero accept timeout waits for caller cancellation and preserves its reason
 	const pending = accept({
 		transport: pair.server,
 		url: new URL("https://example.com"),
-		timeout: Duration.millis(0),
+		timeout: null,
 		signal: controller.signal,
 	}).then(
 		(value) => {

@@ -344,7 +344,7 @@ fn lite_varint_interop() {
 
 		let datagram = lite::Datagram {
 			subscribe: (1 << 40) + 1,
-			sequence: 300,
+			sequence: Some(300),
 			timestamp: (1 << 50) + 5,
 			payload: bytes::Bytes::from_static(b"x"),
 		}
@@ -402,7 +402,15 @@ fn lite_varint_interop() {
 		assert_eq!(echo.setup, setup, "{version}: SETUP");
 		assert_eq!(echo.datagram, datagram, "{version}: datagram");
 		assert_eq!(echo.track_info, track_info, "{version}: TRACK_INFO");
-		assert_eq!(echo.group, group, "{version}: group");
+		// Lite-06 receivers drop the timestamps, so JS writes the frames back with zero deltas.
+		let echoed = match version.has_group_end() {
+			true => group.clone(),
+			false => lite_group(
+				version,
+				[(Some(0), 10), (Some(0), 300), (Some(0), 20_000), (Some(0), 1)],
+			),
+		};
+		assert_eq!(echo.group, echoed, "{version}: group");
 		assert_eq!(echo.untimed_group, untimed_group, "{version}: untimed group");
 
 		match version {
@@ -706,7 +714,7 @@ fn ietf_track_status_interop() {
 		assert!(
 			matches!(
 				request::from_code(code, request::Kind::TrackStatus, version),
-				crate::Error::NotFound
+				crate::Error::Stream(crate::StreamError::NotFound)
 			),
 			"{version}: missing broadcast refused with {code}"
 		);

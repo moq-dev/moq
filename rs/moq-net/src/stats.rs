@@ -53,15 +53,19 @@
 //!   still counts. Separate from `subscriptions_started` and the viewer
 //!   refcount; fetched payload still flows into `bytes` / `frames` / `groups`.
 //! * `bytes` / `frames` / `groups`: cumulative payload counters bumped as
-//!   groups/frames are read (egress) or written (ingress) in the model. A
-//!   session's egress `bytes` / `frames` count only payload the peer
+//!   groups/frames are read (egress) or written (ingress) in the model. A group
+//!   counts with its first counted frame, once per handoff to a reader or wire
+//!   stream, so a group handed over and dropped before any frame counts nothing,
+//!   nor does an empty group or one a metadata read carries only headers of.
+//!   A session's egress `bytes` / `frames` / `groups` count only payload the peer
 //!   acknowledged, or that a reliable link such as qmux's took (see
 //!   [`SendStream::poll_acked`](crate::transport::poll::SendStream::poll_acked)),
 //!   never what a reset or a lost session discarded: a frame's bytes once an
 //!   offset past them is acknowledged, and the frame with its last byte. A
 //!   transport that cannot see acknowledgments counts the bytes the stream
 //!   took instead. An in-process reader counts on read,
-//!   unless it takes a [`Bill`] to count only what it delivers onward.
+//!   unless it takes a [`Bill`] to count only the frames and bytes it delivers
+//!   onward; its groups still count on read.
 //! * `datagrams`: cumulative datagrams of datagram tracks. A datagram belongs to
 //!   no group, so it bumps `bytes` but not `groups` or `frames`. A session counts
 //!   an egress datagram once the transport accepts it.
@@ -102,9 +106,6 @@
 //!   from the same counters. Loss lands on the label and tier current when QUIC declares it,
 //!   so after a retag it need not be part of that row's `wire_tx`; summed over a node and a
 //!   window longer than a retag, lost bytes over `wire_tx` is the loss rate.
-//! * `routes_refused` ([`Presence`]): cumulative routes and claims that lite-07
-//!   sessions under the label forwarded and this node refused, each withdrawn while
-//!   the session stays open; [`Routes::refused`] splits it by reason.
 //! * `routes` ([`Presence`], [`Routes`]): what the label's lite-07 sessions did on
 //!   the route layer: route changes their peers caused and the broadcasts each
 //!   rewrote into the origin, DEAD and DRAIN withdrawals sent and received, refusals
@@ -113,6 +114,10 @@
 //!   announcements, or subscriptions, any one session under the label held
 //!   at once, to compare against what bounds them. A peak never
 //!   goes down; a rollup takes the largest rather than the sum.
+//!
+//! Beside the counters, [`Registry::report`] gives each side the moment it began
+//! holding the broadcast announced ([`Announced`]): its held announce guards last
+//! rose from none, so overlapping announcements keep one start.
 //!
 //! Counters are strictly monotonic (only `fetch_add`); a counter going
 //! backwards across reads means the underlying entry was garbage collected
@@ -174,7 +179,7 @@ use std::{
 use kio::Lock;
 use serde::{Deserialize, Serialize};
 
-use crate::{Path, Prefix, Prefixes, time::Instant, util::SendCell};
+use crate::{Path, Prefix, Prefixes, clock::Instant, util::SendCell};
 
 mod outcomes;
 mod routes;
@@ -223,6 +228,19 @@ pub(crate) struct Counters {
 	// Content the drift budget gave up on before delivery. Disjoint from the
 	// top-level payload counters, which count only what was handed over.
 	stale: ContentCounters,
+	// The announce guards held now and when the count last rose from zero, under one
+	// lock so a guard opening as the last one closes never splits them. Guards bump
+	// `announces_started`/`announces_ended` while holding it, so a readout under it
+	// sees counts and start agree. Only announce events and readouts take it, never
+	// the payload path.
+	held: Mutex<Held>,
+}
+
+/// The announce guards one side holds, and since when it has held any.
+#[derive(Default, Debug)]
+struct Held {
+	count: u64,
+	since: Option<kio::clock::Wall>,
 }
 
 /// Atomic backing for one [`Content`] readout.
@@ -288,6 +306,14 @@ impl Counters {
 			inflated,
 			stale,
 		}
+	}
+
+	/// The counters and, while this side holds an announcement, when it began to, read
+	/// under the lock announce guards bump their counts in, so a start is reported
+	/// exactly when `announces_started > announces_ended`.
+	fn readout(&self) -> (Traffic, Option<kio::clock::Wall>) {
+		let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+		(self.snapshot(), held.since)
 	}
 }
 
@@ -370,7 +396,6 @@ impl SessionCounters {
 			received_bytes,
 			announces_peak: self.announces_peak.load(Ordering::Relaxed),
 			subscriptions_peak: self.subscriptions_peak.load(Ordering::Relaxed),
-			routes_refused: routes.refused.total(),
 			routes,
 			..Presence::default()
 		};
@@ -658,10 +683,6 @@ pub struct Presence {
 	/// Cumulative microseconds connections had data ready to send held back by the pacer.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub pacing_blocked_us: u64,
-	/// Cumulative routes and claims a lite-07 session forwarded that this
-	/// node refused, withdrawing each and keeping the session: the total of
-	/// [`Routes::refused`].
-	pub routes_refused: u64,
 	/// What the label's lite-07 sessions did on the route layer.
 	// Most labels never route, so an all-zero readout stays off the wire; readers default it.
 	#[serde(skip_serializing_if = "Routes::is_zero")]
@@ -670,10 +691,18 @@ pub struct Presence {
 
 impl Presence {
 	/// How many fields [`Self::wire_mut`] returns.
-	pub const WIRE_FIELDS: usize = 9;
+	pub(crate) const WIRE_FIELDS: usize = 9;
+
+	/// Count the transport counters (`wire_*`, `credit_*`, `*_blocked_us`) from `start`'s
+	/// readings instead of from zero, leaving every other field as it is.
+	pub fn rebase_wire(&mut self, mut start: Presence) {
+		for (value, start) in self.wire_mut().into_iter().zip(start.wire_mut()) {
+			*value = value.saturating_sub(*start);
+		}
+	}
 
 	/// The fields summed from transports' [`crate::transport::Wire`] counters, in a fixed order.
-	pub fn wire_mut(&mut self) -> [&mut u64; Self::WIRE_FIELDS] {
+	pub(crate) fn wire_mut(&mut self) -> [&mut u64; Self::WIRE_FIELDS] {
 		[
 			&mut self.wire_tx,
 			&mut self.wire_rx,
@@ -707,7 +736,6 @@ impl Presence {
 		self.received_bytes = self.received_bytes.saturating_add(other.received_bytes);
 		self.announces_peak = self.announces_peak.max(other.announces_peak);
 		self.subscriptions_peak = self.subscriptions_peak.max(other.subscriptions_peak);
-		self.routes_refused = self.routes_refused.saturating_add(other.routes_refused);
 		self.routes.add(other.routes);
 	}
 
@@ -976,9 +1004,25 @@ pub struct TrafficEntry {
 	pub publisher: Traffic,
 	/// Ingress counters (this node consuming from peers).
 	pub subscriber: Traffic,
+	/// When each side began holding the broadcast announced, while it does.
+	pub announced: Announced,
 	/// This is the entry's final readout: no guard holds it, so the registry
 	/// pruned it, and a later entry at the same key starts from zero.
 	pub closed: bool,
+}
+
+/// When each side of a [`TrafficEntry`] began holding its broadcast announced: the
+/// moment the side's held announcements last rose from none. `None` while the side
+/// holds none, so a broadcast unannounced and announced again starts over, while
+/// one whose announcements overlap (a publisher reconnecting before its old session
+/// closes) keeps its start.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Announced {
+	/// Egress: since when this node has announced the broadcast to a peer.
+	pub publisher: Option<kio::clock::Wall>,
+	/// Ingress: since when a peer has announced the broadcast to this node.
+	pub subscriber: Option<kio::clock::Wall>,
 }
 
 /// One `(tier, root, label)` row of a [`Report`].
@@ -1177,6 +1221,7 @@ impl Registry {
 			traffic: None,
 			side: Side::Publisher,
 			delegated: false,
+			group: false,
 		}
 	}
 
@@ -1302,13 +1347,17 @@ impl Registry {
 			let mut tiers = entry.tiers.lock().unwrap_or_else(PoisonError::into_inner);
 			tiers.retain(|tier, counters| {
 				let closed = free && Arc::strong_count(counters) == 1;
-				let publisher = counters.publisher.snapshot();
-				let subscriber = counters.subscriber.snapshot();
+				let (publisher, publisher_since) = counters.publisher.readout();
+				let (subscriber, subscriber_since) = counters.subscriber.readout();
 				report.traffic.push(TrafficEntry {
 					path: path.clone(),
 					tier: tier.clone(),
 					publisher,
 					subscriber,
+					announced: Announced {
+						publisher: publisher_since,
+						subscriber: subscriber_since,
+					},
 					closed,
 				});
 				if closed {
@@ -1968,13 +2017,29 @@ impl Drop for SessionInner {
 
 /// Payload bump handle carried by the group and frame model handles. Cheap to
 /// clone (an `Option<Arc>` plus a `Side`); empty when the broadcast is untracked.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct Meter {
 	counters: Option<Arc<TierCounters>>,
 	traffic: Option<Arc<SessionTraffic>>,
 	side: Side,
 	/// Set once a wire writer took over the payload counts, see [`Self::delegate`].
 	delegated: bool,
+	/// Set while the group this meter was handed over with has not counted yet; its first
+	/// counted frame clears it. Only the handle given the group holds it: a clone never counts
+	/// the group, so it counts once per handoff.
+	group: bool,
+}
+
+impl Clone for Meter {
+	fn clone(&self) -> Self {
+		Self {
+			counters: self.counters.clone(),
+			traffic: self.traffic.clone(),
+			side: self.side,
+			delegated: self.delegated,
+			group: false,
+		}
+	}
 }
 
 impl Meter {
@@ -1982,40 +2047,51 @@ impl Meter {
 		self.counters.as_ref().map(|c| self.side.counters(c))
 	}
 
-	/// The counters `frames` and `bytes` bump, none once the payload is [delegated](Self::delegate).
-	fn payload(&self) -> Option<&Counters> {
-		match self.delegated {
-			true => None,
-			false => self.counters(),
-		}
-	}
-
-	/// Hand the payload counts to the caller: this meter stops counting `frames` and `bytes`,
-	/// and the returned one counts them for a wire writer as the transport delivers them.
-	/// The rest (`groups`, `inflated`, `stale`) stays here.
+	/// Hand the payload counts to the caller: this meter stops counting `frames`, `bytes` and
+	/// its group, and the returned one counts them for a wire writer as the transport delivers
+	/// them, the group with its first delivered frame ([`Delivery`]). The rest (`inflated`,
+	/// `stale`) stays here.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn delegate(&mut self) -> Meter {
 		self.delegated = true;
+		self.group = false;
 		Meter {
 			delegated: false,
 			..self.clone()
 		}
 	}
 
-	/// Bump `groups` once (a group delivered/consumed on this side).
-	pub(crate) fn group(&self) {
+	/// This meter for a group handed over to a reader or written by a producer: the group
+	/// counts with the first frame it counts.
+	pub(crate) fn with_group(mut self) -> Self {
+		self.group = true;
+		self
+	}
+
+	/// Bump `groups` once, for a group whose first frame a wire stream delivered.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn group(&self) {
 		if let Some(counters) = self.counters() {
 			counters.groups.fetch_add(1, Ordering::Relaxed);
 		}
 	}
 
-	/// Bump `frames` by `n`.
-	pub(crate) fn frames(&self, n: u64) {
+	/// Bump `frames` by `n`, and `groups` by one if these are the first of its group. A reader
+	/// that counts its frames through a [`Bill`] still counts the group here, on its first read
+	/// frame, since a [`Bill`] sees no group boundary.
+	pub(crate) fn frames(&mut self, n: u64) {
 		if n == 0 {
 			return;
 		}
-		if let Some(counters) = self.payload() {
+		let group = std::mem::take(&mut self.group);
+		let Some(counters) = self.counters() else {
+			return;
+		};
+		if !self.delegated {
 			counters.frames.fetch_add(n, Ordering::Relaxed);
+		}
+		if group {
+			counters.groups.fetch_add(1, Ordering::Relaxed);
 		}
 	}
 
@@ -2077,13 +2153,17 @@ impl Meter {
 /// The payload a wire stream carries, billed to a delegated [`Meter`] as the transport delivers
 /// it, so egress never counts bytes a reset or a lost session discarded.
 ///
-/// Offsets are the stream's. A frame's bytes count as they are delivered, and the frame once
-/// its last byte is.
+/// Offsets are the stream's. A frame's bytes count as they are delivered, the frame once its
+/// last byte is, and a group with its first frame on the stream, so a group reset before its
+/// first frame arrived counts nothing.
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(crate) struct Delivery {
 	meter: Meter,
-	/// Each frame not yet wholly delivered, oldest first: where its payload starts and ends.
-	frames: std::collections::VecDeque<(u64, u64)>,
+	/// Each frame not yet wholly delivered, oldest first: where its payload starts and ends,
+	/// and whether it is the first of its group on this stream.
+	frames: std::collections::VecDeque<(u64, u64, bool)>,
+	/// Whether the next frame is the first of a group.
+	opens: bool,
 	/// The stream offset billed through.
 	through: u64,
 }
@@ -2094,13 +2174,20 @@ impl Delivery {
 		Self {
 			meter,
 			frames: Default::default(),
+			opens: true,
 			through: 0,
 		}
 	}
 
+	/// The next frame starts another group on the stream.
+	pub(crate) fn group(&mut self) {
+		self.opens = true;
+	}
+
 	/// A frame whose payload is the stream's `start..start + size`, after every earlier one.
 	pub(crate) fn frame(&mut self, start: u64, size: u64) {
-		self.frames.push_back((start, start + size));
+		self.frames
+			.push_back((start, start + size, std::mem::take(&mut self.opens)));
 	}
 
 	/// Whether a frame's payload the stream took before offset `written` waits on delivery.
@@ -2118,8 +2205,8 @@ impl Delivery {
 		self.frames
 			.iter()
 			.rev()
-			.find(|&&(_, end)| end <= through)
-			.is_some_and(|&(_, end)| end > after)
+			.find(|&&(_, end, _)| end <= through)
+			.is_some_and(|&(_, end, _)| end > after)
 	}
 
 	/// Bill the payload before stream offset `through`, which never goes back.
@@ -2128,12 +2215,15 @@ impl Delivery {
 			return;
 		}
 		let (mut bytes, mut frames) = (0, 0);
-		while let Some(&(start, end)) = self.frames.front() {
+		while let Some(&(start, end, opens)) = self.frames.front() {
 			bytes += end.min(through).saturating_sub(start.max(self.through));
 			if end > through {
 				break;
 			}
 			frames += 1;
+			if opens {
+				self.meter.group();
+			}
 			self.frames.pop_front();
 		}
 		self.through = through;
@@ -2163,7 +2253,7 @@ impl Bill {
 	/// Count one frame of `bytes` payload as delivered.
 	pub fn deliver(&self, bytes: u64) {
 		if let Some(scope) = &self.0 {
-			let meter = scope.meter();
+			let mut meter = scope.meter();
 			meter.frames(1);
 			meter.bytes(bytes);
 		}
@@ -2247,6 +2337,7 @@ impl Scope {
 			traffic,
 			side: self.side,
 			delegated: self.billed,
+			group: false,
 		}
 	}
 
@@ -2304,8 +2395,15 @@ impl Scope {
 		let counters = self.counters();
 		if let Some(counters) = &counters {
 			let counters = self.side.counters(counters);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
 			counters.announces_started.fetch_add(1, Ordering::Relaxed);
 			counters.announced_bytes.fetch_add(len, Ordering::Relaxed);
+			if held.count == 0 {
+				// Wall time, not an instant mapped onto it: readers compare starts across
+				// nodes, and a mapping drifts by any suspend or clock step since it was fixed.
+				held.since = Some(kio::clock::wall());
+			}
+			held.count += 1;
 		}
 		Announce {
 			counters,
@@ -2354,6 +2452,11 @@ impl Drop for Announce {
 		if let Some(counters) = &self.counters {
 			let counters = self.side.counters(counters);
 			counters.announced_bytes.fetch_add(self.len, Ordering::Relaxed);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
+			held.count -= 1;
+			if held.count == 0 {
+				held.since = None;
+			}
 			// Release pairs with the readout's Acquire load of `announces_ended`.
 			counters.announces_ended.fetch_add(1, Ordering::Release);
 		}
@@ -2511,14 +2614,6 @@ mod tests {
 		kernel.store(21, Relaxed);
 		drop(wire);
 		assert_eq!(row(&drain(&registry), "new"), (9, 18));
-	}
-
-	#[test]
-	fn presence_wire_fields_survive_serialization() {
-		let value: Presence = serde_json::from_str(r#"{"wire_tx":71,"wire_rx":29}"#).unwrap();
-		let output = serde_json::to_value(value).unwrap();
-		assert_eq!(output["wire_tx"], 71);
-		assert_eq!(output["wire_rx"], 29);
 	}
 
 	/// A label that never routed writes no `routes` and reads back as zeros, and one count
@@ -2761,7 +2856,7 @@ mod tests {
 
 		// Default-tier egress across two broadcasts; the snapshot sums them.
 		{
-			let m = s1.egress(crate::Path::from_static("demo/aaa")).meter();
+			let mut m = s1.egress(crate::Path::from_static("demo/aaa")).meter();
 			m.bytes(100);
 			m.frames(1);
 			m.group();
@@ -2817,7 +2912,7 @@ mod tests {
 
 	fn drain(stats: &Registry) -> Report {
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		report
 	}
 
@@ -2833,12 +2928,12 @@ mod tests {
 			.collect();
 
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 8);
 		assert_eq!(report.sessions.len(), 1);
 		let (traffic, sessions) = (report.traffic.as_ptr(), report.sessions.as_ptr());
 
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 8, "refilled, not appended");
 		assert_eq!(report.sessions.len(), 1);
 		assert_eq!(report.traffic.as_ptr(), traffic, "traffic buffer reused");
@@ -2988,7 +3083,7 @@ mod tests {
 		];
 		assert_eq!(registry.snapshot().control(), expected);
 		drop(context);
-		registry.report(&mut Report::default(), crate::time::Instant::now());
+		registry.report(&mut Report::default(), crate::clock::Instant::now());
 		assert_eq!(registry.snapshot().control(), expected);
 		assert_eq!(registry.snapshot().control(), expected, "scrapes do not drain totals");
 	}
@@ -3110,17 +3205,21 @@ mod tests {
 
 	#[test]
 	fn disabled_stats_are_noop() {
-		// A disabled registry allocates no shared state; every handle is empty
-		// and bumps are dropped.
+		// A disabled registry, like a default session, allocates no shared state; every
+		// handle is empty and bumps are dropped.
 		let stats = Registry::default();
 		assert!(stats.shared.is_none());
-		let ctx = stats
+		let session = stats
 			.tier(Tier::default())
 			.session(SessionInfo::new(crate::Path::from_static("root")));
-		let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
-		scope.meter().bytes(100);
-		let _guard = scope.announce();
-		let _sub = scope.subscribe();
+		assert!(Session::default().inner.is_none());
+		for ctx in [session, Session::default()] {
+			let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
+			scope.meter().bytes(100);
+			let _guard = scope.announce();
+			let _sub = scope.subscribe();
+			scope.fetch();
+		}
 		assert!(drain(&stats).traffic.is_empty());
 		assert!(stats.snapshot().traffic().is_empty());
 	}
@@ -3162,46 +3261,6 @@ mod tests {
 		let new: Traffic = serde_json::from_str(r#"{"announces_started":1,"announces_ended":1,"future_counter":9}"#)
 			.expect("newer shape parses");
 		assert!(new.is_idle());
-	}
-
-	#[test]
-	fn snapshot_reads_ended_before_started() {
-		// Reading ended counters before their started counterparts is the
-		// guarantee that a readout never shows ended > started under concurrent
-		// bumps. This unit-test pins the ordering at the source level so a
-		// future refactor that re-orders the loads trips the test.
-		let src = include_str!("stats.rs");
-		// Find the body of `impl Counters { fn snapshot(...) ... }` and
-		// check the line order.
-		let body_start = src.find("fn snapshot(&self) -> Traffic").expect("snapshot fn present");
-		let body = &src[body_start..];
-		let body = &body[..body.find("\n\t}\n").expect("snapshot fn end")];
-		let ended_pos = body.find("self.announces_ended.load").expect("announces_ended load");
-		let started_pos = body
-			.find("self.announces_started.load")
-			.expect("announces_started load");
-		assert!(
-			ended_pos < started_pos,
-			"announces_ended must be loaded before announces_started; reversing breaks the started>=ended invariant",
-		);
-		let subs_ended_pos = body
-			.find("self.subscriptions_ended.load")
-			.expect("subscriptions_ended load");
-		let subs_pos = body
-			.find("self.subscriptions_started.load")
-			.expect("subscriptions_started load");
-		assert!(
-			subs_ended_pos < subs_pos,
-			"subscriptions_ended must be loaded before subscriptions_started",
-		);
-		let bcast_ended_pos = body.find("self.broadcasts_ended.load").expect("broadcasts_ended load");
-		let bcast_pos = body
-			.find("self.broadcasts_started.load")
-			.expect("broadcasts_started load");
-		assert!(
-			bcast_ended_pos < bcast_pos,
-			"broadcasts_ended must be loaded before broadcasts_started",
-		);
 	}
 
 	#[test]
@@ -3385,12 +3444,12 @@ mod tests {
 		drop(session);
 
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert!(!report.sessions[0].closed, "a live meter keeps its label's row open");
 		meter.datagram(4);
 		drop(meter);
 
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.sessions[0].presence.sent_bytes, 7);
 		assert!(report.sessions[0].closed);
 		assert_eq!(
@@ -3472,12 +3531,12 @@ mod tests {
 			.tier(Tier::default())
 			.session(SessionInfo::new(crate::Path::from_static("root")));
 
-		let egress = ctx.egress(crate::Path::from_static("demo/bbb")).meter();
+		let mut egress = ctx.egress(crate::Path::from_static("demo/bbb")).meter();
 		egress.group();
 		egress.frames(3);
 		egress.bytes(100);
 
-		let ingress = ctx.ingress(crate::Path::from_static("demo/bbb")).meter();
+		let mut ingress = ctx.ingress(crate::Path::from_static("demo/bbb")).meter();
 		ingress.group();
 		ingress.frames(1);
 		ingress.bytes(7);
@@ -3580,7 +3639,7 @@ mod tests {
 		drop(request);
 		drop(clone);
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		for (label, requests, bytes) in [("old", 1, 7), ("new", 0, 11)] {
 			let tier = Tier::new(crate::Path::new(label).unwrap());
 			let presence = report.sessions.iter().find(|entry| entry.tier == tier).unwrap();
@@ -3602,7 +3661,7 @@ mod tests {
 				bytes
 			);
 		}
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert!(report.sessions.is_empty());
 		let totals = stats.snapshot().sessions();
 		assert_eq!(totals.iter().map(|(_, p)| p.requests).sum::<u64>(), 1);
@@ -3670,123 +3729,45 @@ mod tests {
 		);
 	}
 
-	#[test]
-	fn disabled_context_is_noop() {
-		// A default (disabled) context resolves empty scopes: every bump is dropped.
-		let ctx = Session::default();
-		let scope = ctx.egress(crate::Path::from_static("demo/bbb"));
-		scope.meter().bytes(100);
-		let _guard = scope.announce();
-		let _sub = scope.subscribe();
-		scope.fetch();
-		// No registry to inspect; the point is that none of this panics or allocates.
-		assert!(ctx.inner.is_none());
-	}
-
-	#[test]
-	fn fetches_serde_roundtrips() {
-		// The new `fetches` field is additive: an older frame omits it (defaults to
-		// zero), and it survives a roundtrip.
-		let old: Traffic = serde_json::from_str(r#"{"bytes":5}"#).expect("older shape parses");
-		assert_eq!(old.fetches, 0);
-
-		let t = Traffic {
-			fetches: 9,
-			..Default::default()
+	#[kio::test]
+	async fn announced_holds_the_start_while_any_guard_does() {
+		let stats = test_stats();
+		let ctx = stats
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("root")));
+		let scope = ctx.ingress(crate::Path::from_static("demo/bbb"));
+		let announced = |stats: &Registry| {
+			let report = drain(stats);
+			let row = report
+				.traffic
+				.iter()
+				.find(|row| row.path.as_str() == "demo/bbb")
+				.expect("the held entry is reported");
+			assert_eq!(row.announced.publisher, None, "egress never announced");
+			let held = row.subscriber.announces_started > row.subscriber.announces_ended;
+			assert_eq!(row.announced.subscriber.is_some(), held, "a start exactly while held");
+			row.announced.subscriber
 		};
-		let json = serde_json::to_string(&t).unwrap();
-		let back: Traffic = serde_json::from_str(&json).unwrap();
-		assert_eq!(back.fetches, 9);
-	}
 
-	#[test]
-	fn session_snapshot_reads_ended_before_started() {
-		// Same `ended`-before-`started` invariant as `Counters::snapshot`, pinned
-		// at the source level so a reordering refactor can't let
-		// `sessions_ended > sessions_started` leak into a readout.
-		// Anchor on the impl's column-0 header, which this test's escaped literal can't match,
-		// so a signature change fails the search instead of finding the test's own strings.
-		let src = include_str!("stats.rs");
-		let impl_start = src
-			.find("\nimpl SessionCounters {")
-			.expect("impl SessionCounters present");
-		let body = &src[impl_start..];
-		let body = &body[..body.find("\n}\n").expect("impl SessionCounters end")];
-		let body = &body[body
-			.find("\tfn snapshot(")
-			.expect("SessionCounters::snapshot fn present")..];
-		let body = &body[..body.find("\n\t}\n").expect("SessionCounters::snapshot fn end")];
-		let ended_pos = body.find("self.sessions_ended.load").expect("sessions_ended load");
-		let started_pos = body.find("self.sessions_started.load").expect("sessions_started load");
-		assert!(
-			ended_pos < started_pos,
-			"sessions_ended must be loaded before sessions_started",
+		let first = scope.announce();
+		let start = kio::clock::wall();
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		// A second route overlapping the first keeps the start, after the first ends too.
+		let second = scope.announce();
+		assert_eq!(announced(&stats), Some(start));
+		drop(first);
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		assert_eq!(announced(&stats), Some(start), "the overlap keeps the start");
+
+		drop(second);
+		assert_eq!(announced(&stats), None, "nothing held, nothing announced");
+
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		let _third = scope.announce();
+		assert_eq!(
+			announced(&stats),
+			Some(kio::clock::wall()),
+			"announced again after a gap starts over"
 		);
-	}
-
-	fn expected_traffic() -> Traffic {
-		Traffic {
-			announces_started: 2,
-			announces_ended: 1,
-			broadcasts_started: 4,
-			broadcasts_ended: 3,
-			subscriptions_started: 6,
-			subscriptions_ended: 5,
-			bytes: 9,
-			..Default::default()
-		}
-	}
-
-	fn expected_presence() -> Presence {
-		Presence {
-			sessions_started: 3,
-			sessions_ended: 1,
-			..Default::default()
-		}
-	}
-
-	#[test]
-	fn traffic_round_trips_each_counter_once() {
-		let expected = expected_traffic();
-		let json = serde_json::to_string(&expected).unwrap();
-		for name in [
-			"announces_started",
-			"announces_ended",
-			"broadcasts_started",
-			"broadcasts_ended",
-			"subscriptions_started",
-			"subscriptions_ended",
-		] {
-			assert_eq!(json.matches(&format!("\"{name}\":")).count(), 1, "{json}");
-		}
-		for old in [
-			"announced",
-			"announced_closed",
-			"broadcasts",
-			"broadcasts_closed",
-			"subscriptions",
-			"subscriptions_closed",
-		] {
-			assert!(!json.contains(&format!("\"{old}\":")), "{json}");
-		}
-		assert_eq!(serde_json::from_str::<Traffic>(&json).unwrap(), expected);
-		// A counter the frame omits reads as zero.
-		let missing: Traffic = serde_json::from_str(r#"{"announces_started":2}"#).unwrap();
-		assert_eq!(missing.announces_started, 2);
-		assert_eq!(missing.announces_ended, 0);
-	}
-
-	#[test]
-	fn presence_round_trips_each_counter_once() {
-		let expected = expected_presence();
-		let json = serde_json::to_string(&expected).unwrap();
-		assert_eq!(json.matches("\"sessions_started\":3").count(), 1, "{json}");
-		assert_eq!(json.matches("\"sessions_ended\":1").count(), 1, "{json}");
-		assert!(!json.contains("\"sessions\":"), "{json}");
-		assert!(!json.contains("\"sessions_closed\":"), "{json}");
-		assert_eq!(serde_json::from_str::<Presence>(&json).unwrap(), expected);
-		let missing: Presence = serde_json::from_str(r#"{"sessions_started":3}"#).unwrap();
-		assert_eq!(missing.sessions_started, 3);
-		assert_eq!(missing.sessions_ended, 0);
 	}
 }

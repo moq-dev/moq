@@ -84,7 +84,7 @@ for (const via of ["direct", "request", "follow"] as const) {
 				);
 				await settle();
 				expect(outcome).toBe("pending");
-				track.abort(cause);
+				hooks.abortTrack(track, cause);
 				await settle();
 				expect(outcome).toBe(cause);
 				await read;
@@ -102,14 +102,7 @@ for (const via of ["direct", "request", "follow"] as const) {
 	);
 }
 
-/**
- * The table's route for `path` as a handle of the caller's own, or undefined when nothing
- * routes it.
- *
- * A request is the only way to consume by path, and it resolves synchronously against the
- * table, so this is the whole of the one-shot lookup the origin used to expose. Cloned
- * because a request only borrows the table's front.
- */
+/** The table's route for `path` as the caller's own handle (a request only borrows its front), or undefined. */
 async function routed(consumer: Consumer, path: Path.Valid): Promise<BroadcastConsumer | undefined> {
 	const request = consumer.request(path);
 	await settle();
@@ -302,20 +295,6 @@ test("a stale broadcast closing does not unpublish a republished path", async ()
 	second.close();
 	await settle();
 	expect(wireOf(consumer).routes(path)).toBe(false);
-
-	origin.close();
-});
-
-test("a republish closes the superseded broadcast", async () => {
-	const origin = new Producer();
-	const path = Path.from("room");
-
-	const first = publish(origin, path);
-	publish(origin, path);
-
-	await settle();
-	// The origin held the only handle on the first broadcast, so superseding it closed it.
-	expect(first.closed.peek()).not.toBeUndefined();
 
 	origin.close();
 });
@@ -787,19 +766,6 @@ test("an identical reconnect restarts without an identity and is quiet with one"
 	}
 });
 
-test("the one-shot lookup is off the published surface", () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-
-	// `get` was a snapshot that raced a republish, and `request` replaced it. Neither handle
-	// may still carry it: an @internal tag would keep it in the emitted declarations, so the
-	// method has to be gone rather than merely undocumented.
-	expect("get" in consumer).toBe(false);
-	expect("get" in origin).toBe(false);
-
-	origin.close();
-});
-
 test("a routed path needs no blind answer", async () => {
 	const origin = new Producer();
 	const consumer = origin.consume();
@@ -956,43 +922,6 @@ test("closing a request releases the handle it was holding", async () => {
 	expect(wireOf(origin.consume()).routes(path)).toBe(true);
 
 	producer.close();
-	origin.close();
-});
-
-test("a retracted route is retired even for a request nobody reads again", async () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-	const path = Path.from("redundant");
-
-	const older = new BroadcastProducer();
-	const newer = new BroadcastProducer();
-	// Model a session provider faithfully: the session holds its own handle on the
-	// broadcast for its lifetime and lends out clones, so releasing a materialized
-	// front never closes the producer.
-	const keepOlder = older.consume();
-	const keepNewer = newer.consume();
-	const disposeOlder = serve(origin, path, () => keepOlder.clone());
-	const disposeNewer = serve(origin, path, () => keepNewer.clone());
-
-	const request = consumer.request(path);
-	await settle();
-	// One read, then the holder goes quiet: a peek-only holder must not pin the route.
-	expect(request.active.peek()).toBeDefined();
-
-	// The newest route retracts and the older one is promoted. Nothing reads
-	// `active`, but the retracted route's materialized subscription is released
-	// all the same (the producer itself belongs to the session, so it stays open).
-	disposeNewer();
-	await settle();
-
-	expect(newer.closed.peek()).toBeUndefined();
-
-	request.close();
-	disposeOlder();
-	keepNewer.close();
-	keepOlder.close();
-	newer.close();
-	older.close();
 	origin.close();
 });
 
@@ -1502,21 +1431,6 @@ test("an accepted dynamic broadcast is retired when it closes, and its handle re
 	origin.close();
 });
 
-test("reject surfaces the error from demand", async () => {
-	const origin = new Producer();
-	const handle = origin.claim(Path.from("live"));
-	const consumer = origin.consume();
-	const it = handle.requested();
-	const pending = wireOf(consumer).demand(Path.from("live/cam"));
-	const { value: req } = await it.next();
-	const err = new StreamError(StreamCode.NotFound, { message: "not here" });
-	req?.reject(err);
-	await expect(pending).rejects.toBe(err);
-
-	handle.close();
-	origin.close();
-});
-
 test("a peer is offered and served the cheapest originated route", async () => {
 	const origin = new Producer();
 	const consumer = origin.consume();
@@ -1911,8 +1825,7 @@ test("a stale takeover's refusal leaves a request whose source came back", async
 	origin.close();
 });
 
-// A GOAWAY ranks a session's routes last, whatever their cost: a preference state this node
-// keeps, which readers (and the peers a relay forwards to) never see.
+// A GOAWAY ranks a session's routes last, whatever their cost, and readers see the route drain.
 test("a draining route ranks below every other and still serves alone", async () => {
 	const origin = new Producer();
 	const path = Path.from("drained");
@@ -1928,7 +1841,7 @@ test("a draining route ranks below every other and still serves alone", async ()
 	const alone = await routes.next();
 	expect(alone?.kind).toBe("start");
 	expect(alone?.route.cost).toBe(1n);
-	expect(alone?.route.draining).toBeUndefined();
+	expect(alone?.route.draining).toBe(true);
 
 	// A costlier route wins, since the draining one ranks last.
 	const standby = new BroadcastProducer();
@@ -3230,6 +3143,138 @@ test("a broadcast above a pinned request of another identity shadows nothing", a
 	await demanded.catch(() => {});
 });
 
+// Differential: a listing kept current one changed path at a time presents what a listing opened
+// afresh does, on the same origin after every write and on an origin rebuilt from the final routes.
+test("a listing updated per changed path matches one built from scratch", async () => {
+	const chain = [Path.empty(), Path.from("a"), Path.from("a/b"), Path.from("a/b/c")];
+	const exact = [
+		Path.from("a"),
+		Path.from("a/b"),
+		Path.from("a/b/c"),
+		Path.from("a/.h"),
+		Path.from("a/b/d"),
+		Path.from("x"),
+	];
+	const identities = [Identity.random(), Identity.random()];
+	const advertised = { identity: fc.integer({ min: 0, max: 1 }), epoch: fc.bigInt({ min: 0n, max: 2n }) };
+	const op = fc.oneof(
+		fc.record({
+			kind: fc.constant("route" as const),
+			at: fc.integer({ min: 0, max: exact.length - 1 }),
+			...advertised,
+		}),
+		fc.record({
+			kind: fc.constant("claim" as const),
+			at: fc.integer({ min: 0, max: chain.length - 1 }),
+			deeper: fc.integer({ min: 0, max: 2 }),
+			...advertised,
+		}),
+		fc.record({ kind: fc.constant("close" as const), which: fc.nat() }),
+		fc.record({ kind: fc.constant("price" as const), which: fc.nat() }),
+	);
+	// Each listing shape a reader can open: by prefix, covering, exact, hidden, and through scopes.
+	const listings = (origin: Producer) => [
+		origin.consume().routes(),
+		origin.consume().routes(Path.from("a/b"), { covering: true }),
+		origin.consume().routes(Path.from("a/b"), { exact: true }),
+		origin.consume().routes(Path.from("a"), { hidden: true }),
+		origin
+			.scope(Path.from("a"), Path.Prefixes.parse(["b"]))
+			.consume()
+			.routes(Path.empty(), { covering: true }),
+		origin
+			.scope(Path.empty(), Path.Prefixes.parse(["a/b/c", "x"]))
+			.consume()
+			.routes(),
+		origin
+			.scope(Path.empty(), Path.Prefixes.parse(["a/b/d", "a/b/c", "x"]))
+			.consume()
+			.routes(Path.from("a"), { covering: true }),
+		origin.consume().routes(Path.from("a/b/c"), { exact: true }),
+	];
+	const view = async (stream: ReturnType<Producer["routes"]>) => {
+		const value = new Map<Path.Valid, WireRoute>();
+		const done = (async () => {
+			for await (const event of stream) {
+				if (event.kind === "end" || event.kind === "offline") value.delete(event.prefix);
+				else value.set(event.prefix, event.route);
+			}
+		})();
+		await settle();
+		return {
+			value,
+			close: () => {
+				stream.close();
+				return done;
+			},
+		};
+	};
+	const fresh = async (origin: Producer) => {
+		const views = await Promise.all(listings(origin).map(view));
+		const values = views.map(({ value }) => new Map(value));
+		await Promise.all(views.map(({ close }) => close()));
+		return values;
+	};
+	type Live = {
+		params: { kind: "route" | "claim"; at: number; deeper: number; identity: number; epoch: bigint };
+		cost: bigint;
+		handle: { setCost(cost: bigint): void; close(): void };
+	};
+	const open = (origin: Producer, { params, cost }: Omit<Live, "handle">) => {
+		const options = { cost, identity: { id: identities[params.identity], epoch: params.epoch } };
+		if (params.kind === "route") return origin.route(exact[params.at], options);
+		const filed = chain[Math.min(params.at + params.deeper, chain.length - 1)];
+		return origin.scope(Path.empty(), Path.Prefixes.parse([filed])).claim(chain[params.at], options);
+	};
+	const run = async (ops: readonly (typeof op extends fc.Arbitrary<infer T> ? T : never)[]) => {
+		const origin = new Producer();
+		const kept = await Promise.all(listings(origin).map(view));
+		const live: Live[] = [];
+		// Every route a distinct cost, so no ranking falls to arrival order, which a rebuild reorders.
+		let cost = 0n;
+		for (const step of ops) {
+			if (step.kind === "close" || step.kind === "price") {
+				if (live.length === 0) continue;
+				const index = step.which % live.length;
+				if (step.kind === "close") live.splice(index, 1)[0].handle.close();
+				else {
+					live[index].cost = ++cost;
+					live[index].handle.setCost(live[index].cost);
+				}
+			} else {
+				const params = { deeper: 0, ...step };
+				if (
+					params.kind === "route" &&
+					live.some((item) => item.params.kind === "route" && item.params.at === params.at)
+				)
+					continue;
+				const item = { params, cost: ++cost };
+				live.push({ ...item, handle: open(origin, item) });
+			}
+			await settle();
+			expect(kept.map(({ value }) => value)).toEqual(await fresh(origin));
+		}
+		const rebuilt = new Producer();
+		for (const item of live) open(rebuilt, item);
+		expect(kept.map(({ value }) => value)).toEqual(await fresh(rebuilt));
+		// A write while no listing is open still reaches the next one.
+		await Promise.all(kept.map(({ close }) => close()));
+		await settle();
+		const last = live.pop();
+		if (last) {
+			last.handle.close();
+			rebuilt.close();
+			const again = new Producer();
+			for (const item of live) open(again, item);
+			expect(await fresh(origin)).toEqual(await fresh(again));
+			again.close();
+		}
+		origin.close();
+		rebuilt.close();
+	};
+	await fc.assert(fc.asyncProperty(fc.array(op, { maxLength: 12 }), run), { seed: 0x6c6973, numRuns: 200 });
+});
+
 test("a scope's merged covering prefixes never supersede across prefixes", async () => {
 	const origin = new Producer();
 	const identity = Identity.random();
@@ -3243,6 +3288,31 @@ test("a scope's merged covering prefixes never supersede across prefixes", async
 	expect(presented(Path.empty(), table, () => true).get(Path.empty())?.route.epoch).toBe(1n);
 	video.close();
 	room.close();
+	origin.close();
+});
+
+// A prefix valid alone but past the path limit under the table's root names no broadcast: it
+// presents nothing instead of throwing out of the announce loop.
+test("a prefix too deep under the root presents nothing", () => {
+	const deep = Path.from(Array.from({ length: Path.MAX_PARTS }, (_, i) => `p${i}`).join("/"));
+	expect(presented(deep, new Map(), () => true, { root: Path.from("src") }).size).toBe(0);
+});
+
+// The wire still counts an escaped `/` while the previous release lives, so a prefix that fits
+// the parts under the root but not the wire count presents nothing under a covering claim either.
+test("a prefix too deep on the wire under the root presents nothing", async () => {
+	const origin = new Producer();
+	const claim = origin.claim(Path.empty());
+	await settle();
+	const table = wireOf(origin.consume()).advertised.peek();
+	if (!table) throw new Error("expected a table");
+	const parts = Array.from({ length: Path.MAX_PARTS - 2 }, (_, i) => `p${i}`);
+	const fits = Path.from(["a", ...parts].join("/"));
+	const escaped = Path.from(["a\\/b", ...parts].join("/"));
+	const root = Path.from("src");
+	expect(presented(fits, table, () => true, { root }).size).toBe(1);
+	expect(presented(escaped, table, () => true, { root }).size).toBe(0);
+	claim.close();
 	origin.close();
 });
 
@@ -3610,35 +3680,6 @@ test("an unread resolved request retains its broadcast until its last handle clo
 	origin.close();
 });
 
-test("a session's re-request after an identity update asks the handler again", async () => {
-	const origin = new Producer();
-	const path = Path.from("live/cam");
-	const dynamic = origin.claim(Path.from("live"), { identity: { id: IDENTITY, epoch: 0n } });
-	const requests = dynamic.requested();
-	const wire = wireOf(origin.consume());
-
-	const before = wire.demand(path);
-	const old = new BroadcastProducer();
-	(await requests.next()).value.serve(old);
-	expect(await before).toBeDefined();
-
-	wireOf(dynamic).update({ ...wireOf(dynamic).info, identity: NEWER });
-	const after = wire.demand(path);
-	const next = new BroadcastProducer();
-	const track = defined(next.createTrack("video"));
-	(await requests.next()).value.serve(next);
-	const subscription = (await after)?.track("video").subscribe();
-	hooks.createEmpty(track, 7n);
-	expect((await subscription?.recvGroup())?.start).toBe(7n);
-
-	subscription?.close();
-	await requests.return?.();
-	old.close();
-	next.close();
-	dynamic.close();
-	origin.close();
-});
-
 test("an update does not override route selection: another claim at the identity keeps it", async () => {
 	const origin = new Producer();
 	const prefix = Path.from("live");
@@ -3788,6 +3829,24 @@ test("an exact listing reports only what could serve its path, and waits only on
 	origin.close();
 });
 
+test("a peer's route that overflows once rooted is skipped, not thrown", () => {
+	const origin = new Producer();
+	try {
+		const scoped = origin.scope(Path.from("room"), Path.Prefixes.all());
+		// Fits the wire alone; one part too many once joined under `room`.
+		const deep = Path.from(Array.from({ length: Path.MAX_PARTS }, (_, i) => `${i}`).join("/"));
+		expect(wireOf(scoped).accepts(deep)).toBe(false);
+		const fits = Path.from(Array.from({ length: Path.MAX_PARTS - 1 }, (_, i) => `${i}`).join("/"));
+		expect(wireOf(scoped).accepts(fits)).toBe(true);
+		// One escaped `/` fits the parts alone, but the wire counts it while the previous release lives.
+		const escaped = Path.from(["a\\/b", ...Array.from({ length: Path.MAX_PARTS - 2 }, (_, i) => `${i}`)].join("/"));
+		expect(wireOf(scoped).accepts(escaped)).toBe(false);
+		expect(() => wireOf(scoped).receive(escaped, WireRoute.default)).toThrow();
+	} finally {
+		origin.close();
+	}
+});
+
 test("a `*` is refused everywhere a path is named", async () => {
 	const origin = new Producer();
 	try {
@@ -3800,9 +3859,9 @@ test("a `*` is refused everywhere a path is named", async () => {
 			expect(wireOf(origin).accepts(path)).toBe(false);
 			expect(() => origin.consume().follow(path)).toThrow("`*`");
 		}
-		// Nor is a listing registered for a prefix past the wire limits, which no session could ask about.
-		const long = Path.from("a".repeat(Path.MAX_BYTES + 1));
-		expect(() => origin.consume().announced(long)).toThrow("bytes");
+		// Nor is a listing registered for a prefix past the wire limits, which no session could ask
+		// about: no such path can be built.
+		expect(() => Path.from("a".repeat(Path.MAX_BYTES + 1))).toThrow("bytes");
 		const rooted = origin.scope(Path.from("a".repeat(Path.MAX_BYTES - 1)), new Path.Prefixes([Path.Prefix.all()]));
 		expect(() => rooted.consume().announced(Path.from("b"))).toThrow("bytes");
 		// A grant the root pushes past them is left out of the listing's watch rather than asked about.

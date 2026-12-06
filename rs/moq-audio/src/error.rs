@@ -87,3 +87,14 @@ pub enum Error {
 	#[error(transparent)]
 	TimeOverflow(#[from] moq_net::TimeOverflow),
 }
+
+impl Error {
+	/// A subscription's failure, keeping a transport error as [`Error::Net`] as a direct
+	/// subscription reports it.
+	pub(crate) fn from_mux(err: moq_mux::Error) -> Self {
+		match err {
+			moq_mux::Error::Moq(err) => Self::Net(err),
+			err => Self::Mux(err),
+		}
+	}
+}

@@ -9,7 +9,7 @@ import * as datagram from "./datagram.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import type * as Identity from "./identity.ts";
-import { hooks } from "./internal.ts";
+import { holeError, hooks } from "./internal.ts";
 import { Listing, listTracks, makeLister, type Tracks } from "./listing.ts";
 import * as Meta from "./meta.ts";
 import * as Path from "./path.ts";
@@ -19,7 +19,7 @@ import { untilAborted } from "./util/abort.ts";
 import { checkName } from "./util/utf8.ts";
 import { type Broadcast, type Produced, registerWire, trackMetaOf, trackOf, wireOf } from "./wire.ts";
 
-export { type Listed, Tracks, type TracksEvent } from "./listing.ts";
+export { type Kind, type Listed, Tracks, type TracksEvent } from "./listing.ts";
 
 let stampProducer: (producer: Producer, path: Path.Valid) => void;
 
@@ -70,7 +70,7 @@ class BroadcastState {
 
 // A new track of the broadcast, caching into its pool: its metadata copy when `meta`.
 function createProducer(state: BroadcastState, name: string, meta = false): track.Producer {
-	const producer = new track.Producer(name);
+	const producer = hooks.pendingTrack(name);
 	hooks.poolTrack(producer, state.pool);
 	if (meta) hooks.metaTrack(producer);
 	return producer;
@@ -107,7 +107,7 @@ function createDatagrams(
 	} else {
 		const existing = state.datagrams.get(name);
 		if (existing?.closed.peek() === undefined && existing) return undefined;
-		producer = new datagram.Producer(name).accept(info);
+		producer = new datagram.Producer(name, info);
 		state.datagrams.set(name, producer);
 		void producer.closed.then(() => {
 			if (state.datagrams.get(name) === producer) state.datagrams.delete(name);
@@ -117,7 +117,7 @@ function createDatagrams(
 		const accepted = hooks.datagramInfo(producer);
 		if (!accepted) throw new Error("datagram track has not been accepted");
 		state.listing.listDatagrams(producer, accepted);
-		void producer.closed.then(() => state.listing.unlistOwn(producer, true));
+		hooks.onDatagramsEnd(producer, (finished) => state.listing.unlistOwn(producer, "datagrams", finished));
 	}
 	return producer;
 }
@@ -126,10 +126,10 @@ function datagrams(state: BroadcastState, name: string): datagram.Consumer {
 	if (state.closed.peek() !== undefined) throw new Error("broadcast is closed");
 	const existing = liveDatagrams(state, name);
 	if (existing) return existing;
-	const producer = new datagram.Producer(name);
+	const producer = hooks.pendingDatagrams(name);
 	const consumer = producer.consume();
 	if (!state.datagramServed) {
-		producer.abort(new NotFound(`datagram track ${name}`));
+		hooks.abortDatagrams(producer, new NotFound(`datagram track ${name}`));
 		return consumer;
 	}
 	const request = hooks.datagramRequest(producer, state.datagramPending);
@@ -254,7 +254,7 @@ function logical(state: BroadcastState, name: string, meta = false): { producer:
 	if (!state.served) {
 		// Answer through the track rather than throwing, so a peer's subscribe is refused with
 		// the code instead of an unhandled error.
-		producer.abort(new NotFound(`track ${name}`));
+		hooks.abortTrack(producer, new NotFound(`track ${name}`));
 		return { producer, requested: false };
 	}
 
@@ -331,9 +331,9 @@ function largest(state: BroadcastState, name: string, meta = false, timescale?: 
 // Fetch one group as a one-range subscription: the cached group at once, or else one the track's
 // {@link track.Requests} handler answers, asked at once whether the group was written yet or not,
 // as the Rust `fetch_group` does. A group the producer writes meanwhile answers it too. With no
-// handler open, a miss fails at once with `NotFound`. The default for a produced broadcast; the
-// consuming wire layer overrides it to fetch over the network (or to reject when the transport has
-// no FETCH).
+// handler open, a miss fails at once with `NotFound`. The default for a produced broadcast and a
+// lite-05/06 session's, whose copies ask their misses upstream; other wire layers override it to
+// fetch over the network, or to reject on a version that cannot fetch.
 async function fetchGroup(
 	state: BroadcastState,
 	name: string,
@@ -345,8 +345,7 @@ async function fetchGroup(
 	const range: track.Range = { start: key, end: key };
 	if (options.priority !== undefined) range.priority = options.priority;
 	const subscriber = subscribe(state, name, { ranges: [range], placed: new Map([[0, key]]) }, meta);
-	// The lite publisher serving a FETCH from a later frame takes a copy holding that frame on.
-	hooks.fetchFrom(subscriber, (options as FetchFrom).frameStart);
+	hooks.asFetch(subscriber);
 	try {
 		// Judged in this turn when the track is known, so a cached group is taken before anything
 		// else can change it. A track requested on demand opens its handler once accepted, so its
@@ -365,14 +364,20 @@ async function fetchGroup(
 					// now: an in-progress group must keep receiving frames for its lifetime
 					// (mirrors Rust poll_fetch), and a failed group's unread frames stay in the
 					// cache's reach, expirable, until the caller lets them go.
-					void (
-						(options as FetchFrom).held ? hooks.groupReleased(recv.group) : hooks.groupDone(recv.group)
-					).then(() => subscriber.close());
+					void hooks.groupDone(recv.group).then(() => subscriber.close());
 					return recv.group;
 				case "drop":
-					// Its own reason, so a stale verdict stays OLD: a relay's fill asking under this
-					// budget refuses it only to readers no more tolerant (see `fill.rejectGroups`).
-					throw recv.error;
+					// A copy that failed for no verdict of its own (not stale, not skipped) says nothing of
+					// the group, so a caller may ask again or elsewhere.
+					if (recv.failed && recv.reason === "drop")
+						throw new StreamError(StreamCode.Cancel, { message: `group ${key} copy failed` });
+					// Rethrown with its own reason, so a stale verdict stays OLD.
+					if (recv.refusal) {
+						// A wire-backed fill can return a delivery failure through the same path.
+						if (!state.unheld) (options as FetchFrom).refused?.(recv.refusal);
+						throw recv.refusal;
+					}
+					throw holeError(recv);
 				case "error":
 					throw recv.error;
 				case "done":
@@ -387,19 +392,13 @@ async function fetchGroup(
 }
 
 /**
- * A FETCH's first frame, which the lite publisher passes to {@link fetchGroup} beside its public
- * options. An application always fetches a group from frame 0, as in Rust.
+ * What a route passes to {@link fetchGroup} beside its public options.
  *
  * @internal
  */
 export interface FetchFrom {
-	frameStart?: number;
-	/**
-	 * Keep the fetch's subscription, which judges the group's budget, until the reader releases
-	 * the group rather than once it reads the end: a publisher still owed an acknowledgement
-	 * resets a response that goes stale meanwhile.
-	 */
-	held?: boolean;
+	/** Report an application fill's explicit refusal to the route issuing this fetch. */
+	refused?: (error: Error) => void;
 }
 
 // Settles once a read of `subscriber` may go differently.
@@ -439,12 +438,13 @@ function metaView(state: BroadcastState, view: Produced): () => Broadcast | unde
 function adopt(state: BroadcastState, producer: track.Producer, info: track.Info): void {
 	state.tracks.set(producer.name, producer);
 	state.listing.listTrack(producer, info);
+	// Released, it leaves the listing at once, finished if it declared its end, as a dropped Rust
+	// producer does.
+	hooks.onTrackRelease(producer, (finished) => state.listing.unlistOwn(producer, "track", finished));
 
-	// A finished track keeps serving its cache, so only an abort evicts it.
+	// A finished track keeps serving its cache, so only an abort evicts it from the table.
 	void hooks.trackReleased(producer).then((closed) => {
-		if (!(closed instanceof Error)) return;
-		if (state.tracks.get(producer.name) === producer) state.tracks.delete(producer.name);
-		state.listing.unlistOwn(producer);
+		if (closed instanceof Error && state.tracks.get(producer.name) === producer) state.tracks.delete(producer.name);
 	});
 }
 
@@ -460,6 +460,7 @@ export class Producer {
 	constructor() {
 		const view: Produced = {
 			localDatagrams: !this.#state.unheld,
+			distinguishesKinds: !this.#state.unheld,
 			subscribe: (name, options) => subscribe(this.#state, name, options),
 			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
 			largest: (name, timescale) => largest(this.#state, name, false, timescale),
@@ -467,6 +468,7 @@ export class Producer {
 			requested: () => requested(this.#state),
 			datagrams: (name) => datagrams(this.#state, name),
 			liveDatagrams: (name) => liveDatagrams(this.#state, name, true),
+			publishesTrack: (name) => this.#state.tracks.has(name),
 			createDatagrams: (name, info, listed) => createDatagrams(this.#state, name, info, listed),
 			requestedDatagrams: () => requestedDatagrams(this.#state),
 			tracks: (owner) => listTracks(this.#state.listing, owner),
@@ -521,9 +523,8 @@ export class Producer {
 	 * from the returned producer. A request a handler has already taken stays a duplicate.
 	 * An append on the track throws if it would reuse a key an earlier track of the name
 	 * wrote in this broadcast, so a replacement writes its first group explicitly. Throws if the
-	 * broadcast is closed, or if the name holds a lone surrogate, which UTF-8 cannot carry. `info`
-	 * resolves as {@link track.Producer.accept} does, so an omitted `maxAge` is zero, the live
-	 * edge only.
+	 * broadcast is closed, or if the name holds a lone surrogate, which UTF-8 cannot carry. An omitted
+	 * `maxAge` in `info` is zero, the live edge only.
 	 */
 	createTrack(name: string, info: track.InfoInit = {}): track.Producer | undefined {
 		if (this.#state.closed.peek() !== undefined) {
@@ -628,6 +629,7 @@ export class Consumer {
 		this.#state.consumers++;
 		const view: Produced = {
 			localDatagrams: !this.#state.unheld,
+			distinguishesKinds: !this.#state.unheld,
 			subscribe: (name, options) => subscribe(this.#state, name, options),
 			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
 			largest: (name, timescale) => largest(this.#state, name, false, timescale),
@@ -635,6 +637,7 @@ export class Consumer {
 			requested: () => requested(this.#state),
 			datagrams: (name) => datagrams(this.#state, name),
 			liveDatagrams: (name) => liveDatagrams(this.#state, name, true),
+			publishesTrack: (name) => this.#state.tracks.has(name),
 			createDatagrams: (name, info, listed) => createDatagrams(this.#state, name, info, listed),
 			requestedDatagrams: () => requestedDatagrams(this.#state),
 			tracks: (owner) => this.#tracks(owner),
@@ -753,7 +756,7 @@ export class Consumer {
 	 * List the broadcast's tracks: each one with its info, then `synced`, then changes as they
 	 * happen, until the broadcast ends.
 	 *
-	 * Lists the tracks its producer created (until they abort or are removed) and, for a
+	 * Lists the tracks its producer created (until they are released, abort, or are removed) and, for a
 	 * broadcast consumed from a session, the tracks the peer lists. Through a session the
 	 * peer's tracks arrive as they come and the listing syncs when the peer does; every
 	 * listing of one broadcast shares one request to the peer. A track served only

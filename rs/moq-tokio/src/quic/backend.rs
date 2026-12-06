@@ -15,17 +15,13 @@ use std::time::Duration;
 fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	let mut transport = driver::transport::Config::default();
 	transport.idle_timeout = quic.idle_timeout;
-	transport.ping_interval = quic.ping_interval;
-	// MTU discovery is enabled by default; disable it unless asked.
-	if !quic.mtu_discovery {
-		transport.mtu = None;
-	}
+	transport.mtu_discovery = quic.mtu_discovery;
 	// The windows replace kuic's own defaults, so every runtime honors the same section.
 	transport.limits = quic.limits();
 	if let Some(gso) = quic.gso {
 		transport.segmentation_offload = gso;
 	}
-	transport.congestion = quic.congestion_control.into();
+	transport.congestion = quic.congestion_control.clone().into();
 	transport.validate()?;
 	apply_qlog(&mut transport, quic, role)?;
 	Ok(transport)
@@ -543,7 +539,7 @@ impl Client {
 
 		let session = match url.scheme() {
 			"https" => {
-				let mut request = web_transport_proto::ConnectRequest::new(url.clone());
+				let mut request = web::ConnectRequest::new(url.clone());
 				for protocol in versions.alpns() {
 					request = request.with_protocol(protocol.to_string());
 				}
@@ -626,10 +622,6 @@ fn map_client_error(err: web::Error) -> Error {
 fn client_status(err: &web::Error) -> Option<u16> {
 	match err {
 		web::Error::Handshake(web::HandshakeError::Status(status)) => Some(*status),
-		web::Error::Handshake(web::HandshakeError::Connect(
-			web_transport_proto::ConnectError::ErrorStatus(status)
-			| web_transport_proto::ConnectError::WrongStatus(Some(status)),
-		)) => Some(status.as_u16()),
 		_ => None,
 	}
 }
@@ -692,6 +684,8 @@ impl Server {
 			tls.key_log = keylog;
 		}
 
+		// The endpoint, and so its forwards, run on the provider the served TLS was built on.
+		let provider = tls.crypto_provider().clone();
 		let mut server = driver::server::Config::new(Arc::new(tls));
 		server.transport = transport;
 		// Advertise the preferred_address transport parameter (RFC 9000 §9.6).
@@ -758,6 +752,7 @@ impl Server {
 					config,
 					&server_id,
 					endpoint_config.max_udp_payload_size,
+					&provider,
 				)?);
 			}
 			endpoint_config.cid_generator = Some(Arc::new(move || {
@@ -891,14 +886,19 @@ pub(crate) async fn accept(
 			let request = web::Request::accept(conn)
 				.await
 				.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
-			let url = Some(request.url.clone());
+			let url = Some(request.request().url.clone());
 			let identity = request.connection().peer_identity().map(|chain| tls.peer(chain));
 			// The authority the client put in its CONNECT URL.
-			let authority = request.url.host_str().filter(|h| !h.is_empty()).map(str::to_owned);
+			let authority = request
+				.request()
+				.url
+				.host_str()
+				.filter(|h| !h.is_empty())
+				.map(str::to_owned);
 
-			let mut response = web_transport_proto::ConnectResponse::OK;
+			let mut response = web::ConnectResponse::new(http::StatusCode::OK);
 			let mut link = link;
-			if let Some(protocol) = request.protocols.iter().find(|p| alpns.contains(&p.as_str())) {
+			if let Some(protocol) = request.request().protocols.iter().find(|p| alpns.contains(&p.as_str())) {
 				response = response.with_protocol(protocol);
 				link.alpn = Some(protocol.clone());
 			}
@@ -948,8 +948,17 @@ struct Forwarding {
 }
 
 impl Forwarding {
-	fn start(config: &crate::quic::Forward, id: &ServerId, max_udp_payload_size: u16) -> Result<Self> {
+	fn start(
+		config: &crate::quic::Forward,
+		id: &ServerId,
+		max_udp_payload_size: u16,
+		provider: &crate::crypto::Provider,
+	) -> Result<Self> {
 		let key = crate::secret::Secret::read(&config.key).map_err(Error::ForwardKey)?;
+		let sha = crate::crypto::Sha256::new(provider).ok_or(Error::Config(driver::ConfigError::MissingSuite(
+			rustls::CipherSuite::TLS13_AES_128_GCM_SHA256,
+		)))?;
+		let key = driver::forward::Key::new(sha, key.as_bytes());
 		let peers = driver::forward::Peers::default();
 		peers.set(read_peers(&config.peers, id, config.bind)?);
 
@@ -967,7 +976,7 @@ impl Forwarding {
 		.map_err(Error::WatchPeers)?;
 
 		let socket = std::net::UdpSocket::bind(config.bind).map_err(Error::BindForward)?;
-		let forward = driver::forward::Forward::new(socket, &id.0, peers, key.as_bytes(), max_udp_payload_size)
+		let forward = driver::forward::Forward::new(socket, &id.0, peers, key, max_udp_payload_size)
 			.map_err(Error::BindForward)?;
 		tracing::info!(bind = %config.bind, "forwarding QUIC-LB packets");
 		Ok(Self { forward, watcher })
@@ -1141,7 +1150,7 @@ mod tests {
 				assert_eq!(datagram.remote, peer.local_addr().unwrap());
 				received.push(datagram.data.to_vec());
 			}
-			feed.send(&moq_sock::udp::Transmit {
+			feed.send(&kuic_sock::udp::Transmit {
 				destination: peer.local_addr().unwrap(),
 				ecn: None,
 				contents: b"reply",
@@ -1253,12 +1262,7 @@ mod tests {
 	fn each_algorithm_builds_its_controller() {
 		use crate::quic::CongestionControl;
 
-		let init = kongest::Init {
-			now: kio::clock::Instant::now(),
-			mtu: 1200,
-			rtt: std::time::Duration::from_millis(333),
-			seed: 0,
-		};
+		let init = kongest::Init::new(kio::clock::Instant::now(), 1200, std::time::Duration::from_millis(333));
 		let build = |algorithm: CongestionControl| {
 			let factory: Arc<dyn kongest::Factory + Send + Sync> = algorithm.into();
 			factory.build(init)
@@ -1277,12 +1281,26 @@ mod tests {
 		assert!(!unlimited.probes());
 	}
 
-	/// Each end's controller on a live loopback connection, and whether the client's offers
-	/// moq-net a probe target.
+	/// What each end of a live loopback connection reports of its congestion controller.
 	struct Live {
-		client: Box<dyn kongest::Controller>,
-		server: Box<dyn kongest::Controller>,
+		client: Controller,
+		server: Controller,
+	}
+
+	/// Whether a connection offers moq-net a probe target, which only a controller that probes
+	/// for bandwidth does, and its congestion window.
+	struct Controller {
 		probe: bool,
+		cwnd: u64,
+	}
+
+	impl Controller {
+		fn of(conn: &crate::quic::driver::connection::Connection) -> Self {
+			Self {
+				probe: conn.probe().is_some(),
+				cwnd: conn.stats().path.cwnd,
+			}
+		}
 	}
 
 	/// Dials a loopback server with `quic` on both ends.
@@ -1312,7 +1330,7 @@ mod tests {
 		let accepted = tokio::spawn(async move {
 			let incoming = server.accept().await.expect("no incoming connection");
 			let conn = incoming.accept().expect("accept").await.expect("handshake");
-			conn.congestion_state()
+			Controller::of(&conn)
 		});
 
 		// tls::Connect has a private field, so it can't be built with a struct literal.
@@ -1338,8 +1356,7 @@ mod tests {
 				.await
 				.expect("connect failed");
 			Live {
-				client: session.connection().congestion_state(),
-				probe: session.connection().probe().is_some(),
+				client: Controller::of(session.connection()),
 				server: accepted.await.expect("server task panicked"),
 			}
 		})
@@ -1353,14 +1370,13 @@ mod tests {
 	async fn default_reaches_the_live_connection() {
 		// The knob left unset, the way a binary that never mentions it runs.
 		let live = live(crate::quic::Config::default()).await;
-		assert!(live.client.probes(), "client controller cannot probe");
-		assert!(live.server.probes(), "server controller cannot probe");
 		// BBRv3 can probe, so moq-net gets a target to write.
-		assert!(live.probe, "BBRv3 connection has no probe target");
+		assert!(live.client.probe, "client controller cannot probe");
+		assert!(live.server.probe, "server controller cannot probe");
 	}
 
-	/// Loopback test: a configured `cubic` runs both ends' live connections. CUBIC has a
-	/// slow-start threshold and cannot probe, which BBRv3 can.
+	/// Loopback test: a configured `cubic` runs both ends' live connections. CUBIC cannot probe,
+	/// which BBRv3 can, and has a bounded window, which the unlimited controller does not.
 	#[tokio::test]
 	async fn cubic_reaches_the_live_connection() {
 		let quic = crate::quic::Config {
@@ -1368,11 +1384,62 @@ mod tests {
 			..Default::default()
 		};
 		let live = live(quic).await;
-		assert!(!live.probe, "CUBIC connection has a probe target");
 		for (end, controller) in [("client", live.client), ("server", live.server)] {
-			assert!(!controller.probes(), "{end} is not running CUBIC");
-			assert!(controller.metrics().ssthresh.is_some(), "{end} is not running CUBIC");
+			assert!(!controller.probe, "{end} is not running CUBIC");
+			assert!(controller.cwnd < u64::MAX, "{end} is not running CUBIC");
 		}
+	}
+
+	/// Loopback test: an application's own controller, written against kongest's public API
+	/// alone, runs both ends' live connections. Its factory counts its builds, and its fixed
+	/// window, which no built-in controller starts at, shows up in each end's stats.
+	#[tokio::test]
+	async fn custom_reaches_the_live_connection() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		const WINDOW: u64 = 123_457;
+
+		#[derive(Clone)]
+		struct Fixed;
+
+		impl kongest::Controller for Fixed {
+			fn on_sent(&mut self, _: kongest::Sent, _: &mut kongest::Packet) {}
+			fn on_ack(&mut self, _: kongest::Ack<'_>, _: &mut kongest::Delivery) {}
+			fn on_loss(&mut self, _: kongest::Loss<'_>, _: &kongest::Delivery) {}
+			fn on_ce(&mut self, _: kongest::Ce) {}
+			fn on_mtu_update(&mut self, _: u16) {}
+			fn window(&self) -> u64 {
+				WINDOW
+			}
+			fn pace(&mut self, _: kongest::Instant, _: u64) -> Option<kongest::Instant> {
+				None
+			}
+			fn clone_box(&self) -> Box<dyn kongest::Controller> {
+				Box::new(self.clone())
+			}
+		}
+
+		#[derive(Default)]
+		struct Counting(AtomicUsize);
+
+		impl kongest::Factory for Counting {
+			fn build(self: Arc<Self>, _: kongest::Init) -> Box<dyn kongest::Controller> {
+				self.0.fetch_add(1, Ordering::Relaxed);
+				Box::new(Fixed)
+			}
+		}
+
+		let factory = Arc::new(Counting::default());
+		let quic = crate::quic::Config {
+			congestion_control: Some(crate::quic::CongestionControl::Custom(factory.clone())),
+			..Default::default()
+		};
+		let live = live(quic).await;
+		for (end, controller) in [("client", live.client), ("server", live.server)] {
+			assert_eq!(controller.cwnd, WINDOW, "{end} is not running the custom controller");
+		}
+		let builds = factory.0.load(Ordering::Relaxed);
+		assert!(builds >= 2, "at least one build per end's path, got {builds}");
 	}
 
 	/// The peers file skips this server's own entry, so every server can share it, and refuses

@@ -34,6 +34,7 @@ export class ConnectError extends Error {
 export interface ConnectProps {
 	password?: string;
 	port?: number;
+	signal?: AbortSignal;
 }
 
 export type ConnectReason = "denied" | "unreachable" | "refused" | "blocked" | "unsupported";
@@ -77,6 +78,7 @@ export interface Source {
 	broadcast: string;
 	name?: string;
 	scene?: string;
+	token?: string;
 	url: string | URL;
 }
 

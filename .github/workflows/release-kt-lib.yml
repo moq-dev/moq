@@ -31,14 +31,6 @@ on:
   # Retries a deferred or failed wrapper publish; only a dispatch on `release`
   # publishes.
   workflow_dispatch:
-  # Release gate's dry-run. A called run inherits its caller's event and ref, so
-  # the call says it is a dry-run rather than trusting the event.
-  workflow_call:
-    inputs:
-      dry-run:
-        description: "Stage the wrapper and check its POMs without publishing"
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -82,10 +74,8 @@ jobs:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
         run: just gh release ffi-unreleased "$FFI_VERSION"
 
-      # A dry-run stages whatever is published, so it never asks maven.moq.dev.
       - name: Check wrapper publication
         id: wrapper
-        if: ${{ !inputs.dry-run }}
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: just gh release maven-exists dev.moq moq "$VERSION"
@@ -94,14 +84,13 @@ jobs:
       # wrapper's POM range resolves to an older moq-ffi without them.
       - name: Check bindings publication
         id: bindings
-        if: ${{ !inputs.dry-run && steps.wrapper.outputs.exists != 'true' && steps.ffi-diff.outputs.unreleased != 'true' }}
+        if: steps.wrapper.outputs.exists != 'true' && steps.ffi-diff.outputs.unreleased != 'true'
         env:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
         run: just gh release maven-exists dev.moq moq-ffi "$FFI_VERSION"
 
       - name: Decide publish
         id: decide
-        if: ${{ !inputs.dry-run }}
         env:
           VERSION: ${{ steps.version.outputs.version }}
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
@@ -125,13 +114,13 @@ jobs:
   package:
     name: Package wrapper
     needs: [check-version]
-    # Dry-runs always stage; a push or dispatch on `release` stages to publish
-    # only a new version.
-    if: inputs.dry-run || (github.ref == 'refs/heads/release' && needs.check-version.outputs.should_publish == 'true')
+    # A push or dispatch on `release` stages to publish only a new version.
+    # Nightly's release-kt-ffi.yml dry-run stages and checks the same wrapper.
+    if: github.ref == 'refs/heads/release' && needs.check-version.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     # The signing key lives in the `publish` Environment, which only release
-    # refs can deploy to. A dry-run stages unsigned and needs no secrets.
-    environment: ${{ !inputs.dry-run && 'publish' || '' }}
+    # refs can deploy to.
+    environment: publish
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -173,8 +162,6 @@ jobs:
           # Like the Rust build above, the published artifacts build without a cache.
           cache-disabled: true
 
-      # Signed only in the `publish` Environment; a dry-run's key is empty and
-      # the build skips signing.
       - name: Stage the wrapper
         env:
           MOQ_VERSION: ${{ needs.check-version.outputs.version }}
@@ -191,7 +178,6 @@ jobs:
         run: just kt check-poms release-out/maven-local
 
       - name: Upload staged repository
-        if: ${{ !inputs.dry-run }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kotlin-wrapper
@@ -203,7 +189,6 @@ jobs:
   publish:
     name: Publish to maven.moq.dev
     needs: [package]
-    if: ${{ !inputs.dry-run }}
     runs-on: ubuntu-latest
     # The maven-moq-dev write key lives beside the signing key.
     environment: publish

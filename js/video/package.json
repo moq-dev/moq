@@ -4,20 +4,14 @@
 	"version": "0.1.0",
 	"description": "Render Media over QUIC video frames to a canvas through WebGPU or Canvas2D",
 	"license": "(MIT OR Apache-2.0)",
-	"repository": {
-		"type": "git",
-		"url": "git+https://github.com/moq-dev/moq.git",
-		"directory": "js/video"
-	},
+	"private": true,
 	"sideEffects": false,
 	"exports": {
 		".": "./src/index.ts"
 	},
 	"scripts": {
-		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
 		"check": "bun check --no-script",
-		"test": "bun test --only-failures",
-		"release": "bun ../common/release.ts"
+		"test": "bun test --only-failures"
 	},
 	"dependencies": {
 		"@moq/signals": "workspace:^"
@@ -25,7 +19,6 @@
 	"devDependencies": {
 		"@moq/clock": "workspace:^",
 		"@types/bun": "^1.4.5",
-		"@typescript/lib-dom": "npm:@types/web@^0.0.358",
 		"typescript": "7.0.2"
 	}
 }

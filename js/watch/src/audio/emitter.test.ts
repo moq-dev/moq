@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
-import type { Decoder } from "./decoder";
-import { Emitter } from "./emitter";
+import { waitFor } from "../wait-for.test-util.ts";
+import type { Decoder } from "./decoder.ts";
+import { Emitter } from "./emitter.ts";
 
 // Records the automation a GainNode is scheduled with, as [method, value, time].
 class FakeGainNode {
@@ -43,12 +45,11 @@ async function setup(level = 0.5, silenced = false) {
 	const volume = new Signal(level);
 	const muted = new Signal(silenced);
 	const emitter = new Emitter({ decoder: source, volume, muted });
-	await settle();
+	await waitFor(
+		() => nodes[0]?.calls.at(-1)?.[0] === "ramp",
+		(value) => value,
+	);
 	return { emitter, volume, muted, node: nodes[0] };
-}
-
-async function settle(): Promise<void> {
-	for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => queueMicrotask(resolve));
 }
 
 test("ramps a volume change from wherever the last ramp reached", async () => {
@@ -56,7 +57,10 @@ test("ramps a volume change from wherever the last ramp reached", async () => {
 	try {
 		node.calls.length = 0;
 		volume.set(0);
-		await settle();
+		await waitFor(
+			() => node.calls.length >= 3,
+			(value) => value,
+		);
 		expect(node.calls).toEqual([
 			["cancel", 0, 10],
 			["set", 0.5, 10],
@@ -83,18 +87,28 @@ test("mute gates gain while level edits and zero volume stay independent", async
 	const { emitter, volume, muted, node } = await setup(0.8);
 	try {
 		muted.set(true);
-		await settle();
+		await waitFor(
+			() => node.calls.at(-1)?.[1] === 0,
+			(value) => value,
+		);
 		expect(node.calls.at(-1)).toEqual(["ramp", 0, 10.2]);
 		expect(volume.peek()).toBe(0.8);
 		volume.set(0.3);
-		await settle();
+		// A volume change while muted should leave the gain at zero.
+		await yieldNow();
 		expect(node.calls.at(-1)).toEqual(["ramp", 0, 10.2]);
 		expect(muted.peek()).toBe(true);
 		muted.set(false);
-		await settle();
+		await waitFor(
+			() => node.calls.at(-1)?.[1] === 0.3,
+			(value) => value,
+		);
 		expect(node.calls.at(-1)).toEqual(["ramp", 0.3, 10.2]);
 		volume.set(0);
-		await settle();
+		await waitFor(
+			() => node.calls.at(-1)?.[1] === 0,
+			(value) => value,
+		);
 		expect(muted.peek()).toBe(false);
 		expect(emitter.out.enabled.peek()).toBe(true);
 		expect(node.calls.at(-1)).toEqual(["ramp", 0, 10.2]);

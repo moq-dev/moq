@@ -1,6 +1,7 @@
 //! What a connection's TLS handshake negotiated.
 //!
-//! The handshake runs on rustls with rind. The traits here are crate-private:
+//! The handshake runs on rustls, with the provider its config was built on. The traits here are
+//! crate-private:
 //! rustls is their one real implementation, and the plaintext one behind the `fuzz` feature
 //! serves the fuzz target and the benchmarks.
 
@@ -10,14 +11,20 @@ use ::rustls::pki_types::CertificateDer;
 use bytes::BytesMut;
 
 use crate::{
-	Side, TransportError, Version, endpoint::ConnectError, shared::ConnectionId,
+	Side, TransportError, Version, endpoint::ConnectError, path, shared::ConnectionId,
 	transport_parameters::TransportParameters,
 };
 
-/// Reset and token cryptography from rind.
-mod rind;
+/// Reset and token cryptography on a rustls provider.
+pub(crate) mod provider;
 /// TLS interface based on rustls
 pub(crate) mod rustls;
+
+/// Whether a QUIC endpoint can run on `provider`: its Initial packets need TLS13_AES_128_GCM_SHA256
+/// with QUIC support.
+pub fn runs_quic(provider: &::rustls::crypto::CryptoProvider) -> bool {
+	rustls::initial_suite(provider).is_some()
+}
 
 /// What the handshake negotiated, available once the connection's `poll_handshake_data` is ready.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +103,11 @@ pub(crate) struct Keys {
 
 /// Client-side configuration for the crypto protocol
 pub(crate) trait ClientConfig: Send + Sync {
+	/// The rustls provider the handshake runs on, or `None` for crypto without one
+	fn provider(&self) -> Option<&Arc<::rustls::crypto::CryptoProvider>> {
+		None
+	}
+
 	/// Start a client session with this configuration
 	fn start_session(
 		self: Arc<Self>,
@@ -103,10 +115,20 @@ pub(crate) trait ClientConfig: Send + Sync {
 		server_name: &str,
 		params: &TransportParameters,
 	) -> Result<Box<dyn Session>, ConnectError>;
+
+	/// Whether every QUIC suite it may negotiate seals and opens packets on any path, as RFC 10069
+	/// multipath needs
+	#[cfg_attr(not(test), expect(dead_code, reason = "multipath negotiation is the first caller"))]
+	fn multipath(&self) -> bool;
 }
 
 /// Server-side configuration for the crypto protocol
 pub(crate) trait ServerConfig: Send + Sync {
+	/// The rustls provider the handshake runs on, or `None` for crypto without one
+	fn provider(&self) -> Option<&Arc<::rustls::crypto::CryptoProvider>> {
+		None
+	}
+
 	/// Create the initial set of keys given the client's initial destination ConnectionId
 	///
 	/// `None` when the config cannot protect Initial packets, so no connection can start.
@@ -123,14 +145,22 @@ pub(crate) trait ServerConfig: Send + Sync {
 		version: Version,
 		params: &TransportParameters,
 	) -> Result<Box<dyn Session>, TransportError>;
+
+	/// Whether every QUIC suite it may negotiate seals and opens packets on any path, as RFC 10069
+	/// multipath needs
+	#[cfg_attr(not(test), expect(dead_code, reason = "multipath negotiation is the first caller"))]
+	fn multipath(&self) -> bool;
 }
 
 /// Keys used to protect packet payloads
+///
+/// The nonce folds in the path ID as RFC 10069 section 2.4 specifies, which leaves path 0's
+/// nonce as RFC 9001 forms it, so a connection without multipath seals the same bytes.
 pub(crate) trait PacketKey: Send + Sync {
-	/// Encrypt the packet payload with the given packet number
-	fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize);
-	/// Decrypt the packet payload with the given packet number
-	fn decrypt(&self, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError>;
+	/// Encrypt the payload of the packet numbered `packet` on `path`
+	fn encrypt(&self, path: path::Id, packet: u64, buf: &mut [u8], header_len: usize);
+	/// Decrypt the payload of the packet numbered `packet` on `path`
+	fn decrypt(&self, path: path::Id, packet: u64, header: &[u8], payload: &mut BytesMut) -> Result<(), CryptoError>;
 	/// The length of the AEAD tag appended to packets on encryption
 	fn tag_len(&self) -> usize;
 	/// Maximum number of packets that may be sent using a single key
@@ -150,11 +180,14 @@ pub(crate) trait HeaderKey: Send + Sync {
 	fn sample_size(&self) -> usize;
 }
 
+/// The longest HMAC output, SHA-512's
+pub(crate) const MAX_HMAC_LEN: usize = 64;
+
 /// A key for signing with HMAC-based algorithms
 pub(crate) trait HmacKey: Send + Sync {
 	/// Method for signing a message
 	fn sign(&self, data: &[u8], signature_out: &mut [u8]);
-	/// Length of `sign`'s output
+	/// Length of `sign`'s output, at most [`MAX_HMAC_LEN`]
 	fn signature_len(&self) -> usize;
 }
 

@@ -16,9 +16,9 @@ use std::{
 
 use crate::{
 	Path,
+	clock::{Deadline, Deadlines, Instant},
 	model::{InterestChange, Interests, Snapshot},
 	origin,
-	time::{Deadline, Deadlines, Instant},
 };
 
 /// How long an announce request outlives the last reader at or beneath its prefix,

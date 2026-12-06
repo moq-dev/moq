@@ -112,7 +112,7 @@ fn timed() -> track::Info {
 
 /// The lite draft production negotiates, the next one (opt-in), and the newest
 /// IETF draft.
-const VERSIONS: [&str; 3] = ["moq-lite-06", "moq-lite-07-wip", "moq-transport-22"];
+const VERSIONS: [&str; 3] = ["moq-lite-06", "moq-lite-07", "moq-transport-22"];
 
 /// Frames per group, so per-frame and per-group costs both appear.
 const FRAMES: usize = 4;
@@ -230,7 +230,7 @@ impl Shape {
 			!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22";
 		// A lite-05/06 copy is live-only: it refuses a fetch by key.
 		let fetch = !self.fetch || version != "moq-lite-06";
-		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07-wip")
+		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07")
 	}
 
 	/// The broadcasts viewer `viewer` watches: a contiguous window starting at
@@ -568,11 +568,7 @@ fn at(group: &group::Producer) -> Timestamp {
 
 /// The groups from the one starting at `key` onward.
 fn from(key: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(key),
-		end: None,
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(key))
 }
 
 fn write_group(track: &track::Producer, payload: &Bytes, frames: usize) -> u64 {
@@ -804,7 +800,7 @@ impl<B: Backend> Cluster<B> {
 		options.transport.stream_buffer = self.window;
 		// Draft 22 keeps its SETUP stream open beside the groups, and moq-lite-07 the
 		// relay's Announce Stream: neither may take the one grant the groups share.
-		let persistent = !self.version.is_lite() || self.version.as_str() == "moq-lite-07-wip";
+		let persistent = !self.version.is_lite() || self.version.as_str() == "moq-lite-07";
 		options.transport.max_concurrent_uni_streams = self.credit.map(|credit| credit + usize::from(persistent));
 		options.client_discovers_all = self.discovers_all;
 		// Hidden included, as the dash's `.stats/` scope sees its subtree.
@@ -939,7 +935,7 @@ struct Room<B: Backend> {
 	payloads: Vec<Bytes>,
 	/// The sequence each broadcast's next datagram takes.
 	next: Vec<u64>,
-	cache_now: moq_net::time::Instant,
+	cache_now: moq_net::clock::Instant,
 	clock: Clock,
 	/// Counts the timed rounds' instructions into `retired` for the allocation report.
 	instructions: Option<Instructions>,
@@ -1014,7 +1010,7 @@ impl<B: Backend> Room<B> {
 				.map(|index| Bytes::from(vec![index as u8; shape.frame]))
 				.collect(),
 			next: vec![0; shape.total()],
-			cache_now: moq_net::time::Instant::now(),
+			cache_now: moq_net::clock::Instant::now(),
 			clock: match std::env::var_os("SESSION_CPU") {
 				Some(_) => Clock::Thread,
 				None => Clock::Wall,
@@ -1059,7 +1055,7 @@ impl<B: Backend> Room<B> {
 			// Every request names one group and its type encodes in one byte. moq-lite-07 has no
 			// FETCH: it asks for a held group with a SUBSCRIBE bounded to it.
 			let kind = match room.cluster.version.as_str() {
-				"moq-lite-07-wip" => 2,
+				"moq-lite-07" => 2,
 				_ => 0x16,
 			};
 			let upstream_fetches = room
@@ -1179,7 +1175,8 @@ impl<B: Backend> Room<B> {
 			let sequence = self.next[broadcast];
 			let payload = self.payloads[sequence as usize % DATAGRAM_PAYLOADS].clone();
 			let track = &mut self.cluster.datagrams[broadcast];
-			assert_eq!(track.append(Timestamp::ZERO, payload).unwrap(), sequence);
+			let key = Timestamp::from_millis(sequence).expect("a bench key fits");
+			track.write(moq_net::datagram::Datagram::new(key, payload)).unwrap();
 			self.next[broadcast] = sequence + 1;
 		}
 	}
@@ -1217,7 +1214,7 @@ impl<B: Backend> Room<B> {
 				let mut attempts = 0;
 				loop {
 					match consumer.poll_recv(&waiter) {
-						std::task::Poll::Ready(Ok(Some(datagram))) if datagram.sequence == last => break,
+						std::task::Poll::Ready(Ok(Some(datagram))) if datagram.timestamp.value() == last => break,
 						std::task::Poll::Ready(Ok(Some(_))) => continue,
 						std::task::Poll::Ready(end) => panic!("the datagram track ended: {end:?}"),
 						std::task::Poll::Pending => {
@@ -1246,7 +1243,7 @@ impl<B: Backend> Room<B> {
 				let first = self.next[broadcast] - burst;
 				for sequence in first..first + burst {
 					let datagram = consumer.recv().await.unwrap().expect("track ended");
-					assert_eq!(datagram.sequence, sequence, "datagram lost or reordered");
+					assert_eq!(datagram.timestamp.value(), sequence, "datagram lost or reordered");
 					assert_eq!(
 						datagram.payload,
 						self.payloads[sequence as usize % DATAGRAM_PAYLOADS],
@@ -2057,7 +2054,7 @@ pub(crate) fn fanout_threads<B: Backend>(c: &mut Criterion) {
 	// Groups delivered per round: one to each viewer.
 	group.throughput(Throughput::Elements(shape.viewers as u64));
 	for workers in [1, 16] {
-		for version in ["moq-lite-06", "moq-lite-07-wip"] {
+		for version in ["moq-lite-06", "moq-lite-07"] {
 			let rt = threaded(workers);
 			let mut room = None;
 			group.bench_function(format!("{version}/workers={workers}"), |b| {

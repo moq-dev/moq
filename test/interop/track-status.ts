@@ -28,7 +28,7 @@ const track = broadcast.createTrack("video", {
 });
 if (!track) throw new Error("the track already exists");
 // Group 4, which starts at its first frame's time.
-const group = track.createGroup({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(4) });
+const group = track.appendGroup({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(4) });
 group.writeFrame({ payload: new Uint8Array([2]), timestamp: Timestamp.fromMillis(5) });
 
 const publisher = new Publisher({

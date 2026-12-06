@@ -14,10 +14,25 @@ then add [hang](/lib/rs/hang) for media. To run a tool without embedding it,
 see [Applications](/bin/). [Examples](/setup/examples) links runnable consumers;
 [Repository map](/setup/repository) locates internal crates and their tests.
 
-Transport cryptography comes from [rind](https://github.com/kixel-ai/rind).
+Transport cryptography defaults to [rind](https://github.com/kixel-ai/rind).
 It supports every x86\_64 CPU, aarch64 with NEON (including Raspberry Pi 4,
 CM4, and Zero 2 W without crypto extensions), and armv7. Setup reports a
 missing required CPU feature before starting transport cryptography.
+
+### Another crypto provider
+
+<!-- TODO(maintainer): write this section. Notes on what to cover:
+- Install any rustls `CryptoProvider` (ring, aws-lc-rs in FIPS mode, OpenSSL, SymCrypt) with
+  `CryptoProvider::install_default` before building a moq-tokio, moq-uring, kuic, or qmux config.
+- MoQ installs rind as the default the first time it reads one, so a later install fails.
+- QUIC needs TLS13_AES_128_GCM_SHA256 with QUIC support, and QUIC servers also need
+  TLS13_AES_256_GCM_SHA384. Without them a client still dials tls:// and wss://.
+- Fingerprints and mDNS secrets need a TLS 1.3 SHA-256 suite.
+- What still runs on rind: the QUIC Retry tag (RFC 9001's public key), constant-time compares,
+  self-signed certificate generation, the DIT guard.
+- moq-net, hang, and moq-mux use no crypto at all; moq-auth and the binaries stay on rind.
+- A dial must use its endpoint's provider handle (`Endpoint::provider()`).
+-->
 
 ## Crates
 
@@ -26,19 +41,20 @@ missing required CPU feature before starting transport cryptography.
 | [moq-net](/lib/rs/moq-net) | The pub/sub layer: sessions, origins, broadcasts, tracks, groups, frames. Transport-agnostic. |
 | [moq-tokio](https://docs.rs/moq-tokio) | Connects and listens over QUIC, WebTransport, WebSocket, TCP, or Unix sockets (Unix only), from config or CLI flags. |
 | [qmux](https://docs.rs/qmux) | QUIC streams, datagrams, and flow control over TCP, TLS, WebSocket, and Unix sockets (Unix only), on kuic's state machine. |
-| [moq-sock](https://docs.rs/moq-sock) | Socket binding and CPU pinning for thread-per-core listeners. |
+| [kuic-sock](https://github.com/moq-dev/moq/tree/main/rs/kuic-sock) | Socket binding and CPU pinning for thread-per-core listeners. |
 | [moq-uring](https://docs.rs/moq-uring) | Experimental Linux io\_uring server for moq-lite. |
 | [hang](/lib/rs/hang) | The media layer: catalog, containers, ordered frame delivery. |
 | [moq-mux](/lib/rs/moq-mux) | Import and export fMP4/CMAF, MPEG-TS, Matroska, FLV, and Annex-B. |
 | [moq-archive](https://docs.rs/moq-archive) | [Record and serve broadcasts](/concept/archives) on any `object_store` backend. |
 | [moq-video](/lib/rs/moq-video) | Native capture, hardware encode/decode (Apple, Windows, NVIDIA, VAAPI, V4L2, Android), and GPU rendering. |
-| [moq-v4l](https://docs.rs/moq-v4l) | Safe Video4Linux 2 bindings. |
-| [moq-vaapi](https://docs.rs/moq-vaapi) | VA-API H.264 and H.265 hardware encode and decode, loading libva at runtime. |
+| [kodecs-v4l](https://docs.rs/kodecs-v4l) | Safe Video4Linux 2 bindings, from [moq-dev/kodecs](https://github.com/moq-dev/kodecs). |
+| [kodecs-vaapi](https://docs.rs/kodecs-vaapi) | VA-API H.264 and H.265 hardware encode and decode, loading libva at runtime, from [moq-dev/kodecs](https://github.com/moq-dev/kodecs). |
 | [moq-audio](/lib/rs/moq-audio) | Microphone and speaker, Opus/PCM/AAC codecs, echo cancellation. |
 | [moq-transcode](https://docs.rs/moq-transcode) | Just-in-time rendition ladders, GPU-resident on NVIDIA. |
 | [moq-auth](/lib/rs/moq-auth) | Relay authorization: JWT signing and verification, and the auth server contract. |
 | [moq-json](/lib/rs/moq-json) | JSON over tracks: snapshots with merge-patch deltas, or append logs. |
-| [moq-loc](https://docs.rs/moq-loc), [moq-msf](https://docs.rs/moq-msf) | The IETF LOC container and MSF catalog. |
+| [moq-e2ee](https://docs.rs/moq-e2ee) | Experimental end-to-end encryption of groups, datagrams, and track names, bound to each broadcast and publisher instance, so relays forward content they cannot read; implements the [e2ee draft](/draft/moq-e2ee). |
+| [moq-msf](https://docs.rs/moq-msf) | The IETF MSF catalog. The LOC container is `moq_mux::container::loc`. |
 | [moq-stats](https://docs.rs/moq-stats) | Publish and consume relay traffic counters as tracks. |
 | [kio](/lib/rs/kio) | The async primitives everything polls through, and one clock for time and timers on tokio and a deterministic test simulator. |
 | [moq-hls](https://docs.rs/moq-hls), [moq-rtmp](https://docs.rs/moq-rtmp), [moq-srt](https://docs.rs/moq-srt), [moq-rtsp](https://github.com/moq-dev/moq/tree/main/rs/moq-rtsp), [moq-webrtc](https://github.com/moq-dev/moq/tree/main/rs/moq-webrtc) | The [gateways](/bin/), as libraries you can embed with your own auth. |
@@ -99,7 +115,7 @@ already queued, then `Client::close` sends the QUIC close. Runnable examples:
 URLs may be `https://` (QUIC or WebTransport, with a WebSocket fallback),
 `moql://`/`moqt://` (raw QUIC), `ws://`/`wss://` (WebSocket), or
 `tcp://`/`tls://`/`unix://` (qmux). Put credentials in
-`connect::Config::tokens` rather than the URL: the first rides SETUP (and
+`Client::with_credentials` (or `connect::Target::tokens`) rather than the URL: the first rides SETUP (and
 `?jwt=` while an offered version needs it), each other widens the grant in band,
 and `Connection::tokens().set(...)` replaces them before they expire, with
 `answered().await` reporting the relay's verdict. A `?jwt=`

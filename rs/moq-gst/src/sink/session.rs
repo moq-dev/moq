@@ -33,7 +33,8 @@ pub(crate) static CAT: LazyLock<gst::DebugCategory> =
 /// `Disconnected` (a drop the reconnect loop is still retrying), so a consumer watching
 /// `notify::status` learns when a connection is newly established or permanently rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, glib::Enum)]
-#[enum_type(name = "GstMoqSinkConnectionStatus")]
+#[enum_type(name = "GstMoqConnectionStatus")]
+#[non_exhaustive]
 pub enum ConnectionStatus {
 	/// No live session: either the first connect is still pending or an established one dropped and a
 	/// reconnect is in flight.
@@ -398,7 +399,8 @@ impl Session {
 	/// right after NULL).
 	pub fn stop(self) {
 		self.join.abort();
-		self.connection.abort(moq_net::Error::Cancel);
+		self.connection
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		crate::block_on(async {
 			crate::connection::closed(&self.connection_stats).await;
 			// A clone, since `Drop` keeps the fields in place; it closes the shared endpoint.
@@ -497,7 +499,7 @@ async fn forward_registered(
 					// The closed phase tells a stop from a give-up. A stop is what `Session::stop` asked
 					// for: its abort cannot cancel a poll already in flight, so the loop's end can reach
 					// the task before the task ends. The loop closes its phase before its channel.
-					let Phase::Closed { failure: Some(err) } = monitor.state().phase else {
+					let Phase::Closed { failure: Some(err), .. } = monitor.state().phase else {
 						return;
 					};
 					// The reconnect loop stopped on a terminal error (a first session that never became
@@ -679,7 +681,9 @@ mod tests {
 		let completion = session.completion();
 		let status = session.status().clone();
 		let watched = Watched::new(&session.connection);
-		session.connection.abort(moq_net::Error::Cancel);
+		session
+			.connection
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		crate::block_on(crate::connection::closed(&monitor));
 		crate::block_on(forward_registered(
 			watched,

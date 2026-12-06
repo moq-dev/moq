@@ -16,11 +16,20 @@ export * as Clock from "@moq/clock";
 
 /** Chat messages exchanged in the room. */
 export * as Chat from "./chat.ts";
-export { Local, type LocalProps } from "./local.ts";
+export { Local, type LocalInput, type LocalOutput, type LocalProps } from "./local.ts";
 /** The `hang/*.json` user and presence tracks each participant serves, for apps that publish or read them directly. */
 export * as Metadata from "./metadata.ts";
 /** The room path convention, `{identity}/{camera|screen}.hang`, for apps that parse announcements themselves. */
 export * as Paths from "./path.ts";
-export { Member, type MemberProps, Remote, type RemoteProps } from "./remote.ts";
-export { Room, type RoomProps } from "./room.ts";
+export {
+	Member,
+	type MemberInput,
+	type MemberOutput,
+	type MemberProps,
+	Remote,
+	type RemoteInput,
+	type RemoteOutput,
+	type RemoteProps,
+} from "./remote.ts";
+export { Room, type RoomInput, type RoomOutput, type RoomProps } from "./room.ts";
 export { type Claims, claims } from "./token.ts";

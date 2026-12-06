@@ -1,12 +1,13 @@
 //! Live datagram tracks, independent of stream tracks with the same name.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Poll, ready};
 
 use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
 use crate::ffi::{Background, OneShot, Polled};
-use crate::media::{MoqDatagram, MoqTimestamp};
+use crate::media::MoqDatagram;
 use crate::producer::{Child, Children, MoqBroadcastProducer};
 
 /// Publisher properties of a datagram track, fixed at creation.
@@ -67,17 +68,55 @@ impl MoqBroadcastProducer {
 #[uniffi::export]
 impl MoqBroadcastConsumer {
 	/// Subscribe to a live datagram track, receiving only datagrams written from now on.
+	///
+	/// On a cold on-demand path, its first read follows the claim onto the job it started, as
+	/// every read of this broadcast does, settling the broadcast only once the subscription is
+	/// accepted.
 	pub fn datagrams(&self, name: String) -> Result<Arc<MoqDatagramConsumer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		self.driver.check()?;
-		Ok(Arc::new(MoqDatagramConsumer::new(
-			self.inner.datagrams(&name)?,
+		let datagrams = match self.routed_binding()? {
+			Some(binding) => {
+				let priority = Arc::new(AtomicI8::new(0));
+				let current: Arc<Mutex<Option<moq_net::datagram::Consumer>>> = Arc::new(Mutex::new(None));
+				let track = name.clone();
+				let current_priority = priority.clone();
+				let current_consumer = current.clone();
+				let mut open = binding
+					.open(move |broadcast| {
+						// Drop any prior in-flight consumer before opening on a replacement pin.
+						*current_consumer.lock().expect("datagram consumer poisoned") = None;
+						let mut consumer = broadcast.datagrams(&track)?;
+						consumer.set_priority(current_priority.load(Ordering::Relaxed));
+						*current_consumer.lock().expect("datagram consumer poisoned") = Some(consumer);
+						Ok(DatagramOpening {
+							consumer: current_consumer.clone(),
+						})
+					})
+					.into_inner();
+				// Start the request now so publisher handlers see it before `info()`/`recv()`, and
+				// surface synchronous lookup errors (such as `NotFound` on a local broadcast) now.
+				match open.poll_ok(&kio::Waiter::noop()) {
+					Poll::Ready(Ok((_, consumer))) => Datagrams::Ready(consumer),
+					Poll::Ready(Err(error)) => return Err(error.into()),
+					Poll::Pending => Datagrams::Opening {
+						name,
+						priority,
+						current,
+						open,
+					},
+				}
+			}
+			None => Datagrams::Ready(self.inner.datagrams(&name)?),
+		};
+		Ok(Arc::new(MoqDatagramConsumer::from_state(
+			datagrams,
 			self.driver.clone(),
 		)))
 	}
 }
 
-/// Writes datagrams with a shared sequence counter and no groups or cache.
+/// Writes datagrams keyed by their timestamp, with no groups or cache.
 #[derive(uniffi::Object)]
 pub struct MoqDatagramProducer {
 	inner: Polled<moq_net::datagram::Producer>,
@@ -92,17 +131,15 @@ impl MoqDatagramProducer {
 }
 
 impl Child for MoqDatagramProducer {
-	fn abort(&self, err: moq_net::Error) {
+	fn close(&self) {
 		let _guard = crate::ffi::enter();
-		if let Ok(producer) = self.inner.take(|_| Ok(())) {
-			producer.abort(err);
-		}
+		drop(self.inner.take(|_| Ok(())));
 	}
 }
 
 impl Drop for MoqDatagramProducer {
 	fn drop(&mut self) {
-		Child::abort(self, moq_net::Error::Dropped);
+		Child::close(self);
 	}
 }
 
@@ -122,30 +159,17 @@ impl MoqDatagramProducer {
 			.ok_or(MoqError::Closed)
 	}
 
-	/// Append a datagram, returning its sequence; its timestamp must match the track.
+	/// Write a datagram keyed by its timestamp, which must match the track's timescale.
 	///
-	/// A scale-less track has no time, so there the timestamp is the
-	/// [unscaled](MoqTimestamp::unscaled) sequence to write.
-	pub fn append(&self, timestamp: MoqTimestamp, payload: Vec<u8>) -> Result<u64, MoqError> {
+	/// The same timestamp must always carry the same payload: new content takes a fresh one.
+	/// A scale-less track has no time, so there the timestamp is a bare
+	/// [unscaled](crate::media::MoqTimestamp::unscaled) key.
+	pub fn write(&self, datagram: MoqDatagram) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		let timestamp = timestamp.try_into()?;
+		let datagram = moq_net::datagram::Datagram::new(datagram.timestamp.try_into()?, datagram.payload);
 		Ok(self
 			.inner
-			.peek_mut(|producer| producer.append(timestamp, payload))
-			.ok_or(MoqError::Closed)??)
-	}
-
-	/// Insert a datagram at its explicit sequence; later appends continue past the highest one.
-	pub fn insert(&self, datagram: MoqDatagram) -> Result<(), MoqError> {
-		let _guard = crate::ffi::enter();
-		let datagram = moq_net::datagram::Datagram {
-			sequence: datagram.sequence,
-			timestamp: datagram.timestamp.try_into()?,
-			payload: datagram.payload.into(),
-		};
-		Ok(self
-			.inner
-			.peek_mut(|producer| producer.insert(datagram))
+			.peek_mut(|producer| producer.write(datagram))
 			.ok_or(MoqError::Closed)??)
 	}
 
@@ -192,24 +216,125 @@ impl MoqDatagramProducer {
 		Ok(())
 	}
 
-	/// Abort the track with an application error, discarding unread datagrams.
-	pub fn abort(&self, error_code: u16) -> Result<(), MoqError> {
-		let _guard = crate::ffi::enter();
-		self.inner.take(|_| Ok(()))?.abort(moq_net::Error::App(error_code));
-		Ok(())
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector: readers end with `Dropped`. Later calls fail with `Closed`;
+	/// closing again is a no-op.
+	pub fn close(&self) {
+		Child::close(self);
+	}
+}
+
+/// Opens a datagram consumer on a broadcast at once, answering once the publisher accepts it
+/// (`poll_info`), so a cold on-demand claim settles only on a real acceptance.
+struct DatagramOpening {
+	consumer: Arc<Mutex<Option<moq_net::datagram::Consumer>>>,
+}
+
+impl Drop for DatagramOpening {
+	fn drop(&mut self) {
+		// Release the in-flight consumer immediately when the opener is cancelled or replaced.
+		*self.consumer.lock().expect("datagram consumer poisoned") = None;
+	}
+}
+
+impl kio::Task for DatagramOpening {
+	type Output = moq_net::Result<moq_net::datagram::Consumer>;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+		let mut guard = self.consumer.lock().expect("datagram consumer poisoned");
+		let result = ready!(guard.as_ref().expect("answers once").poll_info(waiter));
+		let consumer = guard.take().expect("answers once");
+		Poll::Ready(result.map(|_| consumer))
+	}
+}
+
+/// Lifecycle of a datagram consumer, opening through a binding until accepted.
+#[allow(clippy::large_enum_variant, reason = "one per consumer, opening only until accepted")]
+enum Datagrams {
+	Opening {
+		name: String,
+		priority: Arc<AtomicI8>,
+		current: Arc<Mutex<Option<moq_net::datagram::Consumer>>>,
+		open: moq_mux::binding::Open<DatagramOpening>,
+	},
+	Ready(moq_net::datagram::Consumer),
+	Failed {
+		name: String,
+		priority: i8,
+		error: moq_mux::Error,
+	},
+}
+
+impl Datagrams {
+	fn poll_ready(&mut self, waiter: &kio::Waiter) -> Poll<Result<&mut moq_net::datagram::Consumer, MoqError>> {
+		if let Self::Opening {
+			name, priority, open, ..
+		} = self
+		{
+			match ready!(open.poll_ok(waiter)) {
+				Ok((_, consumer)) => *self = Self::Ready(consumer),
+				Err(error) => {
+					let name = std::mem::take(name);
+					let priority = priority.load(Ordering::Relaxed);
+					*self = Self::Failed {
+						name,
+						priority,
+						error: error.clone(),
+					};
+					return Poll::Ready(Err(error.into()));
+				}
+			}
+		}
+		match self {
+			Self::Ready(consumer) => Poll::Ready(Ok(consumer)),
+			Self::Failed { error, .. } => Poll::Ready(Err(error.clone().into())),
+			Self::Opening { .. } => unreachable!("opened above"),
+		}
+	}
+
+	fn name(&self) -> String {
+		match self {
+			Self::Opening { name, .. } | Self::Failed { name, .. } => name.clone(),
+			Self::Ready(consumer) => consumer.name().to_owned(),
+		}
+	}
+
+	fn priority(&self) -> i8 {
+		match self {
+			Self::Opening { priority, .. } => priority.load(Ordering::Relaxed),
+			Self::Failed { priority, .. } => *priority,
+			Self::Ready(consumer) => consumer.priority(),
+		}
+	}
+
+	fn set_priority(&mut self, value: i8) {
+		match self {
+			Self::Opening { priority, current, .. } => {
+				priority.store(value, Ordering::Relaxed);
+				if let Some(consumer) = current.lock().expect("datagram consumer poisoned").as_mut() {
+					consumer.set_priority(value);
+				}
+			}
+			Self::Failed { priority, .. } => *priority = value,
+			Self::Ready(consumer) => consumer.set_priority(value),
+		}
 	}
 }
 
 /// Reads a live datagram track from its own arrival cursor.
 #[derive(uniffi::Object)]
 pub struct MoqDatagramConsumer {
-	inner: Polled<moq_net::datagram::Consumer>,
+	inner: Polled<Datagrams>,
 }
 
 impl MoqDatagramConsumer {
 	fn new(consumer: moq_net::datagram::Consumer, driver: Background) -> Self {
+		Self::from_state(Datagrams::Ready(consumer), driver)
+	}
+
+	fn from_state(state: Datagrams, driver: Background) -> Self {
 		Self {
-			inner: Polled::new(consumer).supervised(driver),
+			inner: Polled::new(state).supervised(driver),
 		}
 	}
 }
@@ -218,24 +343,25 @@ impl MoqDatagramConsumer {
 impl MoqDatagramConsumer {
 	/// The datagram track's name.
 	pub fn name(&self) -> Result<String, MoqError> {
-		self.inner
-			.peek(|consumer| consumer.name().to_owned())
-			.ok_or(MoqError::Closed)
+		self.inner.peek(Datagrams::name).ok_or(MoqError::Closed)
 	}
 
 	/// Wait for the publisher to accept this track and return its properties.
 	pub async fn info(&self) -> Result<MoqDatagramInfo, MoqError> {
 		self.inner
-			.wait(|consumer, waiter| Poll::Ready(Ok(ready!(consumer.poll_info(waiter))?.into())))
+			.wait(|datagrams, waiter| {
+				let consumer = ready!(datagrams.poll_ready(waiter))?;
+				Poll::Ready(Ok(ready!(consumer.poll_info(waiter))?.into()))
+			})
 			.await
 	}
 
 	/// Receive the next datagram in arrival order, or null after the track finishes.
 	pub async fn recv(&self) -> Result<Option<MoqDatagram>, MoqError> {
 		self.inner
-			.wait(|consumer, waiter| {
+			.wait(|datagrams, waiter| {
+				let consumer = ready!(datagrams.poll_ready(waiter))?;
 				Poll::Ready(Ok(ready!(consumer.poll_recv(waiter))?.map(|datagram| MoqDatagram {
-					sequence: datagram.sequence,
 					timestamp: datagram.timestamp.into(),
 					payload: datagram.payload.to_vec(),
 				})))
@@ -245,14 +371,14 @@ impl MoqDatagramConsumer {
 
 	/// This consumer's subscriber priority.
 	pub fn priority(&self) -> Result<i8, MoqError> {
-		self.inner.peek(|consumer| consumer.priority()).ok_or(MoqError::Closed)
+		self.inner.peek(Datagrams::priority).ok_or(MoqError::Closed)
 	}
 
 	/// Change this consumer's subscriber priority, higher first.
 	pub fn set_priority(&self, priority: i8) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.inner
-			.peek_mut(|consumer| consumer.set_priority(priority))
+			.peek_mut(|datagrams| datagrams.set_priority(priority))
 			.ok_or(MoqError::Closed)
 	}
 
@@ -338,7 +464,7 @@ impl MoqDatagramRequest {
 	pub fn reject(&self, error_code: u16) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.inner.answer(|request| {
-			request.reject(moq_net::Error::App(error_code));
+			request.reject(moq_net::Error::Stream(moq_net::StreamError::App(error_code)));
 			Ok(())
 		})
 	}

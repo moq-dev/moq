@@ -27,9 +27,8 @@ pub struct Subscription {
 	///
 	/// A request to the publisher, aggregated across every live subscriber as the union of
 	/// their ranges, and this subscriber's read filter: it reads only the groups its own
-	/// ranges cover, whatever another subscriber widens the union to.
-	/// [`crate::track::Subscriber::with_range`] narrows the reads further. See [Local cursor
-	/// vs wire preference](crate::track::Subscriber#local-cursor-vs-wire-preference).
+	/// ranges cover, whatever another subscriber widens the union to. See
+	/// [Ranges](crate::track::Subscriber#ranges).
 	pub ranges: Vec<Range>,
 	/// Whether this reader needs the source's live feed, not only its history: a wire
 	/// publisher owes its peer an answer naming the live edge, which only the upstream's own
@@ -140,6 +139,7 @@ pub enum Order {
 /// Each range carries its own [`Self::priority`] and [`Self::order`], so one subscription can
 /// follow the live edge urgently while it backfills history at a lower priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub struct Range {
 	/// Where delivery starts; see [`Start`].
 	pub start: Start,
@@ -201,6 +201,7 @@ impl Policy {
 ///
 /// This is the `Start` Anchor on the moq-lite wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Start {
 	/// The oldest group the publisher still holds: a floor for history, whose groups are
 	/// delivered in full, bounded only by how long the publisher keeps them
@@ -284,7 +285,7 @@ pub enum Start {
 		/// In wall-clock time, a group is measured by how long ago its successor arrived at
 		/// this hop. That bounds what media time can't: a peer whose timestamps stop
 		/// advancing, a successor that never presents a frame, and an untimed track
-		/// (pre-Lite05 moq-lite, or moq-transport without TIMESCALE), which is judged by the
+		/// (pre-Lite05 moq-lite, or moq-transport without `ID_TIMESCALE`), which is judged by the
 		/// wall clock alone. A read waiting in a superseded group wakes at that deadline only
 		/// when something collects the track's cache pool: an origin's driver does, and a
 		/// standalone track needs [`Pool::poll`](crate::cache::Pool::poll) called, as its idle
@@ -346,6 +347,13 @@ impl Range {
 		self
 	}
 
+	/// Set where delivery stops, including the group containing `end`, or `None` to keep
+	/// following the live edge, returning `self` for chaining.
+	pub fn with_end(mut self, end: impl Into<Option<u64>>) -> Self {
+		self.end = end.into();
+		self
+	}
+
 	/// This range's priority and order.
 	pub(crate) fn policy(&self) -> Policy {
 		Policy {
@@ -383,12 +391,6 @@ impl Range {
 	/// Whether this range certainly delivers nothing, wherever the latest group lands.
 	pub(crate) fn is_empty(&self) -> bool {
 		matches!((self.start, self.end), (Start::Time(start), Some(end)) if end < start)
-	}
-
-	/// Whether this range names a group by key, which a [legacy](crate::track::Info::legacy)
-	/// copy's upstream can't be asked by: a time start or an end.
-	pub(crate) fn names_key(&self) -> bool {
-		!self.is_empty() && (self.time().is_some() || self.end.is_some())
 	}
 
 	/// The time this range starts from, `None` when it doesn't name one.
@@ -572,6 +574,20 @@ fn spans(ranges: impl IntoIterator<Item = Range>) -> Vec<Range> {
 	union.sort_unstable();
 	union.dedup();
 	union
+}
+
+/// A subscription asking for just `range`.
+impl From<Range> for Subscription {
+	fn from(range: Range) -> Self {
+		Self::default().with_ranges([range])
+	}
+}
+
+/// A subscription asking for every group from where `start` places it, as [`Range::from`] does.
+impl From<Start> for Subscription {
+	fn from(start: Start) -> Self {
+		Range::from(start).into()
+	}
 }
 
 impl Default for Subscription {
@@ -765,8 +781,7 @@ impl Range {
 	/// This range as a copy asked from `floor` through the exclusive `end` asks for it, and the
 	/// group it is [placed](Subscription::placed) at: as [`Self::clamped`] places it, except a
 	/// live join, which stays itself, placed at the group [`Self::clamped`] starts it at. As a
-	/// time start it would read as history, whose groups never go stale, and a Live Only copy
-	/// refuses it (see `track::Info::legacy`).
+	/// time start it would read as history, whose groups never go stale.
 	pub(super) fn asked(
 		&self,
 		floor: Option<u64>,
@@ -1181,10 +1196,9 @@ mod tests {
 			join(Some(max), Some(500)).asked(Some(10), None, at(8, Some(12))),
 			(join(Some(max), Some(11)), Some(10))
 		);
-		// With no max too, so a Live Only copy, which refuses a time start, takes it.
+		// With no max too.
 		let (asked, placed) = join(None, None).asked(Some(10), None, at(8, None));
 		assert_eq!((asked, placed), (join(None, None), Some(10)));
-		assert!(!asked.names_key());
 		assert_eq!(
 			groups(8, None).asked(Some(10), None, at(8, None)),
 			(groups(10, None), None)

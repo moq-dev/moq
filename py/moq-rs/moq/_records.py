@@ -38,13 +38,14 @@ from moq_ffi import (
 _MICROSECOND = timedelta(microseconds=1)
 
 
-def _implementation() -> str:
-    """This package's product token, which its sessions advertise ahead of moq-ffi's."""
+def _implementation(prefix: str | None) -> str:
+    """The caller's product tokens, if any, then this package's, which moq-ffi advertises ahead of its own."""
     try:
-        return f"moq-py/{metadata.version('moq-rs')}"
+        own = f"moq-py/{metadata.version('moq-rs')}"
     except metadata.PackageNotFoundError:
         # Imported from a source tree rather than an installed distribution.
-        return "moq-py/dev"
+        own = "moq-py/dev"
+    return own if prefix is None else f"{prefix} {own}"
 
 
 def _strs(value: Sequence[str], name: str) -> list[str]:
@@ -63,7 +64,7 @@ class Timestamp:
     track's timescale, and a write at another scale is floored to it.
 
     A scale-less track has no time, so there ``scale`` is ``None`` and ``value`` is the
-    frame's group key (a datagram's sequence); build one with :meth:`unscaled`.
+    frame's group key (a datagram's key); build one with :meth:`unscaled`.
     """
 
     value: int
@@ -71,7 +72,7 @@ class Timestamp:
 
     @staticmethod
     def unscaled(key: int) -> Timestamp:
-        """The scale-less timestamp at group key (or datagram sequence) ``key``."""
+        """The scale-less timestamp at group key (or datagram key) ``key``."""
         return Timestamp(key, None)
 
     @staticmethod
@@ -139,22 +140,20 @@ class FrameHeader:
 
 @dataclass(frozen=True)
 class Datagram:
-    """A datagram payload with its own sequence and timestamp.
+    """A datagram payload keyed by its timestamp.
 
-    On a scale-less track ``timestamp`` is :meth:`Timestamp.unscaled` at ``sequence``.
+    On a scale-less track ``timestamp`` is a bare :meth:`Timestamp.unscaled` key.
     """
 
-    sequence: int
     timestamp: Timestamp
     payload: bytes
 
     def _ffi(self) -> MoqDatagram:
-        return MoqDatagram(sequence=self.sequence, timestamp=self.timestamp._ffi(), payload=self.payload)
+        return MoqDatagram(timestamp=self.timestamp._ffi(), payload=self.payload)
 
     @staticmethod
     def _from_ffi(datagram: MoqDatagram) -> Datagram:
         return Datagram(
-            sequence=datagram.sequence,
             timestamp=Timestamp._from_ffi(datagram.timestamp),
             payload=datagram.payload,
         )
@@ -397,11 +396,17 @@ class ClientTls:
 
 @dataclass(frozen=True)
 class QuicConfig:
-    """QUIC transport tuning for a :class:`Client` or :class:`Server`; WebSocket ignores it.
+    """QUIC transport tuning for a :class:`Client` or :class:`Server`.
+
+    A client's WebSocket fallback takes only ``max_streams``, ``idle_timeout``, ``idle_timeout_unlimited``,
+    and ``ping_interval``, with a 30 s idle timeout when ``idle_timeout`` is ``None`` and
+    ``idle_timeout_unlimited`` is false.
 
     ``max_streams`` caps the concurrent streams the peer may open toward this endpoint
     (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
-    raised. ``idle_timeout`` is how long an idle connection survives, and
+    raised. ``idle_timeout`` is how long an idle connection survives (``None`` keeps each transport's
+    own default, which ``idle_timeout_defaults()`` reports; set, it governs the WebSocket fallback
+    too), and
     ``idle_timeout_unlimited=True`` never drops one locally instead; ``ping_interval`` is how often
     an idle one sends a PING, derived from the idle timeout when ``None``. A zero idle timeout or
     PING interval is refused. ``gso`` and ``mtu_discovery`` leave the

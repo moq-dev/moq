@@ -23,7 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// A budget no group outlives, on both the publisher and the subscriber.
 const FOREVER: Duration = Duration::from_millis((1 << 53) - 1);
 
-const VERSIONS: &[&str] = &["moq-lite-03", "moq-lite-07-wip", "moq-transport-18", "moq-transport-22"];
+const VERSIONS: &[&str] = &["moq-lite-03", "moq-lite-07", "moq-transport-18", "moq-transport-22"];
 
 fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 	let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -128,7 +128,7 @@ async fn round(version: &str, relay: bool, newest_first: bool) -> Vec<(u64, usiz
 	}
 
 	let mut old = track
-		.create_group(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
+		.append_group(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
 		.unwrap();
 	for _ in 1..3 {
 		old.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
@@ -136,7 +136,7 @@ async fn round(version: &str, relay: bool, newest_first: bool) -> Vec<(u64, usiz
 	}
 	old.finish().unwrap();
 	let mut live = track
-		.create_group(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))
+		.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))
 		.unwrap();
 	for _ in 1..2 {
 		live.write_frame(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))
@@ -205,7 +205,7 @@ async fn read_history(sub: &mut moq_net::track::Subscriber) {
 #[kio::test]
 async fn a_late_subscriber_receives_the_relays_cached_history() {
 	// Older drafts canonicalize group 0 to the live edge instead of replay.
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 	let publisher = produce_origin(1);
 	let broadcast = publisher
 		.route("bcast", moq_net::origin::RouteOptions::hidden())
@@ -253,7 +253,7 @@ async fn a_late_subscriber_receives_the_relays_cached_history() {
 	crate::support::wanted(track.demand()).await.unwrap();
 	upstream.server_transport.hold_unis();
 	let mut old = track
-		.create_group(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
+		.append_group(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
 		.unwrap();
 	for _ in 1..3 {
 		old.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), &b"old"[..]))
@@ -261,7 +261,7 @@ async fn a_late_subscriber_receives_the_relays_cached_history() {
 	}
 	old.finish().unwrap();
 	let mut live = track
-		.create_group(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))
+		.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))
 		.unwrap();
 	for _ in 1..2 {
 		live.write_frame(Frame::new(Timestamp::from_millis(6).unwrap(), &b"live"[..]))

@@ -181,9 +181,9 @@ and per Gbps, so it also runs under `perf`; build it with the profiling profile
 and frame pointers to attribute that CPU:
 
 ```bash
-nix develop --command cargo run --release -p qmux@0.7.0 --example bench
-nix develop --command cargo run --release -p qmux@0.7.0 --example bench -- --transport ws,wss --sessions 1,256 --size 300
-RUSTFLAGS="-C force-frame-pointers=yes" nix develop --command cargo build --profile profiling -p qmux@0.7.0 --example bench
+nix develop --command cargo run --release -p qmux@0.8.0 --example bench
+nix develop --command cargo run --release -p qmux@0.8.0 --example bench -- --transport ws,wss --sessions 1,256 --size 300
+RUSTFLAGS="-C force-frame-pointers=yes" nix develop --command cargo build --profile profiling -p qmux@0.8.0 --example bench
 perf record -F 999 --call-graph fp -- target/profiling/examples/bench --transport ws --sessions 16 --size 1024
 ```
 
@@ -466,7 +466,7 @@ callgrind outputs of both runs under `fanout/<revision>/<scenario>/callgrind/`;
 `python3 bench/fanout.py functions ZERO FULL UNITS` ranks functions by
 instructions per group, and `python3 bench/fanout.py compare BASE CURRENT
 SUBSCRIBERS` ranks what moved between two revisions' `callgrind/` directories. `BENCH_FANOUT_VERSION` picks the session's protocol
-version (default `moq-lite-06`; `moq-lite-07-wip` runs too).
+version (default `moq-lite-07`; `moq-lite-06` runs too).
 
 ### Heap
 
@@ -990,15 +990,35 @@ five times and records the median, with the least and most beside it; once the
 benches move to swole's own harness ([quest](/quest/m5/bench-harness.md)), one
 that runs alone counts once. Nothing gates on it.
 
+Instruction builds bypass the `mbx` Cargo shim, including both sides of a
+comparison and in the nightly workflow. They build into `target/instructions`
+(under `CARGO_TARGET_DIR` if set) to keep earlier shim-built objects out. The
+shim's learned incremental builds could change a count by up to 0.7% after a
+comment-only edit. Existing nightly instruction series rebaseline at the switch
+to plain Cargo, so a one-time shift at that commit can come from the build
+change alone.
+
+kuic's counted receive and send rows batch operations on warmed connections.
+The endpoint handshake row starts 64 fresh client/server pairs with plaintext
+crypto, with pair teardown outside the count. The `endpoint_tls` rows are the
+only ones on real TLS, the process's rustls provider: 16 handshakes, and 1 MiB
+of full 1-RTT packets on a connection warmed past its first key update.
+Compare the full counted `endpoint`, `receive`, `sent_packets`, and `streams`
+targets, including `connection_blocked`, against the PR's merge-base with
+`main`.
+
 Each count's measure names the environment it ran in, such as `instructions
 (x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: Valgrind's
 simulated CPU, glibc's tunables, the Valgrind version, the library swole preloads
 into each counted process to pin its randomness and clock, and the cache and
 branch simulation with its cycle model, which swole's flake input pins. Counts
 compare only within one fingerprint, and a bump that moves any of them starts
-new series. A matching fingerprint does
-not yet reproduce CI's counts: two hosts sharing one agreed exactly on fewer
-than a quarter of the benchmarks. On x86-64 Linux:
+new series. A matching fingerprint reproduces CI's counts only when the
+bench executables' directory is as long as CI's: some counts follow that
+path's length, which still lands on the heap
+([kixel-ai/swole#121](https://github.com/kixel-ai/swole/issues/121)). To
+reproduce a nightly count, set `CARGO_TARGET_DIR` to an absolute path of 32
+characters, as long as `/home/runner/work/moq/moq/target`. On x86-64 Linux:
 
 ```bash
 nix develop --command just rs instructions fingerprint
@@ -1014,9 +1034,9 @@ names the missing ones on stderr and in a GitHub Actions job summary, failing
 only when the commit has none of them. `compare` counts the base and the working tree from one
 worktree under `~/.cache/swole`, so a path the build compiles in moves
 neither side, and selects each side's packages and targets from what that side
-has, so a package or target only one side has reads as added or removed. Not
-every count repeats yet (`quest/m3/repeatable-instruction-counts.md`), so recount
-a change it reports with `--jobs 1`, as CI counts, before trusting it. It keeps the worktree and its build for
+has, so a package or target only one side has reads as added or removed. Both
+sides' executables share one path, so a change it reports repeats at any
+`--jobs`, though its counts match a nightly's only as above. It keeps the worktree and its build for
 the next compare; delete the directory, then `git worktree prune`, to reclaim
 them.
 

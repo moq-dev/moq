@@ -87,7 +87,7 @@ impl LazyGroup {
 			None => {
 				let group = match self.append {
 					true => self.track.append_group(Frame::new(timestamp, data))?,
-					false => self.track.create_group(Frame::new(timestamp, data))?,
+					false => self.track.append_group(Frame::new(timestamp, data))?,
 				};
 				self.start = self.track.key_time(group.start);
 				self.group = Some(group);
@@ -117,7 +117,7 @@ impl LazyGroup {
 /// and lite-07's Announce Stream.
 #[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub fn held_uni_streams(version: moq_net::Version) -> usize {
-	usize::from(!version.is_lite() || version.to_string() == "moq-lite-07-wip")
+	usize::from(!version.is_lite() || version.to_string() == "moq-lite-07")
 }
 
 /// A frame time for tests whose frames carry no time of their own.
@@ -178,11 +178,7 @@ pub fn keys(keys: impl RangeBounds<u64>) -> track::Range {
 		Some(start) => track::Start::Time(start),
 		None => track::Start::Oldest,
 	};
-	track::Range {
-		start,
-		end,
-		..Default::default()
-	}
+	track::Range::from(start).with_end(end)
 }
 
 /// Wait until anyone wants the track.
@@ -315,23 +311,10 @@ impl Draining for goaway::Consumer {
 }
 
 /// Every version this crate speaks, including the opt-in `-wip` drafts that
-/// [`moq_net::Versions::all`] leaves out.
+/// [`moq_net::Versions::default`] leaves out.
 #[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub fn every_version() -> Vec<moq_net::Version> {
 	moq_net::Version::ALL.to_vec()
-}
-
-/// Whether a copy received over `version` can be asked for a group by key: lite-05/06 number
-/// groups by sequence, so a copy over them answers only requests naming none.
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
-pub fn keyed(version: &moq_net::Version) -> bool {
-	!matches!(version.alpn(), "moq-lite-05" | "moq-lite-06")
-}
-
-/// [`every_version`] whose copies can be asked for a group by key; see [`keyed`].
-#[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
-pub fn keyed_versions() -> Vec<moq_net::Version> {
-	every_version().into_iter().filter(keyed).collect()
 }
 
 /// splitmix64, so every platform builds the same seeded cases.

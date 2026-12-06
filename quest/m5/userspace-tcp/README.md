@@ -49,7 +49,7 @@ Decided 2026-11-19 (maintainer, /quest-plan):
   xsk-rs, which pulls in libbpf and libxdp). The program is BPF bytecode
   encoded in Rust and loaded with `bpf()`; UMEM and rings go through libc.
 - ✅ Tokio first (rejected: the moq-uring workers first, which would wait on
-  [their TCP serving](/quest/m4/stream-transports/ring.md)). This is a `moq-sock`
+  [their TCP serving](/quest/m4/stream-transports/ring.md)). This is a `kuic-sock`
   primitive with a `moq-tokio` backend, one XSK per RX queue. The workers adopt
   it later, as they did the UDP demux.
 - ✅ Opt in per listener, and fail loudly (rejected: try XDP and fall back to kernel TCP,
@@ -64,4 +64,4 @@ Decided 2026-11-19 by the agent, on the maintainer's "you choose the rest":
   no-win stops this epic before any public config ships.
 - Deferred to m5 in the [November quest audit](https://github.com/moq-dev/moq/pull/9703).
 - Linux only, the only platform with AF_XDP. The privileged tests (XDP on a veth
-  in a netns) run on a self-hosted Linux runner and skip loudly elsewhere.
+  in a netns) run under sudo on a GitHub-hosted Linux runner and skip loudly elsewhere.

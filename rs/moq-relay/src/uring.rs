@@ -2,7 +2,7 @@
 //!
 //! The [`moq_uring`] counterpart of [`moq_tokio::worker`]: one pinned thread
 //! per worker, each with its own ring, its own `SO_REUSEPORT` socket steered
-//! by connection id ([`moq_sock::shard`]), and its own
+//! by connection id ([`kuic_sock::shard`]), and its own
 //! [`moq_uring::quic::Endpoint`] serving browsers (WebTransport over `h3`)
 //! and native peers (raw QUIC) alike, on every version the listener is
 //! configured for. moq-lite on its own ALPN runs unboxed on the worker;
@@ -94,7 +94,7 @@ struct Serve {
 /// worker that quietly died. [`spawn`](Self::spawn) starts every thread, and
 /// nothing is served until [`Spawned::serve`].
 pub struct Workers {
-	members: Vec<moq_sock::shard::Socket>,
+	members: Vec<kuic_sock::shard::Socket>,
 	addr: SocketAddr,
 	server: moq_uring::quic::server::Config,
 	/// The TLS policy every worker serves, and the live resolver behind the
@@ -124,7 +124,7 @@ pub struct Workers {
 	/// The reuseport group the workers bound into. Held for the group's
 	/// lifetime, because it is what holds the listen port against a second
 	/// group.
-	_group: moq_sock::shard::Bound,
+	_group: kuic_sock::shard::Bound,
 }
 
 impl Workers {
@@ -139,25 +139,19 @@ impl Workers {
 	) -> anyhow::Result<Self> {
 		// Before any TLS loads or socket binds, so a bad `[quic]` has no side effects.
 		server.quic.validate()?;
-		// Every setting by name, so one added to `listen` fails to compile here until
-		// these workers honor or refuse it.
+		// A setting added to `listen` must be honored or refused here too. The
+		// implementation is mapped onto the moq handshake by `listen.server()`, and the
+		// load balancer's nonce and forwarding need an id, refused below.
 		let moq_tokio::listen::Resolved {
 			bind,
 			versions,
-			// With the versions and timeout, mapped onto the moq handshake by `listen.server()`.
-			implementation: _,
 			timeout,
 			tls: listen_tls,
 			preferred_v4,
 			preferred_v6,
-			lb:
-				moq_tokio::listen::LoadBalancer {
-					id: lb_id,
-					nonce: _,
-					// Needs an id, refused below.
-					forward: _,
-				},
+			lb: moq_tokio::listen::LoadBalancer { id: lb_id, .. },
 			reset_secret,
+			..
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
 		let moq = server.listen.server()?;
@@ -215,7 +209,7 @@ impl Workers {
 		// address, and binds members in the order the kernel numbers them by.
 		let mut group = match sockets.group(requested, config.count)? {
 			Some(group) => group,
-			None => moq_sock::shard::bind(requested, config.count)
+			None => kuic_sock::shard::bind(requested, config.count)
 				.with_context(|| format!("failed to bind the reuseport group on {requested}"))?,
 		};
 		let count = group.count();
@@ -337,7 +331,7 @@ impl Workers {
 		};
 
 		let cores = match self.pin {
-			true => moq_sock::cpu::cores(),
+			true => kuic_sock::cpu::cores(),
 			false => Vec::new(),
 		};
 
@@ -493,7 +487,7 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 		tracing::info!(dir = %dir.display(), "writing qlog");
 	}
 	transport.idle_timeout = quic.idle_timeout;
-	transport.ping_interval = quic.ping_interval;
+	transport.limits.ping_interval = quic.ping_interval;
 	transport.mtu_discovery = quic.mtu_discovery;
 	// `[quic]` resolves every limit, defaults included, so both runtimes run
 	// the same ones rather than each backend's own.
@@ -501,7 +495,7 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 	transport.limits.receive_window = NonZeroU64::new(quic.receive_window);
 	transport.limits.stream_receive_window = NonZeroU64::new(quic.stream_receive_window);
 	transport.limits.send_window = NonZeroU64::new(quic.send_window);
-	transport.congestion = quic.congestion_control.into();
+	transport.congestion = quic.congestion_control.clone().into();
 	Ok(transport)
 }
 
@@ -516,9 +510,9 @@ fn join(threads: Vec<(u16, std::thread::JoinHandle<()>)>) {
 
 /// Everything one worker thread is handed at spawn.
 struct Spawn {
-	member: moq_sock::shard::Socket,
+	member: kuic_sock::shard::Socket,
 	/// The core to pin to, or `None` when pinning is off or unavailable.
-	core: Option<moq_sock::cpu::CoreId>,
+	core: Option<kuic_sock::cpu::CoreId>,
 	/// This worker's counter set, shared with whoever scrapes `/metrics`.
 	metrics: moq_uring::metrics::Metrics,
 	server: moq_uring::quic::server::Config,
@@ -581,7 +575,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 	} = spawn;
 	let index = member.worker();
 	if let Some(core) = core {
-		if moq_sock::cpu::pin(core) {
+		if kuic_sock::cpu::pin(core) {
 			tracing::debug!(index, core = core.id(), "pinned io_uring QUIC worker");
 		} else {
 			tracing::warn!(index, core = core.id(), "failed to pin io_uring QUIC worker");
@@ -693,13 +687,14 @@ async fn accept(
 			let request = within(deadline, moq_uring::quic::web::Request::accept(conn))
 				.await
 				.context("WebTransport handshake failed")?;
-			let url = request.url.clone();
+			let url = request.request().url.clone();
 			let protocol = request
+				.request()
 				.protocols
 				.iter()
 				.find(|offered| serve.alpns.iter().any(|alpn| alpn == *offered))
 				.cloned();
-			let mut response = web_transport_proto::ConnectResponse::OK;
+			let mut response = moq_uring::quic::web::ConnectResponse::new(axum::http::StatusCode::OK);
 			if let Some(protocol) = &protocol {
 				response = response.with_protocol(protocol);
 			}
@@ -715,7 +710,7 @@ async fn accept(
 	let session = moq_uring::transport::Local::new(conn.clone());
 	let handshake = serve
 		.moq
-		.handshake(moq_net::time::Instant::now(), session)
+		.handshake(moq_net::clock::Instant::now(), session)
 		.with_deadline(deadline)
 		.await
 		.context("moq handshake failed")?;
@@ -740,7 +735,7 @@ async fn accept(
 /// Nothing is established yet that could carry a close code, so an expired
 /// handshake is dropped, which closes its connection.
 async fn within<T, E: Into<anyhow::Error>>(
-	deadline: Option<moq_net::time::Instant>,
+	deadline: Option<moq_net::clock::Instant>,
 	handshake: impl Future<Output = Result<T, E>>,
 ) -> anyhow::Result<T> {
 	let done = match deadline {
@@ -849,8 +844,8 @@ impl crate::incoming::Incoming for Request {
 		self.handshake.role()
 	}
 
-	fn peer_node(&self) -> Option<std::num::NonZeroU64> {
-		self.handshake.peer_node()
+	fn declared_node(&self) -> Option<moq_net::NodeId> {
+		self.handshake.declared_node()
 	}
 
 	fn with_stats(mut self, stats: moq_net::stats::Session) -> Self {
@@ -968,7 +963,7 @@ mod tests {
 				set(&mut server.listen);
 				let err = Workers::bind(
 					server,
-					moq_tokio::worker::Config::new(1),
+					moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 					&mut crate::handoff::Sockets::disabled(),
 				)
 				.expect_err("the workers cannot advertise a preferred address");
@@ -987,7 +982,7 @@ mod tests {
 		server.listen.lb.nonce = Some(8);
 		let err = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(1),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.expect_err("a QUIC-LB nonce without an id is refused");
@@ -1084,7 +1079,7 @@ mod tests {
 		server.quic.keylog = Some(std::path::PathBuf::new());
 		let err = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(1),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(1).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.expect_err("an empty keylog path must be refused");
@@ -1111,7 +1106,7 @@ mod tests {
 		server.listen.tls.generate = vec!["localhost".into()];
 		let workers = Workers::bind(
 			server,
-			moq_tokio::worker::Config::new(2),
+			moq_tokio::worker::Config::new(std::num::NonZeroU16::new(2).unwrap()),
 			&mut crate::handoff::Sockets::disabled(),
 		)
 		.unwrap();

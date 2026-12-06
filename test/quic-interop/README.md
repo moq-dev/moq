@@ -40,7 +40,11 @@ Nightly runs one job per peer (`.github/workflows/quic-interop.yml`), and a
 branch that changes kuic can run the same workflow by hand:
 `gh workflow run quic-interop.yml --ref <branch>`. A failed
 cell keeps the runner's logs, pcaps, TLS key logs, and kuic's own log in
-the job's artifact; cells that read as expected drop theirs.
+the job's artifact; cells that read as expected drop theirs. In a test case,
+kuic's log traces every connection (`kuic::connection` at trace, each line
+under its `drive{id=N}` span), so a stalled handshake shows what each timer
+did and why nothing went out; a measurement logs at info, so tracing never
+costs it throughput.
 
 To bump a pin, change it in `cases.toml` (or the endpoint base image in the
 `Dockerfile`), run the full matrix, and update `known` to match.

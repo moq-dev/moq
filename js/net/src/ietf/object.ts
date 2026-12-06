@@ -2,7 +2,7 @@ import { ProtocolViolation, StreamCode, Stream as StreamError } from "../error.t
 import { decodePayload } from "../payload.ts";
 import type { Cursor, Reader } from "../stream.ts";
 import { asIetf, concat, encodeVarint, Writer } from "../stream.ts";
-import { type Timescale, Timestamp } from "../time.ts";
+import { received, type Timescale, Timestamp } from "../time.ts";
 import { U64 } from "../util/u64.ts";
 import { DEFAULT_WIRE } from "./priority.ts";
 import { type IetfVersion, isDraft23, Version } from "./version.ts";
@@ -53,14 +53,16 @@ export function timestampObjectId(
  * when declared (per draft-lcurley-moq-timestamp), else {@link Timestamp.unscaled}.
  */
 export function objectTime(timescale: Timescale | undefined, key: bigint, objectId = 0n, tie = 0n): Timestamp {
-	if (timescale === undefined) return Timestamp.unscaled(key);
+	if (timescale === undefined) return received(undefined, key);
 	const dts = key + objectId - tie;
 	if (dts < 0n) {
 		throw new StreamError(StreamCode.MalformedTrack, {
 			message: `TIMESTAMP_TIE ${tie} exceeds ${key} + ${objectId}`,
 		});
 	}
-	if (dts > MAX_SAFE_KEY) throw new RangeError(`timestamp ${dts} is past the latest timestamp`);
+	if (dts > MAX_SAFE_KEY) {
+		throw new StreamError(StreamCode.NotSupported, { message: `timestamp ${dts} is past the latest timestamp` });
+	}
 	return new Timestamp(Number(dts), timescale);
 }
 
@@ -87,25 +89,12 @@ export function encodeObjectProperties(
 	return parts.length > 0 ? concat(parts) : undefined;
 }
 
-/** Encode the Properties block of an object naming `gap` Group IDs just below its own as never produced. */
-export function encodeGroupGap(gap: bigint, version: IetfVersion): Uint8Array {
-	return concat([encodeVarint(PRIOR_GROUP_ID_GAP, version), encodeVarint(gap, version)]);
-}
-
 /**
  * Decode an object's Properties block, consuming all of it, for the Prior Group ID Gap and
  * Timestamp Tie, outside or inside Immutable Properties. Every other property is skipped.
  */
 export function decodeObjectProperties(c: Cursor): DecodedObjectProperties {
 	return decodeProperties(c, false);
-}
-
-/**
- * Decode an object's Properties block, consuming all of it, for the Prior Group ID Gap, outside
- * or inside Immutable Properties. Every other property is skipped.
- */
-export function decodeGroupGap(c: Cursor): bigint | undefined {
-	return decodeProperties(c, false).groupGap;
 }
 
 function decodeProperties(c: Cursor, immutable: boolean): DecodedObjectProperties {

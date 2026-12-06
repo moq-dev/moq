@@ -12,11 +12,13 @@ names.
 The wrappers merged in #5876 diverge from moq-net, and they adapt to it, not
 the reverse (decided 2026-10-20, maintainer):
 
-- Done before this by [the finished format](/quest/m3/e2ee-format.md)
+- Done before this by [#10184](https://github.com/moq-dev/moq/pull/10184)
   (decided 2026-11-16, maintainer, /quest-plan of the pre-cut audit):
-  `abort` takes an error, `broadcast::Consumer::subscribe` becomes
+  `abort` takes what moq-net's does (an error for a track or datagram
+  producer, nothing for a group), `broadcast::Consumer::subscribe` becomes
   `track(semantic)` then `.subscribe(..)`, `track::Consumer` is renamed
-  `track::Subscriber`, and `name()` is the semantic name everywhere.
+  `track::Subscriber` behind a lazy `track::Consumer`, and `name()` is the
+  semantic name everywhere.
   `track::Producer::create_group` is deleted there rather than changed to
   take `group::Info`: a claim refuses any start at or below the highest
   allocated, so it cannot go back as moq-net's can. The trait's
@@ -28,10 +30,9 @@ the reverse (decided 2026-10-20, maintainer):
 - Datagrams: the wrapper's datagram producer and consumer match the
   separate datagram track types, so the trait read
   yields only authenticated datagrams. A datagram that fails authentication, or a duplicate, is
-  dropped there and the track continues. The draft's `authentication`
-  event stays on moq-e2ee's own consumer, outside the trait, for callers
-  that hold the concrete type. A trait read can't carry it without
-  breaking the exact mirror.
+  dropped there and the track continues. Its `rejected()` count stays on
+  moq-e2ee's own consumer, outside the trait, for callers that hold the
+  concrete type.
 - Compression (decided 2026-11-16, maintainer, replacing the 2026-10-20
   plan to compress before AEAD and carry an authenticated flag and inflated
   size): the profile carries no compression, so the payload stays
@@ -44,8 +45,9 @@ the reverse (decided 2026-10-20, maintainer):
   uncompressed, so writers work unchanged and a protected catalog ships
   uncompressed; [rust-publish](/quest/m5/e2ee/rust-publish.md) and
   [JS](/quest/m5/net-wrap/js.md) follow.
-- Datagram header allowance: a moq-lite datagram carries only Type,
-  Subscribe ID, Sequence, and Timestamp, since datagram tracks dropped the
+- Datagram header allowance: a moq-lite-07 datagram carries only Type,
+  Subscribe ID, and Timestamp (lite-05/06's body is Subscribe ID, Sequence, and
+  Timestamp, the width `MAX_DATAGRAM_HEADER` keeps), since datagram tracks dropped the
   relayed `ietf` fields and the Inflated Size from it, so
   `MAX_DATAGRAM_HEADER` (28, `rs/moq-e2ee/src/limits.rs` and
   `js/e2ee/src/limits.ts`) covers moq-lite. [moq-dev/moq#7959](https://github.com/moq-dev/moq/pull/7959)
@@ -61,10 +63,10 @@ the reverse (decided 2026-10-20, maintainer):
   stream, IETF SUBSCRIBE_TRACKS) carries physical names unchanged, so
   relays list a protected broadcast like any other. The consumer's `tracks`
   opens each listed physical name and reports its semantic name. A name that does not
-  open (relay-forged, another epoch's, malformed) is skipped after one open
+  open (relay-forged, another instance's, malformed) is skipped after one open
   and keeps no state: a relay can inject names into a listing, so ending
   the listing would let it deny discovery. Test a forged and an
-  older-epoch name among valid ones. Recovery is crate-private
+  another instance's name among valid ones. Recovery is crate-private
   `generation::Producer::open` today; move it to the consuming generation,
   which holds the same name keys, so both sides can open.
 - Demand and preference cross the wrapper: an encrypted track's demand is
@@ -83,4 +85,3 @@ errors convert into `moq_net::Error`. Wire: none.
 ## Required
 
 - [moq-net traits](/quest/m5/net-wrap/traits.md) - the traits this implements
-- [moq-e2ee publishes the finished format](/quest/m3/e2ee-format.md) - the wrapper names and signatures this starts from

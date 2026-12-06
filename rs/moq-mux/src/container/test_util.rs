@@ -35,7 +35,7 @@ impl Live {
 			.unwrap();
 		insert(&mut catalog, track.name().to_string());
 		let kind = if catalog
-			.modify(catalog.next_timestamp())
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
@@ -80,30 +80,20 @@ impl Live {
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
-			inline: true,
+			in_band: true,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
 		config.framerate = Some(30.0);
 		config.container = Container::Legacy;
-		catalog
-			.modify(catalog.next_timestamp())
-			.unwrap()
-			.video
-			.renditions
-			.insert(name, config);
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
 	}
 
 	/// One Legacy audio rendition.
 	pub(crate) fn audio(mut config: AudioConfig) -> Self {
 		config.container = Container::Legacy;
 		Self::new(".audio", |catalog, name| {
-			catalog
-				.modify(catalog.next_timestamp())
-				.unwrap()
-				.audio
-				.renditions
-				.insert(name, config);
+			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 		})
 	}
 
@@ -216,7 +206,7 @@ impl Moving {
 	/// Point the rendition at `track` in `broadcast` (`live` when `None`), described by `sps`.
 	pub(crate) fn point(&mut self, track: &str, broadcast: Option<&str>, sps: &'static [u8]) {
 		let config = Self::config(track, broadcast, sps);
-		let mut catalog = self.catalog.modify(self.catalog.next_timestamp()).unwrap();
+		let mut catalog = self.catalog.modify(None).unwrap();
 		catalog.video.renditions.insert(Self::RENDITION.to_string(), config);
 	}
 
@@ -226,7 +216,7 @@ impl Moving {
 			profile: sps[1],
 			constraints: sps[2],
 			level: sps[3],
-			inline: false,
+			in_band: false,
 		});
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
@@ -391,8 +381,75 @@ pub(crate) fn origin() -> moq_net::origin::Producer {
 	let mut config = moq_net::origin::Config::default();
 	config.proxy = true;
 	let (producer, driver) = moq_net::origin::Producer::new(config);
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	producer
+}
+
+/// A worker claiming `job` behind a lite-07 session, answering each request with a job of its own
+/// identity. Each job serves a catalog, a timed `video` track carrying one finished group whose
+/// payload names the job (`job0`, `job1`, ...), and a legacy `audio` container track whose one
+/// frame is at the job's number in milliseconds.
+pub(crate) struct ColdWorker {
+	pub(crate) origin: moq_net::origin::Producer,
+	jobs: std::sync::Arc<std::sync::Mutex<Vec<ColdJob>>>,
+	_handler: tokio::task::JoinHandle<()>,
+}
+
+/// What one job of a [`ColdWorker`] publishes, held while the worker runs.
+struct ColdJob {
+	_route: moq_net::origin::Route,
+	_catalog: crate::catalog::Producer,
+	_video: moq_net::track::Producer,
+	_audio: crate::container::Producer<crate::catalog::hang::Wire>,
+}
+
+impl ColdWorker {
+	pub(crate) fn new() -> Self {
+		let origin = self::origin();
+		let claim = origin.claim("job", moq_net::origin::RouteOptions::default()).unwrap();
+		let jobs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let served = jobs.clone();
+		let handler = tokio::spawn(async move {
+			while let Some(request) = claim.requested().await {
+				let number = served.lock().unwrap().len();
+				let route = request.route(moq_net::origin::RouteOptions::hidden()).unwrap();
+				let mut broadcast = route.broadcast().clone();
+				let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+				let video = broadcast
+					.create_track(
+						"video",
+						moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+					)
+					.unwrap();
+				let frame = moq_net::frame::Frame::new(Timestamp::ZERO, format!("job{number}").into_bytes());
+				video.append_group(frame).unwrap().finish().unwrap();
+				let mut audio = crate::container::Producer::new(
+					broadcast
+						.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+						.unwrap(),
+					crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio),
+				);
+				audio.write(raw_frame(number as u64 * 1000, b"x", true)).unwrap();
+				route.announce().unwrap();
+				served.lock().unwrap().push(ColdJob {
+					_route: route,
+					_catalog: catalog,
+					_video: video,
+					_audio: audio,
+				});
+			}
+		});
+		Self {
+			origin,
+			jobs,
+			_handler: handler,
+		}
+	}
+
+	/// How many jobs the worker started.
+	pub(crate) fn served(&self) -> usize {
+		self.jobs.lock().unwrap().len()
+	}
 }
 
 /// A lite-07 session over memory carrying `from`'s broadcasts into `to`, open while held.
@@ -413,7 +470,7 @@ impl Link {
 	pub(crate) async fn held(from: &moq_net::origin::Producer, to: &moq_net::origin::Producer, uni: usize) -> Self {
 		use moq_net::transport::memory;
 
-		let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let mut config = memory::Config::default();
 		config.protocol = Some(version.alpn().to_string());
 		let (client_transport, server_transport) = memory::pair(config);
@@ -436,18 +493,18 @@ impl Link {
 		let sessions = tokio::join!(
 			async {
 				let (session, driver) = client
-					.connect(moq_net::time::Instant::now(), client_transport)
+					.connect(moq_net::clock::Instant::now(), client_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			},
 			async {
 				let (session, driver) = server
-					.accept(moq_net::time::Instant::now(), server_transport)
+					.accept(moq_net::clock::Instant::now(), server_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
 		);
@@ -462,7 +519,7 @@ impl Link {
 	pub(crate) async fn lazy(from: &moq_net::origin::Producer, to: &moq_net::origin::Producer, answers: bool) -> Self {
 		use moq_net::transport::memory;
 
-		let version: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
+		let version: moq_net::Version = "moq-lite-07".parse().unwrap();
 		let mut config = memory::Config::default();
 		config.protocol = Some(version.alpn().to_string());
 		let (client_transport, server_transport) = memory::pair(config);
@@ -484,18 +541,18 @@ impl Link {
 		let sessions = tokio::join!(
 			async {
 				let (session, driver) = client
-					.connect(moq_net::time::Instant::now(), client_transport)
+					.connect(moq_net::clock::Instant::now(), client_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			},
 			async {
 				let (session, driver) = server
-					.accept(moq_net::time::Instant::now(), server_transport)
+					.accept(moq_net::clock::Instant::now(), server_transport)
 					.await
 					.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
 		);
@@ -628,6 +685,14 @@ impl std::task::Wake for Woken {
 	}
 }
 
+/// A live join `delay` behind the live edge, also skipping ahead once it lags by more.
+pub(crate) fn live(delay: std::time::Duration) -> moq_net::track::Subscription {
+	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		min: Some(delay),
+		max: Some(delay),
+	})])
+}
+
 /// A live join with no lag limit, so it takes each group still within `max` of the live edge:
 /// what a subscription-wide max age asked before moq-lite-07. Test groups often start at their
 /// sequence, not their time, so a join placed by time alone would land on the newest. Oldest
@@ -641,42 +706,36 @@ pub(crate) fn within(max: std::time::Duration) -> moq_net::track::Subscription {
 }
 
 /// A group a test writes, created on its track by its first frame and keyed by that frame's
-/// timestamp: out of order with [`Self::new`], or skipping what it passes with [`Self::appending`].
+/// timestamp: appended with [`Self::new`], or out of order through a fill handler with
+/// [`Self::creating`].
 pub(crate) struct Lazy {
 	track: moq_net::track::Producer,
 	group: Option<moq_net::group::Producer>,
-	open: crate::container::writer::Open,
+	requests: Option<moq_net::track::Requests>,
 }
 
 impl Lazy {
-	/// A group on `track` that `create_group` makes with its first frame.
+	/// A group that `append_group` makes on `track` with its first frame, skipping every start it passes.
 	pub(crate) fn new(track: &moq_net::track::Producer) -> Self {
 		Self {
 			track: track.clone(),
 			group: None,
-			open: crate::container::writer::Open::Create,
+			requests: None,
 		}
 	}
 
-	/// A group on `track` that `append_group` makes with its first frame.
-	pub(crate) fn appending(track: &moq_net::track::Producer) -> Self {
+	/// A group that `requests` creates on `track` with its first frame, at any start, leaving the
+	/// starts around it owed while a fill handler lives.
+	pub(crate) fn creating(track: &moq_net::track::Producer, requests: &moq_net::track::Requests) -> Self {
 		Self {
-			open: crate::container::writer::Open::Append,
-			..Self::new(track)
-		}
-	}
-
-	/// A group on `track` that follows the newest group with nothing between, created out of order.
-	pub(crate) fn following(track: &moq_net::track::Producer) -> Self {
-		Self {
-			open: crate::container::writer::Open::Follow,
+			requests: Some(requests.clone()),
 			..Self::new(track)
 		}
 	}
 
 	/// Where a container writes this group's frames.
 	pub(crate) fn writer(&mut self) -> crate::container::Writer<'_> {
-		crate::container::Writer::opening(&self.track, &mut self.group, self.open)
+		crate::container::Writer::creating(&self.track, &mut self.group, self.requests.as_ref())
 	}
 
 	/// Write a frame, creating the group with it when it is the first.
@@ -701,8 +760,8 @@ impl Lazy {
 		self.into_inner().finish_at(end)
 	}
 
-	pub(crate) fn abort(self, err: moq_net::Error) -> moq_net::Result<()> {
-		self.into_inner().abort(err)
+	pub(crate) fn abort(self) {
+		self.into_inner().abort()
 	}
 }
 

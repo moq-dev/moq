@@ -3,7 +3,7 @@
  * to the relay, and a Chromium or Firefox tab reads all of them over WebTransport, whose
  * ~100-stream cap leaves the relay far short of the streams it wants to open.
  *
- *     bun driver.ts --port 4480 --version moq-lite-07-wip --engine chromium --out DIR --relay-log FILE [--timeout 60]
+ *     bun driver.ts --port 4480 --version moq-lite-07 --engine chromium --out DIR --relay-log FILE [--timeout 60]
  *
  * Each track keeps one group open at a time, the way a live video track keeps its GOP open, so
  * the relay wants 300 streams to the tab at once. Tiers of subscriber priority decide who gets

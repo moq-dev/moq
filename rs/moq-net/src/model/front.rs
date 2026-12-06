@@ -32,7 +32,7 @@ use std::{
 	time::Duration,
 };
 
-use crate::{Error, time::Instant, track};
+use crate::{Error, clock::Instant, track};
 
 /// A route the table selected for the front: the entry id, whether it is a
 /// broadcast published on this origin, and whether its identity was carried rather
@@ -415,7 +415,7 @@ impl Front {
 			}
 			Event::Unheld => self.held = false,
 			// Ended here, not by a source: nothing failed.
-			Event::Retired => self.end(Error::Cancel, &mut actions),
+			Event::Retired => self.end(Error::Stream(crate::StreamError::Cancel), &mut actions),
 			Event::Closed => self.end(Error::Closed, &mut actions),
 		}
 		if let Some(name) = touched {
@@ -490,7 +490,7 @@ impl Front {
 			// a later announcement gets a fresh front.
 			None => {
 				self.upstream = None;
-				self.end(Error::Unroutable, actions);
+				self.end(Error::Stream(crate::StreamError::Unroutable), actions);
 			}
 		}
 	}
@@ -629,7 +629,7 @@ impl Front {
 			}
 			let verdict = match result {
 				Ok(info) if self.info.get(&name) == Some(&info) => Ok(()),
-				Ok(_) => Err(Error::Unsupported),
+				Ok(_) => Err(Error::Stream(crate::StreamError::NotSupported)),
 				Err((err, _)) => Err(err),
 			};
 			match verdict {
@@ -656,7 +656,7 @@ impl Front {
 			// A copy of the same identity claims identical content, so any difference
 			// in its metadata is refused rather than reinterpreted.
 			Ok(info) => match self.info.get(&name) {
-				Some(expected) if *expected != info => Err((Error::Unsupported, None)),
+				Some(expected) if *expected != info => Err((Error::Stream(crate::StreamError::NotSupported), None)),
 				Some(_) => Ok(()),
 				None => {
 					self.info.insert(name.clone(), info);
@@ -889,7 +889,10 @@ impl Front {
 			return;
 		}
 		if track.refused.contains(&source) {
-			let (err, retry) = track.refusal.clone().unwrap_or((Error::NotFound, None));
+			let (err, retry) = track
+				.refusal
+				.clone()
+				.unwrap_or((Error::Stream(crate::StreamError::NotFound), None));
 			track.ended = Some(Ended::Aborted);
 			actions.push(Action::Abort {
 				track: name,
@@ -937,7 +940,9 @@ impl Front {
 			}
 			track.stranded = None;
 			track.refused.insert(source);
-			track.refusal.get_or_insert((Error::Unroutable, None));
+			track
+				.refusal
+				.get_or_insert((Error::Stream(crate::StreamError::Unroutable), None));
 			if track.state == TrackState::Idle {
 				idle.push(name.clone());
 			}
@@ -1201,7 +1206,9 @@ mod tests {
 				serving_closing: false,
 				superseded: false,
 			}),
-			&[Action::End { err: Error::Unroutable }],
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::Unroutable),
+			}],
 		);
 		assert!(front.ended());
 		assert_actions(front.step(Event::Closed), &[]);
@@ -1348,7 +1355,9 @@ mod tests {
 				serving_closing: false,
 				superseded: false,
 			}),
-			&[Action::End { err: Error::Unroutable }],
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::Unroutable),
+			}],
 		);
 	}
 
@@ -1362,7 +1371,9 @@ mod tests {
 				serving_closing: false,
 				superseded: false,
 			}),
-			&[Action::End { err: Error::Unroutable }],
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::Unroutable),
+			}],
 		);
 	}
 
@@ -1473,7 +1484,7 @@ mod tests {
 			}),
 			&[Action::Abort {
 				track: name("video"),
-				err: Error::Unsupported,
+				err: Error::Stream(crate::StreamError::NotSupported),
 				retry: None,
 			}],
 		);
@@ -1493,7 +1504,9 @@ mod tests {
 				serving_closing: false,
 				superseded: false,
 			}),
-			&[Action::End { err: Error::Unroutable }],
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::Unroutable),
+			}],
 		);
 		assert_eq!(
 			front.lost(&name("video")).map(|err| err.to_string()),
@@ -1511,7 +1524,12 @@ mod tests {
 			serving_closing: false,
 			superseded: false,
 		});
-		assert_actions(refuse(&mut front, 2), &[Action::End { err: Error::NotFound }]);
+		assert_actions(
+			refuse(&mut front, 2),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::NotFound),
+			}],
+		);
 		assert!(front.lost(&name("video")).is_none());
 	}
 
@@ -1621,7 +1639,12 @@ mod tests {
 	#[test]
 	fn a_late_copy_dying_while_asking_yields_to_a_broadcast_refusal() {
 		let mut front = late_copy_died_while_asking();
-		assert_actions(refuse(&mut front, 2), &[Action::End { err: Error::NotFound }]);
+		assert_actions(
+			refuse(&mut front, 2),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::NotFound),
+			}],
+		);
 		assert!(front.lost(&name("video")).is_none());
 	}
 
@@ -1645,12 +1668,12 @@ mod tests {
 				track: name("video"),
 				source: 200,
 				closing: false,
-				result: Err(Error::Unsupported),
+				result: Err(Error::Stream(crate::StreamError::NotSupported)),
 				retry: None,
 			}),
 			&[Action::Abort {
 				track: name("video"),
-				err: Error::Unsupported,
+				err: Error::Stream(crate::StreamError::NotSupported),
 				retry: None,
 			}],
 		);
@@ -1660,7 +1683,7 @@ mod tests {
 		front.step(Event::Resolved {
 			route,
 			result: Err(Refusal {
-				err: Error::NotFound,
+				err: Error::Stream(crate::StreamError::NotFound),
 				standing: true,
 			}),
 		})
@@ -1675,7 +1698,12 @@ mod tests {
 			serving_closing: false,
 			superseded: false,
 		});
-		assert_actions(refuse(&mut front, 1), &[Action::End { err: Error::NotFound }]);
+		assert_actions(
+			refuse(&mut front, 1),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::NotFound),
+			}],
+		);
 		assert!(front.ended());
 	}
 
@@ -1690,7 +1718,12 @@ mod tests {
 			serving_closing: false,
 			superseded: false,
 		});
-		assert_actions(refuse(&mut front, 2), &[Action::End { err: Error::NotFound }]);
+		assert_actions(
+			refuse(&mut front, 2),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::NotFound),
+			}],
+		);
 	}
 
 	/// A better route refusing ends the front even while another source serves: its read
@@ -1703,7 +1736,12 @@ mod tests {
 			serving_closing: false,
 			superseded: false,
 		});
-		assert_actions(refuse(&mut front, 2), &[Action::End { err: Error::NotFound }]);
+		assert_actions(
+			refuse(&mut front, 2),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::NotFound),
+			}],
+		);
 		assert!(front.excluded_routes().is_empty());
 	}
 
@@ -1719,7 +1757,7 @@ mod tests {
 			front.step(Event::Resolved {
 				route: 1,
 				result: Err(Refusal {
-					err: Error::Unroutable,
+					err: Error::Stream(crate::StreamError::Unroutable),
 					standing: false,
 				}),
 			}),
@@ -1742,12 +1780,12 @@ mod tests {
 				track: name("audio"),
 				source: 100,
 				closing: false,
-				result: Err(Error::NotFound),
+				result: Err(Error::Stream(crate::StreamError::NotFound)),
 				retry: None,
 			}),
 			&[Action::Abort {
 				track: name("audio"),
-				err: Error::NotFound,
+				err: Error::Stream(crate::StreamError::NotFound),
 				retry: None,
 			}],
 		);
@@ -1767,7 +1805,7 @@ mod tests {
 				track: name("audio"),
 				source: 100,
 				closing: true,
-				result: Err(Error::NotFound),
+				result: Err(Error::Stream(crate::StreamError::NotFound)),
 				retry: None,
 			}),
 			&[],
@@ -1858,7 +1896,7 @@ mod tests {
 					track: name("video"),
 					source: 200,
 					closing: false,
-					result: Err(Error::NotFound),
+					result: Err(Error::Stream(crate::StreamError::NotFound)),
 					retry: None,
 				}),
 				&[Action::Abort {
@@ -1874,7 +1912,9 @@ mod tests {
 					serving_closing: false,
 					superseded: false,
 				}),
-				&[Action::End { err: Error::Unroutable }],
+				&[Action::End {
+					err: Error::Stream(crate::StreamError::Unroutable),
+				}],
 			);
 			assert_eq!(
 				front.lost(&name("video")).map(|err| err.to_string()),
@@ -1908,7 +1948,7 @@ mod tests {
 				track: name("video"),
 				source: 100,
 				closing: false,
-				result: Err(Error::NotFound),
+				result: Err(Error::Stream(crate::StreamError::NotFound)),
 				retry: None,
 			}),
 			&[Action::Abort {
@@ -1925,9 +1965,9 @@ mod tests {
 			for err in [
 				Error::from(crate::StreamError::FrameTooLarge),
 				Error::from(crate::StreamError::MalformedTrack),
-				Error::App(7),
-				Error::NotFound,
-				Error::Unsupported,
+				Error::Stream(crate::StreamError::App(7)),
+				Error::Stream(crate::StreamError::NotFound),
+				Error::Stream(crate::StreamError::NotSupported),
 			] {
 				let mut front = serving(candidate, 100);
 				assert_actions(
@@ -1954,7 +1994,10 @@ mod tests {
 	/// source rather than end, and asks the same one again only once the table moves.
 	#[test]
 	fn an_unroutable_route_strands_the_track_until_the_table_moves() {
-		for err in [Error::Unroutable, Error::from(crate::StreamError::Unroutable)] {
+		for err in [
+			Error::Stream(crate::StreamError::Unroutable),
+			Error::from(crate::StreamError::Unroutable),
+		] {
 			let mut front = serving(remote(1), 100);
 			let lost = Event::TrackEnded {
 				track: name("video"),
@@ -2022,7 +2065,9 @@ mod tests {
 					serving_closing: false,
 					superseded: false,
 				}),
-				&[Action::End { err: Error::Unroutable }],
+				&[Action::End {
+					err: Error::Stream(crate::StreamError::Unroutable),
+				}],
 			);
 			assert_eq!(
 				front.lost(&name("video")).map(|err| err.to_string()),
@@ -2134,7 +2179,7 @@ mod tests {
 			track: name("video"),
 			source: 100,
 			closing: false,
-			result: Err(Error::Unroutable),
+			result: Err(Error::Stream(crate::StreamError::Unroutable)),
 			delivered: true,
 		};
 		assert_actions(front.step(lost()), &[]);
@@ -2162,7 +2207,7 @@ mod tests {
 				track: name("video"),
 				source: 200,
 				closing: false,
-				result: Err(Error::Unroutable),
+				result: Err(Error::Stream(crate::StreamError::Unroutable)),
 				retry: None,
 			}),
 			&[],
@@ -2234,12 +2279,12 @@ mod tests {
 				track: name("video"),
 				source: 100,
 				closing: false,
-				result: Err(Error::App(7)),
+				result: Err(Error::Stream(crate::StreamError::App(7))),
 				delivered: true,
 			}),
 			&[Action::Abort {
 				track: name("video"),
-				err: Error::App(7),
+				err: Error::Stream(crate::StreamError::App(7)),
 				retry: None,
 			}],
 		);
@@ -2255,7 +2300,7 @@ mod tests {
 				track: name("video"),
 				source: 100,
 				closing: false,
-				result: Err(Error::Unroutable),
+				result: Err(Error::Stream(crate::StreamError::Unroutable)),
 				delivered: true,
 			});
 			// A cheaper route wins: ask it, and nothing else.
@@ -2362,12 +2407,12 @@ mod tests {
 				track: name("video"),
 				source: 100,
 				closing: false,
-				result: Err(Error::App(7)),
+				result: Err(Error::Stream(crate::StreamError::App(7))),
 				delivered: true,
 			}),
 			&[Action::Abort {
 				track: name("video"),
-				err: Error::App(7),
+				err: Error::Stream(crate::StreamError::App(7)),
 				retry: None,
 			}],
 		);
@@ -2400,7 +2445,7 @@ mod tests {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(Error::NotFound),
+			result: Err(Error::Stream(crate::StreamError::NotFound)),
 			retry: None,
 		};
 		assert_actions(front.step(refused), &[]);
@@ -2414,7 +2459,7 @@ mod tests {
 			}),
 			&[Action::Abort {
 				track: name("video"),
-				err: Error::NotFound,
+				err: Error::Stream(crate::StreamError::NotFound),
 				retry: None,
 			}],
 		);
@@ -2483,12 +2528,12 @@ mod tests {
 					track: name("video"),
 					source: 100,
 					closing,
-					result: Err(Error::App(7)),
+					result: Err(Error::Stream(crate::StreamError::App(7))),
 					delivered: true,
 				}),
 				&[Action::Abort {
 					track: name("video"),
-					err: Error::App(7),
+					err: Error::Stream(crate::StreamError::App(7)),
 					retry: None,
 				}],
 			);
@@ -2503,7 +2548,7 @@ mod tests {
 	#[test]
 	fn a_copy_failing_during_a_switch_waits_for_it() {
 		for err in [
-			Error::Unroutable,
+			Error::Stream(crate::StreamError::Unroutable),
 			Error::from(crate::StreamError::Unroutable),
 			Error::Dropped,
 		] {
@@ -2586,7 +2631,7 @@ mod tests {
 				track: name("video"),
 				source: 100,
 				closing: true,
-				result: Err(Error::Unroutable),
+				result: Err(Error::Stream(crate::StreamError::Unroutable)),
 				delivered: true,
 			}),
 			&[],
@@ -2657,7 +2702,7 @@ mod tests {
 			front.step(Event::Resolved {
 				route: 2,
 				result: Err(Refusal {
-					err: Error::NotFound,
+					err: Error::Stream(crate::StreamError::NotFound),
 					standing: false,
 				}),
 			}),
@@ -2760,7 +2805,7 @@ mod tests {
 				}),
 				&[Action::Abort {
 					track: name("video"),
-					err: Error::Unsupported,
+					err: Error::Stream(crate::StreamError::NotSupported),
 					retry: None,
 				}],
 			);
@@ -2851,7 +2896,12 @@ mod tests {
 			&[Action::Forget { track: name("video") }],
 		);
 		assert_actions(front.step(Event::Forgotten { track: name("video") }), &[Action::Retire]);
-		assert_actions(front.step(Event::Retired), &[Action::End { err: Error::Cancel }]);
+		assert_actions(
+			front.step(Event::Retired),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::Cancel),
+			}],
+		);
 		assert!(front.ended());
 	}
 
@@ -2924,7 +2974,12 @@ mod tests {
 		assert_actions(front.step(Event::Held), &[]);
 		assert!(!front.ended());
 		assert_actions(front.step(Event::Unheld), &[Action::Retire]);
-		assert_actions(front.step(Event::Retired), &[Action::End { err: Error::Cancel }]);
+		assert_actions(
+			front.step(Event::Retired),
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::Cancel),
+			}],
+		);
 	}
 
 	/// A finished track stays for readers still draining it and for the linger
@@ -3025,7 +3080,11 @@ mod tests {
 	/// nothing is rerouted again. A parked one keeps its linger either way.
 	#[test]
 	fn a_finished_track_splices_only_a_matching_copy_from_the_serving_source() {
-		for refusal in [None, Some(Ok(track::Info::default())), Some(Err(Error::NotFound))] {
+		for refusal in [
+			None,
+			Some(Ok(track::Info::default())),
+			Some(Err(Error::Stream(crate::StreamError::NotFound))),
+		] {
 			let mut front = serving(remote(1), 100);
 			front.step(Event::TrackEnded {
 				track: name("video"),
@@ -3059,8 +3118,14 @@ mod tests {
 			// From a source the front no longer serves from, a closing one's refusal, or a
 			// lost route's.
 			assert_actions(front.step(answer(100, false, Ok(info()))), &[]);
-			assert_actions(front.step(answer(200, true, Err(Error::NotFound))), &[]);
-			assert_actions(front.step(answer(200, false, Err(Error::Unroutable))), &[]);
+			assert_actions(
+				front.step(answer(200, true, Err(Error::Stream(crate::StreamError::NotFound)))),
+				&[],
+			);
+			assert_actions(
+				front.step(answer(200, false, Err(Error::Stream(crate::StreamError::Unroutable)))),
+				&[],
+			);
 			// The lost route is asked again once the table moves, and only then.
 			let moved = || Event::Selected {
 				best: Some(remote(2)),
@@ -3138,7 +3203,7 @@ mod tests {
 				track: name("video"),
 				source: 200,
 				closing: false,
-				result: Err(Error::Unroutable),
+				result: Err(Error::Stream(crate::StreamError::Unroutable)),
 				retry: None,
 			}),
 			&[Action::Conclude { track: name("video") }],
@@ -3380,7 +3445,7 @@ mod tests {
 			Event::Resolved {
 				route: 2,
 				result: Err(Refusal {
-					err: Error::NotFound,
+					err: Error::Stream(crate::StreamError::NotFound),
 					standing: true,
 				}),
 			},
@@ -3406,7 +3471,7 @@ mod tests {
 				track: name("v"),
 				source: 100,
 				closing: false,
-				result: Err(Error::NotFound),
+				result: Err(Error::Stream(crate::StreamError::NotFound)),
 				retry: None,
 			},
 			Event::TrackEnded {
@@ -3526,7 +3591,7 @@ mod tests {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(Error::NotFound),
+			result: Err(Error::Stream(crate::StreamError::NotFound)),
 			retry: None,
 		});
 		front.step(Event::Selected {
@@ -3571,7 +3636,7 @@ mod tests {
 			track: name("video"),
 			source: 200,
 			closing: false,
-			result: Err(Error::NotFound),
+			result: Err(Error::Stream(crate::StreamError::NotFound)),
 			retry: None,
 		});
 		let t0 = Instant::now();
@@ -3601,7 +3666,7 @@ mod tests {
 			track: name("video"),
 			source: 300,
 			closing: false,
-			result: Err(Error::NotFound),
+			result: Err(Error::Stream(crate::StreamError::NotFound)),
 			retry: None,
 		});
 		assert_ne!(
@@ -3653,7 +3718,7 @@ mod tests {
 		front.step(Event::Resolved {
 			route: 2,
 			result: Err(Refusal {
-				err: Error::Unroutable,
+				err: Error::Stream(crate::StreamError::Unroutable),
 				standing: false,
 			}),
 		});
@@ -3668,7 +3733,9 @@ mod tests {
 				serving_closing: false,
 				superseded: false,
 			}),
-			&[Action::End { err: Error::Unroutable }],
+			&[Action::End {
+				err: Error::Stream(crate::StreamError::Unroutable),
+			}],
 		);
 	}
 

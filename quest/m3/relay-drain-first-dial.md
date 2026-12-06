@@ -23,8 +23,6 @@ assert that the neighbor receives a GOAWAY and moves its routes.
 
 Decided 2026-11-30 (maintainer, /quest-plan): ✅ m3 (rejected: folding it into
 reversible-drain, Drop), because it is a narrow rollout window, not a
-0.22.0 cut blocker.
-
-## Related
-
-- [Reversible drain](/quest/m3/embedder-slots/reversible-drain.md) - reworks relay drain and pause more broadly
+0.22.0 cut blocker. Reversible drain was dropped on 2026-12-01
+([embedder slots](/quest/m3/embedder-slots/README.md) records why), so this
+quest stands alone.

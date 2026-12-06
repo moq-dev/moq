@@ -13,7 +13,6 @@ use crate::{Error, StreamError, ietf, lite};
 ///
 /// Encoding and decoding live on one trait so a peer cannot be told a code from one table
 /// and read against another: implement both halves or neither.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub trait StreamCodes {
 	/// The code to reset a stream, or send STOP_SENDING, with.
 	fn encode_stream_code(&self, err: &StreamError) -> u32;
@@ -123,7 +122,7 @@ mod tests {
 	/// while every registry we speak agrees on the value, so pin that.
 	#[test]
 	fn both_registries_agree_about_a_cancellation() {
-		let versions = crate::Versions::all().iter().copied().collect::<Vec<_>>();
+		let versions = crate::Versions::default().iter().copied().collect::<Vec<_>>();
 
 		for version in versions {
 			assert_eq!(
