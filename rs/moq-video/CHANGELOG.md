@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
+
 ### Fixed
 
 - The openh264 decoder outputs a Main or High H.264 picture as soon as it decodes when the SPS rules reordering out (picture order count type 2, or a VUI `max_num_reorder_frames` of 0). openh264 used to hold each such picture until the next access unit arrived, a frame interval of decode latency (50 ms at 20 fps) for streams from hardware encoders such as VA-API.
@@ -17,14 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `capture::cameras()` lists a webcam once with the `pipewire` feature: the dedupe read `api.v4l2.path`, which a PipeWire registry global lacks, and now reads `object.path`.
 - A PipeWire camera that another client already runs opens and captures, sharing that client's mode, where it used to time out waiting for a format or a frame.
 - The `pipewire` feature builds next to GUI toolkits that use ashpd's `async-io` backend, such as GPUI. moq-video now uses that backend too, since ashpd refuses to build with both. The portal calls still work under tokio, because zbus runs the D-Bus connection on its own thread.
+- On Windows, resizing a GPU frame along one axis only, such as 1920x1080 to 640x1080, scales on the CPU. The Direct3D 11 video processor corrupted those on an NVIDIA RTX 500: a doubled first row, or a wrong picture when only the height changed.
 - Windows display and window capture (WGC) honors `capture::Config::width` and `height`, as ScreenCaptureKit does: it scales on the GPU while it converts to NV12, where it used to convert every frame at the full screen size and leave the scaling to the caller.
 - The Media Foundation encoder hands out each access unit as it is encoded: after a frame goes in, `encode` waits for that frame's output, unless the MFT already asks for more input. It used to collect only output already queued when the frame went in, so every frame came out a frame interval late (50 ms at 20 fps on an NVIDIA RTX 500). An MFT that asks for the next frame before handing this one out, because it holds a frame for the next one or takes several inputs ahead, hands it out with a later call, without the encode call waiting for it.
 
 ### Added
 
+- `encode::Config::qp` bounds the quantizer the rate control may pick on every encoder backend, through `encode::Qp { min, max }`. The floor (`min`) defaults to each backend's own and lets the rate control code finer when the cap allows; the ceiling (`max`) is unset by default, and a frame the cap cannot code that finely spends past the cap instead of blurring, except that openh264 both skips frames and runs somewhat over the cap (12% over it on noise at QP 34) and VideoToolbox may drop frames. openh264 refuses a ceiling below 12, the finest it codes, VA-API a ceiling of 0, and Media Foundation a bound the caller set outside the range its encoder advertises, all at open. A ceiling below a backend's floor lowers it, except where the backend cannot hold the ceiling. A ceiling keeps a still screen sharp across keyframes: at 640x360, QP 34 took VA-API's second keyframe of a still, detailed picture from 12 KB to 87 KB on an Intel Meteor Lake iGPU, and Media Foundation's from 11 KB at 13 dB PSNR to 89 KB at 29 dB on an NVIDIA RTX 500. openh264, VideoToolbox, Media Foundation, NVENC, VA-API, and V4L2 apply the bounds, and MediaCodec requests them (Android 12 and later). `Applied`'s controls name the bounds that took effect.
 - `capture::portal::Selection::restore_token` watches the portal restore token (`RestoreTokenConsumer::changed` reports the latest token, or `None` once cleared, coalescing changes in between), and `with_restore_token` seeds one, so a caller can persist a screen-cast grant across processes and skip the picker on a compositor that keeps grants. `RestoreToken` redacts itself in `Debug` output.
 - `encode::Config::resize` scales a frame at another size inside the encoder, so a `Sink` does it on its own thread rather than the caller's.
-- `encode::Config::qp_floor` sets the finest quantizer openh264's and VideoToolbox's rate control may pick. Unset keeps today's floors; a lower one lets the rate control code finer when the cap allows.
 - `decode::Consumer::arrival` reports when the access unit behind the latest picture read landed in the cache, the video counterpart of `moq_audio::decode::Consumer::arrival`. Pictures a decoder reorders or holds back keep their own access unit's arrival, so a player can tell network delay from decode delay.
 
 ### Changed
@@ -41,6 +46,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [**breaking**] `encode::Config`, `decode::Config`, `resize::Config`, and `encode::Capture` pick hardware with one `device: Device` field, present on every platform and feature set, in place of the `cfg`-gated `vaapi` and `v4l2` paths. `Device::Render` also places NVENC and NVDEC on the NVIDIA GPU behind the node, where they used to open CUDA device 0, and a named node steers automatic backend selection to the backends that drive it.
 - [**breaking**] `capture::Config::cursor` is a `capture::Cursor` (`Drawn`, the default, or `Hidden`) instead of a bool, and `capture::Mode` is `#[non_exhaustive]`.
 - The Media Foundation encoder runs peak-constrained VBR with the bitrate as its peak where the hardware MFT lists that mode, and CBR at the bitrate otherwise, with a quantizer floor and a three-frame buffer where the MFT supports them, so a calm scene can spend less than the cap. `Applied::controls` reports which it got, and a rate change the MFT refuses is an error.
+- Reads H.264 with kodecs-h264 0.3, now MIT OR Apache-2.0, and drives VA-API with kodecs-vaapi 0.3. The VA-API H.264 decoder refuses the slices of a sequence outside progressive 8-bit 4:2:0, or beyond its level's limits, and resumes at a sequence it decodes, and a malformed NAL unit fails its access unit instead of ending it early. The VA-API encoder's rate controller picks quantizers from 24 to 51 unless `Config::qp` moves them. The VA-API H.264 encoder refuses a frame outside the driver's size limits by name, and picks a higher level for a frame too wide or tall for the one its area fits.
+
+## [0.1.25](https://github.com/moq-dev/moq/compare/moq-video-v0.1.24...moq-video-v0.1.25) - 2026-12-01
+
+### Other
+
+- updated the following local packages: moq-nvenc, moq-v4l
+
+## [0.1.24](https://github.com/moq-dev/moq/compare/moq-video-v0.1.23...moq-video-v0.1.24) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.23](https://github.com/moq-dev/moq/compare/moq-video-v0.1.22...moq-video-v0.1.23) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.22](https://github.com/moq-dev/moq/compare/moq-video-v0.1.21...moq-video-v0.1.22) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.21](https://github.com/moq-dev/moq/compare/moq-video-v0.1.20...moq-video-v0.1.21) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.20](https://github.com/moq-dev/moq/compare/moq-video-v0.1.19...moq-video-v0.1.20) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.19](https://github.com/moq-dev/moq/compare/moq-video-v0.1.18...moq-video-v0.1.19) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.1.18](https://github.com/moq-dev/moq/compare/moq-video-v0.1.17...moq-video-v0.1.18) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.1.17](https://github.com/moq-dev/moq/compare/moq-video-v0.1.16...moq-video-v0.1.17) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.16](https://github.com/moq-dev/moq/compare/moq-video-v0.1.15...moq-video-v0.1.16) - 2026-10-22
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.1.15](https://github.com/moq-dev/moq/compare/moq-video-v0.1.14...moq-video-v0.1.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.14](https://github.com/moq-dev/moq/compare/moq-video-v0.1.13...moq-video-v0.1.14) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.13](https://github.com/moq-dev/moq/compare/moq-video-v0.1.12...moq-video-v0.1.13) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.12](https://github.com/moq-dev/moq/compare/moq-video-v0.1.11...moq-video-v0.1.12) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.11](https://github.com/moq-dev/moq/compare/moq-video-v0.1.10...moq-video-v0.1.11) - 2026-10-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
 
 ## [0.1.10](https://github.com/moq-dev/moq/compare/moq-video-v0.1.9...moq-video-v0.1.10) - 2026-10-05
 

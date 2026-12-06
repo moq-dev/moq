@@ -62,6 +62,29 @@ test("a lone backslash in a field is escaped on the way in", () => {
 	expect(fromTuple(["foo\\bar/baz", "qux"])).toBe(Path.from("foo\\\\bar\\/baz/qux"));
 });
 
+test("slashes at field boundaries", async () => {
+	// A slash anywhere in a field escapes to content of one segment, never an empty one.
+	for (const fields of [
+		["/foo", "/bar"],
+		["/foo", "b/ar", "/baz"],
+	]) {
+		expect(Path.parts(fromTuple(fields)).map(Path.unescape)).toEqual(fields);
+	}
+	expect(fromTuple(["/a/b", "c"])).toBe(Path.from("\\/a\\/b/c"));
+
+	// TEMPORARY MIGRATION, delete at the next version cut and move these up: a field ending in a
+	// slash, or holding `//`, spells a bare slash beside an escaped one, which the previous release
+	// would trim or collapse into another path, so it is refused until it is gone.
+	for (const fields of [["/foo", "bar/", "/baz/"], ["foo/", "bar"], ["/"], ["a//"], ["//", "/"]]) {
+		expect(() => fromTuple(fields)).toThrow();
+	}
+
+	// A namespace of 32 fields stays 32 segments however many of them hold a slash.
+	const path = fromTuple(Array.from({ length: Path.MAX_PARTS }, (_, i) => `${i}/${i}`));
+	expect(Path.parts(path)).toHaveLength(Path.MAX_PARTS);
+	expect(await roundTrip((w) => encode(w, path), decode)).toBe(path);
+});
+
 /** Write with `write`, then read the bytes back with `read`. */
 async function roundTrip<T>(write: (w: Writer) => Promise<void>, read: (r: Reader) => Promise<T>): Promise<T> {
 	const bytes: number[] = [];

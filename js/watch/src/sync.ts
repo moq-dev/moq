@@ -267,7 +267,6 @@ export class Clock {
 	owner?: Part;
 
 	constructor(props?: SyncProps) {
-		if (props && "buffer" in props) throw new Error("Watch.Sync: `buffer` was renamed to `lookahead`");
 		this.in = {
 			delay: getter(props?.delay ?? ("auto" as Delay)),
 			lookahead: getter(props?.lookahead ?? Duration.ZERO),
@@ -694,7 +693,6 @@ export class Sync {
 	// The largest registered playout target, at most DELAY_MAX: the "auto" delay.
 	#target = new Signal<Duration>(Duration.ZERO);
 
-	// Created after the clock, which refuses a renamed input before anything needs closing.
 	#signals: Effect;
 
 	constructor(props?: SyncProps) {

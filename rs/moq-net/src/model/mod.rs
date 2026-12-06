@@ -34,12 +34,19 @@ mod skips;
 pub(crate) mod pace;
 // The DEFLATE codec behind compressed tracks.
 mod flate;
+// A received lite-07 copy's proven gaps checked exhaustively.
+#[cfg(all(test, feature = "async"))]
+mod gaps_model;
 pub(crate) mod object;
 mod request_queue;
 mod resume;
 // Resume checked against a model of one logical track.
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
+// A hash map in insertion order, in place of `hashlink`.
+mod ordered;
+// Values under never-reused keys, in place of `slab`.
+mod slots;
 // Group spans and frame timestamps checked exhaustively.
 #[cfg(all(test, feature = "async"))]
 mod spans_model;

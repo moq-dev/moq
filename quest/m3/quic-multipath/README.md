@@ -258,12 +258,40 @@ API that PR 9897 does not already settle, and sends the same bytes as
 caller is either used by that piece's own tests or deferred to the PR that
 calls it.
 
+Decided 2026-12-04 (maintainer, on
+[moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551#issuecomment-7406366936)):
+✅ per-path packet protection absorbs path-nonce, the piece that was to bump
+rind-rustls to its per-path release. Per-path state, and so the protocol, wait
+on it (rejected: a separate bump PR,
+[moq-dev/moq#10465](https://github.com/moq-dev/moq/pull/10465), now closed).
+
+Decided 2026-12-05 (maintainer, on
+[moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)): ✅ that
+release, rind-rustls 0.23.5, needs rind 0.5, and fat LTO can't link two rinds,
+so a separate PR moved every crate to rind 0.5 and str0m 0.26
+([moq-dev/moq#10725](https://github.com/moq-dev/moq/pull/10725)); per-path
+packet protection keeps only kuic's code. This supersedes the bump half of the
+decision above (rejected: carrying the whole bump in per-path packet
+protection; per-version assembly labels in rind, so two rinds link side by
+side).
+
+Decided 2026-12-06 (maintainer, on
+[moq-dev/moq#10787](https://github.com/moq-dev/moq/pull/10787), from an
+outside analysis of the XL per-path state quest): ✅ it splits into four pieces: the receive fix it
+carried lands first on its own, then the path route, then number spaces and
+connection IDs with ack frequency in parallel. That order rewrites about 20
+lines twice. The receive fix had moved into per-path state on 2026-12-03
+only because that quest rewrote `process_payload`; it shares about five
+lines with the refactor (rejected: one XL piece; the receive fix plus one
+XL piece).
+
 The remaining children, in merge order (their `Required` links say what
-waits for what, so path-nonce can start at once):
-[per-path keys in moq-crypto](/quest/m3/quic-multipath/path-nonce.md),
-[per-path packet protection](/quest/m3/quic-multipath/packet-keys.md),
-[the endpoint's per-path maps](/quest/m3/quic-multipath/endpoint-paths.md),
-[per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md),
+waits for what):
+[the receive path inlines `Frame`'s drop again](/quest/m3/quic-multipath/frame-drop-glue.md),
+[the path route](/quest/m3/quic-multipath/path-route.md),
+[number spaces](/quest/m3/quic-multipath/number-spaces.md) and
+[connection IDs and ack frequency](/quest/m3/quic-multipath/path-cids.md)
+(in parallel),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).

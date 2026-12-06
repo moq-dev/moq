@@ -35,7 +35,7 @@ export class MoqSync extends HTMLElement {
 
 export default class extends HTMLElement {
 	constructor();
-	attributeChangedCallback(name: "delay" | "url" | "lookahead" | "stretch" | "echo" | "name" | "follow" | "volume" | "muted" | "paused" | "visible" | "backend" | "versions" | "video-priority" | "audio-priority" | "announced" | "buffer" | "catalog-format" | "captions", oldValue: string | null, newValue: string | null): void;
+	attributeChangedCallback(name: "delay" | "lookahead" | "stretch" | "url" | "echo" | "name" | "follow" | "volume" | "muted" | "paused" | "backend" | "visible" | "versions" | "video-priority" | "audio-priority" | "catalog-format" | "captions", oldValue: string | null, newValue: string | null): void;
 	readonly audio: Audio.Decoder;
 	get audioPriority(): number;
 	set audioPriority(value: number);
@@ -48,6 +48,7 @@ export default class extends HTMLElement {
 	set catalog(value: Hang.Catalog.Root | undefined);
 	get catalogFormat(): CatalogFormat | undefined;
 	set catalogFormat(value: CatalogFormat | undefined);
+	close(): void;
 	connectedCallback(): void;
 	readonly connection: Net.Connection;
 	readonly controls: {
@@ -88,7 +89,7 @@ export default class extends HTMLElement {
 	set muted(value: boolean);
 	get name(): Net.Path.Valid;
 	set name(value: string | Net.Path.Valid);
-	static observedAttributes: readonly ["url", "versions", "name", "paused", "volume", "muted", "visible", "backend", "video-priority", "audio-priority", "follow", "announced", "buffer", "delay", "lookahead", "stretch", "catalog-format", "captions", "echo"];
+	static observedAttributes: readonly ["url", "versions", "name", "paused", "volume", "muted", "visible", "backend", "video-priority", "audio-priority", "follow", "delay", "lookahead", "stretch", "catalog-format", "captions", "echo"];
 	get paused(): boolean;
 	set paused(value: boolean);
 	readonly renderer: Video.Renderer;

@@ -76,7 +76,11 @@ fn zero_rtt_packets_are_dropped() {
 			.initial_keys(initial_header.dst_cid, Side::Client);
 		// The keys don't matter: the drop precedes decryption.
 		zero_rtt.resize(zero_rtt.len() + 32 + keys.packet.local.tag_len(), 0);
-		encoded.finish(&mut zero_rtt, &*keys.header.local, Some((0, &*keys.packet.local)));
+		encoded.finish(
+			&mut zero_rtt,
+			&*keys.header.local,
+			Some((crate::path::Id::ZERO, 0, &*keys.packet.local)),
+		);
 		// The type bits are outside header protection.
 		const TYPE_BITS: u8 = 0x30;
 		zero_rtt[0] = zero_rtt[0] & !TYPE_BITS | u8::from(LongHeaderType::ZeroRtt) & TYPE_BITS;
@@ -126,10 +130,9 @@ fn zero_rtt_packets_are_dropped() {
 		assert!(lost(pair.server_conn_mut(server_ch)).is_none());
 		assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), Some(stream));
 		let mut recv = pair.server_recv(server_ch, stream);
-		let mut chunks = recv.read().unwrap();
-		assert_eq!(chunks.next(usize::MAX).unwrap().unwrap().bytes, DATA);
+		let mut chunks = recv.test_reader();
+		assert_eq!(chunks.next(usize::MAX).unwrap().unwrap(), DATA);
 		assert!(chunks.next(usize::MAX).unwrap().is_none());
-		chunks.finalize();
 	}
 }
 

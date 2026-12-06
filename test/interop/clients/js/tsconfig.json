@@ -28,6 +28,8 @@
 		"vite.config.ts",
 		"source-selection.browser.ts",
 		"source-selection",
+		"audio-unsupported.browser.ts",
+		"audio-unsupported",
 		"../../../../js/common/worklet.d.ts"
 	]
 }

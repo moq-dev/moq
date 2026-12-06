@@ -339,7 +339,11 @@ export class Renderer {
 			});
 			if (!sub) return;
 			const store: CueStore = { cues: [], clears: [] };
-			const commit = () => renderer?.changeTrack({ cues: store.cues, regions: cueRegions(store.cues) });
+			// A group task can finish after teardown destroyed the renderer, so it must not touch it then.
+			const commit = () => {
+				if (abort.aborted) return;
+				renderer?.changeTrack({ cues: store.cues, regions: cueRegions(store.cues) });
+			};
 
 			// Drive the caption clock off the shared media clock so cues line up with audio/video, and
 			// prune cues that have scrolled well past the playhead. Reschedules itself each frame.

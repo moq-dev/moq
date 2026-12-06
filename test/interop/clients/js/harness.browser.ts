@@ -140,7 +140,7 @@ test("watch mute and volume are independent in either attribute or property orde
 						zeroEnabledAfterUnmute: watch.emitter.out.enabled.peek(),
 					});
 					watch.remove();
-					watch.signals.close();
+					watch.close();
 				}
 			return results;
 		});
@@ -208,7 +208,7 @@ test("watch video and audio priority follow their attribute and property, and re
 				await settle();
 				results.push({ kind, attribute, property, refused, kept, absent: read() });
 				watch.remove();
-				watch.signals.close();
+				watch.close();
 			}
 			return results;
 		});
@@ -261,7 +261,7 @@ test("the real gain node uses mute without changing the selected volume", async 
 				return results;
 			} finally {
 				watch.remove();
-				watch.signals.close();
+				watch.close();
 			}
 		});
 		expect(results[0]).toEqual({ level: 0, sample: 0, enabled: false });

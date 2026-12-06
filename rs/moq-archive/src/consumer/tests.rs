@@ -149,11 +149,7 @@ async fn subscribe(broadcast: &broadcast::Producer, track: &str) -> track::Order
 
 /// Every group from the one starting at `start` on.
 fn from(start: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(start),
-		end: None,
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(start))
 }
 
 /// The next group, past the gaps the read reports for what the archive never held.
@@ -556,7 +552,7 @@ async fn a_live_group_with_a_pruned_head_is_dropped() {
 fn refused(result: &moq_net::Result<Vec<String>>) -> bool {
 	matches!(
 		result,
-		Err(moq_net::Error::TimestampMismatch | moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+		Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
 	)
 }
 
@@ -800,10 +796,10 @@ async fn an_archive_without_markers_stays_open() {
 	);
 }
 
-/// Closing the broadcast ends a followed archive and cancels the tracks it still served live,
-/// the open newest group included.
+/// Closing the broadcast ends a followed archive and the tracks it still served live, the open
+/// newest group included, as unroutable: a reader looks for another route.
 #[tokio::test(start_paused = true)]
-async fn closing_the_broadcast_cancels_the_live_tracks() {
+async fn closing_the_broadcast_ends_the_live_tracks_as_unroutable() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
@@ -817,15 +813,15 @@ async fn closing_the_broadcast_cancels_the_live_tracks() {
 	run.await.unwrap().unwrap();
 	let err = group.read_frame().await.unwrap_err();
 	assert!(
-		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
 		"{err}"
 	);
 }
 
-/// A continuation that skips frames of the open group fails the replay, and the open group is
-/// aborted with the track rather than dropped.
+/// A continuation that skips frames of the open group fails the replay, and the open group ends
+/// short with the track, unroutable once the replay closed its broadcast.
 #[tokio::test(start_paused = true)]
-async fn a_gapped_continuation_aborts_the_open_group() {
+async fn a_gapped_continuation_drops_the_open_group() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
@@ -840,15 +836,15 @@ async fn a_gapped_continuation_aborts_the_open_group() {
 	assert!(matches!(run.await.unwrap(), Err(Error::Sequence)));
 	let err = group.read_frame().await.unwrap_err();
 	assert!(
-		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal)),
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
 		"{err}"
 	);
 }
 
-/// A store failure ends the replay and aborts every served track with it, the open newest group
-/// included, so readers see the failure rather than a dropped producer.
+/// A store failure ends the replay, closes the broadcast, then drops every served track, the
+/// open newest group included: a reader looks for another route.
 #[tokio::test(start_paused = true)]
-async fn a_store_failure_aborts_the_served_tracks() {
+async fn a_store_failure_drops_the_served_tracks() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
@@ -860,24 +856,31 @@ async fn a_store_failure_aborts_the_served_tracks() {
 
 	archive.store.inner().fail_lists();
 	assert!(run.await.unwrap().is_err());
-	let failed = |err: &moq_net::Error| matches!(err, moq_net::Error::Stream(moq_net::StreamError::Internal));
 	let err = group.read_frame().await.unwrap_err();
-	assert!(failed(&err), "{err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
+		"{err}"
+	);
 	let Err(err) = reader.next_group().await else {
-		panic!("the track is aborted");
+		panic!("the track is dropped");
 	};
-	assert!(failed(&err), "{err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
+		"{err}"
+	);
 }
 
-/// A completed archive ends each track at its recorded end, mid-group included, and an
-/// errored track replays its stored groups, then its error.
+/// A completed archive ends each track at its recorded end, mid-group included (even when the
+/// last group lost its frame 0 and is dropped), and a track with none just past its newest
+/// stored group.
 #[tokio::test(start_paused = true)]
 async fn a_completed_archive_ends_as_recorded() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.track("audio", 0, true).await;
-	archive.track("errored", 0, true).await;
+	archive.track("dropped", 0, true).await;
 	archive.track("tail", 0, true).await;
+	archive.track("headless", 0, true).await;
 	archive
 		.object("video", 0, vec![frames(true, 0, 0..2), frames(true, 1, 0..2)])
 		.await;
@@ -885,14 +888,17 @@ async fn a_completed_archive_ends_as_recorded() {
 		.object("audio", 0, vec![frames(true, 0, 0..2), frames(true, 1, 0..2)])
 		.await;
 	archive
-		.object("errored", 0, vec![frames(true, 0, 0..1), frames(true, 1, 0..1)])
+		.object("dropped", 0, vec![frames(true, 0, 0..1), frames(true, 1, 0..1)])
 		.await;
 	archive.end("video", End::Finish(At { group: 2, frame: 0 })).await;
 	archive.end("audio", End::Finish(At { group: 1, frame: 2 })).await;
-	archive.end("errored", End::Error(64 + 7)).await;
 	// Empty groups store no object, only the end past them.
 	archive.object("tail", 0, vec![frames(true, 0, 0..1)]).await;
 	archive.end("tail", End::Finish(At { group: 4, frame: 0 })).await;
+	// The last group's head was pruned, so replay drops it, then ends inside it as recorded.
+	archive.object("headless", 0, vec![frames(true, 0, 0..1)]).await;
+	archive.object("headless", 2, vec![frames(true, 1, 2..4)]).await;
+	archive.end("headless", End::Finish(At { group: 1, frame: 4 })).await;
 	archive.complete().await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
@@ -904,25 +910,24 @@ async fn a_completed_archive_ends_as_recorded() {
 		assert_eq!(reader.finished().await.unwrap(), end, "{track}");
 	}
 
-	// Every stored group, then the error the source ended with, and still fetchable after.
-	let mut reader = subscribe(&broadcast, "errored").await;
+	// A track that stopped without finishing replays every stored group, then ends cleanly just
+	// past the newest.
+	let mut reader = subscribe(&broadcast, "dropped").await;
 	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
 	assert_eq!(next(&mut reader).await.unwrap(), (1, expected(true, 1, 0..1)));
-	let end = timeout(Duration::from_secs(10), reader.next_group())
-		.await
-		.expect("the track ends");
-	let end = end.map(|group| group.map(|group| group.start));
-	assert!(
-		matches!(end, Err(moq_net::Error::Stream(moq_net::StreamError::App(7)))),
-		"{end:?}"
-	);
-	assert_eq!(fetch(&broadcast, "errored", 0).await.unwrap(), expected(true, 0, 0..1));
+	assert!(next(&mut reader).await.is_none());
+	assert_eq!(reader.finished().await.unwrap(), Position::group(2));
+	assert_eq!(fetch(&broadcast, "dropped", 0).await.unwrap(), expected(true, 0, 0..1));
 
 	// The sequences the archive holds nothing for are skipped, and the end settles over them.
 	let mut reader = subscribe(&broadcast, "tail").await;
 	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
 	assert!(next(&mut reader).await.is_none());
 	assert_eq!(reader.finished().await.unwrap(), Position::group(4));
+
+	let mut reader = subscribe(&broadcast, "headless").await;
+	assert_eq!(reader.finished().await.unwrap(), Position::new(1, 4));
+	assert_eq!(fetch(&broadcast, "headless", 0).await.unwrap(), expected(true, 0, 0..1));
 }
 
 /// Markers written while the consumer follows end the tracks then.
@@ -1101,11 +1106,7 @@ async fn a_time_range_resolves_from_the_archive() {
 	stored(&archive, 0..10).await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = |start, end| track::Range {
-		start: track::Start::Time(start),
-		end,
-		..Default::default()
-	};
+	let range = |start, end| track::Range::from(track::Start::Time(start)).with_end(end);
 	assert_eq!(
 		read_range(&broadcast, "video", range(4_500, at(6_500))).await,
 		[4_000, 5_000, 6_000]
@@ -1144,12 +1145,8 @@ async fn a_failed_time_lookup_fails_the_subscription() {
 			false => drop(archive.store.inner().fail_gets(&format!("rec/{object}"))),
 		}
 		let track = broadcast.consume().track("video").unwrap();
-		let subscription = Subscription::default().with_ranges([track::Range {
-			start: track::Start::Time(4_500),
-			end: None,
-			..Default::default()
-		}
-		.with_order(Order::Ascending)]);
+		let subscription = Subscription::default()
+			.with_ranges([track::Range::from(track::Start::Time(4_500)).with_order(Order::Ascending)]);
 		let mut reader = track.subscribe(subscription).await.unwrap().ordered();
 		let read = timeout(5 * REFRESH, reader.next_group()).await.expect("answered");
 		let err = read.map(|group| group.map(|group| group.start)).unwrap_err();
@@ -1171,11 +1168,7 @@ async fn a_completed_archive_reads_a_time_range() {
 	archive.complete().await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(2_500),
-		end: None,
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(2_500));
 	assert_eq!(
 		read_range(&broadcast, "video", range).await,
 		[2_000, 3_000, 4_000, 5_000]
@@ -1191,11 +1184,7 @@ async fn a_time_before_the_archive_starts_at_its_oldest_group() {
 	stored(&archive, 3..8).await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(500),
-		end: at(4_500),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(500)).with_end(at(4_500));
 	assert_eq!(read_range(&broadcast, "video", range).await, [3_000, 4_000]);
 }
 
@@ -1210,11 +1199,7 @@ async fn a_time_before_a_pruned_head_starts_at_the_oldest_whole_group() {
 	archive.object("video", 0, vec![timed(8, 0..1)]).await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(500),
-		end: at(7_500),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(500)).with_end(at(7_500));
 	assert_eq!(read_range(&broadcast, "video", range).await, [6_000, 7_000]);
 }
 
@@ -1227,11 +1212,7 @@ async fn a_time_in_a_gap_starts_before_it() {
 	stored(&archive, [0, 1, 2, 3, 6, 7, 8, 9]).await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(4_500),
-		end: at(6_500),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(4_500)).with_end(at(6_500));
 	assert_eq!(read_range(&broadcast, "video", range).await, [3_000, 6_000]);
 }
 
@@ -1278,11 +1259,7 @@ async fn a_continuation_does_not_bound_a_group_start() {
 	stored(&archive, 2..4).await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(600),
-		end: at(700),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(600)).with_end(at(700));
 	assert_eq!(read_range(&broadcast, "video", range).await, [500]);
 }
 
@@ -1323,11 +1300,7 @@ async fn a_scale_less_track_looks_up_a_time_by_key() {
 	}
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(3),
-		end: at(5),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(3)).with_end(at(5));
 	assert_eq!(read_range(&broadcast, "log", range).await, [2, 5]);
 }
 
@@ -1392,11 +1365,7 @@ async fn a_seek_across_pruned_history_reaches_the_oldest_retained_group() {
 	}
 	let mock = archive.store.inner().clone();
 	mock.take();
-	let range = |start| track::Range {
-		start: track::Start::Time(start),
-		end: at(6_500),
-		..Default::default()
-	};
+	let range = |start| track::Range::from(track::Start::Time(start)).with_end(at(6_500));
 	assert_eq!(read_range(&broadcast, "video", range(4_500)).await, [6_000]);
 	let pruned = mock
 		.gets()
@@ -1470,11 +1439,7 @@ async fn a_seek_reads_a_listed_but_missing_object_once() {
 	gate.add_permits(2);
 	mock.take();
 
-	let range = track::Range {
-		start: track::Start::Time(2_500),
-		end: at(4_500),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(2_500)).with_end(at(4_500));
 	// The newest group the store serves at or before the time, then the range's end.
 	assert_eq!(read_range(&broadcast, "video", range).await, [1_000, 4_000]);
 	let stale = mock.gets().iter().filter(|get| get.contains(STALE)).count();

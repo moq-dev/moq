@@ -34,9 +34,13 @@ pub enum Error {
 	#[error("read error: {0}")]
 	Read(#[from] crate::quic::driver::recv::Error),
 
-	/// A QUIC stream or datagram the session writes failed.
+	/// A QUIC stream the session writes failed.
 	#[error("write error: {0}")]
 	Write(#[from] crate::quic::driver::send::Error),
+
+	/// A datagram the session sends failed.
+	#[error("datagram error: {0}")]
+	Datagram(#[from] crate::quic::driver::datagram::Error),
 }
 
 /// Why the HTTP/3 SETTINGS or CONNECT exchange failed.
@@ -190,12 +194,13 @@ impl CloseReason {
 	/// Replace an error caused by the connection closing with the recorded reason, or
 	/// decode the peer's close code when none was recorded.
 	pub(crate) fn map(&self, err: Error) -> Error {
-		use crate::quic::driver::{connection, recv, send};
+		use crate::quic::driver::{connection, datagram, recv, send};
 
 		let conn = match &err {
 			Error::Connection(conn)
 			| Error::Read(recv::Error::Connection(conn))
-			| Error::Write(send::Error::Connection(conn)) => Some(conn),
+			| Error::Write(send::Error::Connection(conn))
+			| Error::Datagram(datagram::Error::Connection(conn)) => Some(conn),
 			Error::Closed(..) | Error::Http3 { .. } => None,
 			_ => return err,
 		};
@@ -224,11 +229,12 @@ impl CloseReason {
 
 impl moq_net::transport::Error for Error {
 	fn close_kind(&self) -> moq_net::transport::CloseKind {
-		use crate::quic::driver::{connection, recv, send};
+		use crate::quic::driver::{connection, datagram, recv, send};
 		let conn = match self {
 			Self::Connection(conn)
 			| Self::Read(recv::Error::Connection(conn))
-			| Self::Write(send::Error::Connection(conn)) => conn,
+			| Self::Write(send::Error::Connection(conn))
+			| Self::Datagram(datagram::Error::Connection(conn)) => conn,
 			_ => return moq_net::transport::CloseKind::Transport,
 		};
 		match conn {

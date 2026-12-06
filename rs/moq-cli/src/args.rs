@@ -206,6 +206,7 @@ impl Invocation {
 	pub fn dial_only(&self, command: &str, allow: &[&str]) -> anyhow::Result<()> {
 		let dials = |flag: &&&usage_rs::Flag<'_>| {
 			owns::<moq_tokio::connect::Config>(flag)
+				|| owns::<moq_tokio::connect::Target>(flag)
 				|| owns::<moq_tokio::quic::Config>(flag)
 				|| allow
 					.iter()
@@ -493,7 +494,11 @@ pub struct MoqSide {
 	#[usage(long = "name", hide = true)]
 	name: Option<String>,
 
-	/// MoQ client config (`--connect`, `--connect-bind`, `--connect-tls-*`, ...).
+	/// The peer to dial (`--connect`, `--connect-token`).
+	#[usage(flatten)]
+	pub target: moq_tokio::connect::Target,
+
+	/// How to dial it, and the template cluster dials share (`--connect-bind`, `--connect-tls-*`, ...).
 	#[usage(flatten)]
 	pub client: moq_tokio::connect::Config,
 
@@ -526,7 +531,8 @@ pub struct MoqSide {
 impl MoqSide {
 	/// Every released spelling this invocation used, across all three sections.
 	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = self.client.deprecated();
+		let mut found = self.target.deprecated();
+		found.extend(self.client.deprecated());
 		found.extend(self.quic.deprecated());
 		found.extend(self.server.deprecated());
 		found.extend(self.cluster.deprecated());
@@ -583,13 +589,13 @@ impl MoqSide {
 	/// `devices` is exempt.
 	pub fn validate(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
-			self.client.url.is_some() || self.serves() || self.cluster_dials(),
+			self.target.url.is_some() || self.serves() || self.cluster_dials(),
 			"a MoQ side is required: pass --connect <url> to dial a relay, a --listen option to self-host, --cluster-lan to mesh over the LAN, or --cluster-connect to join a cluster"
 		);
 		// The `--connect` client and the cluster's WAN dials each bind
 		// `--connect-bind` for QUIC, so a fixed port would collide halfway through startup.
 		anyhow::ensure!(
-			!(self.client.url.is_some()
+			!(self.target.url.is_some()
 				&& self.cluster_dials()
 				&& self.client.bind.is_some_and(|bind| bind.port() != 0)),
 			"--connect-bind with a fixed port cannot serve both --connect and --cluster-connect / --cluster-api-url, which each bind it: use port 0, or drop --connect (unset MOQ_CONNECT if it supplies the URL)"
@@ -2373,7 +2379,7 @@ mod tests {
 
 		// The globals are read once, from the first chunk, and shared by every stage.
 		assert_eq!(
-			cli.moq.client.url.as_ref().map(ToString::to_string).as_deref(),
+			cli.moq.target.url.as_ref().map(ToString::to_string).as_deref(),
 			Some("http://localhost:4444/event")
 		);
 
@@ -2726,7 +2732,7 @@ mod tests {
 
 		let ambient = Invocation::try_parse_from(["moq", "auth", "generate"]).expect("parse");
 		assert!(
-			ambient.moq.client.url.is_some(),
+			ambient.moq.target.url.is_some(),
 			"the resolved side should still pick the variable up"
 		);
 		assert!(

@@ -26,6 +26,21 @@ import { ZodMiniType } from "zod/mini";
 import { ZodMiniUnion } from "zod/mini";
 import { infer } from "zod/mini";
 
+export namespace Aac {
+	export interface Config {
+		coreSampleRate: number;
+		frameSamples?: 960 | 1024;
+		numberOfChannels: number;
+		sampleRate: number;
+	}
+	export const SAMPLE_RATES: readonly number[];
+	export function audioSpecificConfig(sampleRate: number, channelCount: number): Uint8Array;
+	export function objectType(codec: string): 2 | 5 | 29 | undefined;
+	export function parseConfig(asc: Uint8Array): Aac.Config | undefined;
+	export function pickRate(rate: number): number;
+	export function supportsRate(rate: number): boolean;
+}
+
 export const Audio: {
 	ranked: (renditions: Record<string, AudioConfig>) => [string, AudioConfig][];
 };
@@ -66,6 +81,7 @@ export const AudioConfigSchema: ZodMiniObject<{
 	enabled: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	jitter: ZodMiniOptional<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<U53 | undefined, U53>>>;
 	label: ZodMiniOptional<ZodMiniString<string>>;
+	lang: ZodMiniOptional<ZodMiniString<string>>;
 	layout: ZodMiniOptional<ZodMiniString<string>>;
 	numberOfChannels: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
 	sampleRate: ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>;
@@ -101,6 +117,7 @@ export const AudioSchema: ZodMiniObject<{
 		enabled?: boolean | undefined;
 		jitter?: U53 | undefined;
 		label?: string | undefined;
+		lang?: string | undefined;
 		layout?: string | undefined;
 		numberOfChannels: U53;
 		sampleRate: U53;
@@ -231,6 +248,11 @@ export const FORMATS: readonly ["hang", "msf"];
 
 export type Format = typeof FORMATS[number];
 
+export const Hex: {
+	fromBytes: (bytes: Uint8Array) => Hex;
+	toBytes: (hex: string) => Uint8Array<ArrayBuffer>;
+};
+
 export type Hex = string;
 
 export type Include = infer<typeof IncludeSchema>;
@@ -273,6 +295,18 @@ export const MOQ_EPOCH_UNIX_MILLIS: 1577836800000;
 export type Mode = infer<typeof ModeSchema>;
 
 export const ModeSchema: ZodMiniString<string>;
+
+export namespace Opus {
+	export const DEFAULT_SAMPLE_RATE: 48000;
+	export const SAMPLE_RATES: readonly number[];
+	export const WARMUP: 80;
+	export function channelCount(description: Uint8Array): number;
+	export function packetSamples(packet: Uint8Array): number | undefined;
+	export function pickRate(rate: number): number;
+	export function preSkip(description: Uint8Array): number;
+	export function supportsRate(rate: number): boolean;
+	export function toDOps(description: Uint8Array): Uint8Array;
+}
 
 export const Orientation: {
 	of: (width: number, height: number) => "landscape" | "portrait" | undefined;
@@ -350,6 +384,7 @@ export const RootSchema: ZodMiniObject<{
 			enabled?: boolean | undefined;
 			jitter?: U53 | undefined;
 			label?: string | undefined;
+			lang?: string | undefined;
 			layout?: string | undefined;
 			numberOfChannels: U53;
 			sampleRate: U53;
@@ -635,10 +670,12 @@ export const TranscriptSchema: ZodMiniObject<{
 	end: ZodMiniNumber<number>;
 	entities: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
 		confidence: ZodMiniOptional<ZodMiniNumber<number>>;
-		end_word: ZodMiniInt;
 		label: ZodMiniString<string>;
-		start_word: ZodMiniInt;
 		value: ZodMiniString<string>;
+		words: ZodMiniObject<{
+			end: ZodMiniInt;
+			start: ZodMiniInt;
+		}, $strip>;
 	}, $strip>>>;
 	final: ZodMiniBoolean<boolean>;
 	id: ZodMiniInt;
@@ -987,7 +1024,7 @@ export function u53(value: number): U53;
 
 export function u8(value: number): U8;
 
-export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Date;
+export function wallClockTime(clock: Clock, pts: number, ptsTimescale: number): Net.Clock.Wall;
 
 export function watch(broadcast: Net.Broadcast.Consumer, config?: WatchConfig): AsyncIterable<Net.Timed<Root>>;
 ```

@@ -32,8 +32,8 @@
 //! A claim broader than its grant is filed at each of the grant's prefixes beneath it: one
 //! is filed and dropped, swept over those prefixes and the claims already filed at each.
 //!
-//! A claim's answer, and its retraction moving the claim to a fresh identity, is swept
-//! over the paths the claim already answered and the cursors watching it.
+//! A claim's answer, and its retraction leaving the claim as it is, is swept over the
+//! paths the claim already answered and the cursors watching it.
 //!
 //! Peer claims land through the `fuzz` module, as a session lands them.
 //!
@@ -720,12 +720,11 @@ fn answer(claim: &origin::Claim, path: &str) -> origin::Route {
 	}
 }
 
-/// A claim's answer delivered to every cursor as a start, then retracted, which moves the
-/// claim to a fresh identity. Swept over the paths the claim already answered and the
-/// cursors watching it, so finding the lending claim by walking the table rather than the
-/// path's covering routes shows up as a slope.
-fn bench_lend(c: &mut Criterion) {
-	let mut group = c.benchmark_group("origin/lend");
+/// A claim's answer delivered to every cursor as a start, then retracted, which leaves the
+/// claim as it is. Swept over the paths the claim already answered and the cursors watching
+/// it, so a job's start or end costing more than its own path shows up as a slope.
+fn bench_job(c: &mut Criterion) {
+	let mut group = c.benchmark_group("origin/job");
 	for (publishers, subscribers) in SHAPES {
 		group.bench_function(
 			BenchmarkId::from_parameter(format!("{publishers}p_{subscribers}s")),
@@ -767,11 +766,7 @@ fn bench_lend(c: &mut Criterion) {
 					drop(output);
 					for cursor in &mut cursors {
 						cursor.next().now_or_never().flatten().expect("retract delivered");
-						cursor
-							.next()
-							.now_or_never()
-							.flatten()
-							.expect("the claim's advance delivered");
+						assert!(cursor.next().now_or_never().is_none(), "the claim moved");
 					}
 				});
 			},
@@ -888,7 +883,10 @@ fn bench_request(c: &mut Criterion) {
 							.request("room/missing", None)
 							.now_or_never()
 							.expect("fails synchronously");
-						assert!(matches!(result, Err(moq_net::Error::Unroutable)));
+						assert!(matches!(
+							result,
+							Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
+						));
 					}
 				});
 			});
@@ -1909,7 +1907,7 @@ criterion_group!(
 	bench_announce_duplicate,
 	bench_reprice_duplicate,
 	bench_announce_fronts,
-	bench_lend,
+	bench_job,
 	bench_serve_idle,
 	bench_subscribe,
 	bench_request,

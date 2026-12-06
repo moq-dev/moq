@@ -130,10 +130,6 @@ export class Player {
 	#signals = new Effect();
 
 	constructor(props: PlayerProps = {}) {
-		for (const renamed of ["reload", "announced"]) {
-			if (renamed in props) throw new Error(`Watch.Player: \`${renamed}\` was renamed to \`follow\``);
-		}
-		if ("buffer" in props) throw new Error("Watch.Player: `buffer` was renamed to `lookahead`");
 		this.in = {
 			origin: getter(props.origin),
 			name: getter(props.name ?? Path.empty()),

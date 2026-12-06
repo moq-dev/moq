@@ -65,7 +65,9 @@ const moq::Error *PhaseFailure(const moq::ConnectionPhase &phase)
 {
 	return std::visit(
 		[](const auto &data) -> const moq::Error * {
-			if constexpr (std::is_same_v<std::decay_t<decltype(data)>, moq::ConnectionPhase::kConnected>)
+			using Phase = std::decay_t<decltype(data)>;
+			if constexpr (std::is_same_v<Phase, moq::ConnectionPhase::kConnected> ||
+				      std::is_same_v<Phase, moq::ConnectionPhase::kUnknown>)
 				return nullptr;
 			else
 				return data.failure ? &*data.failure : nullptr;

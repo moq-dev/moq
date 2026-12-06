@@ -2,7 +2,7 @@ import 'package:moq_ffi/moq_ffi.dart';
 
 import 'aliases.dart';
 import 'stream.dart';
-import 'version.dart';
+import 'version.dart' as version;
 
 /// Scope for discovering announcements.
 final class AnnounceOptions {
@@ -68,6 +68,10 @@ final class ConnectOptions {
   /// Retry pacing for the automatic reconnect.
   final Backoff? backoff;
 
+  /// The caller's own product tokens, such as `my-app/1.2`, advertised in
+  /// SETUP ahead of this package's `moq-dart/<version>`.
+  final String? implementation;
+
   /// Origin to announce broadcasts through; auto-created when null.
   final OriginProducer? publish;
 
@@ -87,6 +91,7 @@ final class ConnectOptions {
     this.websocket,
     this.once = false,
     this.backoff,
+    this.implementation,
     this.publish,
     this.consume,
   });
@@ -104,7 +109,7 @@ final class ConnectOptions {
     websocket: (websocket ?? const WebSocketConfig())._ffi,
     once: once,
     backoff: backoff ?? MoqBackoff(),
-    implementation: implementation,
+    implementation: version.implementation(implementation),
     publish: publish,
     consume: consume,
   );

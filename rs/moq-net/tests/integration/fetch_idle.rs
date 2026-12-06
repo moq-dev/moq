@@ -38,7 +38,7 @@ fn at(group: u64) -> moq_net::Timestamp {
 
 #[kio::test]
 async fn a_relay_keeps_the_subscription_a_pending_fetch_rides() {
-	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let version: Version = "moq-lite-07".parse().unwrap();
 
 	// A finished track of four groups, all written before anyone asks, as the interop FETCH
 	// lane publishes it.
@@ -135,7 +135,7 @@ struct Paused {
 
 impl Paused {
 	async fn new() -> Self {
-		let version: Version = "moq-lite-07-wip".parse().unwrap();
+		let version: Version = "moq-lite-07".parse().unwrap();
 
 		let publisher = produce_origin(1);
 		let route = publisher

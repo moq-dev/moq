@@ -38,8 +38,6 @@ const HEADROOM: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Input {
-	/// Per-rendition counters for missing playout time on this sink.
-	pub report: Option<Arc<moq_mux::report::Received>>,
 	/// How samples are packed in each buffer.
 	pub format: Format,
 	/// Samples per second per channel. Resampled to the device rate if they
@@ -66,7 +64,6 @@ pub struct Input {
 impl Default for Input {
 	fn default() -> Self {
 		Self {
-			report: None,
 			format: Format::F32,
 			sample_rate: 48_000,
 			layout: Layout::Stereo,
@@ -120,6 +117,14 @@ impl Write {
 	}
 }
 
+/// What a [`Sink`] has played, cumulative for its life.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stats {
+	/// Contiguous stretches where the device ran dry while the sink was still being written.
+	pub underruns: u64,
+}
+
 /// One stream of PCM being played, mixed with every other sink on the device.
 ///
 /// Write decoded samples with [`write`](Self::write), then [`finish`](Self::finish)
@@ -144,6 +149,13 @@ pub struct Sink {
 }
 
 impl Sink {
+	/// What this sink has played so far.
+	pub fn stats(&self) -> Stats {
+		Stats {
+			underruns: self.control.gain.underruns(),
+		}
+	}
+
 	/// Play every queued sample before leaving the mix.
 	///
 	/// Await the returned handle to wait for the device; dropping it stops
@@ -512,7 +524,7 @@ pub(super) fn new(
 
 	let (channel, cons) = self::channel(&input, rate, bus);
 	let channel = Arc::new(Mutex::new(channel));
-	let gain = Arc::new(Gain::new(input.report.clone()));
+	let gain = Arc::new(Gain::new());
 
 	let completion = Arc::new(Completion::new(engine.commands.clone()));
 	let (reply, drained) = tokio::sync::oneshot::channel();
@@ -644,13 +656,13 @@ mod tests {
 		let engine = Arc::new(super::super::Handle {
 			commands: super::super::driver::Commands::default(),
 		});
-		let report = Arc::new(moq_mux::report::Received::default());
 		let input = Input {
-			report: Some(report.clone()),
 			latency: Duration::from_millis(1),
 			..Default::default()
 		};
 		let (mut sink, mut registration) = new(0, 48_000, Layout::Stereo, input, shared.clone(), engine).unwrap();
+		// The finished sink is gone by the last read, so read its counter where the mixer bumps it.
+		let gain = sink.control.gain.clone();
 		let (commands, rx) = std::sync::mpsc::sync_channel(8);
 		let (retired, _rx) = std::sync::mpsc::sync_channel(8);
 		let mut mixer = mixer::Mixer::new(rx, retired, 48_000, Layout::Stereo, shared.observe.clone()).unwrap();
@@ -664,7 +676,7 @@ mod tests {
 		for _ in 0..4 {
 			mixer.fill(&mut out, Duration::ZERO, crate::ring::host());
 		}
-		assert_eq!(report.stats().underruns, 1);
+		assert_eq!(sink.stats().underruns, 1);
 		// Running dry waits for a 30 ms window and the device period to resume.
 		let refill: Vec<_> = [0.25f32; 2 * (1440 + 512)]
 			.iter()
@@ -700,7 +712,7 @@ mod tests {
 		let ([gap], [stall]) = (&observation.gaps[..], &observation.stalls[..]) else {
 			panic!("one gap and one stall: {observation:?}");
 		};
-		assert_eq!(report.stats().underruns, 1);
+		assert_eq!(gain.underruns(), 1, "a finished tail running out is no underrun");
 		let buffer = Duration::from_secs_f64(512.0 / 48_000.0);
 		assert!(stall.at >= tail, "{observation:?}");
 		assert!(gap.at <= stall.at && stall.at - gap.at < buffer, "{observation:?}");

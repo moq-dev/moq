@@ -18,7 +18,7 @@ install();
 console.debug = console.error;
 console.info = console.error;
 
-const VERSION = "moq-lite-07-wip";
+const VERSION = "moq-lite-07";
 // Each group's span, and the spacing of its frames.
 const SPAN = 1000n;
 const FRAMES = [0n, 250n, 500n, 750n];
@@ -99,7 +99,7 @@ async function drain(track: Moq.Track.Subscriber): Promise<bigint[]> {
 
 function describe(event: Moq.Broadcast.TracksEvent & { kind: "added" }): string {
 	const opt = (value: unknown) => (value === null || value === undefined ? "none" : String(value));
-	if (event.datagrams)
+	if (event.type === "datagrams")
 		return `datagrams ${event.name} priority=${event.info.priority} timescale=${opt(event.info.timescale)}`;
 	const info = event.info;
 	return [
@@ -117,7 +117,7 @@ async function change(tracks: Moq.Broadcast.Tracks): Promise<string> {
 	const event = await tracks.next();
 	assert(event, "listing ended");
 	assert(event.kind === "removed" || event.kind === "finished", `unexpected listing event: ${event.kind}`);
-	return `${event.kind} ${event.datagrams ? "datagrams" : "track"} ${event.name}`;
+	return `${event.kind} ${event.type} ${event.name}`;
 }
 
 const origin = new Moq.Origin.Producer();

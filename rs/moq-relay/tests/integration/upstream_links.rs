@@ -18,10 +18,7 @@ use moq_relay::{
 	cluster::{self, Peer},
 };
 
-/// A millisecond track: the frames written here carry timestamps.
-fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
+use crate::timed;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -98,7 +95,7 @@ fn grant(path: &str) -> Grant {
 	grant
 }
 
-const LITE_07: &str = "moq-lite-07-wip";
+const LITE_07: &str = "moq-lite-07";
 const LITE_06: &str = "moq-lite-06";
 
 async fn node(connect: Vec<Peer>) -> Node {

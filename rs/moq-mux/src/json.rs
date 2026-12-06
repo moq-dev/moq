@@ -78,6 +78,7 @@
 //! # }
 //! ```
 
+#[cfg(feature = "async")]
 use std::task::{Poll, ready};
 
 use moq_json::Timed;
@@ -91,16 +92,31 @@ use hang::catalog::{JsonConfig, Mode};
 use crate::catalog::hang::CatalogExt;
 use crate::catalog::{IntoRendition, Listing, RenditionConfig};
 
-/// Everything a JSON track declares about itself, beyond its mode and name.
+/// A JSON track's settings: what it declares about itself beyond its mode and name, and how a
+/// [`Snapshot`] encodes its frames.
 ///
 /// Start from [`default`](Default::default) and chain the setters. The mode is not in here: it is
 /// fixed by which producer you create. To list the track in an application's own catalog section
 /// instead of `json`, pass that section's entry (see [`IntoRendition`]).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Config {
 	/// An optional identifier for the shape of each value, typically a JSON Schema URL.
 	pub schema: Option<String>,
+
+	/// Whether a [`Snapshot`]'s changes ride as merge-patch deltas (see
+	/// [`moq_json::snapshot::Config::deltas`]). Defaults to `true`. Not written into the catalog
+	/// entry: every consumer decodes the frames the same way. Ignored by a [`Stream`].
+	pub deltas: bool,
+}
+
+impl Default for Config {
+	fn default() -> Self {
+		Self {
+			schema: None,
+			deltas: true,
+		}
+	}
 }
 
 impl Config {
@@ -109,28 +125,7 @@ impl Config {
 		self.schema = Some(schema.into());
 		self
 	}
-}
 
-/// How a [`Snapshot`] encodes its frames, beyond what its catalog entry declares.
-///
-/// Start from [`default`](Default::default) and chain the setters. None of this is written into
-/// the catalog entry: every consumer decodes the frames the same way, so a reader needs nothing
-/// from the entry to follow them.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct Options {
-	/// Whether changes ride as merge-patch deltas (see [`moq_json::snapshot::Config::deltas`]).
-	/// Defaults to `true`.
-	pub deltas: bool,
-}
-
-impl Default for Options {
-	fn default() -> Self {
-		Self { deltas: true }
-	}
-}
-
-impl Options {
 	/// Set [`deltas`](Self::deltas) (a builder, since the struct is `#[non_exhaustive]`).
 	pub fn with_deltas(mut self, deltas: bool) -> Self {
 		self.deltas = deltas;
@@ -147,16 +142,20 @@ impl<E: CatalogExt> IntoRendition<E, JsonConfig> for Config {
 		entry.schema = self.schema;
 		entry
 	}
+
+	fn deltas(&self) -> bool {
+		self.deltas
+	}
 }
 
 /// Fix `config`'s mode.
 ///
 /// Errors on a `broadcast` reference, which would point consumers away from the track this
-/// publishes, and with [`moq_net::Error::TimestampMismatch`] on a track without a timescale, which
+/// publishes, and with [`moq_net::StreamError::TimestampMismatch`] on a track without a timescale, which
 /// would refuse every timestamped write.
 fn prepare(track: &moq_net::track::Producer, config: &mut impl AsMut<JsonConfig>, mode: Mode) -> crate::Result<()> {
 	if track.info().timescale.is_none() {
-		return Err(moq_net::Error::TimestampMismatch.into());
+		return Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into());
 	}
 	let json = config.as_mut();
 	if json.broadcast.is_some() {
@@ -181,10 +180,10 @@ impl<T: Serialize> Snapshot<T> {
 		track: moq_net::track::Producer,
 		rendition: crate::catalog::Rendition<E, C>,
 		mut config: C,
-		options: Options,
+		deltas: bool,
 	) -> crate::Result<Self> {
 		prepare(&track, &mut config, Mode::Snapshot)?;
-		let json = moq_json::snapshot::Config::default().with_deltas(options.deltas);
+		let json = moq_json::snapshot::Config::default().with_deltas(deltas);
 		let inner = moq_json::snapshot::Producer::new(track, json);
 		let listing = Listing::new(rendition, config)?;
 		Ok(Self { inner, listing })
@@ -235,12 +234,6 @@ impl<T: Serialize> Snapshot<T> {
 		drop(self.inner.finish()?);
 		Ok(())
 	}
-
-	/// Abort the track with `err`, which consumers see in place of a clean end, and retire its
-	/// catalog entry.
-	pub fn abort(self, err: moq_net::Error) -> crate::Result<()> {
-		Ok(self.inner.abort(err)?)
-	}
 }
 
 /// Publishes an append-log JSON track, advertised in the catalog for as long as this handle lives.
@@ -281,8 +274,8 @@ impl<T: Serialize> Stream<T> {
 
 	/// Create a subscriber for the underlying track.
 	///
-	/// Still hands one back once a failed write has ended the log: the subscriber surfaces the abort
-	/// on its first read.
+	/// Still hands one back once a failed write has released the log: the subscriber sees it end on
+	/// its first read.
 	pub fn consume(&self) -> moq_net::track::Subscriber {
 		self.inner.consume()
 	}
@@ -296,8 +289,8 @@ impl<T: Serialize> Stream<T> {
 	///
 	/// A record that cannot be written ends the track (see [`moq_json::stream::Producer::append`])
 	/// and retires the catalog entry with it. A record refused with
-	/// [`moq_net::Error::FrameTooLarge`], [`moq_net::Error::GroupTooLarge`], or
-	/// [`moq_net::Error::TimestampMismatch`] leaves both intact, since nothing was written. A catalog
+	/// [`moq_net::StreamError::FrameTooLarge`], [`moq_net::StreamError::GroupTooLarge`], or
+	/// [`moq_net::StreamError::TimestampMismatch`] leaves both intact, since nothing was written. A catalog
 	/// error publishing the measured bitrate is returned after the record was written, so the track
 	/// stays open and a retry would duplicate it.
 	pub fn append(&mut self, value: &T, timestamp: moq_net::Timestamp) -> crate::Result<()> {
@@ -306,7 +299,9 @@ impl<T: Serialize> Stream<T> {
 			// Refused before anything was written, so the log and its entry carry on.
 			Err(
 				err @ moq_json::Error::Net(
-					moq_net::Error::FrameTooLarge | moq_net::Error::GroupTooLarge | moq_net::Error::TimestampMismatch,
+					moq_net::Error::Stream(moq_net::StreamError::FrameTooLarge)
+					| moq_net::Error::Stream(moq_net::StreamError::GroupTooLarge)
+					| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
 				),
 			) => {
 				return Err(err.into());
@@ -336,12 +331,6 @@ impl<T: Serialize> Stream<T> {
 		// Retired along with the entry, as promised.
 		drop(self.inner.finish()?);
 		Ok(())
-	}
-
-	/// Abort the track with `err`, which consumers see in place of a clean end, and retire its
-	/// catalog entry.
-	pub fn abort(self, err: moq_net::Error) -> crate::Result<()> {
-		Ok(self.inner.abort(err)?)
 	}
 }
 
@@ -376,8 +365,19 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// must skip rather than guess at.
 	#[cfg(feature = "async")]
 	pub async fn from_track(track: moq_net::track::Consumer, config: &JsonConfig) -> crate::Result<Self> {
-		let mut opening = Opening::new(track, config)?;
-		kio::wait(|waiter| opening.poll(waiter)).await
+		let mode = config.mode.clone();
+		let inner = match &mode {
+			Mode::Snapshot => Inner::Snapshot(Box::new(moq_json::snapshot::Consumer::new(track, Default::default()))),
+			Mode::Stream => {
+				let subscriber = track.subscribe(None).await?;
+				Inner::Stream(Box::new(moq_json::stream::Consumer::new(
+					subscriber,
+					Default::default(),
+				)))
+			}
+			other => return Err(crate::Error::UnsupportedMode(other.to_string())),
+		};
+		Ok(Self { inner, mode })
 	}
 
 	/// The mode the publisher chose.
@@ -424,83 +424,38 @@ impl crate::catalog::Entry<'_, JsonConfig> {
 	#[cfg(feature = "async")]
 	pub async fn subscribe<T: DeserializeOwned>(&self, source: &crate::Source) -> crate::Result<Consumer<T>> {
 		let binding = source.bind(self.config().broadcast.as_ref())?;
-		let mut subscribe = EntrySubscribe::Binding {
-			binding,
-			name: self.config().track(self.name()).to_string(),
-			config: self.config().clone(),
-		};
-		kio::wait(|waiter| subscribe.poll(waiter)).await
-	}
-}
+		let name = self.config().track(self.name());
+		let mode = self.config().mode.clone();
+		let inner = match &mode {
+			Mode::Snapshot => {
+				// Construct the snapshot consumer inside the opener so SUBSCRIBE is pipelined
+				// immediately, without an extra TRACK_INFO round trip and without requiring `T: 'static`.
+				struct Opening<T>(Option<moq_json::snapshot::Consumer<T>>);
+				impl<T: DeserializeOwned> kio::Task for Opening<T> {
+					type Output = crate::Result<moq_json::snapshot::Consumer<T>>;
 
-/// A [`Consumer`] waiting for its subscription: a stream's here, a snapshot's on its first read.
-struct Opening<T> {
-	mode: Mode,
-	state: OpeningState<T>,
-}
-
-enum OpeningState<T> {
-	Snapshot(Option<Box<moq_json::snapshot::Consumer<T>>>),
-	Stream(Box<moq_net::track::Subscribing>),
-}
-
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-impl<T: DeserializeOwned> Opening<T> {
-	/// Errors if the entry declares a mode this build doesn't implement.
-	fn new(track: moq_net::track::Consumer, config: &JsonConfig) -> crate::Result<Self> {
-		let state = match &config.mode {
-			Mode::Snapshot => OpeningState::Snapshot(Some(Box::new(moq_json::snapshot::Consumer::new(
-				track,
-				Default::default(),
-			)))),
-			Mode::Stream => OpeningState::Stream(Box::new(track.subscribe(None).into_inner())),
-			other => return Err(crate::Error::UnsupportedMode(other.to_string())),
-		};
-		Ok(Self {
-			mode: config.mode.clone(),
-			state,
-		})
-	}
-
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Consumer<T>>> {
-		let inner = match &mut self.state {
-			OpeningState::Snapshot(consumer) => Inner::Snapshot(consumer.take().expect("resolves once")),
-			OpeningState::Stream(subscribing) => {
-				let track = ready!(subscribing.poll_ok(waiter))?;
+					fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Self::Output> {
+						ready!(self.0.as_mut().expect("answers once").poll_info(waiter))?;
+						Poll::Ready(Ok(self.0.take().expect("answers once")))
+					}
+				}
+				let (_, consumer) = binding
+					.open_scoped(|broadcast| {
+						Ok(Opening(Some(moq_json::snapshot::Consumer::new(
+							broadcast.track(name)?,
+							Default::default(),
+						))))
+					})
+					.await?;
+				Inner::Snapshot(Box::new(consumer))
+			}
+			Mode::Stream => {
+				let (_, track) = binding.subscribe(name, None).await?;
 				Inner::Stream(Box::new(moq_json::stream::Consumer::new(track, Default::default())))
 			}
+			other => return Err(crate::Error::UnsupportedMode(other.to_string())),
 		};
-		Poll::Ready(Ok(Consumer {
-			inner,
-			mode: self.mode.clone(),
-		}))
-	}
-}
-
-/// [`Entry::subscribe`](crate::catalog::Entry::subscribe): the entry's broadcast, then its track.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-#[expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")]
-enum EntrySubscribe<T> {
-	Binding {
-		binding: crate::Binding,
-		name: String,
-		config: JsonConfig,
-	},
-	Opening(Opening<T>),
-}
-
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-impl<T: DeserializeOwned> EntrySubscribe<T> {
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Consumer<T>>> {
-		if let Self::Binding { binding, name, config } = self {
-			let broadcast = ready!(binding.poll_broadcast(waiter))?;
-			// The binding drops as soon as it answers, so its request ends with it.
-			*self = Self::Opening(Opening::new(broadcast.track(name)?, config)?);
-		}
-		let Self::Opening(opening) = self else {
-			unreachable!("bound above");
-		};
-		opening.poll(waiter)
+		Ok(Consumer { inner, mode })
 	}
 }
 
@@ -589,7 +544,7 @@ mod test {
 	fn a_snapshot_track_roundtrips() {
 		let (mut broadcast, catalog) = catalog();
 		let mut status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default(), Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
 			.unwrap();
 
 		let entry = entry(&catalog, "status");
@@ -610,7 +565,7 @@ mod test {
 	fn an_importer_joins_the_data_tracks_clock() {
 		let (mut broadcast, catalog) = catalog();
 		let mut status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default(), Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
 			.unwrap();
 		let mut chat = catalog
 			.json_stream::<Value>(track(&mut broadcast, "chat"), Config::default())
@@ -654,14 +609,10 @@ mod test {
 	fn the_deltas_option_reaches_the_encoder() {
 		let (mut broadcast, catalog) = catalog();
 		let mut full = catalog
-			.json_snapshot::<Value>(
-				track(&mut broadcast, "full"),
-				JsonConfig::new(Mode::Snapshot),
-				Options::default().with_deltas(false),
-			)
+			.json_snapshot::<Value>(track(&mut broadcast, "full"), Config::default().with_deltas(false))
 			.unwrap();
 		let mut delta = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "delta"), Config::default(), Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "delta"), Config::default())
 			.unwrap();
 
 		let mut full_track = full.consume();
@@ -740,16 +691,22 @@ mod test {
 			}
 		}
 
-		let (mut broadcast, catalog) = catalog();
+		let (broadcast, catalog) = catalog();
 		let mut requests = broadcast.requests();
 		let listed = std::sync::Arc::new(Listed {
 			catalog: catalog.clone(),
 			at_wake: Default::default(),
 		});
-		let status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default(), Options::default())
-			.unwrap();
-		let _reader = status.consume();
+		// Served from a request, as only such a track is asked for again once dropped while read.
+		let consumer = broadcast.consume();
+		let mut reader = std::pin::pin!(consumer.track("status").unwrap().subscribe(None));
+		assert!((&mut reader).now_or_never().is_none());
+		let Poll::Ready(Ok(request)) = requests.poll_requested_track(&kio::Waiter::noop()) else {
+			panic!("the reader asks for the track");
+		};
+		let net = request.accept(timed().with_compression(moq_net::track::Compression::Deflate));
+		let status = catalog.json_snapshot::<Value>(net, Config::default()).unwrap();
+		let _reader = reader.now_or_never().unwrap().unwrap();
 		let waiter = kio::Waiter::new(std::task::Waker::from(listed.clone()));
 		assert!(requests.poll_requested_track(&waiter).is_pending());
 
@@ -809,7 +766,7 @@ mod test {
 		let mut supplied = JsonConfig::new(Mode::Stream);
 		supplied.bitrate = Some(4_200);
 		let mut status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), supplied, Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "status"), supplied)
 			.unwrap();
 
 		// 40ms records of 500 bytes: 100 kbps, over more than the bitrate window.
@@ -833,7 +790,7 @@ mod test {
 			.json_stream::<Value>(track(&mut broadcast, "gps"), Config::default())
 			.unwrap();
 		let mut status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default(), Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
 			.unwrap();
 		let second = moq_net::Timestamp::from_micros(1_000_000).unwrap();
 		let value = serde_json::json!({ "armed": true });
@@ -869,7 +826,7 @@ mod test {
 			.json_stream::<Value>(track(&mut broadcast, "chat"), Config::default())
 			.unwrap();
 		let _status = catalog
-			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default(), Options::default())
+			.json_snapshot::<Value>(track(&mut broadcast, "status"), Config::default())
 			.unwrap();
 
 		let snapshot = catalog.snapshot();
@@ -950,6 +907,8 @@ mod test {
 			"a record after the failure would land on a track the retired entry no longer advertises"
 		);
 
+		// Dropping the failed log ends its reader unfinished.
+		drop(chat);
 		let waiter = kio::Waiter::noop();
 		assert!(matches!(track.poll_recv_group(&waiter), Poll::Ready(Err(_))));
 	}
@@ -968,7 +927,9 @@ mod test {
 		let oversized = Value::String("x".repeat(crate::jitter::MAX_BYTES));
 		assert!(matches!(
 			chat.append(&oversized, catalog.clock().now()),
-			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::FrameTooLarge)))
+			Err(crate::Error::Json(moq_json::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::FrameTooLarge
+			))))
 		));
 		assert!(catalog.snapshot().json.tracks.contains_key("chat"));
 
@@ -988,11 +949,15 @@ mod test {
 
 		assert!(matches!(
 			catalog.json_stream::<Value>(untimed(&mut broadcast, "chat"), Config::default()),
-			Err(crate::Error::Moq(moq_net::Error::TimestampMismatch))
+			Err(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		assert!(matches!(
-			catalog.json_snapshot::<Value>(untimed(&mut broadcast, "status"), Config::default(), Options::default()),
-			Err(crate::Error::Moq(moq_net::Error::TimestampMismatch))
+			catalog.json_snapshot::<Value>(untimed(&mut broadcast, "status"), Config::default()),
+			Err(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::TimestampMismatch
+			)))
 		));
 		assert!(catalog.snapshot().json.tracks.is_empty());
 	}
@@ -1011,5 +976,66 @@ mod test {
 			read(track.consume(), &config),
 			Err(crate::Error::UnsupportedMode(_))
 		));
+	}
+
+	/// `Consumer::from_track` returns immediately for snapshot mode without blocking on track info.
+	#[tokio::test(start_paused = true)]
+	async fn from_track_snapshot_returns_immediately() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let _requests = broadcast.requests();
+		let track = broadcast.consume().track("status").unwrap();
+		let config = JsonConfig::new(Mode::Snapshot);
+		let consumer = Consumer::<Value>::from_track(track, &config)
+			.now_or_never()
+			.expect("snapshot from_track must return immediately without waiting for info")
+			.expect("snapshot consumer constructs");
+		assert_eq!(consumer.mode(), &Mode::Snapshot);
+	}
+
+	/// `Entry::subscribe` accepts non-`'static` `DeserializeOwned` types and pipelines snapshot
+	/// subscription while following a cold replacement.
+	#[tokio::test(start_paused = true)]
+	async fn snapshot_entry_subscribe_accepts_non_static_type_and_follows() {
+		use std::marker::PhantomData;
+
+		#[derive(serde::Deserialize)]
+		struct Scoped<'a> {
+			n: u32,
+			#[serde(skip)]
+			_scope: PhantomData<&'a ()>,
+		}
+
+		let origin = crate::source::produce_origin();
+		let old = origin.route("live", Default::default()).unwrap();
+		let mut requests = old.broadcast().requests();
+		tokio::task::yield_now().await;
+		let consumer = origin.consume();
+		let first = consumer.request("live", None).await.unwrap();
+
+		let new = origin.route("live", Default::default()).unwrap();
+		let mut new_broadcast = new.broadcast().clone();
+		let new_catalog = crate::catalog::Producer::new(&mut new_broadcast, crate::catalog::Config::default()).unwrap();
+		let mut status = new_catalog
+			.json_snapshot::<Value>(track(&mut new_broadcast, "status"), Config::default())
+			.unwrap();
+		status.update(&json!({ "n": 42 }), new_catalog.clock().now()).unwrap();
+		let cfg = entry(&new_catalog, "status");
+		tokio::task::yield_now().await;
+
+		let source = crate::Source::new(consumer, first);
+		let marker = ();
+		let subscribe = async {
+			let entry = crate::catalog::Entry::new("status", &cfg);
+			let mut reader = entry.subscribe::<Scoped<'_>>(&source).await.unwrap();
+			let value = reader.next().await.unwrap().unwrap();
+			let _ = &marker;
+			value.value.n
+		};
+		let reject_old = async {
+			let req = requests.requested_track().await.unwrap();
+			req.reject(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
+		};
+		let (n, ()) = tokio::join!(subscribe, reject_old);
+		assert_eq!(n, 42);
 	}
 }

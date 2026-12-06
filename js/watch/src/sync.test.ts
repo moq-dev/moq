@@ -13,6 +13,7 @@ import { Signal } from "@moq/signals";
 import { target } from "./audio/latency.ts";
 import { type Delay, type Span, Sync } from "./sync.ts";
 import { Timeline, type TimelineDelay } from "./timeline.ts";
+import { waitFor } from "./wait-for.test-util.ts";
 
 // Effects in @moq/signals flush on a microtask, so let pending updates drain before asserting.
 const flush = () => yieldNow();
@@ -26,20 +27,18 @@ const errorOf = (sync: Sync) => {
 };
 
 describe("delay and lookahead", () => {
-	it("refuses the renamed buffer input", () => {
-		expect(() => new Sync({ buffer: 1000 } as never)).toThrow("`buffer` was renamed to `lookahead`");
-	});
-
 	it("holds no lookahead by default", async () => {
 		const sync = new Sync();
-		await flush();
+		const track = sync.track({ target: new Signal<Duration | undefined>(Duration.millis(100)) });
+		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(100)));
 		expect(sync.out.buffered.peek()).toBe(false);
+		track.close();
 		sync.close();
 	});
 
 	it("caps maxDelay at the delay when no lookahead is configured", async () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
-		await flush();
+		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(100)));
 		expect(sync.out.buffered.peek()).toBe(false);
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(100));
 		expect(sync.out.maxDelay.peek()).toEqual(Duration.millis(100));
@@ -50,7 +49,7 @@ describe("delay and lookahead", () => {
 		// The lookahead is measured from the live edge, so it does not swallow the delay: a frame may
 		// sit `delay + lookahead` ahead of the playhead before playback skips forward.
 		const sync = new Sync({ delay: Duration.millis(100), lookahead: Duration.millis(30_000) });
-		await flush();
+		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(30_100)));
 		expect(sync.out.buffered.peek()).toBe(true);
 		expect(sync.out.maxDelay.peek()).toEqual(Duration.millis(30_100));
 		sync.close();
@@ -58,7 +57,7 @@ describe("delay and lookahead", () => {
 
 	it("stays unbuffered for a zero lookahead", async () => {
 		const sync = new Sync({ delay: Duration.millis(200), lookahead: Duration.millis(0) });
-		await flush();
+		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(200)));
 		expect(sync.out.buffered.peek()).toBe(false);
 		expect(sync.out.maxDelay.peek()).toEqual(Duration.millis(200));
 		sync.close();
@@ -67,11 +66,11 @@ describe("delay and lookahead", () => {
 	it("reacts to a lookahead set after construction", async () => {
 		const lookahead = new Signal<Duration>(Duration.millis(0));
 		const sync = new Sync({ delay: Duration.millis(100), lookahead });
-		await flush();
+		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(100)));
 		expect(sync.out.buffered.peek()).toBe(false);
 
 		lookahead.set(Duration.millis(30_000));
-		await flush();
+		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(30_100)));
 		expect(sync.out.buffered.peek()).toBe(true);
 		expect(sync.out.maxDelay.peek()).toEqual(Duration.millis(30_100));
 		sync.close();
@@ -79,7 +78,7 @@ describe("delay and lookahead", () => {
 
 	it("holds nothing when instant, whatever the lookahead says", async () => {
 		const sync = new Sync({ delay: "instant", lookahead: Duration.millis(30_000) });
-		await flush();
+		await waitFor(sync.out.instant, (value) => value === true);
 		expect(sync.out.instant.peek()).toBe(true);
 		expect(sync.out.buffered.peek()).toBe(false);
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(0));
@@ -91,7 +90,8 @@ describe("delay and lookahead", () => {
 describe("auto delay", () => {
 	it("holds nothing until a decoder registers", async () => {
 		const sync = new Sync();
-		await flush();
+		// An empty track registry should leave the delay at its initial zero.
+		await yieldNow();
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(0));
 		sync.close();
 	});
@@ -102,16 +102,16 @@ describe("auto delay", () => {
 		const sync = new Sync();
 		const unregisterAudio = sync.track({ target: audio });
 		sync.track({ target: video });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(120)));
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(120));
 
 		// A publisher flushing 250ms at once needs 250ms of buffer, whatever the round trip is.
 		audio.set(Duration.millis(270));
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(270)));
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(270));
 
 		unregisterAudio.close();
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(40)));
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(40));
 		sync.close();
 	});
@@ -123,11 +123,11 @@ describe("auto delay", () => {
 		const unregisterSecond = sync.track({ target: media });
 
 		unregisterFirst.close();
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(20)));
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(20));
 
 		unregisterSecond.close();
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(0)));
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(0));
 		sync.close();
 	});
@@ -140,7 +140,7 @@ describe("auto delay", () => {
 		);
 		const sync = new Sync();
 		sync.track({ target: audio });
-		await flush();
+		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(10_000)));
 		expect(sync.out.delay.peek()).toEqual(Duration.secs(10));
 		expect(sync.out.maxDelay.peek()).toEqual(Duration.secs(10));
 		sync.close();
@@ -148,7 +148,7 @@ describe("auto delay", () => {
 
 	it("takes a fixed delay past the ceiling literally, since the viewer chose it", async () => {
 		const sync = new Sync({ delay: Duration.secs(20) });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(20_000)));
 		expect(sync.out.delay.peek()).toEqual(Duration.secs(20));
 		sync.close();
 	});
@@ -157,7 +157,7 @@ describe("auto delay", () => {
 		const media = new Signal<Duration | undefined>(Duration.millis(250));
 		const sync = new Sync({ delay: Duration.millis(100) });
 		sync.track({ target: media });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(100));
 		sync.close();
 	});
@@ -193,12 +193,13 @@ describe("wait", () => {
 	it("presents a frame once its deadline comes due", async () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		const timestamp = nowMs();
 		video.received(Duration.millis(timestamp));
 
 		const waiting = video.wait(Duration.millis(timestamp));
-		await flush();
+		// The deadline has not arrived, so the wait should remain parked.
+		await clock.advance(Duration.ZERO);
 		expect(Bun.peek.status(waiting)).toBe("pending");
 
 		await clock.advance(Duration.millis(100));
@@ -210,11 +211,12 @@ describe("wait", () => {
 		const delay = new Signal<Delay>(Duration.millis(10_000));
 		const sync = new Sync({ delay });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(10_000)));
 		video.received(Duration.millis(nowMs()));
 
 		const waiting = video.wait(Duration.millis(nowMs()));
-		await flush();
+		// The original delay should keep the frame parked.
+		await clock.advance(Duration.ZERO);
 		expect(Bun.peek.status(waiting)).toBe("pending");
 
 		delay.set("instant");
@@ -225,12 +227,13 @@ describe("wait", () => {
 	it("drops a frame a skip passed over, before and after it parks", async () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		const timestamp = nowMs();
 		video.received(Duration.millis(timestamp));
 
 		const parked = video.wait(Duration.millis(timestamp));
-		await flush();
+		// The frame should remain parked until the skip.
+		await clock.advance(Duration.ZERO);
 		expect(Bun.peek.status(parked)).toBe("pending");
 
 		// A frame 10s newer, with no lookahead, skips the playhead past the parked one.
@@ -243,12 +246,13 @@ describe("wait", () => {
 	it("drops a sleeping wait at a reset, even when the next anchor restores the reference", async () => {
 		const sync = new Sync({ delay: Duration.millis(10_000) });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(10_000)));
 		const timestamp = nowMs();
 		video.received(Duration.millis(timestamp));
 
 		const waiting = video.wait(Duration.millis(timestamp));
-		await flush();
+		await clock.advance(Duration.ZERO);
+		expect(Bun.peek.status(waiting)).toBe("pending");
 
 		// In one turn, so the reference never visibly changes.
 		sync.reset();
@@ -260,13 +264,14 @@ describe("wait", () => {
 	it("drops a sleeping wait when its signal aborts", async () => {
 		const sync = new Sync({ delay: Duration.millis(10_000) });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(10_000)));
 		const timestamp = nowMs();
 		video.received(Duration.millis(timestamp));
 
 		const controller = new AbortController();
 		const waiting = video.wait(Duration.millis(timestamp), controller.signal);
-		await flush();
+		await clock.advance(Duration.ZERO);
+		expect(Bun.peek.status(waiting)).toBe("pending");
 		controller.abort();
 		expect(await waiting).toBe(false);
 		sync.close();
@@ -275,12 +280,13 @@ describe("wait", () => {
 	it("drops a sleeping wait when closed", async () => {
 		const sync = new Sync({ delay: Duration.millis(10_000) });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(10_000)));
 		const timestamp = nowMs();
 		video.received(Duration.millis(timestamp));
 
 		const waiting = video.wait(Duration.millis(timestamp));
-		await flush();
+		await clock.advance(Duration.ZERO);
+		expect(Bun.peek.status(waiting)).toBe("pending");
 		sync.close();
 		expect(await waiting).toBe(false);
 	});
@@ -294,7 +300,7 @@ describe("recorded ingress", () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
 		try {
-			for (let i = 0; i < 20; i++) await Promise.resolve();
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 			expect(video.received(Duration.millis(0), at(1000))).toBe(false);
 			expect(sync.out.reference.peek()).toBe(1000);
 			expect(video.received(Duration.millis(20), at(1020))).toBe(false);
@@ -320,7 +326,7 @@ describe("skip floor", () => {
 	it("a skip passes over only frames behind the playhead it jumped to", async () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		video.received(Duration.millis(1000), at(5000));
 		expect(video.presentable(Duration.millis(0))).toBe(true);
 
@@ -340,14 +346,14 @@ describe("skip floor", () => {
 		const delay = new Signal<Delay>(Duration.millis(100));
 		const sync = new Sync({ delay });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		video.received(Duration.millis(0), at(5000));
 		video.received(Duration.millis(10_000), at(5000));
 		expect(video.presentable(Duration.millis(9000))).toBe(false);
 
 		// A larger cap re-anchors to a lower playhead, but cannot revive what was passed over.
 		delay.set(Duration.millis(5000));
-		await flush();
+		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(5000)));
 		video.received(Duration.millis(11_000), at(5000));
 		expect(video.presentable(Duration.millis(9000))).toBe(false);
 
@@ -362,7 +368,7 @@ describe("skip floor", () => {
 	it("a skip counts how long the skipping frame waited after ingress", async () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		video.received(Duration.millis(0), at(5000));
 
 		// Reordering held this audio for 200ms, so the new reference puts the playhead at 10.1s now.
@@ -376,7 +382,7 @@ describe("skip floor", () => {
 	it("instant skips pass over nothing", async () => {
 		const sync = new Sync({ delay: "instant" });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
-		await flush();
+		await waitFor(sync.out.instant, (value) => value === true);
 		video.received(Duration.millis(0), at(5000));
 		video.received(Duration.millis(10_000), at(5000));
 		expect(video.presentable(Duration.millis(0))).toBe(true);
@@ -572,7 +578,7 @@ describe("tracks", () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const audio = sync.track({ target: target() });
 		const video = sync.track({ target: target() });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		// Video arrived earliest and anchors the clock.
 		audio.received(Duration.millis(1000), at(5000));
 		video.received(Duration.millis(1010), at(5000));
@@ -624,7 +630,7 @@ describe("tracks", () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const audio = sync.track({ target: target() });
 		const video = sync.track({ target: target() });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		// Video trails audio by 300ms, so audio anchors the clock and video is late against it.
 		audio.received(Duration.millis(1000), at(5000));
 		expect(video.received(Duration.millis(1000), at(5300))).toBe(true);
@@ -644,7 +650,7 @@ describe("tracks", () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const audio = sync.track({ target: target() });
 		const video = sync.track({ target: target() });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		// Audio's burst skips the playhead to 1900; video's own arrivals put it at 900.
 		video.received(Duration.millis(1000), at(5000));
 		audio.received(Duration.millis(2000), at(5000));
@@ -662,7 +668,7 @@ describe("tracks", () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const audio = sync.track({ target: target() });
 		const video = sync.track({ target: target() });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		// Video skips its own playhead from 900 to 1400, then audio's burst skips it to 2900.
 		video.received(Duration.millis(1000), at(5000));
 		video.received(Duration.millis(1500), at(5000));
@@ -681,7 +687,7 @@ describe("tracks", () => {
 		const videoSpan = new Signal<{ start: Duration; end: Duration } | null>(null);
 		const audio = sync.track({ target: target(), startup: audioSpan });
 		const video = sync.track({ target: target(), startup: videoSpan });
-		await flush();
+		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(1100)));
 		audio.received(Duration.millis(500), at(5000));
 		video.received(Duration.millis(500), at(5000));
 
@@ -689,7 +695,7 @@ describe("tracks", () => {
 		await clock.advance(Duration.millis(1000));
 		audioSpan.set({ start: Duration.millis(500), end: Duration.millis(700) });
 		videoSpan.set({ start: Duration.millis(500), end: Duration.millis(700) });
-		await flush();
+		await waitFor(sync.playing, (value) => value === true);
 		expect(sync.now()).toEqual(Duration.millis(500));
 
 		audio.reset();
@@ -701,7 +707,7 @@ describe("tracks", () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const audio = sync.track({ target: target() });
 		const video = sync.track({ target: target() });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		audio.received(Duration.millis(1000), at(5000));
 		const sound = audio.wait(Duration.millis(1500));
 		const picture = video.wait(Duration.millis(1500));
@@ -719,7 +725,7 @@ describe("tracks", () => {
 	it("reads zero until media time zero's turn", async () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
 		const video = sync.track({ target: target() });
-		await flush();
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		video.received(Duration.millis(0), at(5000));
 		expect(sync.now()).toEqual(Duration.ZERO);
 		await clock.advance(Duration.millis(110));
@@ -2797,7 +2803,7 @@ describe("clock corpus", () => {
 			const sync = new Sync({ delay: Duration.millis(delay) });
 			const held = () => ({ target: new Signal<Duration | undefined>(undefined) });
 			const tracks = { audio: sync.track(held()), video: sync.track(held()) };
-			await flush();
+			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(delay)));
 			for (const [index, run] of runs.entries()) {
 				for (let i = 0; i < run.frames; i++) {
 					const arrival = run.start + i * run.every;

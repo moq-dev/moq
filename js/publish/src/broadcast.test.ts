@@ -5,7 +5,7 @@ import { Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
-import { Origin, Path, Time, Track } from "@moq/net";
+import { Origin, Path, StreamCode, Time, Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Broadcast } from "./broadcast.ts";
 import { serveCatalog } from "./catalog.ts";
@@ -20,7 +20,7 @@ async function settle(times = 5): Promise<void> {
 // Read the current catalog by seeding a fresh subscriber (CatalogProducer seeds each one).
 async function readCatalog(broadcast: Broadcast): Promise<Catalog.Root | undefined> {
 	const effect = new Effect();
-	const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
+	const track = new Track.Producer("catalog.json", { timescale: Time.Timescale.MILLI });
 	serveCatalog(broadcast.catalog, track, effect);
 	const catalog = (await new Json.Snapshot.Consumer<Catalog.Root>({ track }).latest())?.value;
 	effect.close();
@@ -78,13 +78,13 @@ for (const kind of ["video", "audio", "text"] as const) {
 			expect(restored).toEqual(configs);
 			for (const rendition of again) expect(rendition.track.peek()?.name).toBe(rendition.name);
 
-			// A codec change replaces each prototype-named track under a fresh name. Text has no codec identity.
-			if (kind === "text") return;
-			const codec = kind === "video" ? "vp8" : "mp4a.40.2";
+			// A codec change (a format change, for text) replaces each prototype-named track under a fresh name.
+			const field = kind === "text" ? "format" : "codec";
+			const value = { video: "vp8", audio: "mp4a.40.2", text: "ttml" }[kind];
 			const byName = new Map(again.map((rendition) => [rendition.name, rendition]));
 			for (const [name, config] of Object.entries(configs)) {
-				expect(config.codec).not.toBe(codec);
-				byName.get(name)?.config.set({ ...config, codec });
+				expect(config[field as keyof typeof config]).not.toBe(value);
+				byName.get(name)?.config.set({ ...config, [field]: value });
 			}
 			await settle();
 			const replaced = (await readCatalog(broadcast))?.[kind]?.renditions ?? {};
@@ -92,7 +92,7 @@ for (const kind of ["video", "audio", "text"] as const) {
 			for (const rendition of again) {
 				const track = `${rendition.name}/1`;
 				expect(rendition.track.peek()?.name).toBe(track);
-				expect(replaced[rendition.name]?.codec).toBe(codec);
+				expect((replaced[rendition.name] as Record<string, unknown> | undefined)?.[field]).toBe(value);
 				expect(replaced[rendition.name]?.track).toBe(track);
 			}
 		} finally {
@@ -385,7 +385,9 @@ test("serves no catalog until announced, so the first snapshot is the one at ann
 	const group = await subscriber.ordered().nextGroup();
 	// Reaching back over every group, the oldest is also the newest: nothing was published before it.
 	expect(group?.start).toBe((await subscriber.largest())?.group);
-	const catalog = (await group?.readJson()) as Catalog.Root;
+	const catalog = (await group
+		?.readFrame()
+		.then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload)))) as Catalog.Root;
 	expect(Object.keys(catalog.video?.renditions ?? {})).toEqual(["video"]);
 	expect(Object.keys(catalog.audio?.renditions ?? {})).toEqual(["audio"]);
 
@@ -429,7 +431,9 @@ test("a re-announce continues the catalog's group sequence", async () => {
 	expect(broadcast.out.active.peek()).toBe(net);
 	const group = await first.nextGroup();
 	expect(group?.start).toBeGreaterThan(start);
-	const catalog = (await group?.readJson()) as Catalog.Root;
+	const catalog = (await group
+		?.readFrame()
+		.then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload)))) as Catalog.Root;
 	expect(Object.keys(catalog.audio?.renditions ?? {})).toEqual(["audio"]);
 
 	first.close();
@@ -510,7 +514,7 @@ test("replacing a closed rendition track keeps the broadcast and publishes a fre
 
 	// The encoder wrote, then failed.
 	track.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).finish();
-	track.abort(new Error("encoder failed"));
+	track.close();
 	video.close();
 	await settle();
 
@@ -636,7 +640,7 @@ test("registering a sibling after an encoder failure keeps the network broadcast
 		await settle();
 		const track = video.track.peek();
 		if (!track) throw new Error("expected demanded video track");
-		track.abort(new Error("encoder failed"));
+		track.close();
 		await settle();
 		broadcast.audio("audio/new").config.set(audioConfig);
 		await settle();
@@ -806,7 +810,7 @@ test("a replacement track name is never reused, even one never served", async ()
 	const fail = async (name: string) => {
 		const sub = net.track(name).subscribe();
 		await settle();
-		video.track.peek()?.abort(new Error("encoder failed"));
+		video.track.peek()?.close();
 		video.close();
 		await settle();
 		sub.close();
@@ -1224,7 +1228,7 @@ test("a failed rendition stays down until its failure clears", async () => {
 	const failure = new Error("encoder failed");
 	slot.error.set(failure);
 	await settle();
-	expect(track.closed.peek()).toBe(failure);
+	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
 	expect(video.track.peek()).toBeUndefined();
 	broadcast.audio("audio").config.set(audioConfig);
 	await settle();
@@ -1238,16 +1242,15 @@ test("a failed rendition stays down until its failure clears", async () => {
 	broadcast.close();
 });
 
-// A producer may abort its track itself, which fails the rendition's slot the same way.
-test("aborting a rendition's track fails its slot", async () => {
-	const broadcast = new Broadcast({ origin: new Origin.Producer(), name: Path.from("aborted.hang") });
+// A producer may close its track unfinished itself, which fails the rendition's slot the same way.
+test("closing a rendition's track unfinished fails its slot", async () => {
+	const broadcast = new Broadcast({ origin: new Origin.Producer(), name: Path.from("closed.hang") });
 	const video = broadcast.video("video");
 	video.config.set(videoConfig);
 	await settle();
-	const failure = new Error("encoder failed");
-	video.track.peek()?.abort(failure);
+	video.track.peek()?.close();
 	await settle();
-	expect(video.slot.peek()?.error.peek()).toBe(failure);
+	expect(video.slot.peek()?.error.peek()).toMatchObject({ code: StreamCode.Cancel });
 
 	broadcast.close();
 });

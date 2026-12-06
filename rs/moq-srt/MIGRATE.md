@@ -2,45 +2,37 @@
 
 How to update your code for each breaking change, newest first.
 
-## Unreleased
+## 0.3 -> 0.22
 
-### `with_max_age(None)` is unlimited ([#7729](https://github.com/moq-dev/moq/pull/7729))
+### Requests and the client take option structs ([#8268](https://github.com/moq-dev/moq/pull/8268), [#8299](https://github.com/moq-dev/moq/pull/8299), [#8949](https://github.com/moq-dev/moq/pull/8949), [#9930](https://github.com/moq-dev/moq/pull/9930))
 
-The ingest builders' `with_max_age` still default to `hang::container::MAX_AGE` (30 s), but `None` now sets no publisher limit instead of keeping that default.
-Call `with_max_age` only when you have a value, as with `moq_mux::catalog::Config::with_max_age`.
+| Before | After |
+| --- | --- |
+| `Server::bind(addr, latency)` | `Server::bind(addr, config)`, with `config.latency` set on `Config::default()` (500 ms) |
+| `Request::Subscribe(Subscribe)` | `Request::Play(Play)` |
+| `publish.with_max_age(..).with_bandwidth(..).with_program(..).accept(&origin, path)` | `publish.accept(Import::new(&origin, path))`, setting `import.ingest.{max_age, bandwidth, linger}` and `import.program` |
+| `subscribe.accept(&origin, path)` | `play.accept(Export::new(&origin, path))` |
+| `Client::new(addr, resource).with_latency(l)` | `Client::new(addr, resource, config)?`, which refuses a resource containing `,` or `=` |
+| `client.with_max_age(..).with_bandwidth(..).with_program(..).pull(&origin, path)` | `client.pull(Import::new(&origin, path))` |
+| `client.publish(&origin, path)` | `client.publish(Export::new(&origin, path))` |
+| `moq_srt::dial::Client` | `moq_srt::Client` |
+| `Client::addr`, `Client::resource` fields | private |
+
+`Ingest::max_age` defaults to `hang::container::MAX_AGE` (30 s); `None` sets no publisher limit.
+An ingest whose stream ends cleanly keeps its finished broadcast up for `Ingest::linger` (default 30 s) before `Publish::accept` or `Client::pull` resolves; drop the future to close it early.
+A socket or demux error still closes it at once.
+An egress ends when its publisher does unless `Export::follow` waits for the same identity, or `Export::stitch` follows a replacement as a program switch.
+
+### `run` and `Config` are removed
+
+`run`, the listener `Config`, and `Error::ListenerClosed` are gone.
+Loop on `Server::accept` and accept or reject each `Request` yourself, as the crate docs show.
+`Config::latency` is `moq_srt::Config::latency`, passed to `Server::bind`; `Config::max_age` and `Config::program` are `Import::ingest.max_age` and `Import::program`.
+To keep the first publisher on a path, track the paths you accepted and reject a second publish to one of them.
 
 ### `moq_net::Path` has no lifetime
 
 Entry points that took `impl moq_net::AsPath` take `impl Into<moq_net::Path>`: pass a `Path` or `&Path`, from `moq_net::Path::new(s)?` or `moq_net::Path::from_static`, since a string can be too long. See moq-net's migration for the rest.
-
-### `with_linger` keeps an ingest up; `with_follow` follows an egress
-
-| Before | After |
-| --- | --- |
-| `Subscribe::with_linger` | `Subscribe::with_follow` |
-| `Client::with_linger` (export) | `Client::with_follow` |
-
-`Publish::with_linger` and `Client::with_linger` now set how long a cleanly ended ingest stays up, counted from its end (default 30 s, zero closes it at once), instead of its tracks' max age.
-
-### `run` and `Config` are removed
-
-`run`, `Config`, and `Error::ListenerClosed` are gone.
-Loop on `Server::accept` and accept or reject each `Request` yourself, as the crate docs show.
-`Config::latency` is `Server::bind`'s `latency` argument; `Config::max_age` and `Config::program` are `Publish::with_max_age` and `Publish::with_program`.
-To keep the first publisher on a path, track the paths you accepted and reject a second publish to one of them.
-
-### One builder vocabulary
-
-| Before | After |
-| --- | --- |
-| `Client::with_latency` | `Client::with_max_delay` |
-
-`Client::with_max_age` now takes `impl Into<Option<Duration>>`, so pass a bare `Duration` or `None`.
-
-### A finished ingest lingers
-
-`Publish::accept` and `Client::pull` now resolve only after the ended stream's finished broadcast has stayed up for `with_linger`.
-Drop the future to close the broadcast early. A socket or demux error still closes it at once.
 
 ### Egress runs at least one second behind (#5553)
 

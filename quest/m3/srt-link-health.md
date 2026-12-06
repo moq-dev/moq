@@ -35,7 +35,7 @@ Decided 2026-11-28 (maintainer, `/quest-import` of
   Receive-side loss would skew `wire_lost / wire_tx` (`doc/concept/stats.md`).
   So only an export's sender-side loss goes there.
 - RTT and loss reach the hang stats track through `srt --report`, which
-  [stats/rust.md](/quest/m3/stats/rust.md) plans. This quest gives it real
+  [moq-dev/moq#10436](https://github.com/moq-dev/moq/pull/10436) added. This quest gives it real
   numbers to carry.
 - m3: a named contribution user is waiting on it.
 

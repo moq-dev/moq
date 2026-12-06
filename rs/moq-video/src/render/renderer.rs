@@ -1391,8 +1391,7 @@ mod tests {
 	#[cfg(apple)]
 	fn pooled(size: Size, rgba: [u8; 4]) -> crate::Surface {
 		let uploaded = solid(size, rgba).surface.into_pixel_buffer().expect("a pixel buffer");
-		let planar =
-			crate::Surface::PixelBuffer(crate::frame::apple::PixelBuffer::new(uploaded, size.width, size.height));
+		let planar = crate::Surface::PixelBuffer(uploaded);
 		// The transfer session's pool is NV12 and IOSurface-backed, which is what
 		// makes the result importable; a plain upload is neither.
 		planar
