@@ -136,9 +136,9 @@ export type EncoderOutput = {
 	// while there's no capture.
 	catalog: Getter<Catalog.AudioConfig | undefined>;
 	// The head of the capture graph, so callers can tap the raw capture. Volume is applied to the
-	// PCM rather than in the graph, so this is pre-gain. Its context renders to no device where the
-	// browser supports `sinkId`, so nothing connected to its destination is heard. Undefined for a
-	// source that isn't a track.
+	// PCM rather than in the graph, so this is pre-gain. On Windows and desktop Linux, its context
+	// renders to no device where the browser supports `sinkId`, so nothing connected to its destination
+	// is heard there. Undefined for a source that isn't a track.
 	root: Getter<AudioNode | undefined>;
 	// True while encoding capture: enabled and unmuted with a captured format and a track, which also
 	// takes a subscriber unless the broadcast's `onDemand` is `"off"`. Retained audio encoded for a
