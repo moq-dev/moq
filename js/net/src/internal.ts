@@ -1065,6 +1065,11 @@ interface Hooks {
 	 * `track.ts`.
 	 */
 	loseTrackGroups: (producer: Producer, start: bigint, end: bigint) => void;
+	/**
+	 * The parts of `[start, end)` a fill out, queued or taken, still owes, in order. Mirrors the Rust
+	 * `Producer::fills_owe`; assigned by `track.ts`.
+	 */
+	fillsOwe: (producer: Producer, start: bigint, end: bigint) => Run[];
 	/** Whether the received feed left a scoped drop that its copy can still recover. */
 	hasScopedDrops: (producer: Producer) => boolean;
 	/**
