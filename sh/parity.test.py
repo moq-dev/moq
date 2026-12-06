@@ -7,12 +7,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-RUST = """#[derive(Serialize)]
+RUST = """const QUOTE: char = '"';
+/* outer /* nested } */ } */
+#[derive(Serialize)]
 pub(crate) struct Scope {
 \t#[serde(skip_serializing_if = "String::is_empty")]
 \troot: String,
 \t// A comment holding } and a field: name.
-\t#[serde(rename = r#"a"}"#, with = '"')]
+\t#[doc = r#"a"}"#]
 \tpublish: Option<HashMap<String, u64>>,
 }
 """
@@ -66,6 +68,37 @@ class ParityTest(unittest.TestCase):
         self.assertEqual(
             self.run_parity(js=js),
             ['error: js/auth/src/claims.ts: line 4: unrecognized Scope entry `"root": z._default(z.string(), "}"),`'],
+        )
+
+    def test_rejects_rust_field_after_nested_comment(self):
+        rust = RUST.replace("\tpublish:", "\t/* outer /* nested */ } */\n\tmax_lifetime: u64,\n\tpublish:")
+        self.assertEqual(
+            self.run_parity(rust=rust),
+            ["error: js/auth/src/claims.ts: ScopeSchema lacks Rust wire::Scope fields: max_lifetime"],
+        )
+
+    def test_rejects_serde_rename(self):
+        rust = RUST.replace('#[doc = r#"a"}"#]', '#[serde(rename = r#"a"}"#)]')
+        self.assertEqual(
+            self.run_parity(rust=rust),
+            ["error: rs/moq-auth/src/wire.rs: `publish` has a serde rename or flatten, which this check cannot follow"],
+        )
+
+    def test_rejects_unbalanced_rust_brackets(self):
+        rust = RUST.replace("}\n", "\tlimits: [u8; 1 << 2],\n}\n")
+        self.assertEqual(
+            self.run_parity(rust=rust),
+            ["error: rs/moq-auth/src/wire.rs: line 4: unbalanced brackets in Scope"],
+        )
+
+    def test_rejects_js_regex(self):
+        js = JS.replace("z.string(), ", "z.string().regex(/}/), ")
+        self.assertEqual(
+            self.run_parity(js=js),
+            [
+                "error: js/auth/src/claims.ts: line 4: `/` in ScopeSchema (a regular expression or division) "
+                "is unsupported"
+            ],
         )
 
     def test_rejects_missing_struct(self):

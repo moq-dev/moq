@@ -2,8 +2,8 @@
 """Check that Rust `moq-auth` `wire::Scope` and JS `@moq/auth` `ScopeSchema` read the same fields.
 
 Run from `just rs lint` and the JS workspace check, so an edit on either side is caught.
-It compares Rust field identifiers with JS object keys; a `#[serde(rename)]` on a Scope
-field would need this check to read the renamed name instead.
+It compares Rust field identifiers with JS object keys, and fails on syntax it cannot follow
+(a serde rename or flatten, nested brackets it cannot balance, or a JS `/`).
 """
 
 import re
@@ -45,11 +45,19 @@ def blank(source: str, quotes: str, rust: bool = False) -> str:
             space(i, end)
             i = end
         elif source.startswith("/*", i):
-            end = source.find("*/", i + 2)
-            if end < 0:
+            # Rust block comments nest; TypeScript's end at the first `*/`.
+            depth, j = 1, i + 2
+            while depth and j < len(source):
+                if source.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                elif rust and source.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                else:
+                    j += 1
+            if depth:
                 raise ValueError("unterminated block comment")
-            space(i, end + 2)
-            i = end + 2
+            space(i, j)
+            i = j
         elif rust and not ident(source, i) and (raw := RAW.match(source, i)):
             end = source.find('"' + raw.group(1), raw.end())
             if end < 0:
@@ -97,6 +105,8 @@ def fields(original: str, blanked: str, span: tuple[int, int], pattern: str, ope
             depth += 1
         elif c in closes:
             depth -= 1
+            if depth < 0:
+                raise ValueError(f"line {original.count(chr(10), 0, i) + 1}: unbalanced `{c}` in Scope")
         elif c == "," and depth == 0:
             entry = blanked[begin:i]
             if entry.strip():
@@ -106,16 +116,24 @@ def fields(original: str, blanked: str, span: tuple[int, int], pattern: str, ope
                     line = original.count("\n", 0, start) + 1
                     text = original.splitlines()[line - 1].strip()
                     raise ValueError(f"line {line}: unrecognized Scope entry `{text}`")
+                # The check compares Rust identifiers, which these attributes would change on the wire.
+                if re.search(r"\b(rename|flatten)\b", entry[: m.start(1)]):
+                    raise ValueError(f"`{m.group(1)}` has a serde rename or flatten, which this check cannot follow")
                 entries.append(m.group(1))
             begin = i + 1
+    # An opening bracket left unclosed (a shift such as `1 << 2`) swallowed the entries after it.
+    if depth:
+        raise ValueError(f"line {original.count(chr(10), 0, span[0]) + 1}: unbalanced brackets in Scope")
     return entries
 
 
 def rust_fields(source: str) -> list[str]:
     blanked = blank(source, '"', rust=True)
-    m = re.search(r"\bstruct\s+Scope\s*\{", blanked)
+    m = re.search(r"((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bstruct\s+Scope\s*\{", blanked)
     if not m:
         raise ValueError("could not locate `struct Scope`")
+    if "rename_all" in m.group(1):
+        raise ValueError("`Scope` has a serde rename_all, which this check cannot follow")
     # Generic arguments (`HashMap<K, V>`) nest commas too.
     pattern = r"(?:#\[.*?\]\s*)*(?:pub(?:\([^)]*\))?\s+)?([A-Za-z_]\w*)\s*:"
     return fields(source, blanked, braced(blanked, m.end() - 1), pattern, OPEN + "<", CLOSE + ">")
@@ -126,7 +144,12 @@ def js_fields(source: str) -> list[str]:
     m = re.search(r"\bexport\s+const\s+ScopeSchema\b.*?\bz\.strictObject\(\s*\{", blanked, re.S)
     if not m:
         raise ValueError("could not locate `ScopeSchema`'s `z.strictObject({`")
-    return fields(source, blanked, braced(blanked, m.end() - 1), r"([A-Za-z_$][\w$]*)\s*:", OPEN, CLOSE)
+    span = braced(blanked, m.end() - 1)
+    # A regular-expression literal could hide a bracket from the scan; a schema object needs none.
+    if "/" in blanked[span[0] : span[1]]:
+        line = source.count("\n", 0, span[0] + blanked[span[0] : span[1]].index("/")) + 1
+        raise ValueError(f"line {line}: `/` in ScopeSchema (a regular expression or division) is unsupported")
+    return fields(source, blanked, span, r"([A-Za-z_$][\w$]*)\s*:", OPEN, CLOSE)
 
 
 def check(root: Path = ROOT) -> list[str]:

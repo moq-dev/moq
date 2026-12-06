@@ -139,6 +139,11 @@ describe("sideEffectLeaks", () => {
 		expect(leaks('import "@moq/test/gone";\n')).toEqual(["src/helper.ts imports unresolved @moq/test/gone"]);
 	});
 
+	test("follows evaluating queries and checks listed non-script files", () => {
+		expect(leaks('import "./element.ts?v=1";\n')).toEqual(["src/helper.ts -> src/element.ts"]);
+		expect(leaks('import "./data.json";\n', ["./src/data.json"])).toEqual(["src/helper.ts -> src/data.json"]);
+	});
+
 	test("rejects sideEffects entries naming missing files", () => {
 		expect(leaks("export const ok = 1;\n", ["./src/gone.ts"])).toEqual([
 			"sideEffects entry ./src/gone.ts names a missing file",

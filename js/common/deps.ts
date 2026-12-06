@@ -194,6 +194,9 @@ function resolveLocal(fromFile: string, specifier: string): string | undefined {
 	return candidates.find((candidate) => existsSync(candidate) && statSync(candidate).isFile());
 }
 
+// Import queries that load a file as an asset (a URL or string) instead of evaluating it.
+const ASSET_QUERIES = new Set(["inline", "raw", "worklet"]);
+
 /** The file a relative or self-referencing import names, or null for another package's. */
 function resolveOwn(dir: string, pkg: Manifest, fromFile: string, specifier: string): string | undefined | null {
 	if (specifier.startsWith(".")) return resolveLocal(fromFile, specifier);
@@ -242,11 +245,12 @@ export function sideEffectLeaks(dir: string, pkg: Manifest): string[] {
 			if (target === null) continue;
 			if (!target) {
 				leaks.add(`${relative(dir, current)} imports unresolved ${specifier}`);
-			} else if (query !== undefined || !SOURCE.test(target)) {
-				// A query import (`?worklet`) or a non-script file (CSS, JSON) loads as an asset, evaluating no code here.
+			} else if (query !== undefined && ASSET_QUERIES.has(query)) {
+				// The bundler loads the file as a separate asset, evaluating nothing here.
 			} else if (forbidden.has(target)) {
 				leaks.add(`${relative(dir, current)} -> ${relative(dir, target)}`);
-			} else if (!seen.has(target)) {
+			} else if (SOURCE.test(target) && !seen.has(target)) {
+				// Only scripts are parsed for further imports; CSS and JSON import nothing.
 				queue.push(target);
 			}
 		}
