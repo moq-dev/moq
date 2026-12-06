@@ -188,7 +188,7 @@ as `cache.yml` is no merge gate, may stay there (runner rule, 2026-11-26); a
 move to self-hosted runners happens only if measured to pay off. The generated
 file, and the release profile restated in `nix/crates.nix`, are accepted for
 that caching. Measured 2026-11-14 by the
-[feature review](/quest/m3/release/feature-review.md): the Cache job's Runtime
+[feature review](https://github.com/moq-dev/moq/pull/8764): the Cache job's Runtime
 step took a median 13.1 min over 32 crane builds and 11.9 min over 21 crate2nix
 builds, a 9% hosted wall-time saving that carries the item; per-PR cost is small (`just rs cargo-nix --check`
 takes about 3 s, and `nix/Cargo.nix` changed in 2 of the next 57 commits).

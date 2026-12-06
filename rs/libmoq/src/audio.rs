@@ -334,8 +334,8 @@ impl Audio {
 						// The rendition may live in a sibling broadcast that is never announced, and
 						// SUBSCRIBE_OK may never come, so the close races both steps.
 						let setup = async {
-							let broadcast = crate::consume::Rendition::resolve(broadcast, origin, &catalog).await?;
-							Ok(moq_audio::decode::Consumer::new(&broadcast, &catalog, name, config).await?)
+							let binding = crate::consume::Rendition::resolve(broadcast, origin, &catalog)?;
+							Ok(moq_audio::decode::Consumer::from_binding(&binding, &catalog, name, config).await?)
 						};
 						let Some(consumer) = crate::consume::Consume::until_closed(&mut close, setup).await? else {
 							return Ok(());

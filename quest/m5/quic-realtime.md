@@ -178,7 +178,7 @@ the upstream encoder, so a GStreamer pipeline at a fixed bitrate still queues
 when capacity drops; [its own quest](/quest/m4/moqsink-feedback.md)
 owns that feedback. The bake-off and shipping `Realtime` do not wait on it.
 
-Found 2026-11-14 by the [feature review](/quest/m3/release/feature-review.md):
+Found 2026-11-14 by the [feature review](https://github.com/moq-dev/moq/pull/8764):
 the candidates would publish unselectable with kongest's first
 release. Decided 2026-11-14 (maintainer, pick on
 [moq-dev/moq#8764](https://github.com/moq-dev/moq/pull/8764)): ✅ the cut ships

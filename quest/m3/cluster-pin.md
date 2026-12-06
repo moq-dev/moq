@@ -18,10 +18,6 @@ Steps:
 
 Public API: the required quest's pin handle reports whether the origin accepted the pin. Wire: a new cluster pin signal in a moq-lite `-wip` version.
 
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10391](https://github.com/moq-dev/moq/pull/10391) merges, adding the local consumer pin handle, pin budget, and history floor to the required quest's plan (today's `main` still lists consumer pinning as its non-goal); clear this once `quest/m3/relay-psi-cache-eviction.md` on `main` plans them
-
 ## Required
 
 - [Relay PSI cache eviction](/quest/m3/relay-psi-cache-eviction.md) - the local pin handle, pin budget, and floor this pin reuses

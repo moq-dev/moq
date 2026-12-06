@@ -39,7 +39,7 @@ pub enum Socket {
 
 Build on moq-webrtc's ICE module (split out in #5702) rather than beside it.
 
-Found 2026-11-14 by the [feature review](/quest/m3/release/feature-review.md):
+Found 2026-11-14 by the [feature review](https://github.com/moq-dev/moq/pull/8764):
 the one-port demux already hands WebRTC its share of the port as
 `moq_tokio::quic::demux::WebRtc` (`rs/moq-tokio/src/quic/demux.rs`), with
 `poll_recv`, `poll_send`, and a `pin` that releases on drop, reached through

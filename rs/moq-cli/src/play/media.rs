@@ -141,7 +141,9 @@ impl<O: Output> Media<O> {
 		broadcast: moq_net::broadcast::Consumer,
 		device: &tokio::sync::OnceCell<O::Speaker>,
 	) -> anyhow::Result<()> {
-		let source = moq_mux::Source::new(self.origin.clone(), broadcast.clone());
+		// The follower hands out each identity, so the source never moves off this one. The
+		// siblings its catalog names follow a cold claim onto its job.
+		let source = moq_mux::Source::pinned(self.origin.clone(), broadcast.clone());
 		let format = self.args.catalog_format(&self.broadcast);
 		let mut echo = self
 			.echo
@@ -724,7 +726,7 @@ impl<O: Output> Media<O> {
 			source,
 			"video",
 			arranged,
-			|rendition, name, config, reference| async move {
+			|binding, name, config, reference| async move {
 				// The window's renderer refuses a GPU surface it cannot import, so
 				// the decoder downloads those instead, all of them on a device
 				// that imports none.
@@ -739,14 +741,15 @@ impl<O: Output> Media<O> {
 					max: Some(self.args.video_delay()),
 				};
 				let playout = moq_mux::container::Playout::new(delay, Duration::ZERO);
-				let track = rendition.track(hang::catalog::Reference::track(&config, &name))?;
 				// The whole delay from the first request, so a cold join never states a
 				// zero minimum before the container's update. A live join: the default
 				// range has no start, so the stated minimum places it behind each hop's
 				// live edge, never at a warm copy's backlog, so it names no cached group
-				// for the shared publisher subscription to rewind to.
-				let subscriber = track
+				// for the shared publisher subscription to rewind to. Through the binding,
+				// which follows a cold claim onto its job.
+				let (_, subscriber) = binding
 					.subscribe(
+						hang::catalog::Reference::track(&config, &name),
 						playout
 							.subscription(moq_net::track::Subscription::default().with_ranges([
 								moq_net::track::Range::ALL.with_priority(hang::catalog::PRIORITY.video),
@@ -789,7 +792,7 @@ impl<O: Output> Media<O> {
 			source,
 			"audio",
 			candidates,
-			|rendition, name, config, reference| async move {
+			|binding, name, config, reference| async move {
 				let mut decode = moq_audio::decode::Options::new();
 				decode.start = moq_audio::decode::Start::Latest;
 				// Floored: the speaker holds at least AUDIO_BUFFER_MIN whatever was
@@ -804,7 +807,8 @@ impl<O: Output> Media<O> {
 				// The sink and the frame-duration math below both assume f32,
 				// so ask for it rather than inheriting the decoder default.
 				decode.output.format = moq_audio::Format::F32;
-				let consumer = moq_audio::decode::Consumer::new(&rendition, &config, &name, decode).await?;
+				// Through the binding, which follows a cold claim onto its job.
+				let consumer = moq_audio::decode::Consumer::from_binding(&binding, &config, &name, decode).await?;
 				Ok(AudioReady {
 					name,
 					reference,
@@ -831,7 +835,7 @@ async fn open_first<C, T, F>(
 	source: &moq_mux::Source,
 	kind: &str,
 	candidates: Vec<(String, C, Track)>,
-	mut open: impl FnMut(moq_net::broadcast::Consumer, String, C, Track) -> F,
+	mut open: impl FnMut(moq_mux::Binding, String, C, Track) -> F,
 ) -> Opened<T>
 where
 	C: hang::catalog::Reference + Clone,
@@ -881,9 +885,9 @@ where
 					*attempt = Attempt::Rejected;
 					reject(name, &err);
 				}
-				Poll::Ready(Ok(rendition)) => {
+				Poll::Ready(Ok(_)) => {
 					*attempt = Attempt::Opening;
-					let opening = open(rendition, name.clone(), config.clone(), reference.clone());
+					let opening = open(binding.clone(), name.clone(), config.clone(), reference.clone());
 					attempts.push(Box::pin(async move { (index, opening.await) }));
 					break;
 				}

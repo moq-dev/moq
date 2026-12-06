@@ -411,15 +411,17 @@ impl MoqOriginConsumer {
 		identity: Option<Arc<MoqIdentity>>,
 	) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let identity = identity.map(|identity| identity.0.clone());
+		let pinned = identity.is_some();
 		let broadcast = self
 			.driver
 			.watch(async { Ok(self.inner.request(path.as_str(), identity).await?) })
 			.await?;
-		Ok(Arc::new(MoqBroadcastConsumer::routed(
-			broadcast,
-			self.inner.clone(),
-			self.driver.clone(),
-		)))
+		// Only a stream asked for by identity holds that one; any other may be a cold on-demand
+		// claim's, which its reads follow onto the job it starts.
+		Ok(Arc::new(match pinned {
+			true => MoqBroadcastConsumer::pinned(broadcast, self.inner.clone(), self.driver.clone()),
+			false => MoqBroadcastConsumer::routed(broadcast, self.inner.clone(), self.driver.clone()),
+		}))
 	}
 }
 
@@ -657,7 +659,9 @@ impl MoqBroadcastRequest {
 		self.driver.check()?;
 		broadcast.driver.check()?;
 		self.inner.answer(|request| {
-			request.serve(&broadcast.inner);
+			// Serve the broadcast currently pinned without settling a cold provisional claim, so
+			// later reads on `broadcast` can still follow the claim onto its job.
+			request.serve(broadcast.current());
 			self.driver.check()
 		})
 	}
@@ -713,7 +717,8 @@ impl MoqFollowing {
 			.wait(|following, waiter| Poll::Ready(Ok(ready!(following.poll_available(waiter))?)))
 			.await?;
 		Ok(broadcast.map(|broadcast| {
-			Arc::new(MoqBroadcastConsumer::routed(
+			// The follower hands out each identity, so reads never move off this one.
+			Arc::new(MoqBroadcastConsumer::pinned(
 				broadcast,
 				self.origin.clone(),
 				self.driver.clone(),

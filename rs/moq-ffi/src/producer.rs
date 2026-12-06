@@ -416,11 +416,10 @@ impl MoqBroadcastProducer {
 	pub fn consume(&self) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		self.with_state(|state| {
-			Ok(Arc::new(MoqBroadcastConsumer {
-				inner: state.broadcast.consume(),
-				origin: None,
-				driver: state.driver.clone(),
-			}))
+			Ok(Arc::new(MoqBroadcastConsumer::standalone(
+				state.broadcast.consume(),
+				state.driver.clone(),
+			)))
 		})
 	}
 
