@@ -2222,12 +2222,10 @@ export class Subscriber {
 		} else {
 			const group = new netGroup.Producer(key);
 			consumer = group.mirror();
-			entry = {
-				group,
-				accepted: this.#work.track(
-					this.#runFetchSubscribe(broadcast, consumed, track, key, options.priority ?? 0, group),
-				),
-			};
+			const accepted = this.#runFetchSubscribe(broadcast, consumed, track, key, options.priority ?? 0, group);
+			// Counted beside, so what waits on `accepted` sees it settle no later than before.
+			this.#work.track(accepted).catch(() => {});
+			entry = { group, accepted };
 			this.#fetches.set(slot, entry);
 			void group.closed.then(() => {
 				if (this.#fetches.get(slot)?.group === group) this.#fetches.delete(slot);
