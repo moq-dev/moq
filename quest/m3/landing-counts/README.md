@@ -49,7 +49,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- kixel-ai/quest: the [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) filer's quest lists the failing tests, the first failing run, and the range, but not the count suite's bisected PR and moved rows, which this epic's end-to-end check expects. The jobs API omits a job's step summary, so check that kixel-ai/quest plans downloading the count suite's uploaded report artifact and copying its culprit PR, moved rows, and swole table into the filed quest. The [release count](/quest/m3/landing-counts/release-count.md) also needs one filed quest per red run of the count suite, naming that run's ID.
+- kixel-ai/quest: the [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) filer's quest lists the failing tests, the first failing run, and the range, but not the count suite's bisected PR and moved rows, which this epic's end-to-end check expects. The jobs API omits a job's step summary, so check that kixel-ai/quest plans downloading the count suite's uploaded report artifact and copying its culprit PR, moved rows, and swole table into the filed quest. The [release count](/quest/m3/landing-counts/release-count.md) also needs one filed quest per red run of the count suite, naming the suite and that run's ID.
 
 ## Related
 
