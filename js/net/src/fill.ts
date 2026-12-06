@@ -258,6 +258,14 @@ export class FillState {
 		if (run) yield run;
 	}
 
+	/** The parts of `[start, end)` a fill out, queued or taken, still owes, in order. */
+	owing(start: bigint, end: bigint): Run[] {
+		return this.#overlapping(start, end).map((live) => ({
+			start: max(live.start, start),
+			end: min(live.end, end),
+		}));
+	}
+
 	/** `asker` left `only`, or every fill: the fills it alone waited on are withdrawn. */
 	leave(asker: Asker, only?: Pending): void {
 		for (const pending of only ? [only] : this.#pending) {

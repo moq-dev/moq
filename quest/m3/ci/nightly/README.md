@@ -252,7 +252,7 @@ exports [moq-dev/moq#9359](https://github.com/moq-dev/moq/pull/9359) added, whil
 shipped library stayed under the 5% bound. Already owned: `Tests (rs quic-sim)`'s
 `many_groups_carry_bulk_transfers_losslessly` by
 [moq-dev/moq#9439](https://github.com/moq-dev/moq/pull/9439), and the paired benchmark
-regressions by [perf-recheck](/quest/m3/release/perf-recheck.md).
+regressions by [moq-dev/moq#10768](https://github.com/moq-dev/moq/issues/10768).
 
 Triaged 2026-11-26 (maintainer, /quest-plan), from Nightly runs
 [45667362304](https://github.com/moq-dev/moq/actions/runs/45667362304) (`420b8dcb0d`) and
@@ -588,7 +588,7 @@ Fixed in this triage's PR:
 
 New children (outside m0, by the questline's routing):
 - [the sparse-poll cliff](https://github.com/moq-dev/moq/pull/10388) from [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961), bisected: `track_sparse_poll/timed/4096` from 24.6 ns to 3.5 ms. Its confirm rounds took 7 minutes and pushed `Nightly (Rust bench targets)` past its 55-minute step. Decided (maintainer): ✅ m1 (rejected: m0; m3).
-- [Miri through `Prefetch`'s own module](/quest/m3/ci/miri-prefetch.md): `Tests (rs miri)` timed out, with each of `model::group::`'s 101 tests loading moq-net under Miri for about 60 seconds.
+- Miri through `Prefetch`'s own module: `Tests (rs miri)` timed out, with each of `model::group::`'s 101 tests loading moq-net under Miri for about 60 seconds.
 - [the supplemental benchmarks' split](/quest/m3/ci/bench-extra-split.md): timed out two minutes short, a repeat of 11-25.
 - [lite-07 stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md): Interop's lite-07 cells in both browsers fetched stopped groups as `NotFound`, new since 11-30's `87254a8bf0`.
 - [kuic on a reused address](/quest/m3/kuic-reused-tuple.md): quic-interop's kuic-to-kuic `handshakecorruption`, where the server handed a new connection's Initials to the connection it had just closed on the same 4-tuple.
@@ -645,3 +645,48 @@ four crates; Drop).
   `libmoq.a`'s `rind` symbols went from 0.64 MB to 3.86 MB, almost all of it `rind::low::x86_64` replacing
   `rind::low::generic`. The faster crypto is intended. The next run compares against this point. The 30-day
   comparison, which starts once 11-18's point is the anchor, belongs to [the cost audit](/quest/m3/audit-cost.md).
+
+Triaged 2026-12-05 (agent, scheduled /quest-plan run), from Nightly
+[47539293240](https://github.com/moq-dev/moq/actions/runs/47539293240) (`8cdf41b658`), Instructions
+[47539295349](https://github.com/moq-dev/moq/actions/runs/47539295349) (`8cdf41b658`), and scheduled Interop
+[47378674576](https://github.com/moq-dev/moq/actions/runs/47378674576) (`80db6dacda`, 12-04) and
+[47544385080](https://github.com/moq-dev/moq/actions/runs/47544385080) (`4225487400`, 12-05). TS, Smoke, and Video
+passed on 12-05. This builds on the 12-04 triage in [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626),
+still open. Decided 2026-12-05 (maintainer, [moq-dev/moq#10741](https://github.com/moq-dev/moq/pull/10741)):
+✅ land the children below as written in m3 (rejected: fuzz-fill-history to m0; dropping the bench children).
+
+Owned by open PRs:
+- Instructions and `Nightly (Rust supplemental benchmarks)`'s `extra` group: the `parameter_sets` PPS panic, and
+  `Nightly (OBS)` and `Nightly (OBS TSan)`: the two `moq-source-test` audio cases (TSan failed on those tests this
+  time, not on B2 throttling). Both fixed by [moq-dev/moq#10625](https://github.com/moq-dev/moq/pull/10625).
+- `Gate`'s `check py`, and Interop's Python cells on 12-04 and 12-05 (`python client unavailable: wheel build
+  failed`), which failed on the same `rmeta ... is not writeable` inside maturin's `uniffi-bindgen` run: the
+  gate-py-readonly quest planned in [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626).
+- Interop's `relay_fill_javascript` lite-07 `evicted by the copy`, both nights: the relay-fill-js-evict quest in
+  [moq-dev/moq#10626](https://github.com/moq-dev/moq/pull/10626).
+
+New children:
+- `Fuzz (session_lite)`: [a long max-age subscription costs work linear in history](/quest/m3/ci/nightly/fuzz-fill-history.md).
+  Latent (12-04's head is as slow); a peer's lite-05 SUBSCRIBE with a max age of 60 s or more makes
+  `model::track::fill`'s wanted walk grow faster than quadratically with retained groups.
+- `Tests (test drill-sensitivity)`: [the backpressure drill misses subscriber-leaks-broadcasts](/quest/m3/ci/nightly/drill-leaks-broadcasts.md),
+  bisected to [moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595). `fills-never-asked` stays with
+  [its child](/quest/m3/ci/nightly/drill-fills-never-asked.md).
+- `Nightly (Rust benchmark tests)`: [an ordered reader waits on an unresolved group](/quest/m3/ci/nightly/receive-windows-unresolved.md)
+  in `benchmark_receive_windows`, a flake that reproduces locally at 0 to 80% depending on the commit.
+- `Nightly (Relay session benchmarks)`: [moq-transport relay delivery](/quest/m3/ci/nightly/ietf-relay-delivery.md),
+  four `moq-transport-22` cells +10.5% to +16.6%; suspect [moq-dev/moq#10632](https://github.com/moq-dev/moq/pull/10632).
+- `Nightly (Rust supplemental benchmarks)`: [moq-auth's key lookup](/quest/m3/ci/nightly/auth-verify-lookup.md), +14.5%.
+- `Nightly (Rust shared bench targets)`: [moq-uring's worker turn](/quest/m3/ci/nightly/uring-worker-turns.md), +17.7%, and
+  [moq-mux's CMAF import](/quest/m3/ci/nightly/mux-cmaf-import.md), +13.6% with one flat round, to confirm first.
+Fixed in [moq-dev/moq#10742](https://github.com/moq-dev/moq/pull/10742): Interop's `js-peers`
+`stream_limits::javascript_over_websocket`, failing `unroutable` since
+[moq-dev/moq#10595](https://github.com/moq-dev/moq/pull/10595) made lite-07 the default: the fixture's relay origin
+left `proxy` off, so it never sent the JS reader the route it learned from the JS publisher.
+
+Owned elsewhere: Interop's lite-07 stream-credit cells, both nights:
+[stream-credit fetches](/quest/m3/interop-green/stream-credit-fetch.md).
+
+Dropped as one-night infrastructure failures (re-check if one repeats): `quic-interop / kuic and ngtcp2`, whose
+hosted runner received a shutdown signal 50 minutes into a 120-minute job after every cell it reached passed. 12-04's
+`platform / macOS` DNS failure did not repeat.

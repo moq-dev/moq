@@ -407,10 +407,10 @@ uplink hands it to one other drone, not four (94 against settled pulls'
   and the churn sweep onto production relays: pops, drones in turn and at
   once, the lost uplink, the ring, the tiers, and random churned mesh 503.
 - Port the rule the `verify-warm` model checks as `Rule = "order"`, moved here
-  from [moq-net-reconnect-warm](/quest/m4/formal-invariants/moq-net-reconnect-warm.md)
+  from [moq-net-reconnect-warm](/quest/m3/formal-invariants/moq-net-reconnect-warm.md)
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
-  - If [moq's model checks run on kla](/quest/m4/formal-invariants/kla.md)
+  - If [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md)
     has landed, replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
     `.agents/skills/verify-warm/` with a pure `kla` liveness proof
     (`kla::live` checking `PullsQuiet` / `EventuallyFed` over bounded
@@ -419,10 +419,10 @@ uplink hands it to one other drone, not four (94 against settled pulls'
     replaced the planned `kio::model` liveness checker (decided 2026-12-01,
     maintainer, /quest-import of
     [#10155](https://github.com/moq-dev/moq/issues/10155)).
-  - If it has not landed yet when this port runs (since `m3` cannot require
-    an `m4` quest), keep `verify-warm` (`WarmSettle.tla`) in step with the
+  - If it has not landed yet when this port runs (while `kla` waits on
+    crates.io publication), keep `verify-warm` (`WarmSettle.tla`) in step with the
     port and move its Coverage table from the simulator onto the port;
-    [formal-invariants](/quest/m4/formal-invariants/README.md)'s closing work
+    [formal-invariants](/quest/m3/formal-invariants/README.md)'s closing work
     then replaces `WarmSettle.tla` and retires `verify-warm` once it lands.
   - If the maintainer drops this quest under Waiting, retire
     `rs/moq-net/verify/warm/` and `.agents/skills/verify-warm/` in the dropping
@@ -560,4 +560,4 @@ lite-07 freezes changes.
 ## Related
 
 - `test/mesh-replay/` - run the post-cut port against the mesh with `just test mesh-replay --new <its relay>`
-- [Reconnect and routing invariants](/quest/m4/formal-invariants/moq-net-reconnect-warm.md) - sibling `kio::model` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port
+- [Reconnect and routing invariants](/quest/m3/formal-invariants/moq-net-reconnect-warm.md) - sibling `kio::model` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port

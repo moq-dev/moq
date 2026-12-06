@@ -2071,8 +2071,6 @@ export class Producer implements Table {
 	/**
 	 * Register an attached session, counting it toward the `discovery` state. Returns the
 	 * detach; call it exactly once when the session dies.
-	 *
-	 * @internal
 	 */
 	#attach(discovery: boolean): Dispose {
 		if (this.#borrowed?.closed) return () => {};
@@ -2107,8 +2105,6 @@ export class Producer implements Table {
 	/**
 	 * Resolves once anything a serving session scans changes: the open requests, either
 	 * side of the routing table, or the attached sessions that decide which requests are blind.
-	 *
-	 * @internal
 	 */
 	#changed(): GetPromise<unknown> {
 		return Signal.race(
@@ -2128,8 +2124,6 @@ export class Producer implements Table {
 	 * withdraw releases the front and, if it was the standing answer, vacates the slot and
 	 * wakes the other serving loops so a standby session answers immediately; call it when
 	 * the session dies.
-	 *
-	 * @internal
 	 */
 	#answer(path: Path.Valid, front: broadcast.Consumer): Dispose | undefined {
 		const slot = this.#state.requests.peek().get(path);
@@ -2497,8 +2491,6 @@ export class Consumer implements Reader {
 	 * Availability, not a handle: {@link request} is the only way to consume by path. A
 	 * request on a routed path resolves to that route and never to a blind answer, which is
 	 * why a serving session leaves it alone.
-	 *
-	 * @internal
 	 */
 	#routes(path: Path.Valid): boolean {
 		if (this.#state.local.peek().has(path)) return true;
@@ -3128,8 +3120,6 @@ export class Consumer implements Reader {
 	/**
 	 * Resolve `path` for serving: an announced local broadcast, or wait for an originated
 	 * dynamic to accept it. Undefined when nothing here can serve the path.
-	 *
-	 * @internal
 	 */
 	async #demand(
 		path: Path.Valid,

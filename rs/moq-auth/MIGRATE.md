@@ -2,122 +2,218 @@
 
 How to update your code for each breaking change, newest first.
 
-## Unreleased
+## 0.2 -> 0.22
 
-### Times and key sets parse strictly, as `@moq/auth` does
+### Auth roles are prefixes, with an optional bitrate cap
+
+`Claims` hold `publish` and `subscribe`, and `Grant` its `subscribe`, as `Access { path:
+Prefixes, rate: Option<Rate> }`; `Grant::publish` is a `Publish` holding the same `path`
+and `rate` plus `exclude_hidden: Prefixes`, beneath which the session publishes no hidden
+path. `Scope` and `Permissions` hold `Prefixes`. Read a role's paths through
+`.path`, as in `claims.publish.path.matches(path)`; `Permissions` reads directly, as in
+`permissions.publish.matches(path)`. `Claims::with_publish` and `with_subscribe` take
+`Prefix` items, and `Grant::new` and `Permissions::new` take `impl Into<Prefixes>`.
+
+moq-auth re-exports `moq_net::{InvalidPrefix, Prefix, Prefixes}` instead of
+`moq_pattern::{InvalidPattern, Pattern, Patterns, Segment, Specificity}`, and
+`Error::Pattern` is `Error::Prefix`.
+
+Each member is a path prefix covering its subtree: `alice` now covers `alice/cam` too,
+where 0.2.4 read it as one broadcast. `alice/**` and `**` still parse, as `alice` and the
+empty prefix `""`, and 0.22 writes prefixes in that form, so 0.2.4 verifiers read the same
+subtree. A token, key scope, or grant holding any other wildcard (`*/chat`, `cam-*.hang`)
+is refused; mint it again with prefixes. Legacy `put`/`get` tokens keep their meaning.
+
+A role may carry a cap in bits per second, written `{"path": ["alice"], "rate": 8000000}`:
+build it with `Access::new(prefixes).with_rate(Rate::from_bps(bps)?)` (a grant's publish role
+with `Publish::new(prefixes).with_rate(...)`) or
+`Claims::with_publish_rate`/`with_subscribe_rate`. moq-auth 0.2.4 refuses a capped role, so
+upgrade verifiers before minting one.
+
+```rust
+// 0.2.4
+let claims = Claims::default().with_root("room").with_publish([Pattern::subtree("alice")?]);
+// 0.22
+let claims = Claims::default().with_root("room").with_publish(["alice".parse()?]);
+```
+
+### Grants name a link, and refuse fields they do not know ([#8933](https://github.com/moq-dev/moq/pull/8933), [#4816](https://github.com/moq-dev/moq/pull/4816), [#10554](https://github.com/moq-dev/moq/pull/10554))
+
+`Grant::peer: bool` is `Grant::link: Option<Link>`: `Link::Peer` for a cluster peer, and the
+new `Link::Upstream` for an upstream peer. The JSON writes `"link": "peer"` or
+`"link": "upstream"` beside `"peer": true`, which a relay before 0.22 reads in its place (as a
+plain peer, even for an upstream). Keep `"peer": true` beside any `link` until no older relay
+runs; a grant naming a link with `peer` false is refused with `Error::InvalidGrant`.
+
+A grant is read only from a JSON object, and a field outside `publish`, `subscribe`, `root`,
+`mounts`, `expires`, `revalidate`, `tier`, `label`, `link`, and `peer` refuses the session.
+Hidden exclusions nest under the publish role, `{"path": [...], "exclude_hidden": [...]}`,
+written only when set, so a grant without them keeps the list a 0.2.x relay reads.
+An auth server sends a field newer than the relay only when `Request::relay` (absent before
+0.22) names a relay that reads it. A reply the relay cannot read or accept is a final
+refusal, not an outage to retry.
+
+### Requests carry attached credentials ([#7211](https://github.com/moq-dev/moq/pull/7211), [#8923](https://github.com/moq-dev/moq/pull/8923), [#9919](https://github.com/moq-dev/moq/pull/9919))
+
+A relay can attach more tokens to a connection, each re-checked and ended on its own, so
+`Event` changes:
+
+- New `Event::Attach { auth }`, where `auth` is the attached credential's id. Its token is in
+  `Request::token`; `query` keeps the connection's own.
+- `Event::Revalidate` is `Event::Revalidate { auth: Option<String> }`, and `Event::End` gains
+  `auth`, both `None` for the connection itself. Build `Event::Revalidate { auth: None }`, and
+  match `Event::Revalidate { .. }`. `event.auth()` reads it from any event.
+
+An auth server that refuses an unknown event, as 0.2.4's `serve::Server` does, must be
+upgraded before relays that attach. `Client::attach(&connection, token)` drives an attached
+credential's lease.
+
+### Tokens, keys, and grants parse strictly, as `@moq/auth` does
 
 A token's `exp`, `iat`, and `nbf`, and a grant's `expires`, refuse `null` and anything
 but whole seconds from 0 to 18446744073: `"exp": null` no longer reads as never
 expiring, and a negative or later time is refused rather than clamped. Omit a field to
-leave it unset. A `KeySet` refuses two keys sharing a `kid`, and a JWK refuses a scope
-whose root `path::validate` refuses, such as `/demo`; give each key its own `kid` and
-spell scope roots without boundary slashes.
+leave it unset. An explicit `null` is also refused in a key's `kid`, `scope`, or EC/OKP
+`d`, and a grant's `root`, `revalidate`, `tier`, or `label` (`"scope": null` loaded as an
+unrestricted key); delete the field instead.
 
-### Shared unsupported CPU error
+A token's `jti` must be a 1 to 128 character printable-ASCII string; it was read and
+dropped, and is now `Claims::id`. A `key_ops` listing `encrypt` or `decrypt` is refused,
+and `KeyOperation::{Encrypt, Decrypt}` are removed.
 
-`Error::UnsupportedCpu` now carries `moq_crypto::cpu::UnsupportedCpu` instead of a `String`. Use its `Display` implementation for the missing feature message. Core builds still need no rustls.
+`Jwk::import`, `parse::<Key>()`, and a `KeySet` refuse a JWK whose `alg` or `crv` does not
+match its `kty`, or one holding an empty base64url field; a set holding one such key fails
+to load as a whole, so `moq auth serve --key-set` refuses to start. Fix the key's
+`alg`/`crv`, and give every base64url field a value or drop the key from the set.
 
-### `Peer` carries the certificate chain
+A `KeySet` refuses two keys sharing a `kid`. A JWK refuses a scope root with an empty
+segment, such as `/demo`, and `Key::sign` and `Key::with_scope` fail with the new
+`Error::InvalidRoot` on one. Give each key its own `kid` and spell roots without boundary
+slashes (`room`, not `/room/`).
+
+### `Key` and `KeySet` methods are renamed, and a `KeySet` is built with `new` ([#9001](https://github.com/moq-dev/moq/pull/9001), [#9919](https://github.com/moq-dev/moq/pull/9919), [#10684](https://github.com/moq-dev/moq/pull/10684))
+
+- `Key::to_str` is `to_base64`, and `Key::to_public` is `public`.
+- `KeySet::to_str` is `to_json`, `KeySet::to_public_set` is `public`, and `KeySet::find_key`
+  is `find`.
+- `KeySet`'s `keys` field is private: build a set with `KeySet::new(keys)?`, which fails with
+  the new `KeyError::DuplicateKid` on two keys sharing a `kid`, and read it with `.keys()`.
+- `KeySet::find_supported_key` is removed: filter `.keys()` yourself.
+
+The encodings are unchanged.
+
+### Request and claim structs are built with constructors ([#10684](https://github.com/moq-dev/moq/pull/10684))
+
+`Peer`, `Scope`, `Token`, and `Permissions` are `#[non_exhaustive]`, so a struct literal no
+longer compiles outside moq-auth. Build them with `Peer::new(name, fingerprint)` (then set
+`chain`, `expires`, and `issuer`), `Scope::new(root, publish, subscribe)`,
+`Token::new(kind, value)`, and `Permissions::new(publish, subscribe)`. `KeyMaterial` is
+`#[non_exhaustive]` too, so a match on it needs a wildcard arm.
 
 `Peer` gains `chain`: the SHA-256 of the leaf and of each certificate it provably
-descends from, nearest first. A struct literal sets it, usually to
+descends from, nearest first. Set it after `Peer::new`, usually to
 `vec![fingerprint.clone()]` for a lone leaf. An auth server reading requests from an
 older relay sees it empty and should read that as the leaf alone, as
 `serve::Policy` does.
 
-### Lease async wrappers are opt-in
+```rust
+let mut peer = moq_auth::Peer::new(name, fingerprint.clone());
+peer.chain = vec![fingerprint];
+```
 
-The lease's `changed`, `closed`, and `revalidate_requested` wrappers and
-`lease::Consumer::reported` need the `async` Cargo feature, which `client` (a default) and
-`serve` enable. A dependency with `default-features = false` that awaits them adds it:
-`moq-auth = { version = "...", default-features = false, features = ["async"] }`. Without it,
-drive the `poll_*` methods.
-`lease::Producer::poll_revalidate` is `poll_revalidate_requested`, after the wrapper it backs.
-The JSON contract and tokens are unchanged.
+### Times are `kio::clock::Wall`, and `Grant` reads the ambient clock
 
-### Mesh endpoints use the signing public key
+`Claims::{expires, issued, not_before}`, `Grant::expires`, and `Peer::expires` are
+`kio::clock::Wall` instead of `SystemTime`, and `Claims::with_expires` and `with_issued`
+take one. Convert with `Wall::try_from(system_time)?`, or read `kio::clock::wall()`.
 
-Replace `moq_auth::mesh::EndpointId` with `moq_crypto::sign::PublicKey` and
-`mesh::InvalidEndpoint` with `moq_crypto::sign::InvalidKey`.
-Auth depends on `moq-crypto` with default features off, so it adds only the key and its text codec, not `moq-net` or aws-lc-rs.
-`Proof`, `Member`, `Device`, `Signer::endpoint`, and `Coordinator::revoke_device`
-use that type directly; byte access and canonical z-base-32 text are unchanged.
-Build the publish pattern with `Pattern::subtree(&format!("mesh/{endpoint}"))`
-instead of `endpoint.publish()`.
-For raw proof verification, use `Proof::verify`; callers verifying other messages
-can pass `endpoint.as_bytes()` to their Ed25519 verifier.
-Enrollment JSON, stored device IDs, tokens, and signed content keep their formats.
-
-### Crypto runs on rind (#7570)
-
-Signing, verifying, key generation, and the HTTP clients' TLS run on [rind](https://github.com/moq-dev/rind), a pure-Rust library, instead of aws-lc-rs, `p256`, and `p384`.
-Token, JWK, and key formats are unchanged.
-
-- `Error` no longer implements `From` for `aws_lc_rs::error::{Unspecified, KeyRejected}` or `p256::elliptic_curve::{Error, pkcs8::Error}`: convert those errors in your own code, since moq-auth no longer produces them.
-- `KeyError::MissingEcX` and `KeyError::MissingEcY` are removed, since nothing returned them. Drop any match arms on them.
-- Building a `Key`, or a `Client` given no TLS config, on a CPU that rind refuses fails with the new `Error::UnsupportedCpu`, which names the missing feature.
-- A private EC JWK whose `d` does not match its `x` and `y` now fails `Key::sign`, instead of signing tokens its own public key can't verify.
-- moq-auth installs rind's jsonwebtoken provider unless the process installed one first, so to use another provider, install it before building a `Key`.
-- `Client::new(url, None)` uses rind's TLS with the platform's roots. Pass a `rustls::ClientConfig` to use a different provider.
-
-### Private RSA JWKs are complete (#6898)
-
-Private RSA JWKs must supply `d`, `p`, `q`, `dp`, `dq`, and `qi`; partial private keys and multi-prime `oth` are refused, including on verify-only imports.
-Export a complete two-prime JWK from your key provider or generate one with `moq auth generate --algorithm RS256`.
-Existing complete JWKs, public keys, and tokens keep their format; generated RSA keys remain 2048 bits.
-`Error` no longer implements `From<rsa::Error>` or `From<rsa::pkcs1::Error>`: handle those dependency errors in your own caller instead of converting them through moq-auth.
-
-### Tiers are metric-safe names (#6778)
-
-A tier is `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`, checked by `tier::validate`; the empty tier is the default.
-`Grant::validate` refuses any other with `Error::InvalidTier`, a `Refusal` naming one does not deserialize, and `serve::Server::new` refuses a `Policy::tier` (`moq auth serve --tier`) outside the rule.
-Rename tiers that carry spaces, quotes, or other punctuation, for example `gold tier` to `gold-tier`.
-
-### `serve::Refusal` is `serve::Denial` (#6510)
-
-The reference server's policy failure is `serve::Denial`, so `Refusal` names only the shared 403 body, `moq_auth::Refusal`.
-Rename `serve::Refusal` to `serve::Denial`; its variants are unchanged, and `Policy::decide` and `Server::answer` return it.
-
-### `Key` and `KeySet` parse through `FromStr` (#6471)
-
-The inherent `Key::from_str` and `KeySet::from_str` are replaced by `impl FromStr`, with the same `Error`.
-Call `text.parse::<Key>()`, or bring `std::str::FromStr` into scope to keep calling `Key::from_str`.
-
-### `Client::connect` has no timeout of its own (#5765)
-
-`Client::connect` waits on the auth server for as long as its caller does, and dropping the future drops the request.
-A caller without its own deadline, such as a handshake deadline, wraps the call in one, for example `tokio::time::timeout(Duration::from_secs(10), client.connect(request))`.
-`attach`, revalidate, and end keep their ten-second bound and still report a stalled server as `Error::Unavailable`.
-
-### Typed admission refusals (#5996)
-
-`Error::Refused` now carries a `Refusal`; construct `Error::Refused(Refusal::default())` for an unattributed refusal and match `Error::Refused(refusal)` to read `reason`, `root`, and `tier`.
-HTTP auth servers can return that JSON shape with 403; legacy plain-text 401/403 still refuses without attribution.
-`serve::Refusal::{NoAccess,TokenLimit,RemoteLimit}` now carry an optional verified `root`, and `Expired` carries the verified root.
-
-### `Grant` reads the ambient clock
-
-`Grant::deadline` returns a `kio::clock::Instant` instead of a `tokio::time::Instant`, and no longer needs the `tokio` feature.
+`Grant::deadline` returns a `kio::clock::Instant` instead of a `tokio::time::Instant`.
 Wait on it with `kio::clock::sleep_until`, which runs on tokio's clock in production.
+
+The `tokio` Cargo feature is removed: drop it from `features`. `Key::from_file_async` is
+removed; call `tokio::fs::read_to_string(path).await?.parse::<Key>()`, or `Key::from_file`
+from a blocking task.
+
 `deadline` and `validate` read wall time from `kio::clock::wall()`, so a test on `kio::clock::sim` or a `kio::clock::Manual` clock decides when a grant expires; stamp `expires` from that clock too.
 
 `Key::verify` and the reference server's default expiry use that wall clock too.
 Session `End` durations and the server's idle-session accounting use its monotonic clock, so advancing controlled time advances those durations without a host-clock wait.
 
-### Auth roles are patterns
+### Crypto runs on rind ([#7570](https://github.com/moq-dev/moq/pull/7570), [#10684](https://github.com/moq-dev/moq/pull/10684))
 
-`Claims`, `Grant`, and `Permissions` hold `publish` and `subscribe` as `Patterns`, matching release.
-Remove the `Access` wrapper and read the role directly, for example `permissions.publish.matches(path)` instead of `permissions.publish.path.matches(path)`.
-`Claims::with_publish` and `with_subscribe` take pattern iterators again.
-`Access`, `Rate`, and `InvalidRate` are removed; bitrate restrictions are unsupported and the whole object role is refused, including `{"path":["alice/**"],"rate":8000000}`.
-Uncapped token and grant encodings are unchanged. Use pattern arrays on the wire; the unpublished bare-string and `{path}` role shortcuts are removed too.
+Signing, verifying, key generation, and the HTTP clients' TLS run on [rind](https://github.com/kixel-ai/rind), a pure-Rust library, instead of aws-lc-rs, `p256`, and `p384`.
+Token, JWK, and key formats are unchanged.
 
-`Key::decode` is removed. Call `Key::verify` for MoQ tokens so signature, algorithm, key ID, strict claims, key scope, expiry, and not-before are all checked.
-Use a JWT library directly for a different application's payload and validation policy.
+- `Error` no longer implements `From` for `aws_lc_rs::error::{Unspecified, KeyRejected}` or `p256::elliptic_curve::{Error, pkcs8::Error}`: convert those errors in your own code, since moq-auth no longer produces them.
+- `Algorithm` no longer converts into `jsonwebtoken::Algorithm`: replace `jsonwebtoken::Algorithm::from(alg)` with your own mapping.
+- `Error::Other` is removed.
+- `KeyError::MissingEcX` and `KeyError::MissingEcY` are removed, since nothing returned them. Drop any match arms on them.
+- A private EC JWK whose `d` does not match its `x` and `y` now fails `Key::sign`, instead of signing tokens its own public key can't verify.
+- moq-auth installs rind's jsonwebtoken provider unless the process installed one first, so to use another provider, install it before building a `Key`.
+- `Client::new(url, None)` uses rind's TLS with the platform's roots. Pass a `rustls::ClientConfig` to use a different provider.
 
-### Gateway transports and key sets are non-exhaustive (#3943)
+### Private RSA JWKs are complete ([#6898](https://github.com/moq-dev/moq/pull/6898))
 
-`Transport` gains `Rtmp`, `Srt`, `WebRtc`, and `WebTransport`, and `serve::Keys` gains `Set`; both are `#[non_exhaustive]`, so add a wildcard arm.
+Private RSA JWKs must supply `d`, `p`, `q`, `dp`, `dq`, and `qi`; partial private keys and multi-prime `oth` are refused, including on verify-only imports.
+Export a complete two-prime JWK from your key provider or generate one with `moq auth generate --algorithm RS256`.
+Existing complete JWKs, public keys, and tokens keep their format; generated RSA keys remain 2048 bits.
+`Error` no longer implements `From<rsa::Error>` or `From<rsa::pkcs1::Error>`: handle those dependency errors in your own caller instead of converting them through moq-auth.
+`RsaAdditionalPrime` and `RsaPrivateKey::oth` are removed; drop `oth: None` from struct
+literals.
+
+### Lease async wrappers are opt-in
+
+The lease's `changed`, `closed`, and `revalidate_requested` methods need the `async` Cargo
+feature, which `client` (a default) and `serve` enable. A dependency with `default-features = false` that awaits them adds it:
+`moq-auth = { version = "...", default-features = false, features = ["async"] }`. Without it,
+drive the `poll_*` methods.
+`lease::Producer::poll_revalidate` is `poll_revalidate_requested`, after the wrapper it backs.
+The JSON contract and tokens are unchanged.
+
+### Tiers are metric-safe names ([#6778](https://github.com/moq-dev/moq/pull/6778))
+
+A tier is `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`, checked by `tier::validate`; the empty tier is the default.
+`Grant::validate` refuses any other with `Error::InvalidTier`, a `Refusal` naming one does not deserialize, and `serve::Server::new` refuses a `Policy::tier` (`moq auth serve --tier`) outside the rule.
+Rename tiers that carry spaces, quotes, or other punctuation, for example `gold tier` to `gold-tier`.
+
+### Typed admission refusals ([#5996](https://github.com/moq-dev/moq/pull/5996))
+
+`Error::Refused` now carries a `Refusal`; construct `Error::Refused(Refusal::default())` for an unattributed refusal and match `Error::Refused(refusal)` to read `reason`, `root`, and `tier`.
+HTTP auth servers can return that JSON shape with 403; legacy plain-text 401/403 still refuses without attribution.
+
+### `serve::Refusal` is `serve::Denial` ([#6510](https://github.com/moq-dev/moq/pull/6510))
+
+The reference server's policy failure is `serve::Denial`, so `Refusal` names only the shared 403 body, `moq_auth::Refusal`.
+Rename `serve::Refusal` to `serve::Denial`; `Policy::decide` and `Server::answer` return
+it. `NoAccess` gains `root: Option<String>`, and `TokenLimit` and `RemoteLimit` become
+`{ root: Option<String> }`, each the verified token's root. New variants:
+`MalformedToken(String)` for a token that is not UTF-8 or whose JWT header does not decode,
+and `Expired { root }` for an expired token, both formerly `InvalidToken`; `MalformedChain`;
+and `DuplicateJwt`.
+
+### Revalidate cadences under a second are refused ([#9354](https://github.com/moq-dev/moq/pull/9354))
+
+`Grant::validate`, `serve::Server::new`, and `moq auth serve --revalidate` refuse a cadence
+below one second, not just zero, with `Error::ShortRevalidate`, which replaces
+`Error::ZeroRevalidate`. Raise any sub-second cadence to at least `1s`.
+
+### `Client::connect` has no timeout of its own ([#5765](https://github.com/moq-dev/moq/pull/5765))
+
+`Client::connect` waits on the auth server for as long as its caller does, and dropping the future drops the request.
+A caller without its own deadline, such as a handshake deadline, wraps the call in one, for example `tokio::time::timeout(Duration::from_secs(10), client.connect(request))`.
+`attach`, revalidate, and end keep their ten-second bound and still report a stalled server as `Error::Unavailable`.
+
+### `Key` and `KeySet` parse through `FromStr` ([#6471](https://github.com/moq-dev/moq/pull/6471))
+
+The inherent `Key::from_str` and `KeySet::from_str` are replaced by `impl FromStr`, with the same `Error`.
+Call `text.parse::<Key>()`, or bring `std::str::FromStr` into scope to keep calling `Key::from_str`.
+
+### Gateway transports and key sets are non-exhaustive ([#3943](https://github.com/moq-dev/moq/pull/3943))
+
+`Transport` gains `Rtmp`, `Srt`, `WebRtc`, `WebTransport`, `Tls`, and `Unknown` (any name
+this version does not know) and loses `Iroh`; `serve::Keys` gains `Set`. `Transport`,
+`serve::Keys`, `Event`, `Role`, and `Algorithm` are `#[non_exhaustive]`, so add a wildcard
+arm. A `tls://` session reports `Tls` instead of `Tcp`.
 A WebTransport session reports `WebTransport` instead of `Quic`, so a policy keyed on `Quic` must accept both.
 A JWT verified with one key must carry that key's `kid`; a token without one is accepted only when the key has none.
 

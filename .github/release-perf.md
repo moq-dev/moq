@@ -222,13 +222,13 @@ range -27.5% to -13.1%). The high-CPU mode from October did not recur.
 The earlier intentional feature costs below remain accepted; no behavior was
 changed to obtain this result, and nothing was backported to release.
 
-[Machine-readable evidence](release-perf.json) retains metadata, workload
+[Machine-readable evidence](https://github.com/moq-dev/moq/blob/cb98f74a00/.github/release-perf.json) retains metadata, workload
 configurations, execution order, all 42 cell summaries, and the comparator's
 three reports. The source was [56d7989c78](https://github.com/moq-dev/moq/commit/56d7989c78a107e0cb72487c43006495005c27a3),
 paired against release [dc3478a863](https://github.com/moq-dev/moq/commit/dc3478a863d8aab42afaae8d40c3b84794ae4a4b).
 Raw logs, process samples and the harness snapshot were captured in the measuring
 checkout's disposable `.tmp/bench/run.87XzvK`; they are not durably retained.
-The committed JSON is the portable evidence.
+The linked JSON is the portable evidence.
 
 The established harness ran on `desktop`, pinned to its eight performance
 CPUs (0-7), under the host benchmark lock and `quest gate`. Both sides used

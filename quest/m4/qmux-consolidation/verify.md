@@ -12,11 +12,11 @@ Decided 2026-11-26 (maintainer, `/quest-plan` of the QMux audit): ✅ Confirm fu
 
 Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants): ✅ switch QMux verification from standalone TLA+ specs under `rs/moq-net/verify/` to pure `kio::model` state machines with SCC liveness checking, matching the repo-wide retirement of Rust TLA+ models (rejected: adding new TLA+ specs).
 
-Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](/quest/m4/formal-invariants/kla.md) lands, keep-alive and close-drain termination with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
+Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq-dev/moq/issues/10155)): ✅ these checks run on `kla` once [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) lands, keep-alive and close-drain termination with `kla::live` (rejected: a liveness checker built into `kio::model`; TLC for liveness).
 
 Guidance:
 
-- Run exhaustive `kla` safety and liveness checks directly over the unified Rust state machines in `cargo nextest` (`kla` as a dev-dependency, matching [send-credit-machine](/quest/m4/send-credit-machine.md)).
+- Run exhaustive `kla` safety and liveness checks directly over the unified Rust state machines in `cargo nextest` (`kla` as a dev-dependency, matching [send-credit-machine](/quest/m3/send-credit-machine.md)).
 - Model and check:
   1. Connection liveness, the derived probe interval and stale threshold, one-way-sender probing, and close-drain termination (no premature idle kill of active senders, no missed dead-peer timeout, no deadlock during `Phase::Flushing` / `Phase::Closing`).
   2. Driver wakeup and flush ordering (`RecvWake`, `poll_flush`, flush-gated `transmitted()` / `reset_acked()`). These live in `rs/qmux/src/driver.rs`'s async poll code, which a model of `mux::Connection` never runs: pull the driver's step decisions into a pure transition function that both the driver and the model use, or add a deterministic test of the real poll path with a scripted transport that holds back `poll_flush` and wakes the receive and write sides separately, asserting `transmitted()` and `reset_acked()` fire only after a completed flush and no wakeup is lost (found re-reviewing [moq-dev/moq#9730](https://github.com/moq-dev/moq/pull/9730)).
@@ -28,4 +28,4 @@ Public API: none. Wire: none.
 ## Required
 
 - [Unify QMux and kuic sans-IO connection state machines](/quest/m4/qmux-consolidation/core.md) - models and tests the unified state machines
-- [moq's model checks run on kla](/quest/m4/formal-invariants/kla.md) - provides fairness-based liveness checking for keep-alive and close-drain termination
+- [moq's model checks run on kla](/quest/m3/formal-invariants/kla.md) - provides fairness-based liveness checking for keep-alive and close-drain termination

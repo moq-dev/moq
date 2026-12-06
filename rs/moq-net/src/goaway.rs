@@ -35,7 +35,7 @@ pub struct Goaway {
 	pub(crate) uri: String,
 
 	/// How long the sender waits before force-closing with
-	/// [`Error::GoawayTimeout`]. `None` means no deadline.
+	/// [`SessionError::GoawayTimeout`]. `None` means no deadline.
 	///
 	/// Only moq-transport carries this on the wire. Elsewhere it still
 	/// applies locally, so the sender enforces a deadline the peer cannot see.
@@ -68,7 +68,7 @@ impl Goaway {
 		}
 	}
 
-	/// Force-close the session with [`Error::GoawayTimeout`] if the peer is still
+	/// Force-close the session with [`SessionError::GoawayTimeout`](crate::SessionError::GoawayTimeout) if the peer is still
 	/// around after `timeout`, or never with `None` (the default).
 	///
 	/// Zero closes the session at once, without waiting for the GOAWAY to be written, so

@@ -60,23 +60,14 @@ jobs:
         shell: bash -leo pipefail {0}
 
       # Each suite reports independently after setup, while a failed step still fails the job.
-      - name: Optional publisher retention
-        id: max-age
+      - name: JavaScript peers
+        id: js-peers
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test max-age
+        run: nix develop --command just test js-peers
         shell: bash -leo pipefail {0}
-
-      - name: Datagram tracks
-        id: datagram-tracks
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test datagram-tracks
-        shell: bash -leo pipefail {0}
-
-      - name: Stream limits over WebSocket
-        id: stream-limits
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test stream-limits
-        shell: bash -leo pipefail {0}
+        env:
+          # Fail rather than skip the io_uring arm if the runner's kernel lacks it.
+          CI_STRICT: 1
 
       - name: Stream credit in browsers
         id: stream-credit
@@ -89,21 +80,6 @@ jobs:
           STREAM_CREDIT_PROFILE: release
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
-
-      - name: Relay fills
-        id: relay-fill
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test relay-fill
-        shell: bash -leo pipefail {0}
-
-      - name: Receive credit recovery
-        id: receive-credit
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: nix develop --command just test receive-credit
-        shell: bash -leo pipefail {0}
-        env:
-          # Fail rather than skip the io_uring arm if the runner's kernel lacks it.
-          CI_STRICT: 1
 
       - name: Harness regressions
         id: harness
@@ -235,12 +211,8 @@ jobs:
             {
             "Rust cache": "${{ steps.rust-cache.outcome }}",
             "Playwright Chromium": "${{ steps.setup.outcome }}",
-            "Optional publisher retention": "${{ steps.max-age.outcome }}",
-            "Datagram tracks": "${{ steps.datagram-tracks.outcome }}",
-            "Stream limits over WebSocket": "${{ steps.stream-limits.outcome }}",
+            "JavaScript peers": "${{ steps.js-peers.outcome }}",
             "Stream credit in browsers": "${{ steps.stream-credit.outcome }}",
-            "Relay fills": "${{ steps.relay-fill.outcome }}",
-            "Receive credit recovery": "${{ steps.receive-credit.outcome }}",
             "Harness regressions": "${{ steps.harness.outcome }}",
             "Subscription termination interop": "${{ steps.bare-fin.outcome }}",
             "Interop (full matrix)": "${{ steps.interop.outcome }}",

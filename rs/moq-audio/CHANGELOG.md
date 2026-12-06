@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
+- `aec::Processor::reset` restores the state `new` built: it no longer hands the echo canceller a zero delay hint when no delay was ever set.
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
 - [**breaking**] `Frame::new` takes `(timestamp, data)`, in field order.
 - [**breaking**] `decode::Read::Gap::duration` is a `std::time::Duration`.
@@ -61,6 +63,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `pulseaudio` feature compiles on every platform and does nothing off
   Linux and the BSDs, so a dependent can enable the sound-server features
   unconditionally.
+
+## [0.1.24](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.23...moq-audio-v0.1.24) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.23](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.22...moq-audio-v0.1.23) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.22](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.21...moq-audio-v0.1.22) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.21](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.20...moq-audio-v0.1.21) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.20](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.19...moq-audio-v0.1.20) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.19](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.18...moq-audio-v0.1.19) - 2026-11-03
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-mux, hang
+
+## [0.1.18](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.17...moq-audio-v0.1.18) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.1.17](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.16...moq-audio-v0.1.17) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.16](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.15...moq-audio-v0.1.16) - 2026-10-22
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-mux, hang
+
+## [0.1.15](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.14...moq-audio-v0.1.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.14](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.13...moq-audio-v0.1.14) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.13](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.12...moq-audio-v0.1.13) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.12](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.11...moq-audio-v0.1.12) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.1.11](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.10...moq-audio-v0.1.11) - 2026-10-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
 
 ## [0.1.10](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.9...moq-audio-v0.1.10) - 2026-10-05
 

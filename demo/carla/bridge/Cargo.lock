@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "hang"
-version = "0.21.11"
+version = "0.22.0"
 dependencies = [
  "bytes",
  "derive_more",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "moq-json"
-version = "0.5.8"
+version = "0.22.0"
 dependencies = [
  "bytes",
  "kio",
@@ -995,17 +995,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-loc"
-version = "0.2.19"
-dependencies = [
- "bytes",
- "moq-net",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "moq-msf"
-version = "0.5.1"
+version = "0.22.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1014,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "moq-mux"
-version = "0.10.11"
+version = "0.22.0"
 dependencies = [
  "base64",
  "bitstream-io",
@@ -1027,7 +1018,6 @@ dependencies = [
  "kodecs-h265",
  "memchr",
  "moq-json",
- "moq-loc",
  "moq-msf",
  "moq-net",
  "mp4-atom",
@@ -1047,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "moq-net"
-version = "0.3.10"
+version = "0.22.0"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -1068,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "moq-video"
-version = "0.1.10"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "ash",

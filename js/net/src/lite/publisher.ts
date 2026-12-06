@@ -234,9 +234,9 @@ async function accounts(stream: Writer, held: boolean): Promise<boolean> {
 /** A listing event as TRACKS carries it: an added track's info as its kind's request would answer. */
 function tracksEvent(event: broadcast.TracksEvent, version: Version): TracksMessageEvent {
 	if (event.kind !== "added") return event;
-	if (event.datagrams)
-		return { kind: "added", name: event.name, datagrams: true, info: new DatagramsInfo(event.info) };
-	return { kind: "added", name: event.name, info: trackInfoMessage(event.info, version) };
+	if (event.type === "datagrams")
+		return { kind: "added", name: event.name, type: "datagrams", info: new DatagramsInfo(event.info) };
+	return { kind: "added", name: event.name, type: "track", info: trackInfoMessage(event.info, version) };
 }
 
 function trackInfoMessage(info: track.Info, version: Version): TrackInfoMessage {
@@ -2614,8 +2614,18 @@ export class Publisher {
 						await park();
 						continue;
 					}
-					// A group given up, or held and not servable, cannot be where the feed starts.
-					const from = hooks.deliveryStart(track, { first: group.start, source, givenUp: answer.skipped });
+					// A group given up, or held and not servable, cannot be where the feed starts. A
+					// lite-06 live join with a bounded budget owes nothing that budget does not still
+					// read, so it starts at the lowest group held unread, never where a relay's copy
+					// started its feed, which would owe every drop above. An unbounded join reads all
+					// the copy vouches for, so the feed start stands. Mirrors the Rust `TrackRun::start`.
+					const boundedJoin =
+						resolvesStart(this.version) && bounds.startGroup === undefined && maxDelay !== null;
+					const from = hooks.deliveryStart(track, {
+						first: group.start,
+						source: boundedJoin ? undefined : source,
+						givenUp: answer.skipped,
+					});
 					// A later group above an explicit floor is still delivered, so the cursor stays put.
 					// A pre-06 subscribe that named no group is the exception: an absent
 					// Group Start is the latest group, and this key becomes the floor.

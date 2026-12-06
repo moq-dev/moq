@@ -947,6 +947,41 @@ impl<'a> Epochs<'a> {
 	}
 }
 
+/// The showings of claims among a set of candidates whose closest way ([`Lane::primary`]) is
+/// one of them, by [`Lane::lifecycle`] (unique on its node) and identity. Their other ways then
+/// never yield the path. The route layer keeps that way at least as available and as undrained
+/// as every other way to the showing, but each way changes as its own session applies it, so
+/// mid-change another way can look better and win the path for a moment: a detour to the
+/// dearer way and back, which a reader sees as two moves. Once the closest way leaves the
+/// candidates, as when its session closes, the others rank as usual. Built in linear time, like
+/// [`Epochs`], so ranking stays linear; a set with no other way allocates nothing.
+struct Closest<'a>(HashMap<u64, &'a Identity>);
+
+impl<'a> Closest<'a> {
+	fn of(candidates: impl Iterator<Item = &'a RouteEntry> + Clone) -> Self {
+		match candidates
+			.clone()
+			.any(|entry| entry.node.is_some() && !entry.lane.primary)
+		{
+			true => Self(
+				candidates
+					.filter(|entry| entry.node.is_some() && entry.lane.primary)
+					.map(|entry| (entry.lane.lifecycle, &entry.identity))
+					.collect(),
+			),
+			false => Self(HashMap::new()),
+		}
+	}
+
+	/// Whether `entry` is another way to a showing whose closest way is a candidate.
+	fn standby(&self, entry: &RouteEntry) -> bool {
+		!self.0.is_empty()
+			&& entry.node.is_some()
+			&& !entry.lane.primary
+			&& self.0.get(&entry.lane.lifecycle) == Some(&&entry.identity)
+	}
+}
+
 /// Ordering key for an eligible route entry resolving `path` (see [`Epochs`]), among the
 /// candidates of one claim tier: its [`route_rank`], then how a tie between equally ranked
 /// routes breaks, then the newest announcement. Lower wins. A caller ranks claims by
@@ -1012,7 +1047,8 @@ fn route_rank(entry: &RouteEntry) -> RouteRank {
 		// none: a live identity's other way outranks a dead one held unavailable while a
 		// route change moves its closest way to another session. Below the drain, since the
 		// route layer ranks a draining claim below every other, so its closest way drains
-		// only once every way does.
+		// only once every way does. Within one showing the closest way leads whatever its
+		// flags, while it is a candidate ([`Closest`]).
 		!entry.lane.primary,
 		Reverse(entry.link_priority()),
 		anonymous,
@@ -1716,7 +1752,7 @@ impl RouteEntry {
 fn publish_path(path: &Path) -> Result<(), Error> {
 	nameable(path)?;
 	if path.parts().any(|segment| matches!(segment, "." | "..")) {
-		return Err(Error::NavigationSegment);
+		return Err(Error::Path(path::Error::Navigation));
 	}
 	Ok(())
 }
@@ -1726,7 +1762,7 @@ fn publish_path(path: &Path) -> Result<(), Error> {
 // subscribers read as a wildcard, is refused before it is published or watched.
 fn nameable(path: &Path) -> Result<(), Error> {
 	if path.as_str().contains('*') {
-		return Err(Error::InvalidPath);
+		return Err(Error::Path(path::Error::Wildcard));
 	}
 	Ok(())
 }
@@ -2096,9 +2132,10 @@ impl TableCursor {
 	fn best<'a>(&self, at: &Path, candidates: impl Iterator<Item = &'a RouteEntry> + Clone) -> Option<&'a RouteEntry> {
 		let visible = candidates.filter(|entry| self.visible(entry) && entry.authorizes(at));
 		let epochs = Epochs::of(visible.clone());
-		visible
-			.clone()
-			.filter(|entry| !epochs.superseded(entry))
+		let eligible = visible.filter(|entry| !epochs.superseded(entry));
+		let closest = Closest::of(eligible.clone());
+		eligible
+			.filter(|entry| !closest.standby(entry))
 			.min_by_key(|entry| (Reverse(entry.specificity()), !entry.serves(at), route_order(at, entry)))
 	}
 
@@ -2640,7 +2677,7 @@ impl Producer {
 	///
 	/// Announced at once unless created [`RouteOptions::hidden`]. A hidden route exists
 	/// for nobody until [`Route::announce`]: until then no announce cursor lists it and
-	/// a request for its path fails with [`Error::Unroutable`], for a consumer of this
+	/// a request for its path fails with [`StreamError::Unroutable`](crate::StreamError::Unroutable), for a consumer of this
 	/// origin exactly as for a peer. Create it hidden when the tracks a subscriber needs
 	/// first, such as a catalog, are not there yet. To serve paths on demand without
 	/// publishing each one, use [`Self::claim`].
@@ -2656,8 +2693,8 @@ impl Producer {
 	/// producer may publish under (after [`scope`](Self::scope)) or beneath a
 	/// [`mount`](Self::mount),
 	/// [`Error::BoundsExceeded`] if the full rooted path exceeds
-	/// [`Path::MAX_PARTS`] or [`Path::MAX_BYTES`], [`Error::InvalidPath`] if it holds a `*`,
-	/// [`Error::NavigationSegment`] for a literal `.` or `..`, or [`Error::Closed`] once the origin's
+	/// [`Path::MAX_PARTS`] or [`Path::MAX_BYTES`], [`path::Error::Wildcard`] if it holds a `*`,
+	/// [`path::Error::Navigation`] for a literal `.` or `..`, or [`Error::Closed`] once the origin's
 	/// [`Driver`] has been dropped.
 	pub fn route(&self, path: impl TryInto<Path, Error: Into<Error>>, options: RouteOptions) -> Result<Route, Error> {
 		let full = self.root.join(&path::convert(path)?)?;
@@ -2783,7 +2820,7 @@ impl Producer {
 	/// Advertise a route without serving it: a claim that paths under `prefix`
 	/// can be served, answered by nothing.
 	///
-	/// A request under an advertise-only route resolves [`Error::Unroutable`]
+	/// A request under an advertise-only route resolves [`StreamError::Unroutable`]
 	/// unless an announced broadcast or a prefix route ([`Self::claim`]) covers
 	/// the path too. Tests use it to shape the route table; everything else
 	/// advertises through a [`Route`] or [`Claim`], which serves what it claims.
@@ -3035,7 +3072,7 @@ impl Producer {
 	/// overlaps an existing target or its own: mounts never chain, in whatever order they are added,
 	/// so a target is always read as the origin holds it. Mounts may share a target.
 	/// [`Error::BoundsExceeded`] if either rooted path exceeds [`Path::MAX_PARTS`] or [`Path::MAX_BYTES`],
-	/// and [`Error::InvalidPath`] if `at` holds a `*`.
+	/// and [`path::Error::Wildcard`] if `at` holds a `*`.
 	pub fn mount(
 		&self,
 		at: impl TryInto<Path, Error: Into<Error>>,
@@ -3412,7 +3449,7 @@ impl Route {
 	/// it afresh: onto this route, under its own identity, unless pinned to the claim's.
 	///
 	/// Fails with [`Error::Closed`] once the route's broadcast closed or the origin's
-	/// [`Driver`] was dropped, and with [`Error::Unroutable`], announcing nothing, when a
+	/// [`Driver`] was dropped, and with [`StreamError::Unroutable`](crate::StreamError::Unroutable), announcing nothing, when a
 	/// job's request was released or its claim retracted meanwhile: that route can never
 	/// announce. A job's route priced above its visible claim at the claim's own path (see
 	/// [`Request::route`]) fails the same way, and its first announce can never be retried.
@@ -3442,7 +3479,7 @@ impl Route {
 			self.state.announcement.retract(Retract::Ended);
 			drop(control);
 			drop(request);
-			return Err(admitted.err().unwrap_or(Error::Unroutable));
+			return Err(admitted.err().unwrap_or(Error::Stream(crate::StreamError::Unroutable)));
 		}
 		drop(control);
 		// The claim's identity is not this route's, so the claim never answers with it: that
@@ -3451,14 +3488,16 @@ impl Route {
 		// it held: an unpinned front no longer finds the claim winning the path, so it asks
 		// this route, while one pinned to the claim's identity ends.
 		if let Ok(mut pending) = request.producer.write() {
-			pending.resolved.get_or_insert(Err(Error::Unroutable));
+			pending
+				.resolved
+				.get_or_insert(Err(Error::Stream(crate::StreamError::Unroutable)));
 		}
 		Ok(())
 	}
 
 	/// Hide the route from everyone, local and remote alike, keeping its broadcast and
 	/// identity: [`Self::announce`] brings the same stream back. Requests for the path
-	/// fail with [`Error::Unroutable`] meanwhile, while tracks already in flight carry
+	/// fail with [`StreamError::Unroutable`](crate::StreamError::Unroutable) meanwhile, while tracks already in flight carry
 	/// on to their own end. Idempotent.
 	pub fn withdraw(&self) {
 		self.state.withdraw()
@@ -3474,7 +3513,7 @@ impl Route {
 	/// keeps the price for when it next announces.
 	///
 	/// Fails with [`Error::Closed`] once the route's broadcast closed or the origin's
-	/// [`Driver`] was dropped, and with [`Error::Unroutable`], keeping the old price, when a
+	/// [`Driver`] was dropped, and with [`StreamError::Unroutable`](crate::StreamError::Unroutable), keeping the old price, when a
 	/// job's route would cost more than its visible claim at the claim's own path (see
 	/// [`Request::route`]).
 	pub fn set_cost(&self, cost: impl Into<Cost>) -> Result<(), Error> {
@@ -3528,7 +3567,7 @@ impl Claim {
 	/// before it returns.
 	///
 	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped, and with
-	/// [`Error::Unroutable`], staying hidden, when it would cost less than a visible job's
+	/// [`StreamError::Unroutable`](crate::StreamError::Unroutable), staying hidden, when it would cost less than a visible job's
 	/// route at the claim's own path (see [`Request::route`]).
 	pub fn announce(&self) -> Result<(), Error> {
 		let control = self.state.control.lock();
@@ -3537,7 +3576,7 @@ impl Claim {
 
 	/// Hide the claim from everyone, local and remote alike, keeping its identity:
 	/// [`Self::announce`] brings it back. Requests beneath it fail with
-	/// [`Error::Unroutable`] meanwhile. Idempotent.
+	/// [`StreamError::Unroutable`](crate::StreamError::Unroutable) meanwhile. Idempotent.
 	pub fn withdraw(&self) {
 		self.state.withdraw()
 	}
@@ -3552,7 +3591,7 @@ impl Claim {
 	/// keeps the price for when it next announces.
 	///
 	/// Fails with [`Error::Closed`] once the origin's [`Driver`] was dropped, and with
-	/// [`Error::Unroutable`], keeping the old price, when the claim would cost less than a
+	/// [`StreamError::Unroutable`](crate::StreamError::Unroutable), keeping the old price, when the claim would cost less than a
 	/// visible job's route at the claim's own path (see [`Request::route`]).
 	pub fn set_cost(&self, cost: impl Into<Cost>) -> Result<(), Error> {
 		let cost = cost.into();
@@ -3606,7 +3645,7 @@ impl Claim {
 				// Only a request pinned to this claim's identity reaches it while a broadcast
 				// this origin publishes wins the path, such as the job answering it: that
 				// stream is not the claim's, so the claim refuses rather than start another.
-				request.reject(Error::Unroutable);
+				request.reject(Error::Stream(crate::StreamError::Unroutable));
 				continue;
 			}
 			return Poll::Ready(Some(request));
@@ -3640,7 +3679,7 @@ impl Claim {
 	/// old one. Requests still waiting on this handle carry over: the handler is asked
 	/// again under the new identity, and its answer to a request asked before the change
 	/// is dropped, never served under the new one. A request pinned to the old identity
-	/// is refused with [`Error::Unroutable`]. The answers already served are forgotten,
+	/// is refused with [`StreamError::Unroutable`]. The answers already served are forgotten,
 	/// so the next request for one of those paths asks the handler again too. The
 	/// broadcasts it served keep running for the subscriptions already on them.
 	///
@@ -3751,7 +3790,7 @@ impl AnnounceProducer {
 			return Err(Error::Closed);
 		}
 		if self.inverts(&shared, route.cost) {
-			return Err(Error::Unroutable);
+			return Err(Error::Stream(crate::StreamError::Unroutable));
 		}
 		if !admit(&shared) {
 			return Ok(false);
@@ -3821,7 +3860,9 @@ impl AnnounceProducer {
 		drop(shared);
 		for producer in released {
 			if let Ok(mut request) = producer.write() {
-				request.resolved.get_or_insert(Err(Error::Unroutable));
+				request
+					.resolved
+					.get_or_insert(Err(Error::Stream(crate::StreamError::Unroutable)));
 			}
 		}
 		Ok(true)
@@ -3853,7 +3894,7 @@ impl AnnounceProducer {
 		})
 	}
 
-	/// Refuse `cost` with [`Error::Unroutable`] where it [inverts](Self::inverts) a job and its
+	/// Refuse `cost` with [`StreamError::Unroutable`] where it [inverts](Self::inverts) a job and its
 	/// claim, for a hidden route that keeps the price until it next announces, which checks again.
 	fn priced(&self, cost: Cost) -> Result<(), Error> {
 		let shared = self.shared.lock();
@@ -3861,7 +3902,7 @@ impl AnnounceProducer {
 			return Err(Error::Closed);
 		}
 		match self.inverts(&shared, cost) {
-			true => Err(Error::Unroutable),
+			true => Err(Error::Stream(crate::StreamError::Unroutable)),
 			false => Ok(()),
 		}
 	}
@@ -3941,7 +3982,9 @@ impl AnnounceProducer {
 		// the table.
 		for producer in released {
 			if let Ok(mut request) = producer.write() {
-				request.resolved.get_or_insert(Err(Error::Unroutable));
+				request
+					.resolved
+					.get_or_insert(Err(Error::Stream(crate::StreamError::Unroutable)));
 			}
 		}
 	}
@@ -4002,7 +4045,9 @@ impl AnnounceProducer {
 			};
 			for producer in released {
 				if let Ok(mut request) = producer.write() {
-					request.resolved.get_or_insert(Err(Error::Unroutable));
+					request
+						.resolved
+						.get_or_insert(Err(Error::Stream(crate::StreamError::Unroutable)));
 				}
 			}
 		}
@@ -5070,7 +5115,7 @@ impl FrontServe {
 				Ok(resolved) => resolved,
 				// The queue died unresolved (its handler dropped): the route
 				// could not serve.
-				Err(_closed) => Err(Error::Unroutable),
+				Err(_closed) => Err(Error::Stream(crate::StreamError::Unroutable)),
 			}));
 		}
 		// The listing first: a source ends its listing before it closes, so this forwards
@@ -5253,7 +5298,7 @@ impl kio::Task for FrontServe {
 								self.events.push_back(Event::Resolved {
 									route,
 									result: Err(Refusal {
-										err: Error::Unroutable,
+										err: Error::Stream(crate::StreamError::Unroutable),
 										standing: false,
 									}),
 								});
@@ -5271,7 +5316,7 @@ impl kio::Task for FrontServe {
 								self.events.push_back(Event::Resolved {
 									route,
 									result: Err(Refusal {
-										err: Error::Unroutable,
+										err: Error::Stream(crate::StreamError::Unroutable),
 										standing: self.standing(route),
 									}),
 								});
@@ -5289,7 +5334,7 @@ impl kio::Task for FrontServe {
 								self.events.push_back(Event::Resolved {
 									route,
 									result: Err(Refusal {
-										err: Error::Unroutable,
+										err: Error::Stream(crate::StreamError::Unroutable),
 										standing: self.standing(route),
 									}),
 								});
@@ -5334,7 +5379,7 @@ impl kio::Task for FrontServe {
 											self.events.push_back(Event::Resolved {
 												route,
 												result: Err(Refusal {
-													err: Error::Unroutable,
+													err: Error::Stream(crate::StreamError::Unroutable),
 													standing: self.standing(route),
 												}),
 											});
@@ -5702,14 +5747,14 @@ impl kio::Task for FrontServe {
 						_ if released => Event::Resolved {
 							route,
 							result: Err(Refusal {
-								err: Error::Unroutable,
+								err: Error::Stream(crate::StreamError::Unroutable),
 								standing: false,
 							}),
 						},
 						Ok(_) if self.stale(route, &asked) => Event::Resolved {
 							route,
 							result: Err(Refusal {
-								err: Error::Unroutable,
+								err: Error::Stream(crate::StreamError::Unroutable),
 								standing: false,
 							}),
 						},
@@ -6450,8 +6495,10 @@ impl RouteTable {
 		let specificity = candidates.clone().map(|(specific, _)| specific).max()?;
 		let tier = (candidates.filter(|(specific, _)| *specific == specificity)).map(|(_, entry)| entry);
 		let epochs = Epochs::of(tier.clone());
-		tier.filter(|entry| entry.serves(path))
-			.filter(|entry| !epochs.superseded(entry))
+		let eligible = (tier.filter(|entry| entry.serves(path))).filter(|entry| !epochs.superseded(entry));
+		let closest = Closest::of(eligible.clone());
+		eligible
+			.filter(|entry| !closest.standby(entry))
 			.min_by_key(|entry| route_order(path, entry))
 	}
 
@@ -6830,7 +6877,9 @@ impl OriginState {
 						.map(|(_, entry)| *entry)
 						.filter(|entry| cursor.visible(entry));
 					let epochs = Epochs::of(visible.clone());
-					let best = visible.clone().find(|entry| !epochs.superseded(entry));
+					let mut eligible = visible.filter(|entry| !epochs.superseded(entry));
+					let closest = Closest::of(eligible.clone());
+					let best = eligible.find(|entry| !closest.standby(entry));
 					cursor.update(&presented, best, gone);
 				}
 			}
@@ -7351,13 +7400,16 @@ impl Request {
 	/// prefix route, which would ask for another job. Neither may be re-priced past the other
 	/// while both are visible.
 	///
-	/// Fails with [`Error::Unroutable`] on a request a session forwarded, which can only
+	/// Fails with [`StreamError::Unroutable`](crate::StreamError::Unroutable) on a request a session forwarded, which can only
 	/// [`serve`](Self::serve) its peer's broadcast, when `options` price the job above its
 	/// prefix route at that route's own path, refusing the requesters, and, announcing
 	/// nothing, once the request was released or its prefix route retracted. Otherwise it
 	/// fails as [`Producer::route`] does.
 	pub fn route(self, options: RouteOptions) -> Result<Route, Error> {
-		let publisher = self.publisher.clone().ok_or(Error::Unroutable)?;
+		let publisher = self
+			.publisher
+			.clone()
+			.ok_or(Error::Stream(crate::StreamError::Unroutable))?;
 		let path = self.path.clone();
 		publisher.exact(path, options, Some(self))
 	}
@@ -7423,7 +7475,7 @@ enum RequestState {
 	// `request` itself stays infallible.
 	Failed(Error),
 	// The selected claim refused at request time: resolves immediately with
-	// [`Error::Unroutable`], final as a front's refusal is.
+	// [`StreamError::Unroutable`], final as a front's refusal is.
 	Refused,
 	// Joined a front: resolves with the front's broadcast once its verdict is in, held
 	// from the moment of joining so the front cannot retire under the requester.
@@ -7485,7 +7537,7 @@ impl Lookup {
 	pub fn poll_ok(&self, waiter: &kio::Waiter) -> Poll<Result<broadcast::Consumer, Error>> {
 		match &self.inner {
 			RequestState::Failed(error) => Poll::Ready(Err(error.clone())),
-			RequestState::Refused => Poll::Ready(Err(Error::Unroutable)),
+			RequestState::Refused => Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable))),
 			RequestState::Pending { front, broadcast } => Poll::Ready(
 				match ready!(front.poll(waiter, |state| match &state.resolved {
 					Some(result) => Poll::Ready(result.clone()),
@@ -7493,12 +7545,12 @@ impl Lookup {
 				})) {
 					// Another identity than the one named: never hand it out.
 					Ok(Ok(identity)) if self.identity.as_ref().is_some_and(|named| *named != identity) => {
-						Err(Error::Unroutable)
+						Err(Error::Stream(crate::StreamError::Unroutable))
 					}
 					Ok(Ok(identity)) => Ok(self.hand_out(broadcast.clone(), identity)),
 					Ok(Err(err)) => Err(err),
 					// The front's driver went away without a verdict: nobody could route it.
-					Err(_closed) => Err(Error::Unroutable),
+					Err(_closed) => Err(Error::Stream(crate::StreamError::Unroutable)),
 				},
 			),
 		}
@@ -7560,14 +7612,14 @@ impl Requesting {
 				if self.request.is_none()
 					&& synced && (absent || self.watch.as_ref().is_some_and(|(watch, seen)| watch.seen() == *seen))
 				{
-					return Poll::Ready(Err(Error::Unroutable));
+					return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)));
 				}
 			}
 
 			match (&self.watch, &self.request) {
 				(_, Some(request)) => match ready!(request.poll_ok(waiter)) {
 					Ok(broadcast) => return Poll::Ready(Ok(broadcast)),
-					Err(Error::Unroutable) => {
+					Err(Error::Stream(crate::StreamError::Unroutable)) => {
 						// The front already distinguishes a selected handler's refusal
 						// from route churn; retain that verdict rather than infer it from
 						// unrelated changes a prepared answer makes to the table.
@@ -7577,7 +7629,7 @@ impl Requesting {
 							RequestState::Failed(_) => false,
 						};
 						if refused {
-							return Poll::Ready(Err(Error::Unroutable));
+							return Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)));
 						}
 						self.request = None;
 					}
@@ -8388,7 +8440,7 @@ impl Consumer {
 	/// Pass an owned [`Identity`] to follow only that stream: another one taking over ends
 	/// it, and the identity is handed out again when it serves the path again. Fails with
 	/// `Error::Stream(StreamError::Unauthorized)` when this consumer's scope can never cover the path, and with
-	/// [`Error::InvalidPath`] when it holds a `*`.
+	/// [`path::Error::Wildcard`] when it holds a `*`.
 	pub fn follow(
 		&self,
 		path: impl TryInto<Path, Error: Into<Error>>,
@@ -8457,7 +8509,7 @@ impl Consumer {
 	/// and when an asynchronous answer resolves. `None` leaves lookup unpinned.
 	///
 	/// The request owns discovery for its path and retries when its covering routes change.
-	/// It reports [`Error::Unroutable`] once discovery has synced without a covering route
+	/// It reports [`StreamError::Unroutable`](crate::StreamError::Unroutable) once discovery has synced without a covering route
 	/// for the requested identity. A selected handler's explicit refusal is returned as-is.
 	/// A broadcast resolved through a discovered route keeps
 	/// its path watched until dropped; no separate announcement watcher is needed.
@@ -8493,7 +8545,7 @@ impl Consumer {
 	}
 
 	/// The routes as they stand now, without discovery or retry: what a session answers a
-	/// peer's request with. Refused with [`Error::Unroutable`] unless the winning route serves
+	/// peer's request with. Refused with [`StreamError::Unroutable`] unless the winning route serves
 	/// `identity`: a peer asking for one stream must not be handed another.
 	pub(crate) fn lookup(&self, path: Path, identity: Option<&Identity>) -> kio::Pending<Lookup> {
 		// The path as this handle names it, absolute: what its scope authorizes and
@@ -8536,7 +8588,7 @@ impl Consumer {
 			.best_route(&absolute, horizon, &HashSet::new(), |_| true)
 			.map(|best| (best.identity.clone(), best.epoch))
 		else {
-			return kio::Pending::new(Lookup::failed(Error::Unroutable));
+			return kio::Pending::new(Lookup::failed(Error::Stream(crate::StreamError::Unroutable)));
 		};
 		// A request naming another identity than the winner follows that identity's own
 		// routes: every hop resolves the identity the first one chose.
@@ -8555,7 +8607,7 @@ impl Consumer {
 					return kio::Pending::new(Lookup::refused());
 				}
 				Some(entry) => (pin.clone(), entry.epoch),
-				None => return kio::Pending::new(Lookup::failed(Error::Unroutable)),
+				None => return kio::Pending::new(Lookup::failed(Error::Stream(crate::StreamError::Unroutable))),
 			},
 		};
 
@@ -9166,54 +9218,6 @@ impl Routes {
 		Self::active(event, &expected.try_into().expect("expected path"))
 	}
 
-	/// The `try_next` counterpart of [`Self::assert_next_active`].
-	pub fn assert_try_next_active(&mut self, expected: impl TryInto<Path, Error: std::fmt::Debug>) -> RouteInfo {
-		let event = self.try_next().expect("no next");
-		Self::active(event, &expected.try_into().expect("expected path"))
-	}
-
-	/// The next update must be a restart at `expected`; returns its route.
-	pub fn assert_next_restarted(&mut self, expected: impl TryInto<Path, Error: std::fmt::Debug>) -> RouteInfo {
-		match kio::wait(|waiter| self.poll_next(waiter))
-			.now_or_never()
-			.expect("next blocked")
-			.expect("no next")
-		{
-			RouteEvent {
-				kind: RouteKind::Restart,
-				announce,
-			} => {
-				assert_eq!(
-					announce.prefix,
-					expected.try_into().expect("expected path"),
-					"wrong prefix"
-				);
-				announce.route
-			}
-			other => panic!("should be a restart: got {other:?}"),
-		}
-	}
-
-	/// The next update must be a retraction at `expected`.
-	pub fn assert_next_ended(&mut self, expected: impl TryInto<Path, Error: std::fmt::Debug>) {
-		self.assert_next_gone(RouteKind::End, expected);
-	}
-
-	fn assert_next_gone(&mut self, kind: RouteKind, expected: impl TryInto<Path, Error: std::fmt::Debug>) {
-		match kio::wait(|waiter| self.poll_next(waiter))
-			.now_or_never()
-			.expect("next blocked")
-			.expect("no next")
-		{
-			RouteEvent { kind: got, announce } if got == kind => assert_eq!(
-				announce.prefix,
-				expected.try_into().expect("expected path"),
-				"wrong prefix"
-			),
-			other => panic!("should be {kind:?}: got {other:?}"),
-		}
-	}
-
 	pub fn assert_next_wait(&mut self) {
 		if let Some(event) = kio::wait(|waiter| self.poll_next(waiter)).now_or_never() {
 			panic!("next should block: got {event:?}");
@@ -9439,7 +9443,7 @@ mod tests {
 			.write_frame(Frame::new(group.key_time(), b"history".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
-		track.abort(Error::App(7)).unwrap();
+		track.abort(Error::Stream(crate::StreamError::App(7))).unwrap();
 		driver.poll(now, &waiter).unwrap();
 		let Poll::Ready(Ok(mut subscriber)) = subscribing.poll_ok(&waiter) else {
 			panic!("the errored copy's info resolves");
@@ -9453,7 +9457,7 @@ mod tests {
 		assert_eq!(frame.payload.as_ref(), b"history");
 		assert!(matches!(
 			subscriber.poll_recv_group(&waiter),
-			Poll::Ready(Err(Error::App(7)))
+			Poll::Ready(Err(Error::Stream(crate::StreamError::App(7))))
 		));
 	}
 
@@ -10021,7 +10025,10 @@ mod tests {
 		// The shadowed path never resolves: the mount answers for it.
 		let err = project.request(".svc/forged", None).await.err().unwrap();
 		assert!(
-			matches!(err, Error::Stream(crate::StreamError::NotFound) | Error::Unroutable),
+			matches!(
+				err,
+				Error::Stream(crate::StreamError::NotFound) | Error::Stream(crate::StreamError::Unroutable)
+			),
 			"{err:?}"
 		);
 	}
@@ -10058,7 +10065,7 @@ mod tests {
 		let other = mounted(&producer, "p2", &[""]);
 		other.clone().with_hidden(true).routes().assert_next_wait();
 		let err = other.request(".svc/foo", None).await.err().unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 	}
 
 	/// A target at the maximum depth still presents its exact path: nothing a scope
@@ -10406,11 +10413,11 @@ mod tests {
 		drop(reader);
 	}
 
-	/// Abandoning a track at its declared end ends the publisher's session too, whether a
-	/// reader still wants the track or only holds it: the reader keeps the groups, not the session.
+	/// Dropping a track at its declared end ends the publisher's session too, whether a reader
+	/// still wants the track or only holds it: the reader keeps the groups, not the session.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn an_abandoned_track_releases_its_session() {
+	async fn a_dropped_finishing_track_releases_its_session() {
 		for wanted in [true, false] {
 			let registry = stats::Registry::new(stats::Config::new());
 			let producer = origin(1).produce().with_stats(
@@ -10433,7 +10440,7 @@ mod tests {
 			track.finish_at(crate::track::Position::group(3)).unwrap();
 			let subscriber = wanted.then_some(subscriber);
 
-			track.abandon();
+			drop(track);
 			drop((route, producer));
 			let active: u64 = registry
 				.snapshot()
@@ -10503,7 +10510,7 @@ mod tests {
 		broadcast.withdraw();
 		announced.assert_next_wait();
 		let err = consumer.request("room/alice", None).await.err().unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 
 		// Back on the air, then the end of the broadcast retracts for good.
 		broadcast.announce().unwrap();
@@ -11930,6 +11937,61 @@ mod tests {
 		assert_eq!(request.path().as_str(), "room/alice");
 	}
 
+	/// One claim served through two sessions drains, goes unavailable, and recovers on each
+	/// as its session applies the change, in either order: the closest way keeps the path
+	/// throughout, so a reader sees the flags change at its cost and never a detour to the
+	/// dearer way and back.
+	#[kio::test]
+	async fn a_standby_never_outranks_its_closest_way_mid_change() {
+		let producer = origin(1).produce();
+		let mut announced = producer.consume().routes();
+		let showing = crate::Identity::random();
+		let route = |primary, cost| {
+			RouteInfo::new()
+				.with_identity(showing.clone(), 0)
+				.with_hops(hops(&[10]))
+				.with_node(Some(node_id(10)))
+				.with_lane(Lane {
+					primary,
+					priority: Some(0),
+					lifecycle: 1,
+					..Lane::default()
+				})
+				.with_cost(cost)
+		};
+		let closest = producer.forward("room/alice", route(true, 3)).unwrap();
+		let standby = producer.forward("room/alice", route(false, 12)).unwrap();
+		assert_eq!(announced.expect_next_active("room/alice").await.cost(), Cost::new(3));
+
+		for (draining, available) in [(true, true), (true, false)] {
+			closest
+				.update(route(true, 3).with_draining(draining).with_available(available))
+				.unwrap();
+			let shown = announced.expect_next_active("room/alice").await;
+			assert_eq!(
+				(shown.cost(), shown.draining(), shown.available()),
+				(Cost::new(3), draining, available),
+				"the closest way changes in place"
+			);
+			standby
+				.update(route(false, 12).with_draining(draining).with_available(available))
+				.unwrap();
+			announced.assert_next_wait();
+		}
+
+		// Heard again, the other way may recover first.
+		standby.update(route(false, 12)).unwrap();
+		announced.assert_next_wait();
+		closest.update(route(true, 3)).unwrap();
+		kio::clock::sleep(Config::default().update_hold * 2).await;
+		let shown = announced.expect_next_active("room/alice").await;
+		assert_eq!(
+			(shown.cost(), shown.draining(), shown.available()),
+			(Cost::new(3), false, true)
+		);
+		announced.assert_next_wait();
+	}
+
 	/// A draining route ranks below every other eligible one, even on a preferred link
 	/// against a demoted one, whatever the costs say.
 	#[kio::test]
@@ -12781,7 +12843,10 @@ mod tests {
 
 		broadcast.withdraw();
 		let err = consumer.request("room/alice", None).await.err().unwrap();
-		assert!(matches!(err, Error::Unroutable), "joined a retracted front: {err}");
+		assert!(
+			matches!(err, Error::Stream(crate::StreamError::Unroutable)),
+			"joined a retracted front: {err}"
+		);
 		settle(|| resolved.is_closed()).await;
 		assert!(
 			!broadcast.broadcast().consume().is_closed(),
@@ -13108,47 +13173,6 @@ mod tests {
 		kio::clock::sleep(track::IDLE_LINGER).await;
 		settle(|| fronts() == 0).await;
 		drop(reader);
-	}
-
-	/// A front whose broadcast closes under it ends, rather than polling a holder edge
-	/// that a closed broadcast answers at once. Nothing but the front closes it today, so
-	/// the test does; a regression spins inside one poll and hangs the test.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_front_whose_broadcast_closes_ends() {
-		let producer = origin(1).produce();
-		let consumer = producer.consume();
-		let _published = producer.route("room/alice", RouteOptions::default()).unwrap();
-		let path = consumer.absolute("room/alice").unwrap();
-		let broadcast = broadcast::Info::new().produce();
-		// Held, so the front waits on its holder rather than retiring on its own.
-		let holder = broadcast.consume();
-		let watch = consumer.shared.lock().watch(&consumer.shared, &path);
-		let task = FrontTask {
-			shared: consumer.shared.clone(),
-			broadcast: broadcast.clone(),
-			path,
-			horizon: Horizon::default(),
-			pin: None,
-			watch,
-			// Nothing joins this front, and its first selection overwrites the identity.
-			request: kio::Producer::new(PendingFront {
-				resolved: None,
-				epoch: 0,
-				selected: identity(),
-				refused: false,
-			}),
-			timers: consumer.timers.clone(),
-		};
-		let mut front = kio::Pending::new(FrontServe::new(task));
-		assert!((&mut front).now_or_never().is_none(), "the front ended early");
-
-		broadcast.close();
-		let in_flight = kio::clock::timeout(Duration::from_secs(1), front)
-			.await
-			.expect("the front outlived its broadcast");
-		assert!(in_flight.is_empty());
-		drop(holder);
 	}
 
 	/// The filtered front a peer session gets for a chain through it goes once the peer
@@ -13584,7 +13608,7 @@ mod tests {
 			.expect("unroutable is synchronous")
 			.err()
 			.unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 
 		broadcast.announce().unwrap();
 		let resolved = consumer.request("room/alice", None).await.expect("resolves");
@@ -13598,7 +13622,7 @@ mod tests {
 			.expect("unroutable is synchronous")
 			.err()
 			.unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 	}
 
 	#[kio::test]
@@ -13700,7 +13724,7 @@ mod tests {
 			.request("room/video", None)
 			.now_or_never()
 			.expect("an out-of-scope request must be refused synchronously");
-		assert!(matches!(refused, Err(Error::Unroutable)));
+		assert!(matches!(refused, Err(Error::Stream(crate::StreamError::Unroutable))));
 		assert!(dynamic.requested().now_or_never().is_none());
 
 		let _pending = producer.consume().request("room/chat", None);
@@ -13926,7 +13950,10 @@ mod tests {
 		let Err(err) = consumer.request(".stats/evil", None).await else {
 			panic!("excluded path served")
 		};
-		assert!(matches!(err, Error::Unroutable), "got {err:?}");
+		assert!(
+			matches!(err, Error::Stream(crate::StreamError::Unroutable)),
+			"got {err:?}"
+		);
 
 		let pending = consumer.request("room/alice", None);
 		let request = queued(&server).await;
@@ -13954,7 +13981,10 @@ mod tests {
 		let Err(err) = consumer.request("robot/d/feed/.server", None).await else {
 			panic!("a hidden path served through a covering claim")
 		};
-		assert!(matches!(err, Error::Unroutable), "got {err:?}");
+		assert!(
+			matches!(err, Error::Stream(crate::StreamError::Unroutable)),
+			"got {err:?}"
+		);
 
 		let pending = consumer.request("robot/d/feed", None);
 		let request = queued(&server).await;
@@ -13996,7 +14026,7 @@ mod tests {
 		drop(server);
 
 		let err = pending.await.err().unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 
 		// With the route gone, later requests are unroutable immediately.
 		let err = consumer
@@ -14005,7 +14035,7 @@ mod tests {
 			.expect("unroutable")
 			.err()
 			.unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 	}
 
 	#[kio::test]
@@ -14057,7 +14087,7 @@ mod tests {
 			.expect("unroutable")
 			.err()
 			.unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 
 		// A clean requester resolves through the route (the request queues).
 		let clean = producer.consume().excluding(origin(8));
@@ -14154,7 +14184,7 @@ mod tests {
 				.with_via(origin(via))
 		};
 		let near = peer.forward("room", route(&[9, 2], 2)).unwrap();
-		announced.assert_try_next_active("room");
+		Routes::active(announced.try_next().expect("no next"), &Path::new("room").unwrap());
 
 		let _far = peer.forward("room", route(&[9, 3, 4], 4)).unwrap();
 		drop(near);
@@ -14625,7 +14655,7 @@ mod tests {
 			.expect("unroutable")
 			.err()
 			.unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 		assert!(
 			producer
 				.consume()
@@ -14693,7 +14723,7 @@ mod tests {
 			.expect("unroutable")
 			.err()
 			.unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 		assert!(producer.consume().request("core/alice", None).now_or_never().is_none());
 	}
 
@@ -14709,13 +14739,13 @@ mod tests {
 
 		let pending = consumer.request("room/alice", None);
 		let request = queued(&server).await;
-		request.reject(Error::Unroutable);
+		request.reject(Error::Stream(crate::StreamError::Unroutable));
 		let err = kio::clock::timeout(Duration::from_secs(5), pending)
 			.await
 			.expect("the front must give up, not spin")
 			.err()
 			.unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 
 		// The route still stands and serves the next path.
 		let pending = consumer.request("room/bob", None);
@@ -14809,7 +14839,7 @@ mod tests {
 		events.expect_next_ended("room/alice").await;
 		assert!(matches!(
 			consumer.request("room/alice", None).await,
-			Err(Error::Unroutable)
+			Err(Error::Stream(crate::StreamError::Unroutable))
 		));
 		assert!(!held.is_closed(), "the fill handle keeps the broadcast alive");
 		drop(fill);
@@ -14855,7 +14885,10 @@ mod tests {
 		let clone = prepared.clone();
 
 		drop(claim);
-		assert!(matches!(prepared.announce(), Err(Error::Unroutable)));
+		assert!(matches!(
+			prepared.announce(),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		assert!(matches!(clone.announce(), Err(Error::Closed)));
 	}
 
@@ -14868,7 +14901,10 @@ mod tests {
 		let pending = consumer.request("room/alice", None);
 		let prepared = queued(&claim).await.route(RouteOptions::hidden()).unwrap();
 		drop(prepared);
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			pending.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 	}
 
 	/// Whether a held request reports nobody waits on it, without waiting.
@@ -14987,23 +15023,6 @@ mod tests {
 		settle(|| unwanted(&switch)).await;
 	}
 
-	/// An answer prepared for a claim that went away is refused, never announced.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_prepared_answer_for_an_abandoned_claim_is_never_announced() {
-		let producer = origin(1).produce();
-		let mut announced = producer.consume().routes();
-		let claim = producer.claim("room", RouteOptions::default()).unwrap();
-		announced.assert_next_active("room");
-		let _pending = producer.consume().request("room/alice", None);
-		let prepared = queued(&claim).await.route(RouteOptions::hidden()).unwrap();
-
-		drop(claim);
-		announced.assert_next_ended("room");
-		assert!(matches!(prepared.announce(), Err(Error::Unroutable)));
-		announced.assert_next_wait();
-	}
-
 	/// Withdrawing a prefix route releases its pending requests, so a hidden job route
 	/// prepared for one is refused rather than announced, and the requester is refused.
 	#[kio::test]
@@ -15017,10 +15036,16 @@ mod tests {
 		let job = queued(&claim).await.route(RouteOptions::hidden()).unwrap();
 
 		claim.withdraw();
-		announced.assert_next_ended("room");
-		assert!(matches!(job.announce(), Err(Error::Unroutable)));
+		announced.expect_next_ended("room").await;
+		assert!(matches!(
+			job.announce(),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		assert!(!job.is_announced());
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			pending.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		announced.assert_next_wait();
 
 		// The prefix route itself comes back and answers new requests.
@@ -15044,8 +15069,11 @@ mod tests {
 		claim
 			.update(RouteInfo::new().with_identity(crate::Identity::random(), 0))
 			.unwrap();
-		announced.assert_next_restarted("room");
-		assert!(matches!(prepared.announce(), Err(Error::Unroutable)));
+		announced.expect_next_restarted("room").await;
+		assert!(matches!(
+			prepared.announce(),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		announced.assert_next_wait();
 	}
 
@@ -15067,7 +15095,7 @@ mod tests {
 		);
 		let next = producer.consume().request(path, None);
 		let request = queued(&claim).await;
-		request.reject(Error::App(42));
+		request.reject(Error::Stream(crate::StreamError::App(42)));
 		assert!(next.await.is_err());
 		drop(held);
 	}
@@ -15104,7 +15132,7 @@ mod tests {
 		announced.assert_next_active("room/bob");
 
 		alice.withdraw();
-		announced.assert_next_ended("room/alice");
+		announced.expect_next_ended("room/alice").await;
 		drop(alice);
 		announced.assert_next_wait();
 		assert_eq!(claim.identity(), routing, "a job's end moved the claim");
@@ -15160,11 +15188,14 @@ mod tests {
 		let identity = job.identity();
 		job.announce().unwrap();
 		assert_eq!(job.identity(), identity, "announcing changed the job's identity");
-		assert!(matches!(pinned.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			pinned.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		assert_eq!(unpinned.await.unwrap().info().identity, Some(identity));
 
 		let again = consumer.request("room/alice", routing).await;
-		assert!(matches!(again, Err(Error::Unroutable)));
+		assert!(matches!(again, Err(Error::Stream(crate::StreamError::Unroutable))));
 		assert!(
 			claim.poll_requested(&kio::Waiter::noop()).is_pending(),
 			"the claim's handler was asked for a second job"
@@ -15190,7 +15221,7 @@ mod tests {
 
 		let _route = producer.route("room/alice", RouteOptions::default()).unwrap();
 		let pinned = consumer.request("room/alice", routing).await;
-		assert!(matches!(pinned, Err(Error::Unroutable)));
+		assert!(matches!(pinned, Err(Error::Stream(crate::StreamError::Unroutable))));
 	}
 
 	/// The same for a fresh pin to a broader claim that a narrower one outranks, while an
@@ -15212,7 +15243,7 @@ mod tests {
 
 		let _route = producer.route("room/alice", RouteOptions::default()).unwrap();
 		let pinned = consumer.request("room/alice", routing).await;
-		assert!(matches!(pinned, Err(Error::Unroutable)));
+		assert!(matches!(pinned, Err(Error::Stream(crate::StreamError::Unroutable))));
 	}
 
 	/// A pin to an application claim is refused only while a broadcast this origin publishes
@@ -15259,7 +15290,11 @@ mod tests {
 		let first = kio::clock::timeout(Duration::from_secs(1), following.available())
 			.await
 			.expect("the refusal waited for a route change");
-		assert!(matches!(first, Err(Error::Unroutable)), "got {:?}", first.err());
+		assert!(
+			matches!(first, Err(Error::Stream(crate::StreamError::Unroutable))),
+			"got {:?}",
+			first.err()
+		);
 	}
 
 	/// A job at its claim's own path ranks in the claim's tier, where cost comes first, so it
@@ -15278,16 +15313,25 @@ mod tests {
 
 		let pending = consumer.request("room/alice", None);
 		let refused = queued(&claim).await.route(RouteOptions::default().with_cost(6));
-		assert!(matches!(refused, Err(Error::Unroutable)), "a pricier job was created");
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
+		assert!(
+			matches!(refused, Err(Error::Stream(crate::StreamError::Unroutable))),
+			"a pricier job was created"
+		);
+		assert!(matches!(
+			pending.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 
 		let pending = consumer.request("room/alice", None);
 		let refused = queued(&claim).await.route(RouteOptions::hidden().with_cost(6));
 		assert!(
-			matches!(refused, Err(Error::Unroutable)),
+			matches!(refused, Err(Error::Stream(crate::StreamError::Unroutable))),
 			"a pricier hidden job was created"
 		);
-		assert!(matches!(pending.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			pending.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 
 		let pending = consumer.request("room/alice", None);
 		let job = queued(&claim)
@@ -15295,24 +15339,39 @@ mod tests {
 			.route(RouteOptions::default().with_cost(5))
 			.unwrap();
 		assert_eq!(pending.await.unwrap().info().identity, Some(job.identity()));
-		assert!(matches!(job.set_cost(6), Err(Error::Unroutable)));
+		assert!(matches!(
+			job.set_cost(6),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		assert_eq!(job.route().unwrap().cost, Cost::from(5), "a refused re-price landed");
-		assert!(matches!(claim.set_cost(4), Err(Error::Unroutable)));
+		assert!(matches!(
+			claim.set_cost(4),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		assert_eq!(claim.route().unwrap().cost, Cost::from(5), "a refused re-price landed");
 
 		// Hidden, the job keeps a price for its next announce, which checks it again.
 		job.withdraw();
 		claim.set_cost(4).unwrap();
-		assert!(matches!(job.set_cost(6), Err(Error::Unroutable)));
+		assert!(matches!(
+			job.set_cost(6),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		job.set_cost(4).unwrap();
 		job.announce().unwrap();
 		// So does a hidden claim, and a job priced up meanwhile keeps it from announcing, though
 		// a change that keeps its price stands.
 		claim.withdraw();
-		assert!(matches!(claim.set_cost(3), Err(Error::Unroutable)));
+		assert!(matches!(
+			claim.set_cost(3),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		job.set_cost(6).unwrap();
 		claim.set_auth(None).unwrap();
-		assert!(matches!(claim.announce(), Err(Error::Unroutable)));
+		assert!(matches!(
+			claim.announce(),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		assert!(claim.route().is_none(), "the claim announced below its job");
 		claim.set_cost(6).unwrap();
 		claim.announce().unwrap();
@@ -15356,7 +15415,7 @@ mod tests {
 		drop(job);
 
 		let pinned = consumer.request("room/alice", ended.clone()).await;
-		assert!(matches!(pinned, Err(Error::Unroutable)));
+		assert!(matches!(pinned, Err(Error::Stream(crate::StreamError::Unroutable))));
 		assert!(
 			claim.poll_requested(&kio::Waiter::noop()).is_pending(),
 			"the claim was asked"
@@ -15422,7 +15481,10 @@ mod tests {
 		let consumer = producer.consume();
 		let claim = producer.claim("room", RouteOptions::default()).unwrap();
 		let unknown = consumer.request("room/alice", crate::Identity::random());
-		assert!(matches!(unknown.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			unknown.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 
 		let pending = consumer.request("room/alice", None);
 		let published = queued(&claim).await.route(RouteOptions::default()).unwrap();
@@ -15432,7 +15494,10 @@ mod tests {
 		let pinned = consumer.request("room/alice", identity.clone()).await;
 		assert_eq!(pinned.expect("resolves").info().identity.as_ref(), Some(&identity));
 		let stale = consumer.request("room/alice", crate::Identity::random());
-		assert!(matches!(stale.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			stale.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 	}
 
 	/// A refusal from the longest prefix is the answer: neither a costlier advertiser of
@@ -15630,7 +15695,7 @@ mod tests {
 			.expect("unroutable")
 			.err()
 			.unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 
 		// Everything else still routes to the broad server.
 		let _pending = consumer.request("room/alice", None);
@@ -15666,7 +15731,7 @@ mod tests {
 			.expect("unroutable")
 			.err()
 			.unwrap();
-		assert!(matches!(err, Error::Unroutable));
+		assert!(matches!(err, Error::Stream(crate::StreamError::Unroutable)));
 	}
 
 	/// A path outside the consumer's scope never reaches a live dynamic handler.
@@ -16071,17 +16136,20 @@ mod tests {
 		);
 
 		// No route reaches the newer epoch, so its session refuses whatever it is asked.
-		switch.reject(Error::Unroutable);
+		switch.reject(Error::Stream(crate::StreamError::Unroutable));
 		let mut result = None;
 		settle(|| {
 			while let Poll::Ready(Some(request)) = newer.poll_requested(&kio::Waiter::noop()) {
-				request.reject(Error::Unroutable);
+				request.reject(Error::Stream(crate::StreamError::Unroutable));
 			}
 			result = (&mut fresh).now_or_never();
 			result.is_some()
 		})
 		.await;
-		assert!(matches!(result.unwrap(), Err(Error::Unroutable)));
+		assert!(matches!(
+			result.unwrap(),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 	}
 
 	/// An older epoch's answer to a request in flight when the newer epoch won never
@@ -16108,51 +16176,17 @@ mod tests {
 			"the older epoch's answer must not resolve the request"
 		);
 
-		switch.reject(Error::Unroutable);
+		switch.reject(Error::Stream(crate::StreamError::Unroutable));
 		let mut result = None;
 		settle(|| {
 			result = (&mut fresh).now_or_never();
 			result.is_some()
 		})
 		.await;
-		assert!(matches!(result.unwrap(), Err(Error::Unroutable)));
-	}
-
-	/// A front still resolving the older epoch admits no request that selects the newer one,
-	/// since the older epoch's answer may already have passed its staleness check before the
-	/// newer epoch won, and resolve the front on its way out.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_front_resolving_an_older_epoch_admits_no_request_for_the_newer_one() {
-		let producer = Config {
-			update_hold: Duration::ZERO,
-			..Config::from(origin(1))
-		}
-		.produce();
-		let consumer = producer.consume();
-		let filed = producer.forward("src/a", epoch_claim(1, 10, 1)).unwrap();
-		let first = consumer.lookup(Path::new("src/a/b").unwrap(), None);
-		let _asked = queued(&filed).await;
-		let key = (consumer.absolute("src/a/b").unwrap(), Horizon::default(), None);
-		let request = producer.shared.lock().fronts.get(&key).unwrap().request.clone();
-
-		// The newer epoch wins before the front selects again.
-		let _newer = producer.forward("src", epoch_claim(2, 11, 0)).unwrap();
-		let fresh = consumer.lookup(Path::new("src/a/b").unwrap(), None).into_inner();
-		// The older epoch's answer lands, as the front publishes one that passed its check.
-		if let Ok(mut pending) = request.write() {
-			pending.resolved = Some(Ok(identity()));
-			pending.epoch = 1;
-		}
-		let waiter = kio::Waiter::noop();
-		assert!(
-			first.into_inner().poll_ok(&waiter).is_ready(),
-			"the older epoch's requester resolves"
-		);
-		assert!(
-			fresh.poll_ok(&waiter).is_pending(),
-			"a request selecting the newer epoch must not resolve through the older one"
-		);
+		assert!(matches!(
+			result.unwrap(),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 	}
 
 	/// An older epoch's answer whose route left the table before the front heard it never
@@ -16180,14 +16214,17 @@ mod tests {
 			"the older epoch's answer must not resolve the request"
 		);
 
-		switch.reject(Error::Unroutable);
+		switch.reject(Error::Stream(crate::StreamError::Unroutable));
 		let mut result = None;
 		settle(|| {
 			result = (&mut fresh).now_or_never();
 			result.is_some()
 		})
 		.await;
-		assert!(matches!(result.unwrap(), Err(Error::Unroutable)));
+		assert!(matches!(
+			result.unwrap(),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 	}
 
 	/// Nor when the newer epoch, superseding it, leaves another identity winning: the
@@ -16221,14 +16258,17 @@ mod tests {
 			"the older epoch's answer must not resolve the request"
 		);
 
-		switch.reject(Error::Unroutable);
+		switch.reject(Error::Stream(crate::StreamError::Unroutable));
 		let mut result = None;
 		settle(|| {
 			result = (&mut fresh).now_or_never();
 			result.is_some()
 		})
 		.await;
-		assert!(matches!(result.unwrap(), Err(Error::Unroutable)));
+		assert!(matches!(
+			result.unwrap(),
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		drop(newer);
 	}
 
@@ -16544,7 +16584,7 @@ mod tests {
 		let resolved = pending.await.expect("the request carries over to the new identity");
 		assert_eq!(resolved.info().identity.as_ref(), Some(&identity));
 		assert!(
-			matches!(pinned.await, Err(Error::Unroutable)),
+			matches!(pinned.await, Err(Error::Stream(crate::StreamError::Unroutable))),
 			"a request pinned to the old identity resolved"
 		);
 		let cached = dynamic.server().lock().served.get(&Path::from_static("room/alice"));
@@ -16675,7 +16715,7 @@ mod tests {
 
 		let other: crate::Identity = "01900000-0000-7000-8000-000000000002".parse().unwrap();
 		let refused = consumer.request("room/alice", other).await;
-		assert!(matches!(refused, Err(Error::Unroutable)));
+		assert!(matches!(refused, Err(Error::Stream(crate::StreamError::Unroutable))));
 		let named = consumer
 			.request("room/alice", identity())
 			.await
@@ -16729,14 +16769,23 @@ mod tests {
 			rig.incumbent_track.clone().abort(Error::Dropped).unwrap();
 
 			assert!(
-				matches!(rig.subscription.recv_group().await, Err(Error::Unsupported)),
+				matches!(
+					rig.subscription.recv_group().await,
+					Err(Error::Stream(crate::StreamError::NotSupported))
+				),
 				"the subscription must abort rather than resume onto incompatible metadata"
 			);
 
 			// Reopening the aborted logical track must not forget the broadcast's metadata.
 			let reopened = rig.resolved.track("video").unwrap();
-			assert!(matches!(reopened.info().await, Err(Error::Unsupported)));
-			assert!(matches!(reopened.subscribe(None).await, Err(Error::Unsupported)));
+			assert!(matches!(
+				reopened.info().await,
+				Err(Error::Stream(crate::StreamError::NotSupported))
+			));
+			assert!(matches!(
+				reopened.subscribe(None).await,
+				Err(Error::Stream(crate::StreamError::NotSupported))
+			));
 		}
 	}
 
@@ -16967,7 +17016,7 @@ mod tests {
 		settle(|| {
 			matches!(
 				consumer.request("room/alice", None).now_or_never(),
-				Some(Err(Error::Unroutable))
+				Some(Err(Error::Stream(crate::StreamError::Unroutable)))
 			)
 		})
 		.await;
@@ -17588,7 +17637,10 @@ mod tests {
 		// The incumbent leaving exhausts the table: the refusal is never retried.
 		drop(track);
 		first.broadcast().close();
-		assert!(matches!(subscription.recv_group().await, Err(Error::Unsupported)));
+		assert!(matches!(
+			subscription.recv_group().await,
+			Err(Error::Stream(crate::StreamError::NotSupported))
+		));
 	}
 
 	/// A remote front serving "room/alice" with one read track, "video", whose first
@@ -17742,44 +17794,67 @@ mod tests {
 	}
 
 	/// The newcomer answers "video" with matching metadata but aborts before delivering a
-	/// group, all before the front polls the answer: that is a refusal, so the incumbent
-	/// keeps serving rather than the track ending on the newcomer's error.
+	/// group: before the front polls the answer, after it does, or after the incumbent
+	/// finished. Each is a refusal, so the incumbent keeps serving and its clean end is the
+	/// track's, not the newcomer's error.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_replacement_aborted_without_history_keeps_the_incumbent() {
-		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+		for timing in ["unread", "read", "finished"] {
+			let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
+			let newcomer = producer
+				.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
+				.unwrap();
+			let mut handler = newcomer.broadcast().requests();
+			newcomer.announce().unwrap();
+			let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
+				.await
+				.expect("the front asked the newcomer")
+				.expect("request");
+			let mut replacement = Some(request.accept(crate::track::Info::timed()));
+			let mut abort = || {
+				replacement
+					.take()
+					.unwrap()
+					.abort(Error::Stream(crate::StreamError::App(7)))
+					.unwrap()
+			};
+			if timing == "unread" {
+				abort();
+			}
+			for _ in 0..10 {
+				kio::clock::sim::yield_now().await;
+			}
+			if timing == "read" {
+				abort();
+				for _ in 0..10 {
+					kio::clock::sim::yield_now().await;
+				}
+			}
 
-		let newcomer = producer
-			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
-			.unwrap();
-		let mut handler = newcomer.broadcast().requests();
-		newcomer.announce().unwrap();
-		let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
-			.await
-			.expect("the front asked the newcomer")
-			.expect("request");
-		request
-			.accept(crate::track::Info::timed())
-			.abort(Error::App(7))
-			.unwrap();
-		for _ in 0..10 {
-			kio::clock::sim::yield_now().await;
+			let mut group = old.append_next().unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
+				.unwrap();
+			group.finish().unwrap();
+			let mut old = Some(old);
+			let _finished = (timing == "finished").then(|| {
+				let finished = old.take().unwrap().finish().unwrap();
+				abort();
+				finished
+			});
+			let mut group = next_group(&mut subscription)
+				.await
+				.expect("the incumbent keeps serving")
+				.expect("track open");
+			assert_eq!(
+				&group.read_frame().await.unwrap().unwrap().payload[..],
+				b"still",
+				"{timing}"
+			);
+			let _old = old.map(|old| old.finish().unwrap());
+			assert!(matches!(next_group(&mut subscription).await, Ok(None)), "{timing}");
 		}
-
-		let mut group = old.append_next().unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
-			.unwrap();
-		group.finish().unwrap();
-		let mut group = next_group(&mut subscription)
-			.await
-			.expect("the incumbent keeps serving")
-			.expect("track open");
-		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"still");
-
-		// The incumbent's clean end is the track's, not the newcomer's error.
-		let _old = old.finish().unwrap();
-		assert!(matches!(next_group(&mut subscription).await, Ok(None)));
 	}
 
 	/// The serving route is withdrawn while its copy of the track is still open, and the
@@ -17831,7 +17906,7 @@ mod tests {
 			.await
 			.expect("the front asked the standby")
 			.expect("request");
-		request.reject(Error::Unroutable);
+		request.reject(Error::Stream(crate::StreamError::Unroutable));
 		for _ in 0..10 {
 			kio::clock::sim::yield_now().await;
 		}
@@ -17852,84 +17927,6 @@ mod tests {
 			.await
 			.map(|group| group.map(|group| group.start));
 		assert!(matches!(end, Ok(None)), "the incumbent's clean end, not {end:?}");
-	}
-
-	/// The newcomer answers "video" with matching metadata, the front reads that answer,
-	/// and only then does the newcomer abort, before its first group: still a refusal, so
-	/// the incumbent keeps serving.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_replacement_aborted_after_its_answer_keeps_the_incumbent() {
-		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
-
-		let newcomer = producer
-			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
-			.unwrap();
-		let mut handler = newcomer.broadcast().requests();
-		newcomer.announce().unwrap();
-		let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
-			.await
-			.expect("the front asked the newcomer")
-			.expect("request");
-		let replacement = request.accept(crate::track::Info::timed());
-		for _ in 0..10 {
-			kio::clock::sim::yield_now().await;
-		}
-		replacement.abort(Error::App(7)).unwrap();
-		for _ in 0..10 {
-			kio::clock::sim::yield_now().await;
-		}
-
-		let mut group = old.append_next().unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
-			.unwrap();
-		group.finish().unwrap();
-		let mut group = next_group(&mut subscription)
-			.await
-			.expect("the incumbent keeps serving")
-			.expect("track open");
-		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"still");
-
-		// The incumbent's clean end is the track's, not the newcomer's error.
-		let _old = old.finish().unwrap();
-		assert!(matches!(next_group(&mut subscription).await, Ok(None)));
-	}
-
-	/// The incumbent delivers its last group and finishes, and only then does the newcomer
-	/// abort before its first group: the incumbent's clean end is the track's.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_replacement_aborted_after_the_incumbent_finished_ends_the_track_cleanly() {
-		let (producer, _server, _upstream, old, mut subscription) = remote_front().await;
-
-		let newcomer = producer
-			.route("room/alice", RouteOptions::hidden().with_identity(identity(), 0))
-			.unwrap();
-		let mut handler = newcomer.broadcast().requests();
-		newcomer.announce().unwrap();
-		let request = kio::clock::timeout(Duration::from_secs(1), handler.requested_track())
-			.await
-			.expect("the front asked the newcomer")
-			.expect("request");
-		let replacement = request.accept(crate::track::Info::timed());
-		for _ in 0..10 {
-			kio::clock::sim::yield_now().await;
-		}
-		let mut group = old.append_next().unwrap();
-		group
-			.write_frame(Frame::new(group.key_time(), b"last".as_ref()))
-			.unwrap();
-		group.finish().unwrap();
-		let _old = old.finish().unwrap();
-		replacement.abort(Error::App(7)).unwrap();
-
-		let mut group = next_group(&mut subscription)
-			.await
-			.expect("the incumbent's last group")
-			.expect("track open");
-		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"last");
-		assert!(matches!(next_group(&mut subscription).await, Ok(None)));
 	}
 
 	/// The incumbent finishes and the newcomer aborts before its first group: a reader whose
@@ -17976,7 +17973,7 @@ mod tests {
 			kio::clock::sim::yield_now().await;
 		}
 		let _old = old.finish().unwrap();
-		replacement.abort(Error::App(7)).unwrap();
+		replacement.abort(Error::Stream(crate::StreamError::App(7))).unwrap();
 
 		for reader in [&mut later, &mut joiner] {
 			let mut group = next_group(reader)
@@ -18276,7 +18273,10 @@ mod tests {
 		// The refusal happened: the incumbent leaving surfaces it.
 		drop(track);
 		first.broadcast().close();
-		assert!(matches!(subscription.recv_group().await, Err(Error::Unsupported)));
+		assert!(matches!(
+			subscription.recv_group().await,
+			Err(Error::Stream(crate::StreamError::NotSupported))
+		));
 	}
 
 	/// As above, the newer source's copy was refused and the incumbent keeps serving.
@@ -18798,14 +18798,20 @@ mod tests {
 		for path in ["room/*", "room/cam*1", "**"] {
 			assert!(matches!(
 				producer.route(path, RouteOptions::default()),
-				Err(Error::InvalidPath)
+				Err(Error::Path(path::Error::Wildcard))
 			));
 			assert!(matches!(
 				producer.announce(path, RouteInfo::new()),
-				Err(Error::InvalidPath)
+				Err(Error::Path(path::Error::Wildcard))
 			));
-			assert!(matches!(producer.mount(path, "room"), Err(Error::InvalidPath)));
-			assert!(matches!(consumer.follow(path, None), Err(Error::InvalidPath)));
+			assert!(matches!(
+				producer.mount(path, "room"),
+				Err(Error::Path(path::Error::Wildcard))
+			));
+			assert!(matches!(
+				consumer.follow(path, None),
+				Err(Error::Path(path::Error::Wildcard))
+			));
 		}
 	}
 

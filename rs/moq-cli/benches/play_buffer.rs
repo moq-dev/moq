@@ -20,12 +20,12 @@ fn main() {
 	for delay_ms in [100, 2_000, 10_000] {
 		for payload_bytes in [1_024, 65_536] {
 			let frames: Vec<_> = (0..300)
-				.map(|index| moq_mux::container::Frame {
-					timestamp: moq_net::Timestamp::from_millis(index * 33).unwrap(),
-					decode: None,
-					duration: None,
-					payload: bytes::Bytes::from(vec![128; payload_bytes]),
-					keyframe: index % 30 == 0,
+				.map(|index| {
+					moq_mux::container::Frame::new(
+						moq_net::Timestamp::from_millis(index * 33).unwrap(),
+						bytes::Bytes::from(vec![128; payload_bytes]),
+					)
+					.with_keyframe(index % 30 == 0)
 				})
 				.collect();
 			let start = Instant::now();

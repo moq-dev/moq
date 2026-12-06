@@ -656,7 +656,13 @@ fn scale_less_datagrams_write_at_their_unscaled_key() {
 	let unscaled = moq_net::Timestamp::unscaled;
 	producer.write(Datagram::new(unscaled(5), &b"five"[..])).unwrap();
 	let err = producer.write(Datagram::new(ms(7), &b"x"[..])).unwrap_err();
-	assert!(matches!(err, Error::Net(moq_net::Error::TimestampMismatch)), "{err:?}");
+	assert!(
+		matches!(
+			err,
+			Error::Net(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+		),
+		"{err:?}"
+	);
 	// A refused timestamp allocates nothing.
 	producer.write(Datagram::new(unscaled(6), &b"six"[..])).unwrap();
 	for (key, payload) in [(5, b"five".as_slice()), (6, b"six".as_slice())] {
@@ -673,7 +679,13 @@ fn refused_datagram_timestamp_keeps_the_key() {
 	let huge = moq_net::Timestamp::from_secs((1 << 61) - 1).unwrap();
 	for timestamp in [moq_net::Timestamp::unscaled(0), huge] {
 		let err = pair.producer.write(Datagram::new(timestamp, &b"x"[..])).unwrap_err();
-		assert!(matches!(err, Error::Net(moq_net::Error::TimestampMismatch)), "{err:?}");
+		assert!(
+			matches!(
+				err,
+				Error::Net(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+			),
+			"{err:?}"
+		);
 	}
 	pair.write(0, b"x").unwrap();
 }
@@ -797,22 +809,20 @@ fn reproduced_track_resumes_above_its_marks() {
 }
 
 #[test]
-fn refused_track_is_aborted() {
+fn refused_track_is_dropped() {
 	let generation = test_generation();
 	let net = net_track(generation.name("video").unwrap().as_str());
+	let demand = net.demand();
 	let unnameable = "x".repeat(65536);
 	assert_eq!(
 		generation
-			.produce(net.clone(), &unnameable)
+			.produce(net, &unnameable)
 			.map(|_| ())
 			.unwrap_err()
 			.to_string(),
 		"identity"
 	);
-	assert!(matches!(
-		net.poll_closed(&kio::Waiter::noop()),
-		Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
-	));
+	assert!(matches!(demand.poll_closed(&kio::Waiter::noop()), Poll::Ready(Ok(()))));
 }
 
 /// An application protects a single track it already holds, under a name both ends agree on,
@@ -1715,18 +1725,6 @@ fn cancellation_ends_consumer() {
 }
 
 #[test]
-fn abort_carries_its_error() {
-	let pair = pair("video");
-	pair.producer
-		.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound))
-		.unwrap();
-	assert!(matches!(
-		pair.net.poll_closed(&kio::Waiter::noop()),
-		Poll::Ready(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
-	));
-}
-
-#[test]
 fn secrets_stay_out_of_debug() {
 	let generation = test_generation();
 	let text = format!("{generation:?}");
@@ -1778,7 +1776,13 @@ fn failed_net_write_after_encryption_aborts_the_group() {
 	// was encrypted, so the group can no longer line its transport index up with the nonce.
 	group.write_frame(frame(10, b"later")).unwrap();
 	let err = group.write_frame(frame(5, b"rewind")).unwrap_err();
-	assert!(matches!(err, Error::Net(moq_net::Error::TimestampMismatch)), "{err:?}");
+	assert!(
+		matches!(
+			err,
+			Error::Net(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+		),
+		"{err:?}"
+	);
 	assert_eq!(group.next_frame(), 3, "the rewound frame spent its index");
 	let after = group.write_frame(frame(20, b"after")).unwrap_err();
 	assert_eq!(after.to_string(), err.to_string());

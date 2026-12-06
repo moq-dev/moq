@@ -79,7 +79,7 @@ must not let its other requests expire there.
 
 ## Related
 
-- [JS credential switch](/quest/m3/connection-credential-switch.md) - in-band renewal it falls back from
+- [Credential switch](/quest/m3/connection-credential-switch.md) - in-band renewal it falls back from
 - [Rust tokens in the URL](/quest/m4/tokens-url-auth.md) - the other way a credential reaches the peer
 - [Multi-token request cost](/quest/m4/token-auth-followups.md) - profiles the route-token path once this trims it
 - [moq-dev/moq#9640](https://github.com/moq-dev/moq/pull/9640) - related open PR
