@@ -330,7 +330,7 @@ Decided 2026-11-16 (maintainer, /quest-plan of the pre-cut audit):
   [the finished format](/quest/m3/e2ee-format.md). `release` still holds
   `rs/moq-e2ee` at 0.0.25 and publishes it; once the cut merges `main` into
   `release`, its copy is `publish = false` at 0.0.26. Check that
-  release-plz proposes nothing for `moq-e2ee`.
+  release-plz proposes nothing for `moq-e2ee`. Superseded by [moq-dev/moq#10184](https://github.com/moq-dev/moq/pull/10184), which publishes the finished format: the cut publishes `moq-e2ee` 0.0.27.
 - ✅ The hand-written C API publishes as `libmoq` 0.22, its final line,
   reversing 2026-10-25, so the
   cut gate's "hand-written `moq-c`" below reads `libmoq`, and the two
