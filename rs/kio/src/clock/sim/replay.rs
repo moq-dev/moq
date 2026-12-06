@@ -174,6 +174,8 @@ impl Trace {
 pub struct Replay<I, O> {
 	/// The test's name as libtest filters it.
 	test: String,
+	/// Where the test made it, which a case process checks it reached.
+	at: &'static Location<'static>,
 	case: PhantomData<fn(I) -> O>,
 }
 
@@ -210,17 +212,17 @@ where
 			Some(name) if name != "main" => name.to_string(),
 			_ => panic!("kio::clock::sim::Replay::new runs on a libtest test thread, which is named after its test"),
 		};
+		let at = Location::caller();
 		if let Some(path) = std::env::var_os(CASE) {
-			let location = Location::caller();
 			// A case process exits rather than returning, or unwinding into the test, whose
 			// `should_panic` would pass a failed case. The message comes last, after any
 			// backtrace, so a failure's quoted log tail shows it.
-			let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(Path::new(&path), case)));
+			let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(Path::new(&path), at, case)));
 			match ran {
 				Ok(()) => std::process::exit(0),
 				Err(panic) => {
 					eprintln!(
-						"kio::clock::sim::Replay: the case made at {location} panicked: {}",
+						"kio::clock::sim::Replay: the case made at {at} panicked: {}",
 						message(&*panic)
 					);
 					std::process::exit(101)
@@ -229,6 +231,7 @@ where
 		}
 		Self {
 			test,
+			at,
 			case: PhantomData,
 		}
 	}
@@ -248,7 +251,8 @@ where
 			.expect("create a kio::clock::sim::Replay directory");
 		let root = dir.path();
 		let case = root.join("case.json");
-		let json = serde_json::to_vec(input).expect("serialize a kio::clock::sim::Replay case");
+		let at = self.at.to_string();
+		let json = serde_json::to_vec(&(at, input)).expect("serialize a kio::clock::sim::Replay case");
 		write(&case, &json);
 
 		let exe = std::env::current_exe().expect("the test binary's path");
@@ -301,11 +305,12 @@ where
 			})
 			.collect();
 
+		// Kept unless the case passes, so every failure below leaves its files.
+		let kept = dir.keep();
 		let [(a, status), (b, other)] = &replicas[..] else {
 			unreachable!("two replicas")
 		};
 		if let Some(difference) = diverge(a, b, [status.success(), other.success()]) {
-			let kept = dir.keep();
 			panic!(
 				"kio::clock::sim::Replay: two fresh-process runs of one case diverged {difference}; its files are kept \
 				 in {}; replay one with\n{command}",
@@ -314,29 +319,32 @@ where
 		}
 		if !status.success() {
 			let text = std::fs::read_to_string(a.join("log")).unwrap_or_default();
-			let lines: Vec<&str> = text.lines().collect();
-			let tail = lines[lines.len().saturating_sub(LOG_TAIL)..].join("\n");
-			let kept = dir.keep();
 			panic!(
 				"kio::clock::sim::Replay: the case failed ({status}) the same way in both fresh-process runs; its \
-				 files are kept in {}; replay it with\n{command}\nreplica a's log ends:\n{tail}",
-				kept.display()
+				 files are kept in {}; replay it with\n{command}\nreplica a's log ends:\n{}",
+				kept.display(),
+				ending(&text)
 			);
 		}
 		let output = a.join("output.json");
 		assert!(
 			output.exists(),
 			"kio::clock::sim::Replay: the case process exited without running the case: is `{}` this test's exact \
-			 name, and does the test make its Replay before anything that could exit?",
-			self.test
+			 name, and does the test make its Replay before anything that could exit? Its files are kept in {}; \
+			 replay it with\n{command}",
+			self.test,
+			kept.display()
 		);
-		let output = read(&output);
-		serde_json::from_slice(&output).unwrap_or_else(|err| {
+		let output = serde_json::from_slice(&read(&output)).unwrap_or_else(|err| {
 			panic!(
-				"kio::clock::sim::Replay: read the case's output from {}: {err}",
-				a.display()
+				"kio::clock::sim::Replay: read the case's output from {}: {err}; its files are kept in {}; replay it \
+				 with\n{command}",
+				a.display(),
+				kept.display()
 			)
-		})
+		});
+		std::fs::remove_dir_all(&kept).unwrap_or_else(|err| panic!("remove {}: {err}", kept.display()));
+		output
 	}
 }
 
@@ -348,7 +356,7 @@ impl<I, O> fmt::Debug for Replay<I, O> {
 
 /// Run the case in `path` on a fresh thread seeded from `KIO_SIM_SEED`, and write its trace
 /// and output to `KIO_SIM_REPLICA` when that is set.
-fn run_case<I, O, C, F>(path: &Path, case: C)
+fn run_case<I, O, C, F>(path: &Path, at: &'static Location<'static>, case: C)
 where
 	C: FnOnce(I) -> F + Send + 'static,
 	F: IntoFuture<Output = O>,
@@ -389,7 +397,14 @@ where
 				 of this test binary"
 			);
 			// Deserialized here, so any map it builds draws from the seed too.
-			let input: I = serde_json::from_slice(&json).expect("deserialize a kio::clock::sim::Replay case");
+			let (made, input): (String, I) =
+				serde_json::from_slice(&json).expect("deserialize a kio::clock::sim::Replay case");
+			assert_eq!(
+				made,
+				at.to_string(),
+				"the case is for the kio::clock::sim::Replay made at {made}, but the test reached one made at {at} \
+				 first: make one Replay per test"
+			);
 			let trace = replica.as_ref().map(|dir| Arc::new(Trace::create(&dir.join("trace"))));
 			// Called inside the run, so a timer the case makes up front is a simulated one.
 			let output = super::enter(seed, None, config, trace, async move { case(input).await });
@@ -403,6 +418,16 @@ where
 	if let Err(panic) = ran {
 		std::panic::resume_unwind(panic);
 	}
+}
+
+/// A failed case's log from the case process's closing report, which holds the whole panic
+/// message, or its last lines when it has none.
+fn ending(log: &str) -> String {
+	if let Some(at) = log.rfind("kio::clock::sim::Replay: the case made at") {
+		return log[at..].to_string();
+	}
+	let lines: Vec<&str> = log.lines().collect();
+	lines[lines.len().saturating_sub(LOG_TAIL)..].join("\n")
 }
 
 /// A panic's message, when it has one.
