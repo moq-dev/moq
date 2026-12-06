@@ -73,14 +73,14 @@ export interface ConnectionProps {
 	/** The origin fed with the peer's announced broadcasts, spanning reconnects. Implies a private loop. */
 	consume?: Origin.Producer;
 
-	/** Price each session's link; see {@link ConnectProps.cost}. Implies a private loop. */
+	/** Price each session's link; see the `cost` connect option. Implies a private loop. */
 	cost?: Origin.Cost;
 
 	/** Backoff settings for the reconnect loop; an unset field uses its default. */
 	backoff?: BackoffType;
 
 	/**
-	 * Credentials to present, kept apart from the URL; see {@link ConnectProps.tokens}. Pass a
+	 * Credentials to present, kept apart from the URL; see the `tokens` connect option. Pass a
 	 * `Signal` to replace them before they expire, or {@link Connection.Dials} to sign a set for
 	 * each dial when it starts, which serves one connection: passing it to another throws.
 	 * Implies a private loop.
@@ -89,7 +89,7 @@ export interface ConnectionProps {
 
 	/**
 	 * Carry the connection credential, the first token, in the URL's `auth` query parameter
-	 * instead of SETUP and `jwt`; see {@link ConnectProps.urlAuth}. Implies a private loop.
+	 * instead of SETUP and `jwt`; see the `urlAuth` connect option. Implies a private loop.
 	 */
 	urlAuth?: boolean;
 

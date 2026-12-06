@@ -51,7 +51,7 @@ type Signed = { tokens: readonly string[]; left: Duration | null } | Extract<Ans
  * the session stays up. An attempt failing, or a session closing sooner, stops that
  * URL with its error. That covers a relay refusing a live session, as it does a rejected token
  * on moq-lite 03 or later. After that, every failure is retried,
- * including an attempt that outlives {@link ConnectProps.timeout}, until
+ * including an attempt that outlives the connect `timeout`, until
  * {@link Backoff.timeout} runs out, whatever the error, an auth rejection included; only a
  * refused GOAWAY redirect stops the current URL sooner. A new URL or a disable/re-enable starts another sequence.
  * Tokens from {@link Dials} fail fast the same way, with the failure on the connection's `error`
@@ -94,7 +94,7 @@ export type Backoff = {
 	 * (default: `null`, unlimited; zero gives up at the first failure). Counts from the first dial, and restarts after a healthy session
 	 * outside a redirect loop, a URL change, or a disable/re-enable. It decides whether another
 	 * attempt starts and never cuts one that is running, so giving up can take up to one attempt
-	 * longer than the window; {@link ConnectProps.timeout} bounds each attempt. A peer that
+	 * longer than the window; the connect `timeout` bounds each attempt. A peer that
 	 * restarts, draining each session with a GOAWAY naming no URI, restarts it too.
 	 */
 	timeout?: Duration | null;
