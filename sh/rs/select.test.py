@@ -121,7 +121,7 @@ class SelectTest(unittest.TestCase):
             return calls.read_text().splitlines() if calls.exists() else []
 
     def test_nextest_launcher_selects_workspace(self):
-        features = [*DEVICE_FEATURES.split(), "moq-relay/test-support"]
+        features = [*DEVICE_FEATURES.split(), "moq-relay/test-support", "moq-net/async"]
         features += [feature for feature in target_features("tests") if feature not in features]
         bench_features = target_features("benches-examples")
         for github_actions in (False, True):
@@ -515,9 +515,13 @@ class SelectTest(unittest.TestCase):
         self.assertTrue(any("/rs/moq-relay#" in call for call in calls), calls)
 
     def selected_crates(self, *paths):
-        """The crates the test build holds for a diff, by directory name."""
+        """The crates the test build holds for a diff, by name."""
         (call,) = [call for call in self.selected(*paths, action="test") if call.startswith("rs test ")]
-        return set(re.findall(r"/rs/([^/#]+)#", call))
+        # An id is `<url>#<name>@<version>`, or `<url>#<version>` for a directory named after its crate.
+        return {
+            re.sub(r"^.*#([^@]+)@.*$|^.*/([^/#]+)#.*$", lambda m: m[1] or m[2], id)
+            for id in re.findall(r"--package (\S+)", call)
+        }
 
     def test_a_target_change_selects_only_its_crate(self):
         # No crate depends on another's tests or examples, so their changes stop there.
@@ -536,6 +540,20 @@ class SelectTest(unittest.TestCase):
                 self.assertNotIn("moq-cli", crates)
         # A library that reads its own tests/ still reaches its dependents.
         self.assertIn("moq-cli", self.selected_crates("rs/moq-json/tests/vectors.json"))
+
+    def test_a_nested_crate_owns_its_files(self):
+        # kio-macros sits at rs/kio/macros, inside kio's directory.
+        self.assertTrue({"kio-macros", "kio", "moq-net"} <= self.selected_crates("rs/kio/macros/src/lib.rs"))
+        for path in ("rs/kio/macros/tests/ui.rs", "rs/kio/macros/tests/ui/added.rs"):
+            with self.subTest(path=path):
+                self.assertEqual(self.selected_crates(path), {"kio-macros"})
+
+    def test_net_tests_build_with_async(self):
+        # moq-net's own dev-dependency leaves `async` off, which gates most of its tests.
+        for path in ("rs/moq-net/tests/integration/added.rs", "rs/moq-net/tests/send.rs", "rs/moq-net/src/lib.rs"):
+            with self.subTest(path=path):
+                (call,) = [call for call in self.selected(path, action="test") if call.startswith("rs test ")]
+                self.assertIn("moq-net/async", call.split(" --features ", 1)[1].split())
 
     def test_a_dev_dependency_stops_at_its_dependent(self):
         # hang's tests run on moq-tokio, but hang's library and its dependents do not.
@@ -651,15 +669,31 @@ class MetadataTest(unittest.TestCase):
                     del metadata["packages"][1][field]
                 self.assert_failed_selection(self.run_selection(fixture=None if field == "json" else metadata))
 
-    def test_directory_mismatch_still_selects_the_workspace(self):
+    def test_a_crate_is_found_by_its_directory_not_its_name(self):
         metadata = self.metadata()
-        metadata["packages"][1]["name"] = "renamed"
-        metadata["packages"].append({**metadata["packages"][0], "name": "seed-fuzz"})
+        seed = metadata["packages"][0]
+        seed.update(name="renamed", id="path+file:///rs/seed#renamed@1.0.0")
+        metadata["packages"][1]["dependencies"] = [{"name": "renamed"}]
+        # A fuzz crate nested in the seed's directory owns nothing and is never selected.
+        metadata["packages"].append(
+            {
+                **seed,
+                "name": "seed-fuzz",
+                "id": "path+file:///rs/seed/fuzz#seed-fuzz@0.0.0",
+                "manifest_path": "/rs/seed/fuzz/Cargo.toml",
+            }
+        )
+        self.changed.write_text("rs/seed/src/lib.rs\nrs/seed/fuzz/src/lib.rs\n")
         result = self.run_selection(fixture=metadata)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("a crate directory no longer matches", result.stderr)
-        # The exclusions come from the metadata, so a fuzz crate nobody listed is still left out.
-        self.assertIn("rs test --workspace --exclude seed-fuzz ", self.calls.read_text())
+        self.assertIn("rs: selecting dependent renamed", result.stdout)
+        self.assertEqual(
+            self.calls.read_text().splitlines(),
+            [
+                "rs test --package path+file:///rs/dependent#1.0.0"
+                " --package path+file:///rs/seed#renamed@1.0.0 --no-tests=pass"
+            ],
+        )
 
     def test_every_jq_failure_stops_selection_even_after_partial_output(self):
         jq = self.scratch / "jq"
