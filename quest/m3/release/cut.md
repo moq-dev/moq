@@ -455,6 +455,14 @@ Stubs for this cut's top-level release notes, from the [migration audit](https:/
 - Fixed before the cut: first-party `moq_mux::Source` holders (moq-hls, `moq play`, `moq export`, `moq fetch`, WHEP, outbound WHIP, RTMP, moq-ffi) follow a cold on-demand claim onto its job ([#10521](https://github.com/moq-dev/moq/issues/10521)).
 - Retired packages: the GPU and capture crates moved to moq-dev/kodecs (`rs/moq-video/MIGRATE.md`'s Retired packages), and moq-pattern, moq-flate, moq-binary, Rust moq-room, and MoQ Boy (`rs/moq-net/MIGRATE.md` and `js/net/MIGRATE.md`).
 
+Decided 2026-12-06 (maintainer, answering the cut's asks):
+
+- ✅ `@moq/qmux` publishes at 0.4.0 and the Rust `qmux` at 0.8.0, with the root `Cargo.toml`'s workspace `qmux` requirement raised to match (done in [moq-dev/moq#10805](https://github.com/moq-dev/moq/pull/10805)).
+- ✅ The agent edits the `release` ruleset (24392632) itself, right before the cut PR queues, so `release` keeps `Check` and `Release gate` until then: require `Merge queue / CI` (GitHub Actions) in their place, and add a merge queue rule (merge method `merge`, one entry at a time, 240-minute check timeout).
+- ✅ The agent opens and lands the kixel-ai/dotfiles PR enabling the `moq-release` queue watcher once the `release` merge queue exists.
+- ✅ The agent lands the release-to-main merge with `--admin` as a merge commit, as part of "just release it" (done in [moq-dev/moq#10805](https://github.com/moq-dev/moq/pull/10805)).
+- npm trusted publishing stays with the maintainer: `bws` holds no npm token and npm needs an interactive login. It must happen within 48 hours before `release-js.yml` publishes, and does not hold the cut before then.
+
 ## Closes
 
 - [#10476](https://github.com/moq-dev/moq/issues/10476)
