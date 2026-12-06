@@ -2969,7 +2969,7 @@ export class Subscriber {
 					// fill asked for is recovered on its own, so the copy does not record it given up
 					// meanwhile. Mirrors the Rust `ServeLoop::apply_response`.
 					const hole = staleHole(resp.old.maxAge, entry.staleCap);
-					for (const given of runGaps(entry.fills?.ask.groups ?? [], start, end))
+					for (const given of runGaps(entry.fillGroups, start, end))
 						hooks.dropTrackGroups(entry.track, given.start, given.end, hole);
 					refusal = stale(new StreamError(StreamCode.Old));
 				} else if (!hasSkip(this.version)) {

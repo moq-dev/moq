@@ -7297,7 +7297,7 @@ impl Producer {
 		self.modify().unwrap().forget_drops(groups);
 	}
 
-	/// The parts of `groups` a fill out, queued or taken, still owes.
+	/// The parts of `groups` a fill of whole groups out, queued or taken, still owes.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn fills_owe(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
 		self.state.read().fills.read().owing(groups)

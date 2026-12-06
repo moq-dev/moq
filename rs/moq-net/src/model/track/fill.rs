@@ -592,10 +592,17 @@ impl FillState {
 		runs
 	}
 
-	/// The parts of `groups` a fill out, queued or taken, still owes.
+	/// The parts of `groups` a fill of whole groups out, queued or taken, still owes: a
+	/// frame slice asks for part of a group, which a subscription cannot.
 	pub(super) fn owing(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		let whole = |id: &u64| {
+			self.pending
+				.get(id)
+				.is_some_and(|pending| !pending.flight && pending.start.frame == 0 && pending.frame_end.is_none())
+		};
 		self.covers
 			.overlapping(&groups)
+			.filter(|(_, id)| whole(id))
 			.map(|(run, _)| run.start.max(groups.start)..run.end.min(groups.end))
 			.collect()
 	}
