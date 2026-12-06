@@ -479,8 +479,8 @@ impl Backend for Nvenc {
 
 		// The bitstream lock above is synchronous, so this is that frame's output.
 		if !data.is_empty() {
-			// Read from the bytes, like every other backend, rather than the driver's
-			// picture type: the bitstream is what a subscriber starts decoding at.
+			// Read from the bytes rather than the driver's picture type: the
+			// bitstream is what a subscriber starts decoding at.
 			let keyframe = keyframe_annexb(self.codec, &data);
 			self.ready
 				.push_back(Encoded::new(frame.timestamp, Bytes::from(data), keyframe));

@@ -132,7 +132,7 @@ kodecs-h265 = "0.2.2"
 # the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
 kodecs-nvenc = "0.3.0"
 # Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
-kodecs-opus = "0.1.0"
+kodecs-opus = "0.1.5"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
 kodecs-rtmp = "0.2.2"
 # Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so
