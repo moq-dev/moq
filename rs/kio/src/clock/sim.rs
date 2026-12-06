@@ -680,6 +680,7 @@ fn probe(runtime: &Runtime, root: &mut Root<'_>, spawned: &mut BTreeMap<usize, S
 	for id in ids {
 		let before = events();
 		BLAMED.set(None);
+		runtime.ready.trace(format_args!("probe {id}"));
 		let (done, _) = root.poll(spawned, id);
 		runtime.ready.check();
 		if !done && events() == before && BLAMED.get().is_none() {

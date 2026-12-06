@@ -1,12 +1,14 @@
 //! `kio::clock::sim::Replay` keeps schedules that follow std hash order and tokio's
 //! `select!` order, and catches the same code when its randomness comes from an unseeded
 //! thread instead.
+#![cfg(all(target_os = "linux", target_env = "gnu"))]
 
 use std::{
 	cell::RefCell,
 	collections::HashSet,
 	future::Future,
 	hash::{BuildHasher, RandomState},
+	path::PathBuf,
 	rc::Rc,
 	task::{Context, Poll, Waker},
 };
@@ -87,24 +89,45 @@ fn select_order_replays() {
 	}
 }
 
+/// The message `run` panics with, and the directory it kept the case's files in.
+fn failure(run: impl FnOnce()) -> (String, PathBuf) {
+	let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).expect_err("the run panics");
+	let failure = failure.downcast_ref::<String>().expect("a formatted panic").clone();
+	let kept = failure
+		.split_once("kept in ")
+		.and_then(|(_, rest)| rest.split_once("; replay"))
+		.map(|(dir, _)| PathBuf::from(dir))
+		.expect("the panic names the kept files");
+	(failure, kept)
+}
+
+/// Fail unless `run` panics that two replicas diverged.
+fn assert_diverges(run: impl FnOnce()) {
+	let (failure, kept) = failure(run);
+	std::fs::remove_dir_all(kept).unwrap();
+	assert!(failure.contains("diverged at trace line"), "{failure}");
+}
+
 /// The negative control: hash keys drawn on another thread follow the kernel, so two
 /// replicas iterate in different orders and the trace comparison catches it.
 #[test]
-#[should_panic(expected = "two fresh-process runs of one case diverged at trace line")]
 fn hash_order_from_an_unseeded_thread_diverges() {
 	let replay = Replay::new(|()| async {
 		let state = unseeded(RandomState::new);
 		schedule(hash_order(state)).await
 	});
-	replay.run(0, &());
+	assert_diverges(|| {
+		replay.run(0, &());
+	});
 }
 
 /// The negative control: tokio seeds another thread's generator from the kernel.
 #[test]
-#[should_panic(expected = "two fresh-process runs of one case diverged at trace line")]
 fn select_order_on_an_unseeded_thread_diverges() {
 	let replay = Replay::new(|()| async { schedule(unseeded(select_order)).await });
-	replay.run(0, &());
+	assert_diverges(|| {
+		replay.run(0, &());
+	});
 }
 
 /// The input reaches the case, and the case's output comes back.
@@ -116,6 +139,21 @@ fn the_input_reaches_the_case() {
 	assert_eq!(output, vec![3, 4, 5]);
 }
 
+/// A timer the case function makes before its future first polls is a simulated one.
+#[test]
+fn the_case_function_runs_in_simulated_time() {
+	let replay = Replay::new(|()| {
+		let sleep = kio::clock::sleep(std::time::Duration::from_secs(60));
+		async move {
+			sleep.await;
+			kio::clock::now()
+				.saturating_duration_since(kio::clock::Instant::ZERO)
+				.as_secs()
+		}
+	});
+	assert_eq!(replay.run(0, &()), 60);
+}
+
 /// A failing case's printed command is a fresh-process run that fails the same way.
 #[test]
 fn a_failing_case_replays_from_its_printed_command() {
@@ -125,9 +163,7 @@ fn a_failing_case_replays_from_its_printed_command() {
 			panic!("order {order:?}");
 		}
 	});
-	let failure =
-		std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay.run(3, &()))).expect_err("the case panics");
-	let failure = failure.downcast_ref::<String>().expect("a formatted panic");
+	let (failure, kept) = failure(|| replay.run(3, &()));
 	let order = failure
 		.lines()
 		.find(|line| line.contains("order ["))
@@ -142,16 +178,18 @@ fn a_failing_case_replays_from_its_printed_command() {
 		.args(["-c", command])
 		.output()
 		.expect("run the replay command");
-	let case = command
-		.strip_prefix("KIO_SIM_CASE=")
-		.and_then(|rest| rest.split_once(' '))
-		.map(|(case, _)| std::path::Path::new(case).parent().unwrap().to_owned())
-		.expect("the command names the case file first");
-	std::fs::remove_dir_all(case).unwrap();
+	std::fs::remove_dir_all(kept).unwrap();
 	assert!(!replayed.status.success(), "the replay failed too");
 	let log = String::from_utf8_lossy(&replayed.stderr);
 	assert!(
 		log.lines().any(|line| line.contains(order.trim())),
 		"the replay panicked with the same order:\n{log}"
 	);
+}
+
+/// rand's thread generator seeds itself through the `getrandom` crate.
+#[test]
+fn rand_draws_replay() {
+	let replay = Replay::new(|()| async { rand::random::<u64>() });
+	replay.run(0, &());
 }

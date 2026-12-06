@@ -25,10 +25,7 @@ use std::{
 	panic::Location,
 	path::{Path, PathBuf},
 	process::Command,
-	sync::{
-		Arc, Mutex,
-		atomic::{AtomicU64, Ordering},
-	},
+	sync::{Arc, Mutex},
 };
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -79,11 +76,14 @@ pub unsafe fn getrandom(buf: *mut u8, len: usize, flags: std::ffi::c_uint) -> is
 		return forward(buf, len, flags);
 	};
 	let len = len.min(isize::MAX as usize);
-	// SAFETY: the caller guarantees `buf` holds `len` writable bytes, and `len` only shrank.
-	let out = unsafe { std::slice::from_raw_parts_mut(buf, len) };
-	for chunk in out.chunks_mut(8) {
+	// Written through the pointer, never as a `&mut [u8]`: the caller may pass uninitialized
+	// storage, as the `getrandom` crate's `fill_uninit` does.
+	for at in (0..len).step_by(8) {
 		let draw = splitmix(&mut state).to_le_bytes();
-		chunk.copy_from_slice(&draw[..chunk.len()]);
+		let count = (len - at).min(draw.len());
+		// SAFETY: the caller guarantees `buf` holds `len` writable bytes, and
+		// `at + count <= len`; `draw` is a local that cannot overlap it.
+		unsafe { std::ptr::copy_nonoverlapping(draw.as_ptr(), buf.add(at), count) };
 	}
 	DRAWS.set(Some(state));
 	len as isize
@@ -211,7 +211,21 @@ where
 			_ => panic!("kio::clock::sim::Replay::new runs on a libtest test thread, which is named after its test"),
 		};
 		if let Some(path) = std::env::var_os(CASE) {
-			run_case(Path::new(&path), Location::caller(), case);
+			let location = Location::caller();
+			// A case process exits rather than returning, or unwinding into the test, whose
+			// `should_panic` would pass a failed case. The message comes last, after any
+			// backtrace, so a failure's quoted log tail shows it.
+			let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_case(Path::new(&path), case)));
+			match ran {
+				Ok(()) => std::process::exit(0),
+				Err(panic) => {
+					eprintln!(
+						"kio::clock::sim::Replay: the case made at {location} panicked: {}",
+						message(&*panic)
+					);
+					std::process::exit(101)
+				}
+			}
 		}
 		Self {
 			test,
@@ -224,24 +238,21 @@ where
 	/// # Panics
 	///
 	/// When the case fails, printing a command that replays it, or when the two runs
-	/// differ, naming the first difference. Also when a process cannot start or its files
-	/// cannot be written or read.
+	/// differ, naming the first difference; either keeps the case's files. Also when a
+	/// process cannot start or its files cannot be written or read.
 	pub fn run(&self, seed: u64, input: &I) -> O {
-		static CASES: AtomicU64 = AtomicU64::new(0);
 		let config = Config::from_env();
-		let dir = std::env::temp_dir().join(format!(
-			"kio-sim-{}-{}",
-			std::process::id(),
-			CASES.fetch_add(1, Ordering::Relaxed)
-		));
-		// A failed case from an earlier process with the same id may have left its files.
-		let _ = std::fs::remove_dir_all(&dir);
-		std::fs::create_dir_all(&dir).unwrap_or_else(|err| panic!("create {}: {err}", dir.display()));
-		let case = dir.join("case.json");
+		let dir = tempfile::Builder::new()
+			.prefix("kio-sim-")
+			.tempdir()
+			.expect("create a kio::clock::sim::Replay directory");
+		let root = dir.path();
+		let case = root.join("case.json");
 		let json = serde_json::to_vec(input).expect("serialize a kio::clock::sim::Replay case");
 		write(&case, &json);
 
 		let exe = std::env::current_exe().expect("the test binary's path");
+		let cwd = std::env::current_dir().expect("the test's working directory");
 		let args = [
 			self.test.as_str(),
 			"--exact",
@@ -249,18 +260,22 @@ where
 			"--nocapture",
 			"--test-threads=1",
 		];
+		// Its own replica directory, so a hand replay takes the replicas' path without
+		// overwriting their files.
 		let command = format!(
-			"{CASE}={} {SEED}={seed}{config} {} {}",
-			case.display(),
-			exe.display(),
+			"cd {} && {CASE}={} {REPLICA}={} {SEED}={seed}{config} {} {}",
+			quote(&cwd),
+			quote(&case),
+			quote(&root.join("replay")),
+			quote(&exe),
 			args.join(" ")
 		);
 
 		let replicas: Vec<(PathBuf, std::process::Child)> = REPLICAS
 			.iter()
 			.map(|name| {
-				let out = dir.join(name);
-				std::fs::create_dir_all(&out).unwrap_or_else(|err| panic!("create {}: {err}", out.display()));
+				let out = root.join(name);
+				std::fs::create_dir(&out).unwrap_or_else(|err| panic!("create {}: {err}", out.display()));
 				let log = File::create(out.join("log")).expect("create a replica log");
 				let mut child = Command::new(&exe);
 				child
@@ -268,10 +283,10 @@ where
 					.env(CASE, &case)
 					.env(SEED, seed.to_string())
 					.env(REPLICA, &out)
+					.envs(config.vars())
 					.stdin(std::process::Stdio::null())
 					.stdout(log.try_clone().expect("clone a replica log"))
 					.stderr(log);
-				config.apply(&mut child);
 				let child = child
 					.spawn()
 					.unwrap_or_else(|err| panic!("start {}: {err}", exe.display()));
@@ -290,21 +305,22 @@ where
 			unreachable!("two replicas")
 		};
 		if let Some(difference) = diverge(a, b, [status.success(), other.success()]) {
+			let kept = dir.keep();
 			panic!(
-				"kio::clock::sim::Replay: two fresh-process runs of one case diverged {difference}; their logs and \
-				 traces are in {}; replay one with\n{command}",
-				dir.display()
+				"kio::clock::sim::Replay: two fresh-process runs of one case diverged {difference}; its files are kept \
+				 in {}; replay one with\n{command}",
+				kept.display()
 			);
 		}
 		if !status.success() {
-			let log = a.join("log");
-			let text = std::fs::read_to_string(&log).unwrap_or_default();
+			let text = std::fs::read_to_string(a.join("log")).unwrap_or_default();
 			let lines: Vec<&str> = text.lines().collect();
 			let tail = lines[lines.len().saturating_sub(LOG_TAIL)..].join("\n");
+			let kept = dir.keep();
 			panic!(
-				"kio::clock::sim::Replay: the case failed ({status}) the same way in both fresh-process runs; replay it \
-				 with\n{command}\nits log ({}) ends:\n{tail}",
-				log.display()
+				"kio::clock::sim::Replay: the case failed ({status}) the same way in both fresh-process runs; its \
+				 files are kept in {}; replay it with\n{command}\nreplica a's log ends:\n{tail}",
+				kept.display()
 			);
 		}
 		let output = a.join("output.json");
@@ -315,15 +331,12 @@ where
 			self.test
 		);
 		let output = read(&output);
-		let output = serde_json::from_slice(&output).unwrap_or_else(|err| {
+		serde_json::from_slice(&output).unwrap_or_else(|err| {
 			panic!(
 				"kio::clock::sim::Replay: read the case's output from {}: {err}",
 				a.display()
 			)
-		});
-		// Kept on failure, so the printed command can read the case.
-		let _ = std::fs::remove_dir_all(&dir);
-		output
+		})
 	}
 }
 
@@ -333,9 +346,9 @@ impl<I, O> fmt::Debug for Replay<I, O> {
 	}
 }
 
-/// Run the case in `path` on a fresh thread seeded from `KIO_SIM_SEED`, write its trace
-/// and output to `KIO_SIM_REPLICA` when that is set, and exit.
-fn run_case<I, O, C, F>(path: &Path, location: &'static Location<'static>, case: C) -> !
+/// Run the case in `path` on a fresh thread seeded from `KIO_SIM_SEED`, and write its trace
+/// and output to `KIO_SIM_REPLICA` when that is set.
+fn run_case<I, O, C, F>(path: &Path, case: C)
 where
 	C: FnOnce(I) -> F + Send + 'static,
 	F: IntoFuture<Output = O>,
@@ -350,6 +363,9 @@ where
 	};
 	let config = Config::from_env();
 	let replica = std::env::var_os(REPLICA).map(PathBuf::from);
+	if let Some(dir) = &replica {
+		std::fs::create_dir_all(dir).unwrap_or_else(|err| panic!("create {}: {err}", dir.display()));
+	}
 	let json = read(path);
 
 	// A thread seeded alike, whose first hash the case thread's must match.
@@ -375,8 +391,8 @@ where
 			// Deserialized here, so any map it builds draws from the seed too.
 			let input: I = serde_json::from_slice(&json).expect("deserialize a kio::clock::sim::Replay case");
 			let trace = replica.as_ref().map(|dir| Arc::new(Trace::create(&dir.join("trace"))));
-			let future = case(input);
-			let output = super::enter(seed, None, config, trace, future);
+			// Called inside the run, so a timer the case makes up front is a simulated one.
+			let output = super::enter(seed, None, config, trace, async move { case(input).await });
 			if let Some(dir) = &replica {
 				let output = serde_json::to_vec(&output).expect("serialize a kio::clock::sim::Replay output");
 				write(&dir.join("output.json"), &output);
@@ -384,14 +400,30 @@ where
 		})
 		.expect("spawn a case thread")
 		.join();
-	// Exits rather than unwinding into the test, whose `should_panic` would pass a failed
-	// case. The panic hook already printed the panic.
-	match ran {
-		Ok(()) => std::process::exit(0),
-		Err(_) => {
-			eprintln!("kio::clock::sim::Replay: the case made at {location} panicked");
-			std::process::exit(101)
-		}
+	if let Err(panic) = ran {
+		std::panic::resume_unwind(panic);
+	}
+}
+
+/// A panic's message, when it has one.
+fn message(panic: &(dyn std::any::Any + Send)) -> &str {
+	match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
+		(Some(message), _) => message,
+		(_, Some(message)) => message,
+		_ => "a panic without a message",
+	}
+}
+
+/// `arg` as one shell word.
+fn quote(arg: &Path) -> String {
+	let arg = arg.to_string_lossy();
+	let plain = !arg.is_empty()
+		&& arg
+			.bytes()
+			.all(|byte| byte.is_ascii_alphanumeric() || b"_-./:=,+@%".contains(&byte));
+	match plain {
+		true => arg.into_owned(),
+		false => format!("'{}'", arg.replace('\'', r"'\''")),
 	}
 }
 

@@ -15997,6 +15997,11 @@ rec {
             features = [ "union" ];
           }
           {
+            name = "tempfile";
+            packageId = "tempfile";
+            optional = true;
+          }
+          {
             name = "tokio";
             packageId = "tokio";
             optional = true;
@@ -16060,6 +16065,7 @@ rec {
             "dep:futures"
             "dep:serde"
             "dep:serde_json"
+            "dep:tempfile"
           ];
         };
         resolvedDefaultFeatures = [

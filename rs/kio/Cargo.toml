@@ -35,7 +35,8 @@ runtime = ["dep:tokio"]
 # The deterministic single-threaded executor, `#[kio::test]`, and per-task Ready
 # poll accounting. Meant for dev-dependencies, so production builds never compile it.
 # serde carries `sim::Replay`'s cases and outputs to the processes that run them.
-sim = ["async", "dep:futures", "dep:serde", "dep:serde_json"]
+# tempfile holds a case's files, kept when it fails.
+sim = ["async", "dep:futures", "dep:serde", "dep:serde_json", "dep:tempfile"]
 # `clock::Manual::install`: a clock that only a test moves, as one tokio runtime's
 # ambient clock. Meant for test builds, so production builds never compile it.
 manual = ["runtime"]
@@ -59,6 +60,7 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
 smallvec = { version = "1.15", features = ["union"] }
+tempfile = { workspace = true, optional = true }
 # The host timers, and the runtime handle that keeps a paused runtime's clock on its own origin.
 tokio = { workspace = true, features = ["rt", "time"], optional = true }
 
