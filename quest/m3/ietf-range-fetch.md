@@ -103,7 +103,7 @@ one-group refusal.
   cleanly with `NOT_SUPPORTED`.
 - Proxying a range also needs `ietf/subscriber.rs` to accept
   `FetchObject::EndOfRange`, which it now refuses. An answer built from the
-  cache follows [ietf-live-fetch-cap](/quest/m3/ietf-live-fetch-cap.md)'s
+  cache follows [ietf-live-fetch-cap](https://github.com/moq-dev/moq/pull/10816)'s
   live-group rule: implicit-`Largest` filters cap at `Largest Object` on origin
   and `lite` upstreams; explicit whole-group or past-edge ranges never cap an
   open live final group in place (on drafts 18/20/22 stop before it via
@@ -164,10 +164,6 @@ Public API: none. Wire: none (existing messages only).
 
 - [#8577](https://github.com/moq-dev/moq/issues/8577) - a Standalone FETCH that spans more than one group is refused
 - [#10611](https://github.com/moq-dev/moq/issues/10611) - a lite-07 range behind a moq-transport peer link gets `not found` for groups the origin holds
-
-## Required
-
-- [Cap live-group moq-transport FETCH at Largest Object](/quest/m3/ietf-live-fetch-cap.md) - settles the single-group live-group capping and `poll_settle` refusal rule before range proxying lifts the `moq-transport`-upstream refusal
 
 ## Related
 

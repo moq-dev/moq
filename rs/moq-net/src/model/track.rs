@@ -814,6 +814,8 @@ pub(crate) struct TrackState {
 	// The upstream publisher's Largest Object, retained even on a fetch-only copy, with the
 	// track's largest position once it was reported: anything received past that outdates it.
 	object_edge: Option<((u64, u64), Position)>,
+	// The immediate upstream speaks moq-transport, even if it sent no Track Properties.
+	moq_transport_upstream: bool,
 	// The narrowest budget any upstream subscription feeding this copy asked, `None` while none
 	// asked a live join: a group whose stream that upstream reset as too old may have been
 	// judged under it, so the verdict stands only for a reader no wider.
@@ -7084,11 +7086,22 @@ impl Producer {
 	/// session's wire reports where its publisher placed them (see [`Self::anchored`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn received(&self) {
-		if let Ok(mut state) = self.modify()
-			&& state.anchors == Anchors::Local
-		{
-			state.anchors = Anchors::Refused;
-			state.placing += 1;
+		self.received_from(false);
+	}
+
+	/// Mark a copy received over moq-transport before exposing it to readers.
+	#[cfg(feature = "async")]
+	pub(crate) fn received_moq_transport(&self) {
+		self.received_from(true);
+	}
+
+	fn received_from(&self, moq_transport: bool) {
+		if let Ok(mut state) = self.modify() {
+			state.moq_transport_upstream = moq_transport;
+			if state.anchors == Anchors::Local {
+				state.anchors = Anchors::Refused;
+				state.placing += 1;
+			}
 		}
 	}
 
@@ -9330,6 +9343,24 @@ impl Consumer {
 			return serving.reported_object();
 		}
 		self.with_state(|state| state?.read().object_edge())
+	}
+
+	/// The source's reported Largest in frame ordinals, independent of cached writes.
+	#[cfg(feature = "async")]
+	pub(crate) fn reported_frame(&self) -> Option<Position> {
+		if let Some(serving) = self.serving() {
+			return serving.reported_frame();
+		}
+		self.with_state(|state| state?.read().cache.reported_largest())
+	}
+
+	/// Whether the serving copy received this track directly over moq-transport.
+	#[cfg(feature = "async")]
+	pub(crate) fn is_moq_transport_upstream(&self) -> bool {
+		if let Some(serving) = self.serving() {
+			return serving.is_moq_transport_upstream();
+		}
+		self.with_state(|state| state.is_some_and(|state| state.read().moq_transport_upstream))
 	}
 
 	/// The newest group, when it is already cached: resolved synchronously, without
