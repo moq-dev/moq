@@ -262,9 +262,9 @@ checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
 
 [[package]]
 name = "arrayvec"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "as-raw-xcb-connection"
@@ -1081,9 +1081,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.11.3"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -2256,9 +2256,9 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "flagset"
@@ -2868,15 +2868,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "foldhash",
-]
-
-[[package]]
-name = "hashlink"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
-dependencies = [
- "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -3703,18 +3694,18 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.3.0"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb5d21350b4af052402f1d256dafe582fae3fdc39d4be8e25c74a170cb979011"
+checksum = "cee5d542b1b2616febac15d4b3ad9dace9345dfff4692fbee20726a2b35f9f3a"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-h265"
-version = "0.2.2"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03c996d6abd2e2db9545befc34487af885ec91f379fc06a5d9247319b425f736"
+checksum = "2a3d9bc674117663951da81f3f531fd5cb9a898a6df330f09b3a33b46c635ca3"
 dependencies = [
  "kodecs-h264",
  "thiserror 2.0.21",
@@ -3722,9 +3713,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-nvenc"
-version = "0.1.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f2b264a5daf7e17d86d977a427e0325e47cbc1bd0e733e7e6930bac51857a6f"
+checksum = "1835950e567f16308226664e785805ea74f3d53bc541bee3106d9a83ca2b2d74"
 dependencies = [
  "cudarc",
  "libloading 0.9.1",
@@ -3733,13 +3724,10 @@ dependencies = [
 
 [[package]]
 name = "kodecs-opus"
-version = "0.1.0"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77df65d783ee8e2e454688d07c033c1e2543e9c19b48546f8ca87d07cbe3b8eb"
+checksum = "ce47c603ec6b49c2dac0b0bfbf20f1b3cdcc9edf4edd3cc6aae28bba038a189e"
 dependencies = [
- "arrayref",
- "num-complex",
- "num-traits",
  "thiserror 2.0.21",
 ]
 
@@ -3758,9 +3746,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-v4l"
-version = "0.1.0"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b7b830dfe97beea2607af95e0e8d7cc109d5046d58067aa35797e1f22c6a353"
+checksum = "c80a554671812be1d732f5fa194b4d587b6409623e654e80b1ff8d731e79ddb1"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -3768,9 +3756,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.3.0"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41bc63c9b5b99e44f75a95b55decaf6dece0fe855a45dadc665fd9a17620a973"
+checksum = "ca703a0589d1e1a6841d484f2d2504ddada16e038db1b1894b67bd221b8b4158"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -4695,7 +4683,6 @@ dependencies = [
  "flate2",
  "futures",
  "hashbrown 0.17.2",
- "hashlink",
  "kio",
  "libc",
  "moq-net",

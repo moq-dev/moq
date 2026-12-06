@@ -2,11 +2,14 @@ The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 
 # Crates
 
-- A crate does one thing: component crates are `moq-<component>` (`hang` is the exception); binaries never carry a `-cli` suffix.
+- A crate does one thing: component crates are `moq-<component>` (`hang` is the exception).
 - `kuic` (our quinn fork) is the only QUIC stack we develop (also powers qmux and WebTransport). Don't add or deepen deps on `web-transport`, `noq`, or `quinn`.
 - `moq-cli` builds the `moq` binary and owns the CLI surface for gateway crates.
 - `moq-tokio` and `moq-uring` hold runtime plumbing only (dialing, reconnect loops); shared logic belongs in `moq-net`.
 - A change spanning another repository (such as moq-dev/kodecs) lands there first; then this workspace bumps to the published version. `just check` rejects any tracked `[patch]` or `.cargo/config.toml` `paths` override; check an unpublished change with an untracked `cargo --config 'patch.crates-io.<crate>.path="..."'`.
+- `kio` is published on its own and used outside moq. Keep `kio` free of MoQ assumptions: no MoQ names, epochs, or protocol rules. Those live in `moq-net`.
+- In `kio`, every `unsafe` block states its safety invariant inline and has tests exercising the ordering or lifetime rule it relies on.
+- `kio`'s `src/log.rs` and `moq-net`'s `src/model/time.rs` and `src/lite/group.rs` carry Verus proofs that only nightly checks: read `rs/kio/verify/README.md` and `rs/moq-net/verify-verus/README.md` before editing them.
 
 # Producer / Consumer & Async (`kio`)
 
