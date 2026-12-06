@@ -65,8 +65,8 @@ verbatim with its own runtime identifiers, followed by the `(Written by
 <model> with <effort>)` line. Cite only logs and behavior; no source code.
 
 Decided 2026-10-22 (maintainer): narrowed to hosted jobs. Since
-[#6040](https://github.com/moq-dev/moq/pull/6040) the merge queue runs on the
-self-hosted `public` runners with mbx's local store, so it neither reads
+[#6040](https://github.com/moq-dev/moq/pull/6040) the merge queue runs on a
+self-hosted runner with mbx's local store, so it neither reads
 nor writes the bucket.
 
 How mbx reuses a previous Nightly: it names a Cargo build's prediction

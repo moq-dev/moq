@@ -164,8 +164,8 @@ token (a `release` group's API diff lists release assets with it), and read-only
 (`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). The
 `public` runner group admits only allowlisted workflows (kixel-ai/dotfiles
 `nixos/modules/ci-public-workflows.nix`), this repository's `queue-build.yml`
-at `refs/heads/main` among them, so no other workflow, a fork's included,
-reaches them. The `main` and `release`
+at `refs/heads/main` among them, so no workflow outside that list, a fork's
+included, reaches them. The `main` and `release`
 rulesets require the `Merge queue / CI` context, the build's own (which
 `queue-pr.yml` reports skipped on PRs), and the merge queue, so only the queue
 (or the administrator bypass) lands on either branch. A `release` group runs

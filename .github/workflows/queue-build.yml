@@ -3,8 +3,8 @@ name: Queue build
 # The merge queue's build of a group, on moq-dev's self-hosted `public`
 # runners. Only queue.yml calls it, at main: the `public` runner group admits
 # only allowlisted workflows, this one at refs/heads/main among them
-# (kixel-ai/dotfiles nixos/modules/ci-public-workflows.nix), so no other
-# workflow can reach the runners, an approved fork run's included, and a PR's
+# (kixel-ai/dotfiles nixos/modules/ci-public-workflows.nix), so no workflow
+# outside that list can reach the runners, an approved fork run's included, and a PR's
 # edit to this file runs only after it lands.
 #
 # main's copy runs against every group's tree, and its local action comes from

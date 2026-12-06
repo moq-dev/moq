@@ -19,7 +19,7 @@ assert.equal(
 
 // Queue is the one merge group build: the main and release rulesets require the
 // `Merge queue / CI` context, which queue-pr.yml reports (skipped) on their PRs and the build below
-// reports from the merge queue, on the host's runner, without secrets.
+// reports from the merge queue, on a `public` runner, without secrets.
 const queue = await workflow("queue");
 // Inside the call, github.workflow is this name, which rust-cache's self-hosted guard requires.
 assert.equal(queue.name, "Queue");
@@ -102,8 +102,8 @@ try {
 	rmSync(dispatchStub, { recursive: true, force: true });
 }
 
-// queue-build.yml is the build queue.yml calls at main, the one workflow the
-// `public` runner group admits. Only that call runs it, and it builds
+// queue-build.yml is the build queue.yml calls at main, the workflow the
+// `public` runner group admits for this repository. Only that call runs it, and it builds
 // only in the merge queue, on a `public` runner, read-only and without secrets.
 assert.deepEqual(Object.keys(build.on), ["workflow_call"]);
 assert.deepEqual(build.permissions, { contents: "read" });
