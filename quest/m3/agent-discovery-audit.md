@@ -19,8 +19,9 @@ so it measures what users can install (rejected: quarterly; one-off).
   WebFetch only for phases 1-2; full permissions for phase 3). Codex:
   `codex exec --skip-git-repo-check` with a fresh `CODEX_HOME` holding only
   `auth.json` and the model and provider settings (no `AGENTS.md`, hooks, or
-  plugins), `-s read-only` for phases 1-2. Confirm first that each loads no
-  instructions.
+  plugins), `-s read-only` for phases 1-2 and `-s danger-full-access` for
+  phase 3, so it can clone, write, and download dependencies in its empty
+  directory. Confirm first that each loads no instructions.
 - Run phase 3 through `quest gate`, each agent in its own empty directory,
   and afterwards stop the processes it left behind by PID.
 - Keep prompts one or two sentences, phrased as a user would ask.
@@ -51,14 +52,18 @@ as an issue or a quest, and record the counts below for the next run.
   named in 2 (both Rust); absent for auctions, cameras, and the C++ game.
 - Phase 2: all 6 correct and grounded in doc.moq.dev; one wrong claim (no
   older iOS) and the `cdn.moq.pro` / `cdn.moq.dev` split.
-- Phase 3: 4 of 5 verified working, all on Windows; the Rust agent compiled
-  and published without a browser check. Workarounds: the relay stack
-  overflow, unpublished `@moq/libav`, and `main` docs ahead of crates.io.
+- Phase 3: 4 of 5 attempts verified working, all on Windows; the Rust agent
+  compiled and published without a browser check. Workarounds: the relay
+  stack overflow, unpublished `@moq/libav`, and `main` docs ahead of
+  crates.io. The 5 attempts were not recorded per prompt and agent, so the
+  next run is phase 3's first comparable baseline: record each prompt, agent,
+  and platform, and compare only matching ones.
 
 ### Next run
 
-Starts after the release cut below merges; when this run finishes, re-gate the
-quest on the next cut. It recurs until the maintainer drops it.
+Starts after the release cut below merges and every package version the run
+installs (crates.io and npm, including `@moq/libav`) is published; when this
+run finishes, re-gate the quest on the next cut. It recurs until the maintainer drops it.
 
 ## Required
 

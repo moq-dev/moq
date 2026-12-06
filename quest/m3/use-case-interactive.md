@@ -12,8 +12,10 @@ asked about live auctions or betting finds MoQ.
   for a live auction prompt, recommending managed WebRTC.
 - Decided 2026-12-04 (maintainer, `/quest-plan`), with the comparison and IP
   camera pages.
-- Cover what ships: a shared latency target across viewers, the viewer
-  choosing its buffer, bids and auction state on data tracks over the same
+- Cover what ships: each viewer buffering to a latency target (the target
+  bounds each viewer's delay but does not synchronize viewers, so the app
+  coordinates shared moments and bid deadlines), the viewer choosing its
+  buffer, bids and auction state on data tracks over the same
   session (or beside it), relay fan-out, and the WebSocket fallback's effect
   on fairness. Follow `doc/AGENTS.md`, and match the existing pages' shape
   (`doc/concept/use-case/distribution.md`).

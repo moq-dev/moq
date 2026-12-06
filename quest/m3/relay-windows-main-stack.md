@@ -20,10 +20,11 @@ changing relay behavior.
   [moq-dev/moq#10563](https://github.com/moq-dev/moq/pull/10563): follow its
   approach (decided there: box, don't raise the stack) and its regression test,
   `rs/moq-cli/tests/integration/stack.rs`.
-- `#[tokio::main]` polls `Relay::load(config).await?.run()` on the main thread
-  (`rs/moq-relay/src/main.rs`), so find which per-session future runs inline on
-  it rather than on a worker. Measure with `size_of_val` / `clippy::large_futures`
-  and box at the oversized boundaries.
+- The relay's own 1 MiB test, `rs/moq-relay/tests/integration/stack.rs`,
+  stops at readiness, so it misses the overflow. Extend it to connect a
+  publisher (and a subscriber) before shutdown, reproduce the overflow there,
+  and let the failing frame decide what to box. Measure with `size_of_val` /
+  `clippy::large_futures` and box at the oversized boundaries.
 - Verify on Windows with the `just dev` demo path: relay, `just pub bbb`, and a
   browser watch page, on a debug build.
 

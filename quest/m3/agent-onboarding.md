@@ -21,13 +21,16 @@ also trimming the whole root `AGENTS.md`; leaving `AGENTS.md` unchanged).
 
 - `AGENTS.md`, first line: "Using MoQ in your own project? Follow
   `skills/moq/SKILL.md`; the rest is for contributors."
-- `AGENTS.md`, last line: prefix the quest line with "Contributors:".
+- `AGENTS.md`, the `Quests:` line: prefix it with "Contributors:".
 - `skills/moq/SKILL.md`: one line saying docs on `main` may describe
-  unreleased API, and that doc.moq.dev and docs.rs match published versions.
-- `doc/setup/dev.md`: replace the `taskkill /IM` block with stopping the
-  relay by PID (for example `Get-Process moq-relay | Where-Object Path -like
-  "$PWD\*"` or the PID the dev recipe prints), so only this checkout's
-  processes stop.
+  unreleased API, so use the references for the installed version (the
+  matching docs.rs version for a pinned crate, the installed npm package's
+  types and README).
+- `doc/setup/dev.md`: replace the `taskkill /IM` block, which stops every
+  session's relay on the host, with stopping the demo from its own console
+  (Ctrl+C), or else stopping only this checkout's `moq-relay.exe` and
+  `moq.exe` from PowerShell at the checkout root (for example `Get-Process
+  moq-relay, moq | Where-Object Path -like "$PWD\target\*" | Stop-Process`).
 
 Public API: none. Wire: none.
 
