@@ -154,9 +154,11 @@ fix $BASE="":
 oss-scanner *args:
     sh/oss-scanner.sh "$@"
 
-# Set every eligible package to one minor at a release cut; omit to check.
-version TARGET="":
-    python3 sh/version.py {{ if TARGET == "" { "" } else { quote(TARGET) } }}
+# Check versions; `just version 0.22.0` sets every eligible package's minor at a cut, and
+# `just version --group kuic 0.2.0` a Rust version group's.
+[positional-arguments]
+version *args:
+    python3 sh/version.py "$@"
 
 # Delete this checkout's build artifacts and caches; `all` includes agent worktrees.
 clean SCOPE="here":
