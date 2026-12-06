@@ -12,7 +12,7 @@ WORKSPACE=$(cd "$DIR/../.." && pwd)
 # budgets from earlier runs build nothing.
 for arg in "$@"; do
     case "$arg" in
-    --list | --prepare | --prepare=* | --probe | --measure) exec python3 "$DIR/run.py" "$@" ;;
+        --list | --prepare | --prepare=* | --probe | --measure) exec python3 "$DIR/run.py" "$@" ;;
     esac
 done
 

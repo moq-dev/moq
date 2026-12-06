@@ -381,7 +381,8 @@ def measure(summaries, host):
     for row, measured in nights.items():
         rows[row] = analyze.budget(measured)
     budgets["hosts"][host] = dict(sorted(rows.items()))
-    BUDGETS.write_text(json.dumps(budgets, indent=2) + "\n")
+    # Tabs, as the repository formatter writes JSON.
+    BUDGETS.write_text(json.dumps(budgets, indent="\t") + "\n")
     print(f"set {len(nights)} budgets for {host} from {len(summaries)} runs")
 
 

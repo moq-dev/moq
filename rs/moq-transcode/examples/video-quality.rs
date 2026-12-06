@@ -254,7 +254,8 @@ impl EncodeRun {
 				bytes: packet.payload.len(),
 				keyframe: packet.keyframe,
 			});
-			self.decoder.decode(&packet.payload, packet.timestamp, packet.keyframe)?;
+			self.decoder
+				.decode(&packet.payload, packet.timestamp, packet.keyframe)?;
 			while let Some(frame) = self.decoder.receive()? {
 				self.emit(frame)?;
 			}
@@ -324,10 +325,10 @@ async fn read_track(
 	let wire = moq_mux::catalog::hang::Wire::try_from(&rendition)?;
 	let mut decoder = decode::Sink::open(&rendition, &software()).await?;
 	let mut writer = y4m::Writer::create(&path, size, rate)?;
-	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-		moq_net::track::Start::Oldest,
-	)
-	.with_order(moq_net::track::Order::Ascending)]);
+	let subscription = moq_net::track::Subscription::default()
+		.with_ranges([
+			moq_net::track::Range::from(moq_net::track::Start::Oldest).with_order(moq_net::track::Order::Ascending)
+		]);
 	let mut subscriber = track.subscribe(subscription).await.context("subscribing")?;
 
 	let mut coded = Vec::new();
@@ -380,7 +381,6 @@ async fn read_track(
 			write(picture, &mut decoded)?;
 		}
 	}
-	drop(write);
 	writer.finish()?;
 	Ok(Read { size, coded, decoded })
 }
@@ -392,10 +392,16 @@ async fn renditions(
 	let track = broadcast.track(hang::Catalog::DEFAULT_NAME)?;
 	let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
 	loop {
-		let snapshot = catalogs.next().await?.context("the catalog ended before naming any video")?;
+		let snapshot = catalogs
+			.next()
+			.await?
+			.context("the catalog ended before naming any video")?;
 		let video = &snapshot.value.video.renditions;
 		if !video.is_empty() {
-			return Ok(video.iter().map(|(name, config)| (name.clone(), config.clone())).collect());
+			return Ok(video
+				.iter()
+				.map(|(name, config)| (name.clone(), config.clone()))
+				.collect());
 		}
 	}
 }
@@ -429,7 +435,11 @@ async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
 
 	let source_consumer = broadcast.consume();
 	let mut tracks = renditions(&source_consumer).await.context("the source catalog")?;
-	anyhow::ensure!(tracks.len() == 1, "the source catalog names {} renditions", tracks.len());
+	anyhow::ensure!(
+		tracks.len() == 1,
+		"the source catalog names {} renditions",
+		tracks.len()
+	);
 	let (_, source_rendition) = tracks.remove(0);
 
 	let mut rungs = renditions(&derived).await.context("the derived catalog")?;
@@ -485,7 +495,10 @@ async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
 		}
 		let timestamp = moq_net::Timestamp::from_micros(micros(next, rate))?;
 		producer
-			.write(moq_video::Frame::new(timestamp, Surface::I420(I420::new(size, picture)?)))
+			.write(moq_video::Frame::new(
+				timestamp,
+				Surface::I420(I420::new(size, picture)?),
+			))
 			.await?;
 		next += 1;
 	}
@@ -521,11 +534,7 @@ async fn run_transcode(args: Transcode) -> anyhow::Result<()> {
 		.iter()
 		.map(|label| {
 			let wanted: BTreeSet<u64> = reads[*label].decoded.iter().copied().collect();
-			let writer = y4m::Writer::create(
-				&args.output.join(format!("{label}.reference.y4m")),
-				source.size,
-				rate,
-			)?;
+			let writer = y4m::Writer::create(&args.output.join(format!("{label}.reference.y4m")), source.size, rate)?;
 			Ok((wanted, writer))
 		})
 		.collect::<anyhow::Result<Vec<_>>>()?;
