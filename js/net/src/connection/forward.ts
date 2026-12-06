@@ -15,10 +15,6 @@ import { after } from "../util/timer.ts";
 import { type RequestSlot, wireOf } from "../wire.ts";
 import type { Session } from "./session.ts";
 
-/** Why a connection refuses the removed `discovery` option rather than ignoring it. */
-export const DISCOVERY_REMOVED =
-	"the discovery option is removed: a session asks only about watched prefixes and turns blind if the relay refuses";
-
 /** How long an announce request outlives its last watcher, so a watcher torn down and rebuilt reuses it. */
 const LINGER = Duration.millis(2000);
 

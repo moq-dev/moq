@@ -15,16 +15,16 @@ export type Presentation = { url: URL } & Via;
 
 type Via =
 	/** No token yet. */
-	| { via: "none"; connection?: undefined; setup?: undefined }
+	| { via: "none"; connection?: undefined }
 	/** The URL's own `jwt`, a per-peer credential, so every token rides AUTH. */
-	| { via: "peer"; connection: string; setup?: undefined }
+	| { via: "peer"; connection: string }
 	/**
 	 * The URL's `auth` parameter, even before any token: the relay takes no token of its own, so
 	 * the first token's replacements wait for the next dial instead of riding AUTH.
 	 */
-	| { via: "auth"; connection?: string; setup?: undefined }
+	| { via: "auth"; connection?: string }
 	/** SETUP, and the URL's `jwt` too when an offered version has no SETUP token. */
-	| { via: "setup"; setup: string; connection?: undefined };
+	| { via: "setup"; setup: string };
 
 /** The credential `presented` gives the connection, from the URL or SETUP. */
 function connectionOf(presented: Presentation): string | undefined {

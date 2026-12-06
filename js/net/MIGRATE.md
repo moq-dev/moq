@@ -24,6 +24,10 @@ A helper typed `Omit<ConnectProps, "url">` merges the two branches; omit per bra
 
 SHA-256 was its only value, so `serverCertificateHashes` entries are just `{ value }`. Delete `algorithm: "sha-256"`.
 
+### Options removed in 0.22 are no longer rejected
+
+`discovery`, `webtransport.protocols`, and `websocket.protocols` stopped throwing a `TypeError` and are now ignored like any other unknown key. TypeScript still rejects them; plain JavaScript callers should finish the 0.22 migration below first.
+
 ## 0.4 -> 0.22
 
 ### One `Origin.Route` handle owns what you publish ([#7806](https://github.com/moq-dev/moq/pull/7806), [#8292](https://github.com/moq-dev/moq/pull/8292))

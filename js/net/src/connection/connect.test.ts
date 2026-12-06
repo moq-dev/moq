@@ -499,12 +499,6 @@ test("versions reject empty, duplicate, unsupported and ALPN spellings", async (
 	}
 });
 
-test("the removed per-transport protocols fail loudly", async () => {
-	for (const props of [{ webtransport: { protocols: [ALPN_06] } }, { websocket: { protocols: [ALPN_06] } }]) {
-		await expect(connect(url, props as Options)).rejects.toThrow("protocols was removed");
-	}
-});
-
 test("a supplied transport takes none of the dial's options", () => {
 	const transport = {} as WebTransport;
 	const props: ConnectProps[] = [

@@ -9,7 +9,7 @@ import { Stream } from "../stream.ts";
 import { untilAborted } from "../util/abort.ts";
 import { after } from "../util/timer.ts";
 import { acceptable } from "./connect.ts";
-import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
+import { forwardAnnounced } from "./forward.ts";
 import { checkCost, connectTimeout, handsOff, link, pinned, type SessionProps } from "./handshake.ts";
 import * as Liveness from "./liveness.ts";
 import type { Session } from "./session.ts";
@@ -61,7 +61,6 @@ export interface AcceptProps {
  * @returns A promise that resolves to an established session
  */
 export async function accept({ transport, url, ...props }: AcceptProps): Promise<Session> {
-	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	props.signal?.throwIfAborted();
 	checkCost(props.cost);
 	const limit = connectTimeout(props.timeout);

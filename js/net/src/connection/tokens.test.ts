@@ -16,15 +16,14 @@ const URL_CARRIED = { setupToken: false };
 test("versions with a SETUP token keep the credential out of the URL", () => {
 	const dial = credential(URL_, ["a", "b"], SETUP);
 	expect(dial.url.href).toBe(URL_.href);
-	expect(dial.via).toBe("setup");
-	expect(dial.setup).toBe("a");
+	expect(dial).toMatchObject({ via: "setup", setup: "a" });
 	expect(extra(dial, ["a", "b", "b"])).toEqual(["b"]);
 });
 
 test("an older offered version puts the credential in the URL too", () => {
 	const dial = credential(new URL("https://relay.example.com/room?x=1"), ["a b"], URL_CARRIED);
 	expect(dial.url.href).toBe("https://relay.example.com/room?x=1&jwt=a+b");
-	expect(dial.setup).toBe("a b");
+	expect(dial).toMatchObject({ via: "setup", setup: "a b" });
 	expect(extra(dial, ["a b"])).toEqual([]);
 });
 
@@ -33,7 +32,6 @@ test("a URL credential sends every other token on AUTH", () => {
 	const dial = credential(url, ["a", "peer"], URL_CARRIED);
 	expect(dial.url.href).toBe(url.href);
 	expect(dial.via).toBe("peer");
-	expect(dial.setup).toBeUndefined();
 	expect(extra(dial, ["a", "peer"])).toEqual(["a"]);
 });
 
@@ -41,7 +39,7 @@ test("a WebSocket fallback presents the credential its own URL decides", () => {
 	const ws = new URL("wss://ws.example.com/room");
 	// Its own `jwt` is its connection credential, so the configured token rides AUTH, not SETUP.
 	const own = fallback(URL_, new URL("wss://ws.example.com/room?jwt=b"), ["a"], SETUP);
-	expect(own.setup).toBeUndefined();
+	expect(own.via).toBe("peer");
 	expect(extra(own, ["a"])).toEqual(["a"]);
 	// Without one it inherits the primary URL's, or else takes the configured tokens.
 	expect(fallback(new URL("https://relay.example.com/room?jwt=p"), ws, ["a"], SETUP).url.href).toBe(
@@ -49,7 +47,7 @@ test("a WebSocket fallback presents the credential its own URL decides", () => {
 	);
 	const configured = fallback(URL_, ws, ["a"], URL_CARRIED);
 	expect(configured.url.href).toBe(`${ws.href}?jwt=a`);
-	expect(configured.setup).toBe("a");
+	expect(configured).toMatchObject({ via: "setup", setup: "a" });
 });
 
 test("the auth parameter carries the first token alone, in place of SETUP and jwt", () => {
@@ -58,9 +56,7 @@ test("the auth parameter carries the first token alone, in place of SETUP and jw
 	const dial = credential(url, ["a b", "c"], carrier);
 	// Replaced, not repeated, and never also in SETUP.
 	expect(dial.url.href).toBe("https://relay.example.com/room?x=1&auth=a+b");
-	expect(dial.via).toBe("auth");
-	expect(dial.setup).toBeUndefined();
-	expect(dial.connection).toBe("a b");
+	expect(dial).toMatchObject({ via: "auth", connection: "a b" });
 	expect(extra(dial, ["a b", "c"])).toEqual(["c"]);
 	// A replacement for it waits for the next dial: the relay takes no token of its own kind.
 	expect(extra(dial, ["next", "c"])).toEqual(["c"]);
@@ -70,10 +66,10 @@ test("the auth parameter carries the first token alone, in place of SETUP and jw
 	// A URL's own jwt still decides, and the WebSocket fallback follows the same carrier.
 	const peer = credential(new URL("https://relay.example.com/room?jwt=peer"), ["a"], carrier);
 	expect(peer.url.searchParams.get("auth")).toBeNull();
-	expect(peer.connection).toBe("peer");
+	expect(peer).toMatchObject({ via: "peer", connection: "peer" });
 	const ws = fallback(URL_, new URL("wss://ws.example.com/room"), ["a"], carrier);
 	expect(ws.url.href).toBe("wss://ws.example.com/room?auth=a");
-	expect(ws.setup).toBeUndefined();
+	expect(ws).toMatchObject({ via: "auth", connection: "a" });
 });
 
 test("with no token yet, the auth parameter still keeps a later first token off AUTH", () => {

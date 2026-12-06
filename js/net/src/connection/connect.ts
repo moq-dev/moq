@@ -14,7 +14,7 @@ import * as Hex from "../util/hex.ts";
 import { after } from "../util/timer.ts";
 import { webTransportDialed } from "./browser.ts";
 import { parse, show } from "./endpoint.ts";
-import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
+import { forwardAnnounced } from "./forward.ts";
 import { checkCost, connectTimeout, handsOff, link, pinned, type SessionProps, VERSIONS } from "./handshake.ts";
 import * as Liveness from "./liveness.ts";
 import type { Session } from "./session.ts";
@@ -189,10 +189,6 @@ export function normalizeVersions(props?: {
 	webtransport?: WebTransportProps;
 	websocket?: WebSocketProps;
 }): string[] | undefined {
-	if (props?.webtransport && "protocols" in props.webtransport)
-		throw new TypeError("webtransport.protocols was removed; set versions instead");
-	if (props?.websocket && "protocols" in props.websocket)
-		throw new TypeError("websocket.protocols was removed; set versions instead");
 	for (const key of ["maxStreams", "receiveWindow", "streamReceiveWindow"] as const) {
 		const value = props?.websocket?.[key];
 		if (value !== undefined && !(Number.isSafeInteger(value) && value > 0))
@@ -383,7 +379,6 @@ export function connect(props: ConnectProps): Promise<Session> {
  * @internal
  */
 export async function establish({ url, ...props }: ConnectProps, reached?: Reached): Promise<Session> {
-	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	const offered = offer(normalizeVersions(props));
 	const signal = props.signal ?? NEVER_ABORTED;
 	if (signal.aborted) reached?.transport.close();
@@ -503,7 +498,7 @@ async function connectInner(
 		publish: props.publish,
 		handle: props.auth,
 		client: true,
-		token: presented.setup === undefined ? undefined : new TextEncoder().encode(presented.setup),
+		token: presented.via === "setup" ? new TextEncoder().encode(presented.setup) : undefined,
 		implementation: props.implementation ?? IMPLEMENTATION,
 		probeTarget: props.viewers?.target,
 		...link(props),

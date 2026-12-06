@@ -29,7 +29,6 @@ import {
 	type WebTransportProps as WebTransportPropsType,
 } from "./connect.ts";
 import { Dials as DialsClass, type Dial as DialType } from "./dials.ts";
-import { DISCOVERY_REMOVED } from "./forward.ts";
 import type { Goaway as GoawayType, Handover as HandoverType, Redirect as RedirectType } from "./goaway.ts";
 import type { Liveness as LivenessType } from "./liveness.ts";
 import { type Backoff as BackoffType, pumpAnnounced, Reload, type ReloadStatus } from "./reload.ts";
@@ -555,7 +554,6 @@ function offered(versions: readonly string[] | undefined): string[] | undefined 
 /** Throw if `props` cannot be honored, rather than silently dropping them; otherwise whether they need a private loop. */
 function refuse(props?: ConnectionProps): boolean {
 	if (!props) return false;
-	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
 	if (props.transport) throw new Error("a supplied transport cannot reconnect; call Connection.connect() instead");
 	if (props.signal) throw new Error("a Connection owns its abort signal; do not pass one");
 
