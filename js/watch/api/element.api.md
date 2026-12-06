@@ -35,7 +35,7 @@ export class MoqSync extends HTMLElement {
 
 export default class extends HTMLElement {
 	constructor();
-	attributeChangedCallback(name: "delay" | "lookahead" | "stretch" | "url" | "echo" | "name" | "follow" | "volume" | "muted" | "paused" | "backend" | "visible" | "versions" | "video-priority" | "audio-priority" | "catalog-format" | "captions", oldValue: string | null, newValue: string | null): void;
+	attributeChangedCallback(name: "delay" | "url" | "lookahead" | "stretch" | "echo" | "name" | "follow" | "volume" | "muted" | "paused" | "backend" | "visible" | "versions" | "video-priority" | "audio-priority" | "catalog-format" | "captions", oldValue: string | null, newValue: string | null): void;
 	readonly audio: Audio.Decoder;
 	get audioPriority(): number;
 	set audioPriority(value: number);

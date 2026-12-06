@@ -12,6 +12,7 @@ import { AudioRingBuffer } from "../audio/ring-buffer.ts";
 import type { Broadcast } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
 import { type Delay, Sync, Track } from "../sync.ts";
+import { Timeline } from "../timeline.ts";
 import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { Decoder } from "./decoder.ts";
@@ -250,7 +251,16 @@ async function guardedPlayback(
 		initial,
 		feeds,
 		priority,
-	}: { fields?: Partial<Catalog.VideoConfig>; initial?: Delay; feeds?: Feeds; priority?: Signal<number> } = {},
+		timeline,
+		clock,
+	}: {
+		fields?: Partial<Catalog.VideoConfig>;
+		initial?: Delay;
+		feeds?: Feeds;
+		priority?: Signal<number>;
+		timeline?: Timeline;
+		clock?: Catalog.Clock;
+	} = {},
 ) {
 	// Load the optional container before the fixture drains only reactive microtasks.
 	if (kind === "cmaf") await import("@moq/hang/cmaf");
@@ -383,7 +393,7 @@ async function guardedPlayback(
 	};
 	const source = new Source({ broadcast });
 	const delay = new Signal<Delay>(initial ?? (lookahead ? Duration.millis(100) : "instant"));
-	const sync = new Sync({ delay, lookahead: Duration.millis(lookahead) });
+	const sync = new Sync({ delay, lookahead: Duration.millis(lookahead), timeline, clock });
 	const enabled = new Signal(true);
 	// Published before the decoder subscribes, since a broadcast with no request handler refuses
 	// an unknown track.
@@ -1915,3 +1925,59 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		}
 	});
 }
+
+describe("Decoder in a group", () => {
+	// A tile 3 s ahead of the group's slowest member waits that long for it: its frames wait encoded,
+	// and only those within its own target of their turn are decoded.
+	it("holds a tile's wait for a slower one encoded, not as decoded pictures", async () => {
+		const clock = manualAt(1000);
+		const group = new Timeline();
+		const zero = { wall: Catalog.u53(0), timescale: 1_000_000 };
+		const slow = new Sync({ timeline: group, clock: zero });
+		const behind = slow.track({ target: new Signal<Duration | undefined>(Duration.millis(20)), video: true });
+		const feeds = new Feeds();
+		const playback = await guardedPlayback("legacy", [], [], false, 0, {
+			initial: "auto",
+			feeds,
+			timeline: group,
+			clock: zero,
+		});
+		// Decoded pictures still alive: those parked until their turn, plus the one on screen and its copy.
+		const held = () => playback.pictures.filter((picture) => !picture.closed).length;
+		const shown = new Set<number>();
+		const unsubscribe = playback.decoder.out.timestamp.subscribe((timestamp) => {
+			if (timestamp !== undefined) shown.add(timestamp.asMillis());
+		});
+		try {
+			let most = 0;
+			const sent: number[] = [];
+			// Six seconds at 30 fps, a keyframe each second: the slow member receives each capture 3 s
+			// after the tile does.
+			for (let i = 0; i < 180; i++) {
+				const ms = Math.round((i * 1000) / 30);
+				feeds.push(0, sample(BigInt(Math.floor(i / 30)), (ms + 3000) * 1000, i % 30 === 0));
+				sent.push(ms + 3000);
+				behind.received(Duration.millis(ms));
+				await clock.advance(1000 / 30);
+				most = Math.max(most, held());
+			}
+			expect(playback.sync.out.timeline.peek()).toEqual({ kind: "joined" });
+			expect(playback.sync.out.delay.peek().asMillis()).toBeGreaterThan(2900);
+			// It plays on: past its first picture by the 3 s it waited less the 6 s it received.
+			expect(playback.decoder.out.timestamp.peek()?.asMillis()).toBeGreaterThan(5500);
+			// About its own target's worth of frames, not the ~90 of the 3 s it waits.
+			expect(most).toBeLessThan(15);
+			// Every frame from its first picture on presented in turn: decoding later drops none.
+			const last = Math.max(...shown);
+			expect([...shown].sort((a, b) => a - b)).toEqual(
+				sent.filter((ms) => ms >= Math.min(...shown) && ms <= last),
+			);
+		} finally {
+			unsubscribe();
+			playback.close();
+			slow.close();
+			group.close();
+			clock.installed.close();
+		}
+	});
+});

@@ -571,10 +571,30 @@ export class Clock {
 		}
 	}
 
+	// In step with a timeline, hold a frame at `timestamp` encoded until it sits within the need of its
+	// turn: a member waiting seconds for a slower one then holds no more decoded pictures than it would
+	// alone at its own delay. Resolves at once alone, where nothing arrives further ahead than the need.
+	// Never drops a frame: whether it presents is `wait()`'s call once decoded, and a frame whose
+	// timeline ended meanwhile goes on at once, for `wait()` to drop.
+	async ready(part: Part, timestamp: Duration, signal?: AbortSignal): Promise<void> {
+		const epoch = this.epoch.peek();
+		const own = part.epoch.peek();
+		for (;;) {
+			if (this.closed.peek() || signal?.aborted) return;
+			if (this.epoch.peek() !== epoch || part.epoch.peek() !== own) return;
+			const lock = this.lock();
+			if (lock === undefined) return;
+			const sleep = lock + timestamp.asMillis() - this.need.peek().asMillis() - wall();
+			if (sleep < 5) return;
+			// A rising need releases it sooner; the verdict carries any move of the lock.
+			await this.sleep(part, sleep, signal, [this.need]);
+		}
+	}
+
 	// Sleeps for `ms`, or wakes early once anything the sleep was computed from changes or `signal`
 	// aborts. Releases every listener either way: frames sleep once each, so a listener left on a
 	// signal that never changes would pile up for the life of the player.
-	sleep(part: Part, ms: number | undefined, signal?: AbortSignal): Promise<void> {
+	sleep(part: Part, ms: number | undefined, signal?: AbortSignal, also: Getter<unknown>[] = []): Promise<void> {
 		return new Promise((resolve) => {
 			const timer = new AbortController();
 			const wake = () => {
@@ -590,6 +610,7 @@ export class Clock {
 				this.lock() === undefined ? [this.out.delay.changed(wake), this.out.reference.changed(wake)] : [];
 			const disposes = [
 				...paced,
+				...also.map((getter) => getter.changed(wake)),
 				this.in.delay.changed(wake),
 				this.verdict.changed(wake),
 				this.epoch.changed(wake),
@@ -642,6 +663,15 @@ export class Track {
 	 */
 	wait(timestamp: Duration, signal?: AbortSignal): Promise<boolean> {
 		return this.#clock.wait(this.#part, timestamp, signal);
+	}
+
+	/**
+	 * Resolve once a frame at `timestamp` may be decoded: at once alone, and in step with a timeline
+	 * once it sits within this player's own delay of its turn, so the gap to a slower member is held
+	 * encoded. Never drops it; {@link Track.wait} decides that once it is decoded.
+	 */
+	ready(timestamp: Duration, signal?: AbortSignal): Promise<void> {
+		return this.#clock.ready(this.#part, timestamp, signal);
 	}
 
 	/**

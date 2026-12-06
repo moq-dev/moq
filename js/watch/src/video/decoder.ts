@@ -875,6 +875,7 @@ class Rendition {
 				previous = frame.timestamp;
 
 				latest = next.group;
+				if (!(await this.#ready(effect, decoder, frame))) break;
 				this.#resetAtKeyframe(decoder, frame);
 				this.#submit(decoder, frame);
 				if (!this.sync.playing.peek()) await this.#waitStartup(effect, frame.timestamp);
@@ -949,13 +950,22 @@ class Rendition {
 
 				previous = frame.timestamp;
 
-				if (decoder.state === "closed") break;
 				latest = next.group;
+				if (!(await this.#ready(effect, decoder, frame))) break;
 				this.#resetAtKeyframe(decoder, frame);
 				this.#submit(decoder, frame);
 				if (!this.sync.playing.peek()) await this.#waitStartup(effect, frame.timestamp);
 			}
 		});
+	}
+
+	// Hold `frame` encoded until the clock lets it decode, once the first picture shows: a tile in step
+	// with a slower one would otherwise hold the whole gap as decoded pictures, which a hardware
+	// decoder's frame pool may not have. The opening decodes at once, so a joining tile shows its poster.
+	// Reports whether to keep decoding: false once torn down or the codec closed.
+	async #ready(effect: Effect, decoder: VideoDecoder, frame: Container.ReceivedFrame): Promise<boolean> {
+		if (this.first.peek() !== undefined) await this.clock.ready(frame.timestamp, effect.abort);
+		return !effect.abort.aborted && decoder.state !== "closed";
 	}
 
 	// Decoded pictures park until startup releases, so leave further media encoded upstream once this

@@ -156,7 +156,9 @@ cascade layer (Tailwind's utilities included), as the grid above does. Its
 `delay` replaces each member's: `"auto"` (the default) holds each member's own
 measured playout target behind its fastest arrival, and a duration holds that
 much instead. The group then plays as late as its slowest member needs, so the
-faster ones wait for it. Audio follows each member's clock as usual, so unmute
+faster ones wait for it. A faster member waits with its video still encoded,
+decoding each frame only within its own delay of its turn, so it holds no more
+decoded pictures than it would alone. Audio follows each member's clock as usual, so unmute
 the one you want to hear.
 
 A member that would have to wait longer than `cap` (10 s by default) to stay in

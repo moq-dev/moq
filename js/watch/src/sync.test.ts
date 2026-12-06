@@ -882,6 +882,46 @@ describe("group", () => {
 		group.close();
 	});
 
+	it("lets a member waiting on a slower one decode only within its own target of each frame's turn", async () => {
+		const group = new Timeline();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		const alone = member(undefined, undefined);
+		await flush();
+
+		// B arrives 3 s later than A, so A holds 3020 ms against its own 20 ms target.
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(8000));
+		alone.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(3020));
+
+		// A's frame at 1000 is due at 8020: it may decode from 8000, 20 ms ahead of its turn, not on arrival.
+		const ready = a.video.ready(Duration.millis(1000));
+		const due = a.video.wait(Duration.millis(1000));
+		await clock.advance(Duration.millis(2999));
+		expect(Bun.peek.status(ready)).toBe("pending");
+		await clock.advance(Duration.millis(1));
+		await ready;
+		expect(Bun.peek.status(due)).toBe("pending");
+		await clock.advance(Duration.millis(20));
+		expect(await due).toBe(true);
+
+		// The slowest member decodes as its frames arrive, and a player alone whenever asked.
+		await b.video.ready(Duration.millis(1000));
+		await alone.video.ready(Duration.millis(9000));
+
+		// Its own target rising lets a parked frame decode that much sooner.
+		const later = a.video.ready(Duration.millis(2000));
+		await clock.advance(Duration.millis(500));
+		expect(Bun.peek.status(later)).toBe("pending");
+		a.target.set(Duration.millis(600));
+		await later;
+
+		for (const { sync } of [a, b, alone]) sync.close();
+		group.close();
+	});
+
 	it("holds a fixed group delay behind every member instead of its own target", async () => {
 		const group = new Timeline({ delay: Duration.millis(300) });
 		const a = member(group, 1000);
