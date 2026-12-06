@@ -201,6 +201,18 @@ def check(root, config):
     print(f"shared version: {len(selected)} packages on {minor}.x (patches independent)")
 
 
+def standalone_locks(root):
+    """Tracked lockfiles of Cargo projects outside the workspace, such as demos and benches."""
+    tracked = run(root, "git", "ls-files", "*Cargo.lock").split()
+    return [root / path for path in tracked if path != "Cargo.lock" and (root / path).with_name("Cargo.toml").exists()]
+
+
+def format_json(value):
+    """JSON as biome formats it: tab indents, with an array of scalars on one line."""
+    text = json.dumps(value, indent="\t")
+    return re.sub(r"\[\n\s*([^\[\]{}]*?)\n\s*\]", lambda m: "[" + re.sub(r",\n\s*", ", ", m.group(1)) + "]", text) + "\n"
+
+
 def bump(root, config, target):
     major, minor, patch = version(target)
     if major != 0 or minor == 0 or patch != 0:
@@ -237,7 +249,7 @@ def bump(root, config, target):
     # release-pr will generate the real entries from the committed cut later.
     scratch = root / ".tmp"
     scratch.mkdir(exist_ok=True)
-    paths = {root / "Cargo.toml", root / "Cargo.lock", root / "version.json", *edits}
+    paths = {root / "Cargo.toml", root / "Cargo.lock", root / "version.json", *edits, *standalone_locks(root)}
     paths.update(Path(p["manifest_path"]) for p in metadata["packages"] if p["id"] in metadata["workspace_members"])
     originals = {path: path.read_bytes() if path.exists() else None for path in paths}
     try:
@@ -267,8 +279,11 @@ def bump(root, config, target):
             path.write_text(text)
         config = {**config, "minor": f"{major}.{minor}"}
         check(root, config)
+        # Path dependents outside the workspace lock its versions too.
+        for lock in standalone_locks(root):
+            run(lock.parent, "cargo", "metadata", "--format-version", "1", "--offline")
         # Activate enforcement only after every ecosystem passed validation.
-        (root / "version.json").write_text(json.dumps(config, indent="\t") + "\n")
+        (root / "version.json").write_text(format_json(config))
     except BaseException:
         for path, original in originals.items():
             if original is None:
