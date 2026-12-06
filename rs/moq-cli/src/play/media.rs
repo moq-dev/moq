@@ -3624,6 +3624,68 @@ mod tests {
 		assert_eq!(old_duration, Duration::from_secs(1));
 	}
 
+	/// A finished rendition's successor can change the channel count. The retired
+	/// sink plays out its tail while the successor opens its own, as for any switch.
+	#[tokio::test(start_paused = true)]
+	async fn a_reshaped_successor_starts_beside_a_finished_tail() {
+		const OLD: f32 = 0.25;
+		const NEW: f32 = 0.5;
+		let delay = Duration::from_millis(500);
+		let origin = moq_tokio::origin::spawn();
+		let (route, catalog, mut old) = publish(&origin);
+		let recorder = Recorder::default();
+		let player = tokio::spawn(media(&origin, delay, recorder.clone()).run());
+
+		let start = Instant::now();
+		let mut index = 0;
+		while index < 50 {
+			old.write(packet(index, OLD)).unwrap();
+			index += 1;
+			kio::clock::sleep_until(start.saturating_add(PACKET_DURATION * index as u32)).await;
+		}
+
+		let track = route
+			.broadcast()
+			.create_track("stereo", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut new = catalog
+			.audio(
+				track,
+				Wire::legacy(moq_mux::container::Kind::Audio),
+				AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 2),
+			)
+			.unwrap();
+		// Stereo packets of the same duration carry twice the samples.
+		let stereo = |index: u64| {
+			let payload: Vec<u8> = std::iter::repeat_n(NEW.to_le_bytes(), 2 * PACKET as usize)
+				.flatten()
+				.collect();
+			moq_mux::container::Frame::new(
+				moq_net::Timestamp::from_scale(index * PACKET, SAMPLE_RATE as u64).unwrap(),
+				Bytes::from(payload),
+			)
+			.with_keyframe(true)
+		};
+		new.write(stereo(index)).unwrap();
+		index += 1;
+		drop(old.finish().unwrap());
+		while index < 100 {
+			kio::clock::sleep_until(start.saturating_add(PACKET_DURATION * index as u32)).await;
+			new.write(stereo(index)).unwrap();
+			index += 1;
+		}
+		drop(new.finish().unwrap());
+		settle(player, &recorder).await;
+
+		let packets = recorder.played();
+		let old_end = packets.iter().filter(|p| p.sample == OLD).map(|p| p.to).max().unwrap();
+		let new_start = packets.iter().filter(|p| p.sample == NEW).map(|p| p.from).min().unwrap();
+		let gap = new_start.saturating_duration_since(old_end);
+		assert!(gap <= Duration::from_millis(1), "the switch went silent for {gap:?}");
+		assert_eq!(played(&recorder, OLD).0, Duration::from_secs(1));
+		assert_eq!(played(&recorder, NEW), (50 * PACKET_DURATION, 1));
+	}
+
 	/// An unfinished track can disappear during a turn. The catalog following
 	/// it stays live and can publish the next turn on a fresh track.
 	#[tokio::test(start_paused = true)]

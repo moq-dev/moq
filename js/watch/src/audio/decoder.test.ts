@@ -457,12 +457,15 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 		track: () => source.out.track.peek(),
 		restore: (patch: Record<string, unknown> = {}) =>
 			catalog.set({ audio: { renditions: { audio: Catalog.AudioConfigSchema.parse({ ...audio, ...patch }) } } }),
-		successor: (id = "audio-2") => {
+		// Publish the next audio on a fresh track, under `id` and with `patch` applied to the config.
+		successor: (id = "audio-2", patch: Record<string, unknown> = {}) => {
 			producer.removeTrack("audio");
 			track = defined(
 				producer.createTrack("audio-2", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }),
 			);
-			catalog.set({ audio: { renditions: { [id]: { ...audio, track: "audio-2" } } } });
+			catalog.set({
+				audio: { renditions: { [id]: Catalog.AudioConfigSchema.parse({ ...audio, ...patch, track: "audio-2" }) } },
+			});
 		},
 		// Serve another broadcast from the next subscription, its timeline starting over.
 		replace: () => {
@@ -921,6 +924,15 @@ function drain(ring: FakeWorklet): number {
 	}
 }
 
+// Play a ring one quantum at a time, letting the decode loop catch up, until `done` holds.
+async function playUntil(ring: FakeWorklet, done: () => boolean): Promise<void> {
+	const output = [new Float32Array(128), new Float32Array(128)];
+	while (!done()) {
+		if (ring.read(output) === 0) throw new Error("the ring ran dry first");
+		await yieldNow();
+	}
+}
+
 // Like `drain`, but letting the decode loop catch up between quanta, as a paced buffered decode needs.
 async function playOut(ring: FakeWorklet): Promise<number> {
 	const output = [new Float32Array(128), new Float32Array(128)];
@@ -1017,7 +1029,8 @@ describe("Decoder across a rendition's absence", () => {
 		}
 	});
 
-	it("cuts an unfinished tail when the same rendition names a different track", async () => {
+	// Pointing a rendition at another track is a switch, not a withdrawal.
+	it("plays the old track's tail until the same rendition's new track takes over", async () => {
 		const playback = await play(Duration.millis(100));
 		try {
 			await playback.play(12);
@@ -1026,11 +1039,80 @@ describe("Decoder across a rendition's absence", () => {
 			playback.successor("audio");
 			await waitFor(playback.subscriptions, (value) => value >= 2);
 			expect(playback.track()).toBe("audio");
-			expect(playback.resets()).toBe(1);
-			expect(drain(ring)).toBe(0);
+			expect(playback.resets()).toBe(0);
+			expect(drain(ring)).toBeGreaterThan(0);
+
+			// The new track takes over the same ring at its first frame.
+			const timestamps = await playback.play(6);
+			expect(playback.truncates()).toBe(1);
+			expect(playback.inserted().slice(-timestamps.length)).toEqual(timestamps);
+			expect(playback.rings()).toEqual([ring]);
 		} finally {
 			playback.close();
 		}
+	});
+
+	// A clean finish declares where its audio ends, so a successor needing another graph starts beside
+	// the old one rather than cutting the tail it still plays.
+	it("plays a finished tail on its own graph while a reshaped successor starts", async () => {
+		const playback = await play(Duration.millis(100), true);
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
+			for (let i = 0; i < 12; i++) playback.push(frame());
+			await playback.caughtUp();
+			const last = frameTimestamp;
+			playback.finishTrack();
+			playback.successor("audio-2", { numberOfChannels: 1 });
+			// The decode loop flushes the finished track into the ring as it plays.
+			await playUntil(ring, () => contexts.length === 2);
+			const [old, next] = contexts;
+			expect(old.calls.close).toBe(0);
+			expect(playback.context.peek()).toBe(next as unknown as AudioContext);
+			expect(playback.resets()).toBe(0);
+
+			expect(await playOut(ring)).toBeGreaterThan(0);
+			expect(playback.inserted()).toContain(last);
+			expect(ring.end).toBe(last + 20_000);
+			// Released once its tail has played.
+			await waitFor(
+				() => old.calls.close,
+				(value) => value === 1,
+			);
+			expect(next.calls.close).toBe(0);
+
+			const timestamps = await playback.play(7);
+			await waitFor(
+				() => playback.rings().length,
+				(value) => value === 2,
+			);
+			const fresh = defined(playback.rings()[1]);
+			expect(fresh.context).toBe(next);
+			expect(fresh.ring?.channels).toBe(1);
+			expect(playback.inserted()).toContain(timestamps[0]);
+		} finally {
+			playback.close();
+		}
+	});
+
+	// Closing the decoder releases a graph still playing a tail.
+	it("releases a graph playing a tail when the decoder closes", async () => {
+		const playback = await play(Duration.millis(100), true);
+		try {
+			await playback.play(12);
+			const [ring] = playback.rings();
+			expect(ring.read([new Float32Array(128), new Float32Array(128)])).toBe(128);
+			for (let i = 0; i < 12; i++) playback.push(frame());
+			await playback.caughtUp();
+			playback.finishTrack();
+			playback.successor("audio-2", { numberOfChannels: 1 });
+			await playUntil(ring, () => contexts.length === 2);
+			expect(contexts[0].calls.close).toBe(0);
+		} finally {
+			playback.close();
+		}
+		expect(contexts.map((context) => context.calls.close)).toEqual([1, 1]);
 	});
 
 	it("cuts the outgoing audio when the catalog coalesces straight to the successor", async () => {

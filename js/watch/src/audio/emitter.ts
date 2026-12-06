@@ -45,9 +45,6 @@ export class Emitter {
 
 	#signals = new Effect();
 
-	// The gain node used to adjust the volume.
-	#gain = new Signal<GainNode | undefined>(undefined);
-
 	constructor(props: EmitterProps) {
 		this.decoder = props.decoder;
 		this.in = {
@@ -66,31 +63,34 @@ export class Emitter {
 			const root = effect.get(this.decoder.out.root);
 			if (!root) return;
 
-			// Seed the level without subscribing: rebuilding the node on a volume change would jump
-			// straight to the new level and skip the fade below.
-			const gain = new GainNode(root.context, { gain: this.in.muted.peek() ? 0 : this.in.volume.peek() });
-			root.connect(gain);
+			const release = this.#signals.run((chain) => this.#runChain(chain, root));
+			// The decoder can keep a replaced graph playing out its tail, so its chain stays connected
+			// until the decoder closes that graph's context.
+			effect.cleanup(() => onClosed(root.context, release));
+		});
+	}
 
-			effect.set(this.#gain, gain);
+	// Route `root` to the speakers through a gain that follows the volume, mute, and pause.
+	#runChain(effect: Effect, root: AudioNode): void {
+		// Seed the level without subscribing: rebuilding the node on a volume change would jump
+		// straight to the new level and skip the fade below.
+		const gain = new GainNode(root.context, { gain: this.in.muted.peek() ? 0 : this.in.volume.peek() });
+		root.connect(gain);
 
-			effect.run((inner) => {
-				// We only connect/disconnect when enabled to save power.
-				// Otherwise the worklet keeps running in the background returning 0s.
-				const enabled = inner.get(this.#out.enabled);
-				if (!enabled) return;
+		effect.run((inner) => {
+			// We only connect/disconnect when enabled to save power.
+			// Otherwise the worklet keeps running in the background returning 0s.
+			const enabled = inner.get(this.#out.enabled);
+			if (!enabled) return;
 
-				gain.connect(root.context.destination); // speakers
-				inner.cleanup(() => gain.disconnect());
-			});
+			gain.connect(root.context.destination); // speakers
+			inner.cleanup(() => gain.disconnect());
 		});
 
-		this.#signals.run((effect) => {
-			const gain = effect.get(this.#gain);
-			if (!gain) return;
-
+		effect.run((inner) => {
 			// On a change, hold wherever the ramp in progress has reached, so the next one starts from
 			// there. Cancelling alone would snap back to the level the ramp started from.
-			effect.cleanup(() => {
+			inner.cleanup(() => {
 				const now = gain.context.currentTime;
 				const level = gain.gain.value;
 				gain.gain.cancelScheduledValues(now);
@@ -98,7 +98,7 @@ export class Emitter {
 			});
 
 			// Linear, like the publisher's gain: an exponential ramp can't start from or reach silence.
-			const volume = effect.get(this.in.muted) ? 0 : effect.get(this.in.volume);
+			const volume = inner.get(this.in.muted) ? 0 : inner.get(this.in.volume);
 			gain.gain.linearRampToValueAtTime(volume, gain.context.currentTime + FADE.asSecs());
 		});
 	}
@@ -107,4 +107,18 @@ export class Emitter {
 	close() {
 		this.#signals.close();
 	}
+}
+
+// Run `fn` once `context` has closed.
+function onClosed(context: BaseAudioContext, fn: () => void): void {
+	if (context.state === "closed") {
+		fn();
+		return;
+	}
+	const check = () => {
+		if (context.state !== "closed") return;
+		context.removeEventListener("statechange", check);
+		fn();
+	};
+	context.addEventListener("statechange", check);
 }

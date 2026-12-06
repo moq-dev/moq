@@ -22,8 +22,28 @@ class FakeGainNode {
 		nodes.push(this);
 	}
 
-	connect(): void {}
-	disconnect(): void {}
+	connected = false;
+	connect(): void {
+		this.connected = true;
+	}
+	disconnect(): void {
+		this.connected = false;
+	}
+}
+
+// A context the decoder closes, as it does a graph it no longer plays.
+class FakeContext extends EventTarget {
+	readonly currentTime = 10;
+	readonly destination = {};
+	state: AudioContextState = "running";
+	close(): void {
+		this.state = "closed";
+		this.dispatchEvent(new Event("statechange"));
+	}
+}
+
+function graph(context = new FakeContext()) {
+	return { context, connect: () => {} } as unknown as AudioNode;
 }
 
 let nodes: FakeGainNode[] = [];
@@ -40,8 +60,8 @@ afterEach(() => {
 });
 
 async function setup(level = 0.5, silenced = false) {
-	const context = { currentTime: 10, destination: {} };
-	const source = { out: { root: new Signal({ context, connect: () => {} }) } } as unknown as Decoder;
+	const root = new Signal<AudioNode | undefined>(graph());
+	const source = { out: { root } } as unknown as Decoder;
 	const volume = new Signal(level);
 	const muted = new Signal(silenced);
 	const emitter = new Emitter({ decoder: source, volume, muted });
@@ -49,7 +69,7 @@ async function setup(level = 0.5, silenced = false) {
 		() => nodes[0]?.calls.at(-1)?.[0] === "ramp",
 		(value) => value,
 	);
-	return { emitter, volume, muted, node: nodes[0] };
+	return { emitter, volume, muted, root, node: nodes[0] };
 }
 
 test("ramps a volume change from wherever the last ramp reached", async () => {
@@ -112,6 +132,30 @@ test("mute gates gain while level edits and zero volume stay independent", async
 		expect(muted.peek()).toBe(false);
 		expect(emitter.out.enabled.peek()).toBe(true);
 		expect(node.calls.at(-1)).toEqual(["ramp", 0, 10.2]);
+	} finally {
+		emitter.close();
+	}
+});
+
+test("keeps a replaced graph connected until the decoder closes its context", async () => {
+	const { emitter, root, node } = await setup();
+	try {
+		const old = node.context as unknown as FakeContext;
+		root.set(graph());
+		await waitFor(
+			() => nodes.length,
+			(value) => value === 2,
+		);
+		await yieldNow();
+		expect(node.connected).toBe(true);
+		expect(nodes[1].connected).toBe(true);
+
+		old.close();
+		await waitFor(
+			() => node.connected,
+			(value) => !value,
+		);
+		expect(nodes[1].connected).toBe(true);
 	} finally {
 		emitter.close();
 	}

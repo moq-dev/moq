@@ -92,6 +92,15 @@ type Shape = {
 	channels: number;
 };
 
+// One shape's audio context, with the effect owning it, its worklet, and its ring once loaded.
+type Graph = {
+	context: AudioContext;
+	effect: Effect;
+	ring?: AudioBuffer;
+	// Kept past its run to play out the audio it held.
+	retained: boolean;
+};
+
 /** Cumulative audio statistics since the decoder started. */
 export interface Stats {
 	/** Number of encoded frames received. */
@@ -156,7 +165,6 @@ type Phase =
 	| {
 			kind: "running";
 			key: Key;
-			track: string;
 			catalog: Moq.Broadcast.Consumer["closed"] | undefined;
 			buffered: boolean;
 			close: () => void;
@@ -212,6 +220,11 @@ export class Decoder {
 	// The context, worklet, and ring are keyed on this alone. A return with the same shape reuses
 	// the graph.
 	#shape = new Signal<Shape | undefined>(undefined);
+
+	// The graph built for the current shape, and the rings of earlier graphs still playing out the
+	// audio they held when the shape changed, each with what releases it.
+	#graph?: Graph;
+	#tails = new Map<AudioBuffer, () => void>();
 
 	// The rendition is absent and the ring has drained its tail, so the graph has nothing to play.
 	readonly #idle: Computed<boolean>;
@@ -427,11 +440,36 @@ export class Decoder {
 		const rate = shape?.catalog === config.sampleRate || shape?.sampleRate === config.sampleRate;
 		if (rate && shape?.channels === config.numberOfChannels) return;
 
-		this.#shape.set({
+		this.#reshape({
 			catalog: config.sampleRate,
 			sampleRate: config.sampleRate,
 			channels: config.numberOfChannels,
 		});
+	}
+
+	// Rebuild the graph for `shape`. Audio the outgoing ring is playing keeps its graph until it runs
+	// out, so a successor with another rate or channel count starts beside the tail instead of cutting it.
+	#reshape(shape: Shape): void {
+		const graph = this.#graph;
+		const ring = graph?.ring;
+		if (graph && ring && graph.context.state === "running" && !ring.silent.peek() && !ring.stalled.peek()) {
+			graph.retained = true;
+			const release = () => {
+				if (!this.#tails.delete(ring)) return;
+				graph.effect.close();
+			};
+			this.#tails.set(ring, release);
+			// Closed from outside the run that saw it end, which is still executing.
+			graph.effect.run((effect) => {
+				if (effect.get(ring.silent) || effect.get(ring.stalled)) queueMicrotask(release);
+			});
+		}
+		this.#shape.set(shape);
+	}
+
+	// Release every graph still playing a tail.
+	#closeTails(): void {
+		for (const release of [...this.#tails.values()]) release();
 	}
 
 	#runWorklet(effect: Effect): void {
@@ -441,7 +479,10 @@ export class Decoder {
 		if (!shape) return;
 		// Rendition absence keeps the graph warm, but a disabled broadcast releases its resources.
 		const broadcast = effect.get(this.source.in.broadcast);
-		if (!broadcast || !effect.get(broadcast.in.enabled)) return;
+		if (!broadcast || !effect.get(broadcast.in.enabled)) {
+			this.#closeTails();
+			return;
+		}
 
 		const { sampleRate, channels: channelCount } = shape;
 		const buffered = effect.get(this.sync.out.buffered);
@@ -455,7 +496,15 @@ export class Decoder {
 		});
 		effect.set(this.#out.context, context);
 
-		effect.cleanup(() => context.close());
+		// The context, worklet, and ring live on their own effect, which a reshape can keep playing
+		// out its tail after this run ends.
+		const graph: Graph = { context, effect: new Effect(), retained: false };
+		graph.effect.cleanup(() => context.close());
+		this.#graph = graph;
+		effect.cleanup(() => {
+			if (this.#graph === graph) this.#graph = undefined;
+			if (!graph.retained) graph.effect.close();
+		});
 
 		effect.spawn(async () => {
 			// Register the AudioWorklet processor, racing the load against teardown. If teardown wins,
@@ -479,7 +528,7 @@ export class Decoder {
 				channelCountMode: "explicit",
 				outputChannelCount: [channelCount],
 			});
-			effect.cleanup(() => worklet.disconnect());
+			graph.effect.cleanup(() => worklet.disconnect());
 
 			const ring = new AudioBuffer(worklet, {
 				channels: channelCount,
@@ -489,7 +538,8 @@ export class Decoder {
 				clock: this.sync,
 				playing: this.sync.playing,
 			});
-			effect.cleanup(() => ring.close());
+			graph.effect.cleanup(() => ring.close());
+			graph.ring = ring;
 			// An end read before the ring existed, such as a cold join during a mute, still declares
 			// the silence.
 			const end = this.#terminal.end;
@@ -634,15 +684,13 @@ export class Decoder {
 				if (!phase.retiring) this.#phase.set({ ...phase, retiring: true });
 				return;
 			}
-			withdrawn ||= !!outgoing && Catalog.track(outgoing, phase.key.id) !== phase.track;
 		}
-
-		// Warm the graph for the selected shape even when local decoding is disabled.
-		if (playback) this.#updateShape(playback.decoder);
 
 		// A source that already failed waits for another.
 		if (!running || !broadcast || !track || !playback || !active || !key || this.#phase.peek().kind === "failed") {
 			this.#retire();
+			// Warm the graph for the selected shape even when local decoding is disabled.
+			if (playback) this.#updateShape(playback.decoder);
 			return;
 		}
 
@@ -662,6 +710,7 @@ export class Decoder {
 		if (this.#stream !== undefined && this.#stream !== active.closed) {
 			this.sync.reset();
 			this.reset();
+			this.#closeTails();
 		} else if (phase.kind === "stopped" && phase.paused && this.#ring.peek()?.ending) {
 			// Resume a local pause at the live edge, even if the paused audio had a declared end.
 			this.reset();
@@ -670,6 +719,8 @@ export class Decoder {
 			this.#track.reset();
 		}
 		this.#stream = active.closed;
+		// Reshaped only once audio the switch cut is gone, so the outgoing graph keeps only a tail it plays.
+		this.#updateShape(config);
 
 		// The ring outlives this effect (it's keyed on the sample rate, channel count, and mode), so a
 		// replacement subscription on the same broadcast (a rendition swap, or a fallback that stays
@@ -749,7 +800,6 @@ export class Decoder {
 		this.#phase.set({
 			kind: "running",
 			key: rendition,
-			track: name,
 			catalog,
 			buffered,
 			close,
@@ -1234,7 +1284,8 @@ export class Decoder {
 		// graph against (see Shape). If they disagree, rebuild the graph at the real rate and drop this
 		// frame; the ring being torn down can't accept it, and the next frame lands in the new ring.
 		if (sample.sampleRate !== ring.rate) {
-			this.#shape.update((shape) => shape && { ...shape, sampleRate: sample.sampleRate });
+			const shape = this.#shape.peek();
+			if (shape) this.#reshape({ ...shape, sampleRate: sample.sampleRate });
 			sample.close();
 			return;
 		}
@@ -1255,6 +1306,12 @@ export class Decoder {
 		// rather than letting it play out after this frame. See #runDecoder.
 		const takeover = this.#handover.takeover();
 		if (takeover) {
+			// A tail without a declared end stops where the replacement starts, as on a shared ring.
+			for (const tail of this.#tails.keys()) {
+				if (tail.ending) continue;
+				tail.truncate(timestamp);
+				tail.end(timestamp);
+			}
 			ring.truncate(timestamp);
 			// The truncate retired the declared end, but one the replacement read before this output is
 			// its own.
@@ -1357,6 +1414,7 @@ export class Decoder {
 	/** Stop and release everything this holds. */
 	close() {
 		this.#signals.close();
+		this.#closeTails();
 	}
 }
 

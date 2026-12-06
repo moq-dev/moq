@@ -326,6 +326,8 @@ On non-continuous joins, consumers MUST decode from group start, MUST NOT presen
 A consumer drains queued audio after observing a media end or a clean track finish.
 Removing or disabling an unfinished rendition discards its queued audio immediately.
 This applies even when a consumer sees the withdrawn rendition replaced in one catalog update.
+Pointing an existing rendition at a different `track` is a switch, not a withdrawal: the old track's queued audio plays until the new track's first frame.
+A drained tail keeps playing while its successor starts, even when the successor has a different sample rate or channel count.
 A replacement joining an empty playout buffer starts at its own first frame's PTS.
 
 Publishers that generate audio ahead of real time can bound that lead against the media clock.
@@ -619,7 +621,7 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
-- Defined when withdrawing an audio rendition discards buffered samples and when an end drains them.
+- Defined when withdrawing an audio rendition discards buffered samples, and when an end, a track remap, or a format change drains them.
 - Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
 - Added `transport.sentBytes` and `transport.uptime`.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
