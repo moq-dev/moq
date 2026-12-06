@@ -40,7 +40,9 @@ peers that predate it. `listen.version` and `connect.version` replace the
 default list rather than adding to it, so a relay that sets either keeps
 moq-lite-07 only by listing it. A list that names the retired
 `moq-lite-07-wip` no longer loads: replace it with `moq-lite-07`, keeping
-`moq-lite-06` while older relays remain.
+`moq-lite-06` while older relays remain. The work-in-progress
+`moq-lite-08-wip` is negotiated only where both lists name it, and its wire can
+change between builds, so name it only on relays built from the same source.
 
 A track from a moq-transport publisher keeps its Object IDs, object properties,
 and END\_OF\_GROUP status objects across a moq-lite-07 link, since relays

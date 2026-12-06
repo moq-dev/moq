@@ -136,6 +136,8 @@ async function acceptInner(
 	}
 	if (protocol === Ietf.ALPN.DRAFT_18) {
 		return acceptAlpn(transport, url, Ietf.Version.DRAFT_18, wiring);
+	} else if (protocol === Lite.ALPN_08_WIP) {
+		return new Lite.Connection({ url, quic: transport, version: Lite.Version.DRAFT_08, ...wiring });
 	} else if (protocol === Lite.ALPN_07) {
 		return new Lite.Connection({ url, quic: transport, version: Lite.Version.DRAFT_07, ...wiring });
 	} else if (protocol === Lite.ALPN_06) {
