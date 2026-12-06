@@ -3997,9 +3997,9 @@ test.each(PROBE_RATES)("runProbe rounds a fractional smoothedRtt and sanitizes %
 // A join over a long history of gaps, as a lite-06 track keyed by timestamp carries one per group,
 // names only the gaps from the group below its start up, and an update keeping its start names none
 // of the rest: they lie past a group its budget skipped, which the subscriber is not owed. A wider
-// budget names the gaps between the groups it newly serves, and the history below them as one drop,
-// never a drop per gap. One lowering its start asks for whatever is left, so it is named then, on a
-// front too, whose copies reported it once already. Mirrors the Rust
+// budget names the gaps between the groups it newly serves, and of the history below them only the
+// drop reaching up to the lowest, never a drop per gap. One lowering its start asks for whatever is
+// left, so it is named then, on a front too, whose copies reported it once already. Mirrors the Rust
 // `a_join_names_no_gap_past_a_skipped_group` and `a_widened_budget_names_the_history_once`.
 for (const routed of [false, true, "nested"] as const) {
 	for (const widen of [false, true]) {
@@ -4037,14 +4037,13 @@ for (const routed of [false, true, "nested"] as const) {
 				expect(await drop()).toEqual([1001n, 1020n]);
 
 				// A wider budget serves the cached groups it newly covers below the start, and names the
-				// gaps between them, and the history below them as one stale drop: the next drop after
-				// those is a new one.
+				// gaps between them and the drop below the lowest: the next drop after those is a new one.
 				const maxDelay = widen ? 200 : 100;
 				const named = new Set<string>();
 				if (widen) {
 					await new SubscribeUpdate({ priority: 2, maxDelay }).encode(sub.client.writer, Version.DRAFT_06);
-					const covered = new Set<string>([String([0n, start - 100n])]);
-					for (let key = start - 100n; key < start - 20n; key += 20n)
+					const covered = new Set<string>();
+					for (let key = start - 120n; key < start - 20n; key += 20n)
 						covered.add(String([key + 1n, key + 20n]));
 					while (named.size < covered.size) {
 						const next = String(await drop());
@@ -4061,8 +4060,7 @@ for (const routed of [false, true, "nested"] as const) {
 					Version.DRAFT_06,
 				);
 				const rest: string[] = [];
-				const below = widen ? 0n : start - 20n;
-				for (let key = 0n; key < below; key += 20n) rest.push(String([key + 1n, key + 20n]));
+				for (let key = 0n; key < start - 20n; key += 20n) rest.push(String([key + 1n, key + 20n]));
 				while (!rest.every((gap) => named.has(gap))) named.add(String(await drop()));
 				// Nothing more: the next drop is a new one.
 				while (topPolicy(sub.track.subscription.peek())?.priority !== 3) await sub.track.subscription.changed();
@@ -4074,6 +4072,80 @@ for (const routed of [false, true, "nested"] as const) {
 			}
 		});
 	}
+}
+
+// A narrower budget names none of the cached history below the start, so a wider one after it still
+// serves every group it re-offers there, and a wider one still the groups below those: only drops and
+// skips are final, never a group a budget left stale. Mirrors the Rust
+// `a_narrowed_budget_leaves_the_history_a_later_widening_serves`.
+for (const routed of [false, true] as const) {
+	test(`lite draft-06: a narrowed budget leaves the history a later widening serves${routed ? " on a front" : ""}`, async () => {
+		// Frozen, so no group goes stale by its arrival while the test runs.
+		const installed = new Manual().install();
+		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
+		const sub = await servedSubscription({
+			version: Version.DRAFT_06,
+			prefill: keys,
+			dropped: keys.map((key) => [key + 1n, key + 20n]),
+			maxDelay: 100,
+			routed,
+		});
+		try {
+			const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+			if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
+			const start = response.start.start;
+			if (start === undefined) throw new Error("expected a start");
+			const drop = async () => {
+				const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+				if (!("drop" in response)) throw new Error("expected SUBSCRIBE_DROP");
+				return String([response.drop.start, response.drop.end]);
+			};
+			// The next `count` group streams the publisher opened, by key.
+			const served = async (count: number) => {
+				const keys: bigint[] = [];
+				for (let i = 0; i < count; i++) keys.push(defined(await sub.servedHeader()));
+				return keys.sort((a, b) => (a < b ? -1 : 1));
+			};
+			for (let key = start - 20n; key < 1000n; key += 20n) await drop();
+			await served(Number((1000n - start) / 20n));
+
+			// Narrowed, it names nothing: the next drop is a new one.
+			await new SubscribeUpdate({ priority: 1, maxDelay: 50 }).encode(sub.client.writer, Version.DRAFT_06);
+			while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
+			hooks.dropTrackGroups(sub.track, 1001n, 1020n, { reason: "drop" });
+			expect(await drop()).toBe(String([1001n, 1020n]));
+
+			// Each widening serves the groups it re-offers, and names the gaps up to the last one's lowest.
+			let marker = 1020n;
+			let above = start;
+			for (const [priority, maxDelay, placed] of [
+				[2, 200, start - 100n],
+				[3, 400, start - 300n],
+			] as const) {
+				await new SubscribeUpdate({ priority, maxDelay }).encode(sub.client.writer, Version.DRAFT_06);
+				const groups: bigint[] = [];
+				for (let key = placed; key < above; key += 20n) groups.push(key);
+				expect(await served(groups.length)).toEqual(groups);
+				const covered = new Set<string>();
+				for (let key = placed - 20n; key < above - 20n; key += 20n) covered.add(String([key + 1n, key + 20n]));
+				const named = new Set<string>();
+				while (named.size < covered.size) {
+					const next = await drop();
+					expect(covered).toContain(next);
+					named.add(next);
+				}
+				while (topPolicy(sub.track.subscription.peek())?.priority !== priority)
+					await sub.track.subscription.changed();
+				hooks.dropTrackGroups(sub.track, marker + 1n, marker + 20n, { reason: "drop" });
+				expect(await drop()).toBe(String([marker + 1n, marker + 20n]));
+				marker += 20n;
+				above = placed;
+			}
+		} finally {
+			await sub.close();
+			installed.close();
+		}
+	});
 }
 
 // A drop learned after the start resolved, reaching up to it, is named as the join names that run:
@@ -4255,8 +4327,8 @@ test("lite draft-06: a lowered start judges its drops within the raised end", as
 });
 
 // A relay's copy whose own feed starts above history it holds from an earlier feed vouches for none
-// of that history, so a wider budget names what the copy vouches for once and none of the rest: the
-// scan holds it below where delivery starts. Mirrors the Rust
+// of that history, so a wider budget names none of it: the scan holds it below where delivery starts.
+// Mirrors the Rust
 // `a_widened_budget_names_no_history_below_a_copys_feed`.
 // A copy whose upstream subscription a widening restated still vouches only from the START it got:
 // its upstream re-offers what lies below, which may still be on its way.
@@ -4289,8 +4361,8 @@ for (const restated of [false, true]) {
 			if (restated) hooks.restateTrack(sub.track);
 			await new SubscribeUpdate({ priority: 1, maxDelay: 200 }).encode(sub.client.writer, Version.DRAFT_06);
 			while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
-			const covered = new Set<string>([String([500n, start - 100n])]);
-			for (let key = start - 100n; key < start - 20n; key += 20n) covered.add(String([key + 1n, key + 20n]));
+			const covered = new Set<string>();
+			for (let key = start - 120n; key < start - 20n; key += 20n) covered.add(String([key + 1n, key + 20n]));
 			const named = new Set<string>();
 			while (named.size < covered.size) {
 				const next = String(await drop());

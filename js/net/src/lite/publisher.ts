@@ -1716,6 +1716,32 @@ export class Publisher {
 			if (answer.kind === "started" || answer.kind === "withheld" || answer.kind === "answered")
 				answer.from = min(answer.from, start);
 		};
+		// Before lite-07: the lowest key of `[start, end)` from which up to `end` every key is a verdict no
+		// update reverses (a drop or a skip, not a stale run), undefined when the key just below `end` is
+		// not. Found by a binary search, each probe walking the verdicts from it up, so a long history
+		// costs the verdicts reaching `end` times its key span's bits, never one lookup per gap below
+		// them. A front whose serving route has yet to answer knows no verdict, so nothing is final there.
+		// Mirrors the Rust `TrackRun::final_reach`.
+		const finalReach = (start: bigint, end: bigint): bigint | undefined => {
+			const reaches = (from: bigint): boolean => {
+				for (let at = from; at < end; ) {
+					const run = hooks.nextSettledDrop(track, at, end);
+					if (run === "pending" || !run || run.start !== at) return false;
+					if (run.reason === "old" && run.maxAge !== undefined) return false;
+					at = run.end;
+				}
+				return true;
+			};
+			if (start >= end || !reaches(end - 1n)) return undefined;
+			let low = start;
+			let high = end - 1n;
+			while (low < high) {
+				const mid = low + (high - low) / 2n;
+				if (reaches(mid)) high = mid;
+				else low = mid + 1n;
+			}
+			return high;
+		};
 		// Before lite-07: the keys a lowered start owes the drops of now, which nothing stores: below
 		// where delivery first started, from where it starts now, within the ranges' start and end.
 		// Mirrors the Rust `TrackRun::owed`.
@@ -2332,15 +2358,17 @@ export class Publisher {
 							// again costs nothing there.
 							scanned = { start: 0n, end: 0n };
 							// Before lite-07, an update that names no start and changes the budget places delivery
-							// afresh, which judges the history again. A rescan would name it gap by gap and group by
-							// group, though the subscriber is owed none of it: a lite-06 track keyed by timestamp
-							// holds a gap per group, thousands a minute. So the history below the first group the
-							// budget reaches, and below where delivery started, goes out as one stale drop: only
-							// what this copy vouches for, from where a join with no budget would start, since a
-							// relay's copy below where its own feed starts may still receive the groups a wider
-							// budget re-offers upstream, and the upstream's drops of the rest. Each group re-offered
-							// lowers the start as it is served, owing the gaps between them. Mirrors the Rust
-							// `TrackRun::name_history`.
+							// afresh, so the history just below the first group the budget reaches, and below where
+							// delivery started, goes out as one drop: a reader filling below the new start learns
+							// nothing there exists, as `nameSkipped` tells it below the first start. Only the
+							// verdicts reaching up to that group unbroken that no later update can reverse: drops
+							// and skips, never a cached group or a stale run, which a wider budget or a capped read
+							// may still serve, nor a key this copy let go of. The rest stays untold until a start
+							// lowered to it owes it, rather than a drop per gap and group: a lite-06 track keyed by
+							// timestamp holds a gap per group, thousands a minute. Only what this copy vouches for,
+							// from where a join with no budget would start, since a relay's copy below where its own
+							// feed starts may still receive the groups a wider budget re-offers upstream, and the
+							// upstream's drops of the rest. Mirrors the Rust `TrackRun::name_history`.
 							if (
 								answer.kind === "started" &&
 								resolvesStart(this.version) &&
@@ -2359,14 +2387,11 @@ export class Publisher {
 									answer.from,
 								);
 								const vouched = hooks.joinStart(track, floor, NO_MAX_DELAY, true);
-								if (vouched < placed) {
-									// The scan leaves what it reached below the start untold, so it is named with
-									// the rest and the drop is one run per stretch untold. The wire is told, so these
-									// keys stay settled, as every drop leaves them.
-									const hole = staleHole(budget);
-									for (const gap of record?.untold(vouched, placed) ?? []) {
+								const reach = finalReach(vouched, placed);
+								if (reach !== undefined) {
+									for (const gap of record?.untold(reach, placed) ?? []) {
 										record?.tell(gap.start, gap.end);
-										if (!(await sendHole(gap.start, gap.end, hole))) return false;
+										if (!(await sendHole(gap.start, gap.end, dropHole()))) return false;
 									}
 								}
 							}
