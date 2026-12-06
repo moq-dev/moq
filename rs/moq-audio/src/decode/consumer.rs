@@ -256,6 +256,8 @@ enum Next {
 	Read(Encoded),
 	/// Flush the decoder: nothing has arrived to follow the output it holds ahead of a break.
 	Flush,
+	/// The track failed: hand over what the decoder and resampler still hold before the error.
+	Drain,
 }
 
 /// A packet the decoder was handed and has not readied output for.
@@ -549,6 +551,7 @@ impl Consumer {
 
 			match self.next().await? {
 				Some(Next::Flush) => self.flush_held()?,
+				Some(Next::Drain) => self.finish()?,
 				Some(Next::Read(Encoded::Frame { group, frame, .. })) => {
 					let first = !std::mem::replace(&mut self.started, true);
 					// A group with nothing below it, which its publisher declares by skipping
@@ -595,15 +598,7 @@ impl Consumer {
 				// A read kind added later carries nothing this decoder plays.
 				Some(_) => continue,
 				None => {
-					// The codec hands back whatever it still holds, ahead of the resampler's tail.
-					self.decoder.flush()?;
-					self.advance()?;
-					if !self.steps.is_empty() {
-						return Err(self.contract());
-					}
-					if let Some((frame, arrived)) = self.flush()? {
-						self.ready.push_back((Read::Frame(frame), arrived));
-					}
+					self.finish()?;
 					return Ok(self.pop_ready());
 				}
 			}
@@ -716,6 +711,15 @@ impl Consumer {
 		self.advance()?;
 		if !self.steps.is_empty() {
 			return Err(self.contract());
+		}
+		Ok(())
+	}
+
+	/// Queue what the codec still holds, then the resampler's tail, once the track is done.
+	fn finish(&mut self) -> Result<(), Error> {
+		self.flush_held()?;
+		if let Some((frame, arrived)) = self.flush()? {
+			self.ready.push_back((Read::Frame(frame), arrived));
 		}
 		Ok(())
 	}
@@ -980,8 +984,9 @@ impl Consumer {
 	}
 
 	/// The next packet or boundary the gate admits, reading and observing every packet
-	/// that arrives meanwhile, or `None` once the track ends. [`Next::Flush`] instead
-	/// when nothing has arrived to follow output the decoder holds ahead of a break.
+	/// that arrives meanwhile, or `None` once the track ends. [`Next::Drain`] before a
+	/// track failure's error, and [`Next::Flush`] when nothing has arrived to follow
+	/// output the decoder holds ahead of a break.
 	async fn next(&mut self) -> Result<Option<Next>, Error> {
 		loop {
 			// The subscription states the playout delay as its min, where a join starts; the
@@ -1003,9 +1008,12 @@ impl Consumer {
 				}
 				Some(_) => return Ok(self.pop().map(Next::Read)),
 				None => match self.ended.as_mut() {
-					// Output a pipelining decoder holds came from packets that arrived before the
-					// failure, so it goes out ahead of the error.
-					Some(Some(_)) if !self.steps.is_empty() => return Ok(Some(Next::Flush)),
+					// Audio the decoder or resampler holds came from packets that arrived before
+					// the failure, so it goes out ahead of the error. Draining takes the
+					// resampler, so this happens once.
+					Some(Some(_)) if !self.steps.is_empty() || self.resampler.is_some() => {
+						return Ok(Some(Next::Drain));
+					}
 					Some(failed) => return failed.take().map_or(Ok(None), Err),
 					None => None,
 				},
@@ -2684,9 +2692,9 @@ mod tests {
 		assert_eq!(stamps, [0, 20_000]);
 	}
 
-	/// A codec that holds output hands over what it holds before a track failure's error.
-	#[tokio::test(start_paused = true)]
-	async fn held_output_flushes_before_a_track_failure() {
+	/// What a consumer at `sample_rate` hands over from a codec that holds output, ahead of
+	/// a track failure's error: each frame's stamp and the samples in all of them.
+	async fn read_before_a_track_failure(sample_rate: Option<u32>) -> (Vec<u128>, usize) {
 		super::super::backend::lag::set(Some(true));
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
@@ -2702,6 +2710,10 @@ mod tests {
 			delay: Delay {
 				max: Some(Duration::from_secs(10)),
 				..Delay::default()
+			},
+			output: Output {
+				sample_rate,
+				..Output::default()
 			},
 			..Options::new()
 		};
@@ -2721,16 +2733,33 @@ mod tests {
 		// Dropped unfinished, so the track fails rather than ends, losing the open group.
 		drop(producer);
 
-		let mut stamps = Vec::new();
-		let failed = loop {
+		let (mut stamps, mut samples) = (Vec::new(), 0);
+		loop {
 			match consumer.read().await {
-				Ok(Some(Read::Frame(frame))) => stamps.push(frame.timestamp.as_micros().unwrap()),
+				Ok(Some(Read::Frame(frame))) => {
+					stamps.push(frame.timestamp.as_micros().unwrap());
+					samples += frame.data.len() / size_of::<f32>();
+				}
 				Ok(read) => panic!("unexpected {read:?}"),
-				Err(err) => break err,
+				Err(_) => break,
 			}
-		};
+		}
 		super::super::backend::lag::set(None);
-		assert_eq!(stamps, [0, 20_000], "then {failed}");
+		(stamps, samples)
+	}
+
+	/// A codec that holds output hands over what it holds before a track failure's error.
+	#[tokio::test(start_paused = true)]
+	async fn held_output_flushes_before_a_track_failure() {
+		assert_eq!(read_before_a_track_failure(None).await, (vec![0, 20_000], 2 * 960));
+	}
+
+	/// The resampler's tail goes out ahead of a track failure's error too, so the two
+	/// packets read come out whole at the output rate.
+	#[tokio::test(start_paused = true)]
+	async fn resampled_tail_flushes_before_a_track_failure() {
+		let (_, samples) = read_before_a_track_failure(Some(44_100)).await;
+		assert_eq!(samples, 2 * 882);
 	}
 
 	/// A codec that holds output hands over the last packet before an end at once while
