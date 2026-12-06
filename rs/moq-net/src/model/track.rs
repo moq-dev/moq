@@ -2625,7 +2625,7 @@ impl TrackState {
 	fn kept_drops(&self) -> u64 {
 		match self.anchors.received() {
 			true => u64::MAX,
-			false => self.edge(),
+			false => self.next_key(),
 		}
 	}
 
@@ -4013,16 +4013,6 @@ impl TrackState {
 		self.pin_held(flips);
 	}
 
-	/// Whether fill `id` holds `accepted` and awaits `awaiting` already.
-	pub(super) fn fill_holds_as(
-		&self,
-		id: u64,
-		accepted: Option<u64>,
-		awaiting: &Option<(ops::Range<u64>, Order)>,
-	) -> bool {
-		self.fill_holds.is(id, accepted, awaiting)
-	}
-
 	/// Publishing ended: drop the ingress scope, whose session a reader still draining the
 	/// track must not keep open. The groups already written keep their own meters.
 	fn release_ingress(&mut self) {
@@ -4324,8 +4314,8 @@ impl TrackState {
 		Deferred(std::mem::take(&mut self.deferred))
 	}
 
-	/// One past every key this track holds, or 0 on an empty track. No key exceeds the reserved
-	/// `u64::MAX`, so it never overflows.
+	/// One past every key this track holds, or 0 on an empty track: where the live edge
+	/// stands against the end. No key exceeds the reserved `u64::MAX`, so it never overflows.
 	fn next_key(&self) -> u64 {
 		self.max_key.map_or(0, |max| max + 1)
 	}
@@ -5145,7 +5135,7 @@ impl TrackState {
 	/// (skipped or dropped), or a received copy's tail decides it instead: what it still
 	/// misses up to `fin` is waited for only while the subscription owes it.
 	fn reaches(&self, fin: u64) -> bool {
-		let edge = self.edge();
+		let edge = self.next_key();
 		edge >= fin
 			|| self.outcome.end().is_some_and(|end| end.tail.is_received())
 			|| self.drops.gaps(&(edge..fin)).next().is_none()
@@ -5157,11 +5147,6 @@ impl TrackState {
 	/// it after this: not a late group below it, nor a recreated or fetched copy of it.
 	fn largest_settled(&self) -> bool {
 		self.is_complete() && !self.cache.largest_open()
-	}
-
-	/// One past the highest key produced: where the live edge stands against the end.
-	fn edge(&self) -> u64 {
-		self.max_key.map_or(0, |max| max + 1)
 	}
 
 	/// Whether a group below `fin` the wire subscription still owes has yet to arrive.
