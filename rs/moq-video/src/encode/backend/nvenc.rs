@@ -164,6 +164,7 @@ impl Target {
 				NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
 				frame.device_ptr() as *mut std::ffi::c_void,
 				frame.pitch,
+				frame.height,
 			)
 		}
 		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC register CUDA input: {e}")))?;
@@ -478,7 +479,8 @@ impl Backend for Nvenc {
 
 		// The bitstream lock above is synchronous, so this is that frame's output.
 		if !data.is_empty() {
-			// kodecs-nvenc hands back only the bytes, not the picture type it locked them with.
+			// Read from the bytes rather than the driver's picture type: the
+			// bitstream is what a subscriber starts decoding at.
 			let keyframe = keyframe_annexb(self.codec, &data);
 			self.ready
 				.push_back(Encoded::new(frame.timestamp, Bytes::from(data), keyframe));
@@ -525,9 +527,10 @@ impl Backend for Nvenc {
 /// finished reading the frame's input resource, so call this while that input
 /// is still alive.
 fn drain_output<I>(submission: kodecs_nvenc::Submission<I>) -> Result<(Vec<u8>, I, Bitstream), Error> {
-	submission
+	let (data, _picture_type, input, output) = submission
 		.finish()
-		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock output: {e}")))
+		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock output: {e}")))?;
+	Ok((data, input, output))
 }
 
 /// The CUDA device NVENC opens: the declared Vulkan device's, the named render

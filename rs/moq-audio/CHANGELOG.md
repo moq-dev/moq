@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `decode::Consumer` conceals lost SILK and hybrid Opus packets (speech, the
   `Voice` encoder kind, low bitrates) as it already did CELT ones, instead of
   reading the loss as a `Read::Gap`. Opus now encodes and decodes through
-  `kodecs-opus`, our fork of `unsafe-libopus` 0.2.0, whose SILK concealment
-  saturated to full scale. The same fix stops every SILK or hybrid DTX packet,
+  `kodecs-opus`, a safe-Rust port of libopus 1.6.1, replacing `unsafe-libopus`
+  0.2.0, whose SILK concealment saturated to full scale. The same fix stops every SILK or hybrid DTX packet,
   such as one forwarded from WebRTC with DTX on, from decoding to full-scale
   noise.
 - `encode::publish_capture` keeps captured audio on the host clock its video is
