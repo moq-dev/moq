@@ -283,13 +283,11 @@ impl PrepareFetch {
 					"FETCH relative to Largest Object needs a known publisher edge".into(),
 				));
 			};
-			// A newer reported group can change Largest Object unless we know it finished empty.
+			// A newer reported group can change Largest Object unless every group from it down
+			// to the held one is proven to hold no objects.
 			if reported.is_some_and(|reported| {
 				reported.group > largest.group
-					&& (reported.frame != 0
-						|| !track
-							.peek_group(reported.group)
-							.is_some_and(|group| group.is_finished_empty()))
+					&& (reported.frame != 0 || !proven_empty(track, largest.group, reported.group))
 			}) {
 				return Err((
 					Error::Stream(StreamError::NotSupported),
@@ -378,6 +376,25 @@ fn fetch_largest(track: &track::Consumer, joined: bool) -> Option<Location> {
 		true => live_edge(track).largest,
 		false => None,
 	}
+}
+
+/// Whether every group in `after + 1..=upto` is proven to hold no objects: a whole group this
+/// copy holds that finished empty, or a key the publisher declared it never produced. A key
+/// this copy knows nothing about, such as one still in flight upstream, is not proof.
+/// Declared skip runs are jumped whole, so a peer-chosen gap costs one step per run or group.
+fn proven_empty(track: &track::Consumer, after: u64, upto: u64) -> bool {
+	let mut key = upto;
+	while key > after {
+		let skipped = key.checked_add(1).map_or(0, |next| track.skipped_below(next));
+		if skipped > 0 {
+			key = key.saturating_sub(skipped);
+		} else if track.peek_group(key).is_some_and(|group| group.is_finished_empty()) {
+			key -= 1;
+		} else {
+			return false;
+		}
+	}
+	true
 }
 
 /// A refusal's error with its reason phrase.
@@ -16471,6 +16488,46 @@ mod serve_tests {
 			fetch.poll(&waiter, &track),
 			Poll::Ready(Ok(PreparedFetch {
 				settled: FetchSettle::Finished(102),
+				..
+			}))
+		));
+	}
+
+	/// A newer group reported empty proves nothing about the groups before it: one still in
+	/// flight upstream may hold the source's Largest Object.
+	#[kio::test]
+	async fn an_implicit_largest_fetch_needs_every_newer_group_proven_empty() {
+		let h = serve(Version::Draft23);
+		h.track.received();
+		let mut group = h.track.create_empty(0u64.into()).unwrap();
+		group.write_frame(Frame::new(group.key_time(), b"0-0".as_slice())).unwrap();
+		group.finish().unwrap();
+		// Group 3 arrives whole and empty before groups 1 and 2.
+		h.track.report_largest(track::Position::group(3), true);
+		h.track.create_empty(3u64.into()).unwrap().finish().unwrap();
+		let track = h.track.consume();
+		let start = Location { group: 0, object: 0 };
+		let range = FetchRange { start, end: start };
+		let filter = Some(Filter::Relative(1));
+		let waiter = kio::Waiter::noop();
+		let refused = |track: &track::Consumer| {
+			let mut fetch = PrepareFetch::new(track, range, filter, false, 0, false);
+			matches!(
+				fetch.poll(&waiter, track),
+				Poll::Ready(Err((Error::Stream(StreamError::NotSupported), _)))
+			)
+		};
+		assert!(refused(&track), "groups 1 and 2 are unknown");
+
+		h.track.create_empty(1u64.into()).unwrap().finish().unwrap();
+		assert!(refused(&track), "group 2 is unknown");
+
+		h.track.skip_groups(2..3);
+		let mut fetch = PrepareFetch::new(&track, range, filter, false, 0, false);
+		assert!(matches!(
+			fetch.poll(&waiter, &track),
+			Poll::Ready(Ok(PreparedFetch {
+				settled: FetchSettle::Finished(1),
 				..
 			}))
 		));
