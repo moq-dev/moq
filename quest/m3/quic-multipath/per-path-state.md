@@ -73,10 +73,6 @@ fallback, and the order timers fire in.
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
 
-## Required
-
-- [Per-path packet protection](/quest/m3/quic-multipath/packet-keys.md) - the packet builder seals with a path
-
 ## Related
 
 - [Demote stale sessions' routes](https://github.com/moq-dev/moq/pull/9838) - edits kuic's keep-alive in `connection/mod.rs`; whichever lands second rebases over it

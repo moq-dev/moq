@@ -258,12 +258,26 @@ API that PR 9897 does not already settle, and sends the same bytes as
 caller is either used by that piece's own tests or deferred to the PR that
 calls it.
 
+Decided 2026-12-04 (maintainer, on
+[moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551#issuecomment-7406366936)):
+✅ per-path packet protection absorbs path-nonce, the piece that was to bump
+rind-rustls to its per-path release. Per-path state, and so the protocol, wait
+on it (rejected: a separate bump PR,
+[moq-dev/moq#10465](https://github.com/moq-dev/moq/pull/10465), now closed).
+
+Decided 2026-12-05 (maintainer, on
+[moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)): ✅ that
+release, rind-rustls 0.23.5, needs rind 0.5, and fat LTO can't link two rinds,
+so a separate PR moved every crate to rind 0.5 and str0m 0.26
+([moq-dev/moq#10725](https://github.com/moq-dev/moq/pull/10725)); per-path
+packet protection keeps only kuic's code. This supersedes the bump half of the
+decision above (rejected: carrying the whole bump in per-path packet
+protection; per-version assembly labels in rind, so two rinds link side by
+side).
+
 The remaining children, in merge order (their `Required` links say what
-waits for what, so packet-keys can start at once; path-nonce also waits on a
-rind-rustls release and can land any time before the protocol):
-[per-path packet protection](/quest/m3/quic-multipath/packet-keys.md),
+waits for what):
 [per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md),
-[per-path keys on the default provider](/quest/m3/quic-multipath/path-nonce.md),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).
