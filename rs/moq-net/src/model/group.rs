@@ -4168,7 +4168,7 @@ pub struct Consumer {
 
 	// Subscriber-specific drift policy. A group can become stale after the track
 	// hands it out, while its reader is waiting for the first or next frame.
-	expiry: Option<Arc<Expiry>>,
+	expiry: Option<Arc<dyn Expiry>>,
 	expired: bool,
 	// A replacement copy was adopted and has not yet returned a frame that matches. Its
 	// ordinals match this group's only while its Object IDs do.
@@ -4268,90 +4268,35 @@ pub(super) struct Delivery {
 ///
 /// Unwind safe so the [`Consumer`] holding it is, and so the published
 /// [`track::Fetching`] that holds a consumer stays unwind safe too.
-pub(super) enum Expiry {
-	/// A fetched group's, held to the publisher's max age.
-	Fetch(track::FetchExpiry),
-	/// A subscribed group's, held to the subscription whose cursor handed it out.
-	Subscribe(track::GroupExpiry),
-	/// A budget the test gives up on when it says so.
-	#[cfg(test)]
-	Switch(test::Switch),
-}
-
-impl Expiry {
+pub(super) trait Expiry: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe {
 	/// A reader read the group's end, so it no longer keeps the track wanted.
-	fn ended(&self) {
-		match self {
-			Self::Fetch(expiry) => expiry.ended(),
-			Self::Subscribe(expiry) => expiry.ended(),
-			#[cfg(test)]
-			Self::Switch(_) => {}
-		}
-	}
+	fn ended(&self) {}
 
 	/// The budget the group was judged stale under, `Duration::MAX` for the publisher's max
 	/// age, or `None` while it is not stale, registering `waiter` for anything that could
 	/// change the answer while the group remains live.
 	/// A logical reader's `recover` supplies its current budget after the original copy is
 	/// gone, asked only once a verdict needs it.
-	pub(super) fn is_expired(
-		&self,
-		recover: Option<&super::resume::Recover>,
-		waiter: &kio::Waiter,
-	) -> Option<std::time::Duration> {
-		match self {
-			Self::Fetch(expiry) => expiry.is_expired(recover, waiter),
-			Self::Subscribe(expiry) => expiry.is_expired(recover, waiter),
-			#[cfg(test)]
-			Self::Switch(expiry) => expiry.is_expired(waiter),
-		}
-	}
+	fn is_expired(&self, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter)
+	-> Option<std::time::Duration>;
 
 	/// Whether the group has aged past `budget`, held to the publisher's max age, as
 	/// [`Self::is_expired`] judges its own, registering `waiter` for anything that could change
 	/// the answer while it has not.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn aged(
-		&self,
-		budget: std::time::Duration,
-		recover: Option<&super::resume::Recover>,
-		waiter: &kio::Waiter,
-	) -> bool {
-		match self {
-			Self::Fetch(expiry) => expiry.aged(budget, recover, waiter),
-			Self::Subscribe(expiry) => expiry.aged(budget, recover, waiter),
-			#[cfg(test)]
-			Self::Switch(expiry) => expiry.is_expired(waiter).is_some(),
-		}
-	}
+	fn aged(&self, budget: std::time::Duration, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter)
+	-> bool;
 
 	/// Keep the reader's budget and cap while following a replacement track's edge.
-	pub(super) fn for_track(&self, track: &track::Consumer) -> Arc<Self> {
-		Arc::new(match self {
-			Self::Fetch(expiry) => Self::Fetch(expiry.for_track(track)),
-			Self::Subscribe(expiry) => Self::Subscribe(expiry.for_track(track)),
-			#[cfg(test)]
-			Self::Switch(expiry) => Self::Switch(expiry.clone()),
-		})
-	}
+	fn for_track(&self, track: &track::Consumer) -> Arc<dyn Expiry>;
 
 	/// What the reader asks a fill with, such as the flight it boards.
-	fn asking(&self) -> super::track::Asking {
-		match self {
-			Self::Fetch(expiry) => expiry.asking(),
-			Self::Subscribe(expiry) => expiry.asking(),
-			#[cfg(test)]
-			Self::Switch(_) => super::track::Asking {
-				priority: 0,
-				order: super::subscription::Order::Ascending,
-			},
-		}
-	}
+	fn asking(&self) -> super::track::Asking;
 }
 
 /// What a reader under `expiry` asks a fill with: its subscription's or fetch's, else the
 /// defaults.
-pub(super) fn asking(expiry: Option<&Arc<Expiry>>) -> track::Asking {
+pub(super) fn asking(expiry: Option<&Arc<dyn Expiry>>) -> track::Asking {
 	expiry.map_or(
 		track::Asking {
 			priority: 0,
@@ -4610,7 +4555,7 @@ impl Consumer {
 	}
 
 	/// Keep applying this subscription's drift budget while the group is read.
-	pub(super) fn with_expiry(mut self, expiry: Arc<Expiry>) -> Self {
+	pub(super) fn with_expiry(mut self, expiry: Arc<dyn Expiry>) -> Self {
 		Idle::disarm(&mut self.idle);
 		self.expiry = Some(expiry);
 		self
@@ -9253,17 +9198,43 @@ mod test {
 	/// A budget that gives up exactly when the test says so, waking the reads it judged as
 	/// a real budget does.
 	#[derive(Clone, Default)]
-	pub(in crate::model) struct Switch(Arc<(AtomicBool, Mutex<kio::WaiterList>)>);
+	struct Switch(Arc<(AtomicBool, Mutex<kio::WaiterList>)>);
 
 	impl Switch {
 		fn set(&self, expired: bool) {
 			self.0.0.store(expired, Ordering::Relaxed);
 			self.0.1.lock().unwrap().wake();
 		}
+	}
 
-		pub(super) fn is_expired(&self, waiter: &kio::Waiter) -> Option<std::time::Duration> {
+	impl Expiry for Switch {
+		fn is_expired(
+			&self,
+			_: Option<&crate::model::resume::Recover>,
+			waiter: &kio::Waiter,
+		) -> Option<std::time::Duration> {
 			waiter.register(&mut self.0.1.lock().unwrap());
 			self.0.0.load(Ordering::Relaxed).then_some(std::time::Duration::ZERO)
+		}
+
+		fn aged(
+			&self,
+			_: std::time::Duration,
+			recover: Option<&crate::model::resume::Recover>,
+			waiter: &kio::Waiter,
+		) -> bool {
+			self.is_expired(recover, waiter).is_some()
+		}
+
+		fn for_track(&self, _: &track::Consumer) -> Arc<dyn Expiry> {
+			Arc::new(self.clone())
+		}
+
+		fn asking(&self) -> crate::model::track::Asking {
+			crate::model::track::Asking {
+				priority: 0,
+				order: crate::model::subscription::Order::Ascending,
+			}
 		}
 	}
 
@@ -9278,9 +9249,7 @@ mod test {
 			.unwrap();
 
 		let expired = Switch::default();
-		let mut group = producer
-			.consume()
-			.with_expiry(Arc::new(Expiry::Switch(expired.clone())));
+		let mut group = producer.consume().with_expiry(Arc::new(expired.clone()));
 		let waiter = kio::Waiter::noop();
 		assert!(matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
 		assert!(group.poll_read_frame(&waiter).is_pending(), "parked at the tail");
@@ -9473,9 +9442,7 @@ mod test {
 		let producer = producer.finish().unwrap();
 
 		let expired = Switch::default();
-		let mut group = producer
-			.consume()
-			.with_expiry(Arc::new(Expiry::Switch(expired.clone())));
+		let mut group = producer.consume().with_expiry(Arc::new(expired.clone()));
 		let waiter = kio::Waiter::noop();
 		assert!(matches!(group.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
 		assert!(

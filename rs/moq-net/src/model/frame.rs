@@ -1472,7 +1472,7 @@ pub(super) enum Source {
 /// Subscriber expiry state carried across the group-to-frame handoff.
 #[derive(Clone)]
 pub(super) struct Expiry {
-	policy: Arc<group::Expiry>,
+	policy: Arc<dyn group::Expiry>,
 	stale_stats: stats::Meter,
 	delivery: Arc<group::Delivery>,
 	tail: Range<usize>,
@@ -1480,7 +1480,11 @@ pub(super) struct Expiry {
 }
 
 impl Expiry {
-	pub(super) fn new(policy: Arc<group::Expiry>, stale_stats: stats::Meter, delivery: Arc<group::Delivery>) -> Self {
+	pub(super) fn new(
+		policy: Arc<dyn group::Expiry>,
+		stale_stats: stats::Meter,
+		delivery: Arc<group::Delivery>,
+	) -> Self {
 		Self {
 			policy,
 			stale_stats,
