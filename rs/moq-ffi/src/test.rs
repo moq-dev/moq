@@ -11777,8 +11777,19 @@ async fn raw_reads_follow_a_cold_claim_onto_its_job_and_stay() {
 
 /// Calling `datagrams()` or answering a request with `serve()` on a cold claim does not lock the
 /// broadcast handle onto the claim: both datagrams and stream reads still follow onto the job.
-#[tokio::test(start_paused = true)]
+///
+/// Each datagram track ages its datagrams on the clock it captured when created, here on this
+/// runtime (the sessions) or the FFI runtime (`create_datagrams`, `datagrams`): both run on
+/// frozen manual clocks, so a slow host can't expire a datagram. Its timeouts wait on the
+/// frozen clock too, so a hang ends at nextest's terminate-after instead.
+#[tokio::test]
 async fn datagrams_and_serve_do_not_settle_a_cold_claim() {
+	// Nextest runs each test in its own process, so this one starts the FFI runtime.
+	assert!(
+		crate::ffi::start_test_clock(),
+		"the runtime already started: run under nextest"
+	);
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let (worker, viewer) = memory_pair("moq-lite-07").await;
 	let claim = worker
 		.publish()

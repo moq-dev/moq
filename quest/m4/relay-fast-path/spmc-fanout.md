@@ -32,5 +32,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Audit and simplify niche features in moq-net's model](/quest/m3/simplify-net-model.md) - complementary model simplification
 - [Track lock passes](/quest/m3/relay-track-lock.md) - earlier pull-path lock reduction

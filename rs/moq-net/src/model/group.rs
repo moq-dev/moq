@@ -1397,6 +1397,11 @@ impl GroupState {
 		self.charge.add(slots + if self.content.is_none() { size } else { 0 })
 	}
 
+	/// The recorded abort reason, or [`Error::Dropped`] if the group closed without one.
+	fn abort_reason(&self) -> Error {
+		self.outcome.error().cloned().unwrap_or(Error::Dropped)
+	}
+
 	/// Whether a compressed group's content failed to inflate.
 	fn malformed(&self) -> bool {
 		self.flate.as_ref().is_some_and(|flate| flate.plain.malformed())
@@ -3976,7 +3981,9 @@ impl Handle {
 	/// with the cause. Finishing alone does not end it.
 	// Sessions and track scans watch for an abort that frees a group, finished or not.
 	pub(crate) fn poll_aborted(&self, waiter: &kio::Waiter) -> Poll<Error> {
-		self.state.poll_closed(waiter).map(|()| self.abort_reason())
+		self.state
+			.poll_closed(waiter)
+			.map(|()| self.state.read().abort_reason())
 	}
 
 	/// Watch reader demand without keeping the group alive.
@@ -4062,11 +4069,6 @@ impl Handle {
 			}
 		}
 	}
-
-	/// The recorded abort reason, or [`Error::Dropped`] if the group closed without one.
-	fn abort_reason(&self) -> Error {
-		self.state.read().outcome.error().cloned().unwrap_or(Error::Dropped)
-	}
 }
 
 /// The outcome of a group's state polled from a handle: the channel closing short of one
@@ -4125,7 +4127,7 @@ impl Demand {
 	pub fn poll_wanted_changed(&mut self, waiter: &kio::Waiter) -> Poll<Result<bool>> {
 		loop {
 			if self.state.is_closed() {
-				return Poll::Ready(Err(self.abort_reason()));
+				return Poll::Ready(Err(self.state.read().abort_reason()));
 			}
 			let wanted = self.state.wanted();
 			if self.prev != Some(wanted) {
@@ -4141,10 +4143,6 @@ impl Demand {
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		settle(self.state.consume_passive().poll(waiter, |state| state.poll_outcome()))
-	}
-
-	fn abort_reason(&self) -> Error {
-		self.state.read().outcome.error().cloned().unwrap_or(Error::Dropped)
 	}
 }
 

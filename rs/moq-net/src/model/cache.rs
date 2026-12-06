@@ -1284,10 +1284,7 @@ impl Track {
 
 	/// End the largest stream once the track ends: no newer frame can follow.
 	pub(super) fn end_largest(&self) {
-		let mut largest = self.largest.lock();
-		if !largest.ended {
-			largest.ended = true;
-		}
+		self.largest.lock().ended = true;
 	}
 
 	/// Poll for a largest location within `bounds` newer than `seen`, recording it there.
