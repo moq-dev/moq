@@ -78,9 +78,6 @@ A suffix the publisher does not advertise to this subscriber, such as one whose 
 
 A subscriber counts every NAMESPACE message toward Count, including any it discards on receipt.
 
-A subscriber MUST close the session with a PROTOCOL_VIOLATION if the REQUEST_OK answering a SUBSCRIBE_NAMESPACE omits the parameter when negotiated, or carries it when not.
-An endpoint MUST close the session with a PROTOCOL_VIOLATION if a REQUEST_OK answering any other request carries the parameter.
-
 
 # Security Considerations
 
