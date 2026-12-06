@@ -16158,6 +16158,24 @@ impl FeedFetches {
 		self.hold(fill, true);
 	}
 
+	/// Before lite-07 the subscription gave up `groups` as stale without the track recording
+	/// it, as a whole-group fill's recovery answers them: each fill waiting on the feed for
+	/// one of them, a frame slice that recovery does not serve, moves past it with Old.
+	fn give_up_stale(&mut self, groups: &rangemap::RangeSet<u64>) {
+		let keys: Vec<u64> = groups
+			.iter()
+			.flat_map(|run| self.held.range(run.clone()).map(|(key, _)| *key))
+			.collect();
+		for key in keys {
+			for held in self.held.remove(&key).into_iter().flatten() {
+				if held.fill.wanted() == Some(key) {
+					held.fill.group(key).reject(Error::Stream(crate::StreamError::Old));
+				}
+				self.hold(held.fill, false);
+			}
+		}
+	}
+
 	/// Wait on the next group `fill` still owes, if any.
 	fn hold(&mut self, fill: track::FillGroups, fresh: bool) {
 		let Some(key) = fill.wanted() else {
@@ -16717,14 +16735,16 @@ impl ServeLoop {
 						if let Ok(mut tail) = active.tail.write() {
 							tail.account(groups.clone(), now);
 						}
+						let owed = self.serving.fills_owe(groups.clone());
 						let mut given = rangemap::RangeSet::new();
 						given.insert(groups.clone());
-						for owed in self.serving.fills_owe(groups.clone()).iter() {
+						for owed in owed.iter() {
 							given.remove(owed.clone());
 						}
 						for given in given.iter() {
 							self.serving.give_up(given.clone(), track::Hole::superseded());
 						}
+						self.feed_fetches.give_up_stale(&owed);
 						self.range_fills.refuse(groups, Refusal::Stale);
 					}
 				}
