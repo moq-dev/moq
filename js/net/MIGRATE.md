@@ -266,10 +266,10 @@ A live join (`Track.Live`) starts `min` behind the live edge (`Clock.Duration.ZE
 | `{}` | `{}` or `Track.Subscription.default()` |
 | `{ maxAge: Milli(d) }` | `{ ranges: [{ start: { live: { min: null, max: Clock.Duration.millis(d) } } }] }` |
 | `{ groups: { start: { included: a } } }` | `{ ranges: [{ start: a }] }`, `a` now a group start |
-| `{ groups: { end: { excluded: b } } }` | `{ ranges: [{ end: last }] }`, `last` the last wanted group's start; `excluded: 0n` selected nothing, so drop that subscription |
+| `{ groups: { end: { excluded: b } } }` | `{ ranges: [{ start: { live: { min: Clock.Duration.ZERO } }, end: last }] }`, `last` the last wanted group's start; `excluded: 0n` selected nothing, so drop that subscription |
 | `{ priority: p }` (`0..=255`) | `{ ranges: [{ start: { live: { min: Clock.Duration.ZERO } }, priority: p - 128 }] }` |
 
-A range with a start time, or with only an `end`, asks for history: its groups never go stale, unlike a live join's `max`. To keep a live subscription's age budget above a floor, keep the default live join and skip groups below the floor in your read loop.
+A range with a start time, or with no start at all, asks for history: its groups never go stale, unlike a live join's `max`. To keep a live subscription's age budget above a floor, use a live join (with any `end`) and skip groups below the floor in your read loop.
 
 A reader reads only its own ranges, whatever another subscriber widens the request to. Change them with `update({ ranges })`, which replaces every range. moq-lite before 07 and moq-transport carry one priority and order per subscription, the most urgent range's, and send a live join as an omitted start under the widest `max`.
 

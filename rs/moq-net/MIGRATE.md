@@ -661,6 +661,8 @@ Only a `Live` range's groups go stale. `Oldest` and `Time` ranges are history, d
 | `.with_priority(p)` | `.with_priority(p)` on each `Range`, an `i8` (see "Priorities are signed") |
 | `subscription.max_age` | the `max` of each `Start::Live` range |
 
+A `Start::Time` or `Start::Oldest` range is a history floor whose groups never go stale. To keep a live subscription's age budget above a floor, use a `Start::Live` range (with any `with_end`) and skip groups below the floor in your read loop.
+
 Here `a` and `b` are group starts. `Range::ALL` is every held group following the live edge; `Range::default()` is `Range::from(Start::LATEST)`.
 `Range::order` (`track::Order::Descending`, newest first, by default, or `Ascending`) picks which pending group goes out first and the order `recv_group` hands them out in (see "A backlog is read newest first").
 To change a subscription, `update` it with new ranges; changing only a live join's `max`, or a range's priority or order, keeps where it joined.
