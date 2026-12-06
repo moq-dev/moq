@@ -8053,12 +8053,13 @@ mod tests {
 	/// still owes is left to the fill's recovery, which asks with no max delay: the publisher
 	/// answers both, and which lands first must not decide what the reader gets. The rest of the
 	/// run is given up. That includes a whole-group fill split off a partial one already covering
-	/// the group. Before lite-05 nothing recovers a fill, so the drop is recorded for it too.
+	/// the group, even once that one is abandoned. Before lite-05 nothing recovers a fill, so the drop is recorded for it too.
 	#[kio::test]
 	#[expect(clippy::single_range_in_vec_init, reason = "the owed runs are a list, here one")]
 	async fn a_fill_recovery_answers_a_group_the_subscription_drops() {
 		for version in [Version::Lite03, Version::Lite04, Version::Lite05, Version::Lite06] {
-			for partial_first in [false, true] {
+			// A partial fetch first, and whether it is abandoned before the drop.
+			for (partial_first, abandoned) in [(false, false), (true, false), (true, true)] {
 				let budget = Duration::from_millis(500);
 				let (serve, mut serving, tail, _broadcast) = serving_at(version, budget).await;
 				let lag = Some(Duration::from_secs(10));
@@ -8074,7 +8075,7 @@ mod tests {
 					);
 				serving.serving.answer_join(lag, None, Some(0), Duration::MAX);
 				let _requests = serving.serving.requests();
-				let partial = partial_first.then(|| {
+				let mut partial = partial_first.then(|| {
 					serving.serving.consume().fetch_group(
 						1,
 						group::Fetch {
@@ -8084,10 +8085,13 @@ mod tests {
 					)
 				});
 				let fetch = serving.serving.consume().fetch_group(1, None);
+				if abandoned {
+					partial = None;
+				}
 				assert_eq!(
 					serving.serving.fills_owe(0..4).iter().cloned().collect::<Vec<_>>(),
 					[1..2],
-					"{version:?}, partial first {partial_first}: the whole fetch's fill owes group 1"
+					"{version:?}, partial first {partial_first}, abandoned {abandoned}: the whole fetch's fill owes group 1"
 				);
 
 				serving
@@ -8105,7 +8109,7 @@ mod tests {
 				assert_eq!(
 					reader.poll_drop(&waiter),
 					Poll::Ready((given, track::Hole::superseded())),
-					"{version:?}, partial first {partial_first}"
+					"{version:?}, partial first {partial_first}, abandoned {abandoned}"
 				);
 				drop((fetch, partial));
 			}
