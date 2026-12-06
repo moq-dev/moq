@@ -96,6 +96,29 @@ sha256() {
     fi
 }
 
+# GitHub's generated notes for <tag> since <prev_tag>, or a link to the full
+# diff when they exceed the 125,000 characters a release body may hold, as the
+# first release after a shared cut does across thousands of PRs.
+# Args: <tag> <prev_tag>
+release_notes() {
+    local tag="$1"
+    local prev_tag="$2"
+    local repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}"
+    local -a args=(-f "tag_name=$tag")
+    if [ -n "$prev_tag" ]; then
+        args+=(-f "previous_tag_name=$prev_tag")
+    fi
+    local body
+    body=$(gh api "repos/$repo/releases/generate-notes" "${args[@]}" --jq .body)
+    if ((${#body} <= 125000)); then
+        printf '%s\n' "$body"
+    elif [ -n "$prev_tag" ]; then
+        printf '**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$repo" "$prev_tag" "$tag"
+    else
+        printf '**Full Changelog**: https://github.com/%s/commits/%s\n' "$repo" "$tag"
+    fi
+}
+
 # Create or update a GitHub release with artifacts and their checksum manifest.
 # Args: <artifacts_dir>
 # Reads tag/title/prev_tag from environment or step outputs.
@@ -112,18 +135,19 @@ create_release() {
     # create race is expected: fall back to uploading this job's assets.
     if ! gh release view "$tag" >/dev/null 2>&1; then
         echo "Creating new release..."
-        local -a notes=(--generate-notes)
-        if [ -n "$prev_tag" ]; then
-            notes+=(--notes-start-tag "$prev_tag")
-        fi
-
+        local notes="$artifacts_dir.notes.md"
+        release_notes "$tag" "$prev_tag" >"$notes"
         if gh release create "$tag" \
             --title "$title" \
-            "${notes[@]}" \
+            --notes-file "$notes" \
             "$artifacts_dir"/*; then
             return
         fi
-        echo "Create failed; another job likely won the race." >&2
+        if ! gh release view "$tag" >/dev/null 2>&1; then
+            echo "Create failed and no other job created $tag" >&2
+            exit 1
+        fi
+        echo "Create failed; another job won the race." >&2
     fi
 
     echo "Release exists, updating assets and metadata..."

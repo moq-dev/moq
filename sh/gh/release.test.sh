@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests `release.sh ffi-unreleased`, the gate that keeps wrapper releases from
-# shipping calls to FFI API that no published moq-ffi has.
+# shipping calls to FFI API that no published moq-ffi has, and `release.sh create`'s
+# notes and create fallback against a fake `gh`.
 set -euo pipefail
 
 release="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/release.sh"
@@ -50,3 +51,49 @@ git add . && git commit -qm ffi
 expect true 0.1.0
 
 echo "release.sh ffi-unreleased: ok"
+
+# A fake gh: `api` prints a generated body of $NOTES_LEN characters, `release view`
+# succeeds once $tmp/exists is present, and `release create` records its notes
+# file, failing when $CREATE_FAILS is set.
+mkdir -p "$tmp/bin" "$tmp/artifacts"
+echo asset >"$tmp/artifacts/a.tar.gz"
+cat >"$tmp/bin/gh" <<'GH'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "api repos/"*) head -c "$NOTES_LEN" /dev/zero | tr '\0' x ;;
+    "release view") [[ -e "$FAKE/exists" ]] ;;
+    "release create")
+        while [[ $# -gt 0 ]]; do
+            [[ "$1" == --notes-file ]] && cp "$2" "$FAKE/notes"
+            shift
+        done
+        [[ -z "${CREATE_FAILS:-}" ]] ;;
+    *) exit 0 ;;
+esac
+GH
+chmod +x "$tmp/bin/gh"
+
+create() {
+    PATH="$tmp/bin:$PATH" FAKE="$tmp" GITHUB_REPOSITORY=moq-dev/moq RELEASE_TAG=moq-cli-v0.22.0 \
+        RELEASE_TITLE="moq-cli v0.22.0" RELEASE_PREV_TAG=moq-cli-v0.14.20 "$release" create "$tmp/artifacts" >/dev/null 2>&1
+}
+
+NOTES_LEN=10 create
+[[ "$(cat "$tmp/notes")" == xxxxxxxxxx ]] || {
+    echo "create: short notes not kept" >&2
+    exit 1
+}
+
+NOTES_LEN=125001 create
+want="**Full Changelog**: https://github.com/moq-dev/moq/compare/moq-cli-v0.14.20...moq-cli-v0.22.0"
+[[ "$(cat "$tmp/notes")" == "$want" ]] || {
+    echo "create: overlong notes not replaced by the compare link" >&2
+    exit 1
+}
+
+if NOTES_LEN=10 CREATE_FAILS=1 create; then
+    echo "create: a failed create with no release passed" >&2
+    exit 1
+fi
+
+echo "release.sh create: ok"
