@@ -16,8 +16,8 @@ the hardware decoder's frame pool (2026-10-07 audit). A `Watch.Timeline` member
 waiting on a slower one already holds that gap encoded: its read loop awaits
 `Track.ready`, which in step releases a chunk only within the member's own need
 of its turn (except up to 16 chunks while the codec has yet to return its first
-picture, so a codec that needs more input still shows its poster at once), so
-this extends that gate to a lone player's lookahead.
+picture, so a codec needing up to 16 more chunks still shows its poster at once),
+so this extends that gate to a lone player's lookahead.
 
 Decided (2026-10-07): wait before decode, like the audio `ring.wait`. Feed a
 chunk to the decoder only once its presentation time is within the decoder's

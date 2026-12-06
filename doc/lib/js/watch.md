@@ -160,7 +160,8 @@ faster ones wait for it. A faster member waits with its video still encoded,
 decoding each frame only within its own delay of its turn, so once playing it
 holds no more decoded pictures than it would alone. On joining, a decoder that
 needs more input before its first picture may decode up to 16 frames early, so
-the first picture shows at once. Audio follows each member's clock as usual, so
+one needing that many or fewer shows its first picture at once; one needing more
+waits for its turn as usual. Audio follows each member's clock as usual, so
 unmute the one you want to hear.
 
 A member that would have to wait longer than `cap` (10 s by default) to stay in
