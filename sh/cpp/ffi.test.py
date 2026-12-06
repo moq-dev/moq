@@ -202,14 +202,28 @@ class Inputs(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 1, b"", b"release not found")
             return subprocess.CompletedProcess(args, 0)
 
+        notes_files = []
+
+        def run_recording_notes(args, **kwargs):
+            if args[2] == "create":
+                notes_files.append(pathlib.Path(args[args.index("--notes-file") + 1]).read_text())
+            return run(args, **kwargs)
+
+        def check_output(args, **kwargs):
+            if args[1] == "notes":
+                return "notes since moq-ffi-v1.2.2\n"
+            return json.dumps({"assets": []})
+
         with (
-            patch.object(ffi.subprocess, "run", side_effect=run) as calls,
-            patch.object(ffi.subprocess, "check_output", return_value=json.dumps({"assets": []})),
+            patch.object(ffi.subprocess, "run", side_effect=run_recording_notes) as calls,
+            patch.object(ffi.subprocess, "check_output", side_effect=check_output) as outputs,
         ):
             ffi.publish("1.2.3", directory, "moq-ffi-v1.2.2")
-        create = next(call.args[0] for call in calls.call_args_list if call.args[0][2] == "create")
-        self.assertEqual(create[-3:], ["--generate-notes", "--notes-start-tag", "moq-ffi-v1.2.2"])
-        self.assertNotIn("--notes", create)
+        self.assertIn(
+            [str(ffi.RELEASE_SH), "notes", "moq-ffi-v1.2.3", "moq-ffi-v1.2.2"],
+            [call.args[0] for call in outputs.call_args_list],
+        )
+        self.assertEqual(notes_files, ["notes since moq-ffi-v1.2.2\n"])
         self.assertEqual(sum(call.args[0][2] == "upload" for call in calls.call_args_list), 8)
 
 

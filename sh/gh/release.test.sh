@@ -91,9 +91,16 @@ want="**Full Changelog**: https://github.com/moq-dev/moq/compare/moq-cli-v0.14.2
     exit 1
 }
 
+rm -f "$tmp/exists"
 if NOTES_LEN=10 CREATE_FAILS=1 create; then
     echo "create: a failed create with no release passed" >&2
     exit 1
 fi
+PATH="$tmp/bin:$PATH" FAKE="$tmp" NOTES_LEN=10 CREATE_FAILS=1 GITHUB_REPOSITORY=moq-dev/moq RELEASE_TAG=moq-cli-v0.22.0 \
+    RELEASE_TITLE="moq-cli v0.22.0" "$release" create "$tmp/artifacts" 2>"$tmp/err" >/dev/null || true
+grep -q "no other job created moq-cli-v0.22.0" "$tmp/err" || {
+    echo "create: a failed create did not name its cause" >&2
+    exit 1
+}
 
 echo "release.sh create: ok"

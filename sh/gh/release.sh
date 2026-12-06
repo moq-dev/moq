@@ -4,6 +4,7 @@
 # Usage:
 #   release.sh parse-version <prefix>          - extract SemVer from GITHUB_REF given a tag prefix
 #   release.sh prev-tag <prefix>               - find the tag immediately before the current one
+#   release.sh notes <tag> [prev_tag]          - print the release notes for <tag> since [prev_tag]
 #   release.sh create <artifacts_dir>          - create or update a GitHub release with artifacts + checksum manifest
 #   release.sh git-tag-exists <repo> <tag>     - check whether a tag exists on a remote repo
 #   release.sh read-version <pyproject.toml>   - read `version = "x.y.z"` from a manifest
@@ -110,7 +111,8 @@ release_notes() {
     fi
     local body
     body=$(gh api "repos/$repo/releases/generate-notes" "${args[@]}" --jq .body)
-    if ((${#body} <= 125000)); then
+    # Below the cap, since the body gains a trailing newline.
+    if ((${#body} < 125000)); then
         printf '%s\n' "$body"
     elif [ -n "$prev_tag" ]; then
         printf '**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$repo" "$prev_tag" "$tag"
@@ -217,12 +219,12 @@ pypi_exists() {
 
     local exists
     case "$code" in
-        200) exists=true ;;
-        404) exists=false ;;
-        *)
-            echo "Unexpected status $code querying $url" >&2
-            exit 1
-            ;;
+    200) exists=true ;;
+    404) exists=false ;;
+    *)
+        echo "Unexpected status $code querying $url" >&2
+        exit 1
+        ;;
     esac
 
     if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
@@ -254,13 +256,13 @@ maven_exists() {
 
     local exists
     case "$code" in
-        200) if grep -qF "<version>${version}</version>" "$body"; then exists=true; else exists=false; fi ;;
-        404) exists=false ;;
-        *)
-            rm -f "$body"
-            echo "Unexpected status $code querying $url" >&2
-            exit 1
-            ;;
+    200) if grep -qF "<version>${version}</version>" "$body"; then exists=true; else exists=false; fi ;;
+    404) exists=false ;;
+    *)
+        rm -f "$body"
+        echo "Unexpected status $code querying $url" >&2
+        exit 1
+        ;;
     esac
     rm -f "$body"
 
@@ -301,16 +303,17 @@ ffi_unreleased() {
 
 # Dispatch subcommands
 case "${1:-}" in
-    parse-version) parse_version "$2" ;;
-    prev-tag) prev_tag "$2" ;;
-    create) create_release "$2" ;;
-    git-tag-exists) git_tag_exists "$2" "$3" ;;
-    read-version) read_version "$2" ;;
-    pypi-exists) pypi_exists "$2" "$3" ;;
-    maven-exists) maven_exists "$2" "$3" "$4" ;;
-    ffi-unreleased) ffi_unreleased "$2" ;;
-    *)
-        echo "Usage: $0 {parse-version|prev-tag|create|git-tag-exists|read-version|pypi-exists|maven-exists|ffi-unreleased} <args>" >&2
-        exit 1
-        ;;
+parse-version) parse_version "$2" ;;
+prev-tag) prev_tag "$2" ;;
+notes) release_notes "$2" "${3:-}" ;;
+create) create_release "$2" ;;
+git-tag-exists) git_tag_exists "$2" "$3" ;;
+read-version) read_version "$2" ;;
+pypi-exists) pypi_exists "$2" "$3" ;;
+maven-exists) maven_exists "$2" "$3" "$4" ;;
+ffi-unreleased) ffi_unreleased "$2" ;;
+*)
+    echo "Usage: $0 {parse-version|prev-tag|notes|create|git-tag-exists|read-version|pypi-exists|maven-exists|ffi-unreleased} <args>" >&2
+    exit 1
+    ;;
 esac
