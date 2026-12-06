@@ -48,7 +48,7 @@ Every build captures qlog. Drop the check and always offer `quic_qlog`.
 
 ### Config and input structs grow ([#6177](https://github.com/moq-dev/moq/pull/6177), [#7068](https://github.com/moq-dev/moq/pull/7068), [#8060](https://github.com/moq-dev/moq/pull/8060), [#9553](https://github.com/moq-dev/moq/pull/9553), [#10434](https://github.com/moq-dev/moq/pull/10434))
 
-Fields are appended to structs you fill, so recompile against the new `moq.h` and zero-initialize them. Each field listed here keeps the 0.6 behavior when zeroed; a zeroed `moq_track_info` and a decoder output's zeroed `start` don't, as their sections below explain:
+Fields are appended to structs you fill, so recompile against the new `moq.h` and zero-initialize them. Each field listed here keeps the 0.6 behavior when zeroed, except `quic_keylog` (see "Key logging is opt-in"); a zeroed `moq_track_info` and a decoder output's zeroed `start` don't, as their sections below explain:
 
 - `moq_client_config`: `quic_keylog`, `implementation` (your product tokens, advertised ahead of libmoq's), `tokens` (credentials every dial presents), `once` (dial once, never redial), and `backoff_max_unlimited`.
 - `moq_server_config`: `quic_keylog`, `implementation`, `versions`, and the `quic_*` transport knobs `moq_client_config` has.
