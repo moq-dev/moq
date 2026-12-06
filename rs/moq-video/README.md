@@ -79,11 +79,8 @@ A picker's preview is an ordinary capture opened small and slow: a thumbnail
 | Desktop | Display | Picture | CPU |
 |---|---|---|---|
 | macOS (ScreenCaptureKit scales it) | 1920x1080 | 320x180 | 0.05% of a core |
-| Windows (before the caller's resize) | 2560x1440 | 2560x1440 | 1.4% of a core |
+| Windows (debug build) | 2560x1440 | 320x180 | 0.57% of a core |
 | X11 (server's copy not counted; release build) | 1920x1080 | 320x180 | 1.1% of a core |
-
-Windows Graphics Capture delivers the display at its own size, so resize the
-frame (`Frame::resize`) to the thumbnail there.
 
 Embedded applications can consume raw capture without creating a MoQ
 broadcast:

@@ -226,9 +226,9 @@ impl Mode {
 /// opened small and slow: a thumbnail `width` and `height`, a `framerate` of 1,
 /// and [`Output::Cpu`]. For one display at one picture per second, this
 /// process spends about 0.05% of a core on macOS (1920x1080 pictured at
-/// 320x180; the system scales it), 1.4% on Windows (2560x1440, which Windows
-/// Graphics Capture delivers at its own size, so resize it), and 1.1% on X11
-/// (1920x1080 pictured at 320x180, plus the X server's copy).
+/// 320x180; the system scales it), 0.6% on Windows (2560x1440 pictured at
+/// 320x180, in a debug build), and 1.1% on X11 (1920x1080 pictured at 320x180,
+/// plus the X server's copy).
 ///
 /// `#[non_exhaustive]`: construct via [`Config::default`] and set fields, so
 /// new options can be added without breaking callers.
