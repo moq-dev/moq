@@ -2,55 +2,87 @@
 
 ## Goal
 
-hang specifies a composition: a broadcast whose catalog lists other
-broadcasts, each on its own timeline with an offset onto the composition's
-clock, and says where and when each shows and how its sound mixes. `moq play`
-and `@moq/watch` play a composition, so a moq-dev/studio broadcast plays as
-its creator composed it, while each source stays its own broadcast that a
-viewer can toggle and fetch at its own priority.
+Specify composition as an opt-in, separate timed JSON track (`compose.json`) in
+`drafts/draft-lcurley-moq-compose.md` referencing independent broadcasts,
+leaving `catalog.json` strictly single-program with rare updates and untouched
+by composition. `moq play` and `@moq/watch` play a composition when opted in
+(by caller flag/API or broadcast suffix such as `.compose`), placing pictures
+and mixing sound on the composition's clock while each source stays its own
+broadcast that a viewer can toggle and fetch at its own priority. Plain `.hang`
+broadcasts never speculatively subscribe to `compose.json`.
 
-This README's own work is the end-to-end proof: one fixture composition with
-a main broadcast, a child shown in a picture, and a child heard as sound plays in `moq play` and
-`@moq/watch` with the same placement and timing, within a stated tolerance,
-and with the child's sound mixed in.
+This README's own work is the end-to-end proof: one shared fixture composition
+(covering uniform picture placement including a non-full-bleed layout, sound
+mixing with gain, mute, pan, and delay, viewer toggle, and an audio-only mix)
+plays in `moq play` and `@moq/watch` with the same placement and timing within
+a stated tolerance.
 
 ## Plan
 
-Replanned 2026-11-12 (maintainer, moq-dev/studio /quest-plan), after the
-studio chose a composition over a layer layout track for naming guests (its
-`quest/m2/compose/layout.md`). hang's `include` requires an included
-broadcast to share the listing catalog's PTS timeline, `sync.clock`, and
-`sync.interval`, which a guest's broadcast does not.
+Replanned 2026-12-02 (maintainer, `/quest-plan`), superseding the 2026-11-12
+inline-catalog plan and closing
+[moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430):
 
-- **What:** ✅ a composition (rejected: a layer layout track naming tracks of
-  one broadcast, the 2026-11-08 plan). Every independently published source
-  is its own broadcast, and the composition is a broadcast of its own that
-  lists them; the studio's program is one child.
-- **Generality:** ✅ a general way to compose broadcasts, such as multiview or
-  picture-in-picture, keeping only what every player can reproduce
-  (rejected: exactly what the studio emits). The studio is its first
-  producer.
-- **Shape:** ✅ all in the composition broadcast's catalog, its updates timed
-  (rejected: the catalog listing children with a separate timed track for
-  placement; everything in one track). A catalog update applies at its
-  timestamp (the hang draft's Catalog section, landed in m2).
-- **Clock:** ✅ each child carries the composer's offset from its PTS to the
-  composition's (rejected: aligning children by their `sync.clock` wall
-  times, which depends on publishers' clocks agreeing and drops the latency
-  the composer saw). A child that restarts gets a new offset in a new update.
-- **Older players:** ✅ the composition names one child as main, and its
-  catalog lists the main's renditions, so a player that knows no
-  compositions plays the main picture alone (rejected: an empty catalog for
-  them).
-- **Untimed:** ✅ a composition requires a timed catalog; in a scale-less one
-  it is a publisher error, and a player plays the main alone (rejected:
-  applying updates on arrival).
+- **Goal & shape:** ✅ opt-in, separate timed `moq-json` snapshot track named
+  `compose.json` referencing independent broadcasts, with no field added to
+  `catalog.json` (rejected: inline `composition` section inside `catalog.json`,
+  which violated hang's rare-update catalog rule and forced parser special
+  cases; dropping composition from moq). A composition broadcast can be a child
+  (such as `show/compose` or `show.compose`) without the parent broadcast's
+  `catalog.json` knowing about it.
+- **Spec & packages:** ✅ separate draft
+  `drafts/draft-lcurley-moq-compose.md` (mirroring `moq-mpegts`, `moq-e2ee`,
+  and `moq-flate`), with Rust and TypeScript types in `hang::compose`
+  (`rs/hang`) and `@moq/hang/compose` (`js/hang`), leaving
+  `drafts/draft-lcurley-moq-hang.md` and `Catalog` untouched (rejected: keeping
+  the track spec inside `draft-lcurley-moq-hang.md`; advertising through
+  `json.tracks` with a schema URI; creating standalone `rs/moq-compose` and
+  `js/compose` packages).
+- **Discovery:** ✅ opt-in by player/caller flag or broadcast suffix (such as
+  `.compose`), with no speculative `compose.json` subscribe on plain `.hang`
+  broadcasts (rejected: always subscribing to `compose.json` in parallel with
+  `catalog.json` on every broadcast).
+- **Wire framing:** ✅ timed `moq-json` snapshot track (frame 0 full JSON,
+  optional RFC 7396 merge patches within a group, compressed via transport
+  DEFLATE), each frame applied at its timestamp on the broadcast clock
+  (rejected: one full JSON frame per group only). An untimed `compose.json`
+  track or unsupported version fails loudly on the composition.
+- **Program & audio-only model:** ✅ uniform `sources` and `pictures` with
+  optional `canvas` and `pictures`, so split-screen, cropped/animated main
+  feeds, pure multiview directors, and audio-only mixes all use one model
+  (rejected: requiring a special `program` hardcoded full-bleed behind
+  `pictures`). The composition broadcast's own clock is the composition clock,
+  and `catalog.json`'s `video`/`audio` sections are purely an optional fallback
+  for non-compositing players.
+- **Stream identity:** ✅ drop `instance`/`identity` completely from
+  composition sources, consistent with
+  [moq-dev/moq#9807](https://github.com/moq-dev/moq/pull/9807) (rejected:
+  keeping optional `identity` inside `compose.json`).
+- **Opacity & versioning:** ✅ plain numeric `opacity` (`0..=1`, default `1`)
+  and starting at `version: 1` (rejected: keeping Studio's ordered
+  `filters: [{ kind: "opacity", amount }]` array and `version: 2`).
+- **Non-goals:** multi-angle non-layout sibling sync (handled via `sync.clock`
+  and `<moq-sync>` in
+  [moq-dev/moq#9688](https://github.com/moq-dev/moq/pull/9688)); frame-locked
+  alpha/depth planes; breaking `catalog.json`'s single-program invariant.
 
-Still settled from 2026-11-08: hang specifies the format and each player
-implements it with its own code, so parity comes from the shared fixture, not
-shared code (moq never depends on moq-dev/studio); the studio prototypes the
-format first. Players mix each child's sound at the gain, mute, pan, and
-delay the composition carries. Each child carries a priority and whether a
-viewer may toggle it; a player maps priority onto moq-lite's subscription
-priorities and unsubscribes a toggled-off child. m3: moq-dev/studio is the
-named consumer, and its side sits in its m2.
+Retained from earlier settled decisions:
+
+- **Time units:** ✅ integer microseconds for all composition times (`start`,
+  `offset`, `sound.delay`, `keyframes[].at`), rejecting duration strings
+  ([moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)).
+- **Clock offsets:** ✅ each source carries the composer's signed microsecond
+  `offset` from its PTS onto the composition clock, updated when a source
+  restarts or drifts (2026-11-12; rejected: aligning guests solely by their
+  `sync.clock`).
+- **Pictures & subscriptions:** ✅ placements are a list of `pictures` naming
+  `sources` keys, separate from `sources`, so one broadcast can appear in
+  several places while sharing one subscription (2026-11-12; rejected: one
+  placement per source).
+- **Audio & controls:** ✅ each source's optional `sound` carries `gain`,
+  `muted`, `pan`, and `delay` (2026-11-09); each source carries `priority` and
+  viewer `toggle`, with both `moq play` and `@moq/watch` implementing them
+  independently from the spec and shared fixture (moq never depends on
+  `moq-dev/studio`).
+
+Milestone: `m3` (same priority horizon; does not block `0.22.0`).

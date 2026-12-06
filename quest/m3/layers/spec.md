@@ -1,53 +1,76 @@
-# [M] hang specifies a composition
+# [M] Specify compose.json in draft-lcurley-moq-compose and hang::compose
 
 ## Goal
 
-`drafts/draft-lcurley-moq-hang.md`, `rs/hang`, and `js/hang` define a
-composition: a versioned catalog section that lists child broadcasts, marks
-one as main, and gives each child its offset from its PTS onto the
-composition's clock, its priority, whether a viewer may toggle it, and, for
-sound, its gain, mute, pan, and delay. A separate list of pictures places
-children: each picture names a child and carries its transform, crop,
-z-order, opacity, visibility, and keyframes, so one child can show in
-several places. The
-composition's catalog also lists the main child's renditions, so a consumer
-that knows no compositions plays the main alone.
+`drafts/draft-lcurley-moq-compose.md`, `rs/hang` (`hang::compose`), and
+`js/hang` (`@moq/hang/compose`) specify and implement version 1 of the opt-in
+timed `compose.json` track format referencing independent broadcasts, leaving
+`drafts/draft-lcurley-moq-hang.md` and `Catalog` untouched.
 
 ## Plan
 
-The [epic](/quest/m3/layers/README.md) holds the 2026-11-12 decisions: the
-composition lives in its own broadcast's catalog, applied at each update's
-timestamp; offsets are the composer's; a composition needs a timed catalog,
-and a consumer plays the main alone in a scale-less one.
+Follow the 2026-12-02 replan decisions in
+[the epic](/quest/m3/layers/README.md) (replacing the closed inline-catalog
+draft in [moq-dev/moq#10430](https://github.com/moq-dev/moq/pull/10430)):
 
-Start from the format moq-dev/studio's prototype settles, and keep only what
-every player can reproduce. A consumer refuses an unknown version loudly and
-plays the main alone. Children name broadcasts, relative like `include`'s and
-contained the same way (`check_resolvable` in
-`rs/hang/src/catalog/consumer.rs`), never files. Unlike an include, a child
-keeps its own PTS timeline and root settings, and listing one does not
-subscribe to it. The composition's clock is the main's, so the main's offset
-is zero and the catalog lists its renditions by their `broadcast` reference,
-on the same timeline.
-
-Decided 2026-11-12 (maintainer, moq-dev/studio /quest-complete on
-[moq-dev/studio#146](https://github.com/moq-dev/studio/pull/146)): ✅
-placements are a list of pictures that each name a child, apart from the
-child entries (rejected: one placement per child). A studio source can show
-in several places at once, such as a clone or the top layer, and a player
-fetches its broadcast once however many pictures show it.
-
-Decided 2026-11-09 (maintainer, moq-dev/studio /quest-audit): a sound child
-carries pan and delay as well as gain and mute. The studio's strip has all
-four (`rs/moq-scene/src/collection.rs` in moq-dev/studio; pan shipped in
-[moq-dev/studio#116](https://github.com/moq-dev/studio/pull/116)), and a
-source's own broadcast is taken before the strip applies them. Without the
-delay, a microphone the creator delayed for sync would play out of sync for
-viewers.
-
-## Waiting
-
-- moq-dev/studio: the studio publishes a provisional composition and its
-  `moq-studio --watch` prototype plays it, planned as
-  `quest/m2/compose/layout.md` there. Check: that quest's file is gone from
-  moq-dev/studio's `main` because its PR merged.
+- **Draft (`drafts/draft-lcurley-moq-compose.md`):** standalone `-wip` draft
+  (like `moq-mpegts`, `moq-e2ee`, and `moq-flate`) specifying the `compose.json`
+  track and its discovery convention (opt-in by caller or `.compose` broadcast
+  suffix; optional fallback `catalog.json` on the same broadcast for
+  non-compositing players, with no pointer in `catalog.json`).
+- **Framing & timing:** timed `moq-json` snapshot track (`compose.json`,
+  compressed via transport DEFLATE), where frame 0 of each group is a full JSON
+  snapshot and subsequent frames in the group may be RFC 7396 merge patches.
+  Each frame takes effect at its timestamp on the composition broadcast's clock.
+  An untimed `compose.json` track or an unsupported `version` fails loudly with
+  a typed error.
+- **Schema (version 1):**
+  - `version`: required `1` (unsigned safe integer).
+  - `start`: required nonnegative JSON-safe integer in microseconds on the
+    composition clock (anchor for keyframe `at` times so mid-animation updates
+    such as drift patches do not restart animations).
+  - `canvas`: optional `{ width, height }` (positive unsigned 32-bit integers).
+  - `sources`: optional map of source ID to `{ broadcast, offset?, priority?,
+    toggle?, sound? }`:
+    - `broadcast`: required relative broadcast path contained under the
+      consumer's root (`Path::try_resolve`), never escaping above root. No
+      `instance` or `identity` field.
+    - `offset`: optional signed JSON-safe integer microseconds (default `0`)
+      added to the source's PTS (after timescale conversion) to obtain
+      composition time.
+    - `priority`: optional signed 8-bit integer (default `0`) adjusting normal
+      track subscription priority, saturating at limits.
+    - `toggle`: optional boolean (default `false`) permitting viewers to turn
+      the source off and release its subscriptions.
+    - `sound`: optional `{ gain, muted?, pan?, delay? }` (`gain >= 0`,
+      `muted` default `false`, `pan` in `-1..=1` default `0` with constant-power
+      mono and near-unity stereo panning rules, `delay` nonnegative JSON-safe
+      integer microseconds default `0`).
+    - Listing a source never subscribes to it; each source keeps its own catalog
+      and PTS timeline; multiple pictures referencing a source share one
+      subscription.
+  - `pictures`: optional back-to-front array of `{ source, rect, visible?,
+    crop?, opacity?, keyframes? }` (uniform for all drawn sources, including
+    `"."` when the broadcast's own media is drawn; omitting `canvas` and
+    `pictures` represents an audio-only mix; specifying non-empty `pictures`
+    without `canvas` is malformed):
+    - `source`: must name a key in `sources`.
+    - `rect`: `{ x, y, width, height }` in canvas pixels (positive `width` and
+      `height`).
+    - `visible`: optional boolean (default `true`).
+    - `crop`: optional `{ left?, right?, top?, bottom? }` fractions in `0..=1`
+      with opposing edges summing to `< 1`.
+    - `opacity`: optional number in `0..=1` (default `1`).
+    - `keyframes`: optional array ordered by nondecreasing `at` (nonnegative
+      JSON-safe integer microseconds since `start`), each carrying optional
+      `ease` (`linear`, `in`, `out`, `in_out` default), delta `x`/`y`/`width`/
+      `height`, `crop`, and `opacity` (multiplying picture opacity, interpolated
+      cleanly between poses).
+- **Libraries & parity:** add `hang::compose` in `rs/hang` and
+  `@moq/hang/compose` in `js/hang` with typed producer/consumer helpers over
+  `moq-json` timed snapshots and shared cross-language parity fixtures covering
+  PiP, split-screen/multiview, repeated source placement, audio-only mix,
+  RFC 7396 merge-patch updates, and every malformed/refused case (escaping
+  paths, missing source, pictures without canvas, untimed track, unknown
+  version, duration strings, out-of-range fields). Keep `hang::catalog` and
+  `drafts/draft-lcurley-moq-hang.md` unchanged.
