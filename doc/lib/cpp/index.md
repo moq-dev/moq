@@ -247,7 +247,7 @@ Obtain a dynamic track request’s `demand()` before accepting it to watch subsc
 
 A producer publishes everything you write, subscribed or not, so a late subscriber can fetch the recent past. Capturing only while `demand()->wanted()` is set is an opt-in that saves the encode but leaves nothing from before the first subscriber.
 
-To end a track nobody wants, release its producer once `wanted_changed()` returns false; a subscriber that joined since is served by the next request for the track while a request handler is live, and reads `Dropped` without one, or once that request's producer is released too before another subscriber joins.
+To end a track nobody wants, release its producer once `wanted_changed()` returns false; a subscriber that joined since reads `Dropped`, unless the producer served a track request and a request handler is live, which the next request for the track then serves, until that request's producer is released too before another subscriber joins.
 
 ## Relaying
 
@@ -267,7 +267,7 @@ Set `ClientConfig::tokens` instead of putting the credential in the URL. The fir
 
 `session->shutdown()` requests a drain immediately; `session->closed().get()` waits up to one second and reports its result. After `session->cancel()`, it reports the cancel's error instead.
 moq-lite-05 and newer wait for the peer to receive finished tails; older Lite
-versions and IETF wait only for transport ACKs. Finish or abort live tracks first.
+versions and IETF wait only for transport ACKs. Finish or close live tracks first.
 
 To end a broadcast cleanly, finish every track, then call `catalog->finish()` on
 its `moq::MediaCatalogProducer` to finish the catalog, which ends the content.
@@ -276,21 +276,24 @@ subscriber still catching up can drain them, until `broadcast->close()` takes it
 offline. How long to keep it up is yours to decide. A track still open at the
 close ends with `Unroutable` (`Internal` over moq-transport, which has no such
 code), and one released without a finish ends cleanly while nobody reads it; a
-reader still reading is served by the next request for the track while a request
-handler is live. That handler must accept it with the info the track was
-published with: another info ends the track with `MalformedTrack`. Serve an
+reader still reading reads `Dropped` as below unless a request handler served
+the track: then the next request for the track serves the reader while a request
+handler is live. That handler must accept it with the info the track was first
+accepted with: another info ends the track with `MalformedTrack`. Serve an
 encoder's track with `moq::VideoProducer::requested()` or
 `moq::AudioProducer::requested()`, given the request and the options the track
-was published with: `MalformedTrack` catches only a changed track info, not changed
-codec settings, which its readers decode with. With no handler, or once the
-producer serving that request is released too before another reader joins, the
-reader reads `Dropped` in process, or `Internal` across the wire. A media container producer is the
-exception: finish it, since releasing it unfinished ends its tracks with
-`Dropped`. A JSON stream or window that published a record also ends cleanly
-when released while nobody reads it, but a reader still reading reads `Dropped`
-instead of being served by the next request, since a next producer would start
-its records over. Readers follow a publisher's runs by announcement, not by that error: see
-[identity and recovery](/concept/identity).
+was first served with: `MalformedTrack` catches only a changed track info, not
+changed codec settings, which its readers decode with. Published upfront, with
+no handler, or once the producer serving that request is released too before
+another reader joins, the reader reads `Dropped` in process, or `Internal`
+across the wire. A media container producer is the exception: finish it, since
+releasing it unfinished ends its tracks with `Dropped`. A JSON stream or window
+is renewed like any other track, but a next producer would start its records
+over, so don't release and recreate one a reader may still want under the same
+name: keep its producer while idle, or publish a fresh one under a new name or
+broadcast. Readers follow a
+publisher's runs by announcement, not by that error: see [identity and
+recovery](/concept/identity).
 
 `moq::shutdown()` stops the `moq-ffi` runtime workers, then the executor.
 Pending calls resolve `Cancelled`, and every object stays safe to drop. Call

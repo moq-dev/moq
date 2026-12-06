@@ -9,6 +9,7 @@ import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../
 import { Stream } from "../stream.ts";
 import { untilAborted } from "../util/abort.ts";
 import { after } from "../util/timer.ts";
+import { acceptable } from "./connect.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
 import { checkCost, connectTimeout, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
 import * as Liveness from "./liveness.ts";
@@ -27,10 +28,11 @@ export interface AcceptProps {
 	signal?: AbortSignal;
 
 	/**
-	 * The only moq-lite version to accept in a `moql` SETUP, refused unless the client offers it.
-	 * Unset, the client's first offer is taken, skipping the work-in-progress lite-08, which only a pin accepts.
+	 * The versions to accept, spelled like `ConnectProps.versions`; default: every supported
+	 * version, except that a `moql` SETUP selects the work-in-progress `moq-lite-08-wip` only when
+	 * listed. A session negotiating any other is refused.
 	 */
-	version?: number;
+	versions?: readonly string[];
 
 	/**
 	 * The origin whose broadcasts the session announces and serves to the peer. Omit to
@@ -120,6 +122,12 @@ async function acceptInner(
 	// undefined in a browser that predates subprotocols (Firefox before 155).
 	const protocol = (transport as { protocol?: string }).protocol;
 
+	const accepted = acceptable(props.versions);
+	const pinned = protocol !== Lite.ALPN && protocol !== "" && protocol !== undefined;
+	if (accepted && pinned && !accepted.alpns.includes(protocol)) {
+		throw new Error(`unaccepted WebTransport protocol: ${protocol}`);
+	}
+
 	const wiring: SessionProps = {
 		publish: props.publish,
 		client: false,
@@ -152,7 +160,7 @@ async function acceptInner(
 	} else if (protocol === Lite.ALPN_03) {
 		return new Lite.Connection({ url, quic: transport, version: Lite.Version.DRAFT_03, ...wiring });
 	} else if (protocol === Lite.ALPN || protocol === "" || protocol === undefined) {
-		return acceptNegotiated(transport, url, wiring, props.version);
+		return acceptNegotiated(transport, url, wiring, accepted?.setup);
 	} else {
 		throw new Error(`unsupported WebTransport protocol: ${protocol}`);
 	}
@@ -191,14 +199,14 @@ async function acceptNegotiated(
 	transport: WebTransport,
 	url: URL,
 	wiring: SessionProps,
-	version?: number,
+	accepted?: readonly number[],
 ): Promise<Session> {
 	// The SETUP keeps lite-02's framing whichever version it offers.
 	const stream = await Stream.accept(transport, Lite.Version.DRAFT_02);
 	if (!stream) throw new Error("no incoming bidi stream for SETUP");
 
 	const client = await Lite.ClientSetup.decode(stream.reader);
-	const selected = select(client, version);
+	const selected = select(client, accepted);
 
 	await new Lite.ServerSetup(selected).encode(stream.writer);
 	if (handsOff(selected)) {
@@ -208,18 +216,18 @@ async function acceptNegotiated(
 	return new Lite.Connection({ url, quic: transport, version: selected, session: stream, ...wiring });
 }
 
-// Work-in-progress lite-08 is answered only when pinned, as moq-net's default versions leave it out.
+// Work-in-progress lite-08 is answered only when listed, as moq-net's default versions leave it out.
 const OPT_IN: ReadonlySet<number> = new Set([Lite.Version.DRAFT_08]);
 
 /**
- * The moq-lite version a server answers a `moql` SETUP with: the client's first that is not
- * opt-in, or `pinned` only when the client offered it. Mirrors `setup::Client::select` in moq-net.
+ * The moq-lite version a server answers a `moql` SETUP with: the client's first that `accepted`
+ * holds (default: any negotiable but opt-in). Mirrors `setup::Client::select` in moq-net.
  *
  * @internal
  */
-export function select(client: Lite.ClientSetup, pinned?: number): Lite.Version {
+export function select(client: Lite.ClientSetup, accepted?: readonly number[]): Lite.Version {
 	const selected = client.versions.find((v) =>
-		pinned === undefined ? Lite.isNegotiated(v) && !OPT_IN.has(v) : v === pinned,
+		accepted === undefined ? Lite.isNegotiated(v) && !OPT_IN.has(v) : accepted.includes(v),
 	);
 	if (selected === undefined || !Lite.isNegotiated(selected)) {
 		throw new Error(

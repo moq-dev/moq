@@ -21,7 +21,7 @@ fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	if let Some(gso) = quic.gso {
 		transport.segmentation_offload = gso;
 	}
-	transport.congestion = quic.congestion_control.into();
+	transport.congestion = quic.congestion_control.clone().into();
 	transport.validate()?;
 	apply_qlog(&mut transport, quic, role)?;
 	Ok(transport)
@@ -1388,6 +1388,58 @@ mod tests {
 			assert!(!controller.probe, "{end} is not running CUBIC");
 			assert!(controller.cwnd < u64::MAX, "{end} is not running CUBIC");
 		}
+	}
+
+	/// Loopback test: an application's own controller, written against kongest's public API
+	/// alone, runs both ends' live connections. Its factory counts its builds, and its fixed
+	/// window, which no built-in controller starts at, shows up in each end's stats.
+	#[tokio::test]
+	async fn custom_reaches_the_live_connection() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		const WINDOW: u64 = 123_457;
+
+		#[derive(Clone)]
+		struct Fixed;
+
+		impl kongest::Controller for Fixed {
+			fn on_sent(&mut self, _: kongest::Sent, _: &mut kongest::Packet) {}
+			fn on_ack(&mut self, _: kongest::Ack<'_>, _: &mut kongest::Delivery) {}
+			fn on_loss(&mut self, _: kongest::Loss<'_>, _: &kongest::Delivery) {}
+			fn on_ce(&mut self, _: kongest::Ce) {}
+			fn on_mtu_update(&mut self, _: u16) {}
+			fn window(&self) -> u64 {
+				WINDOW
+			}
+			fn pace(&mut self, _: kongest::Instant, _: u64) -> Option<kongest::Instant> {
+				None
+			}
+			fn clone_box(&self) -> Box<dyn kongest::Controller> {
+				Box::new(self.clone())
+			}
+		}
+
+		#[derive(Default)]
+		struct Counting(AtomicUsize);
+
+		impl kongest::Factory for Counting {
+			fn build(self: Arc<Self>, _: kongest::Init) -> Box<dyn kongest::Controller> {
+				self.0.fetch_add(1, Ordering::Relaxed);
+				Box::new(Fixed)
+			}
+		}
+
+		let factory = Arc::new(Counting::default());
+		let quic = crate::quic::Config {
+			congestion_control: Some(crate::quic::CongestionControl::Custom(factory.clone())),
+			..Default::default()
+		};
+		let live = live(quic).await;
+		for (end, controller) in [("client", live.client), ("server", live.server)] {
+			assert_eq!(controller.cwnd, WINDOW, "{end} is not running the custom controller");
+		}
+		let builds = factory.0.load(Ordering::Relaxed);
+		assert!(builds >= 2, "at least one build per end's path, got {builds}");
 	}
 
 	/// The peers file skips this server's own entry, so every server can share it, and refuses

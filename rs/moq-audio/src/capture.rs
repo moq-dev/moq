@@ -1,5 +1,6 @@
 //! Audio capture: a microphone via [`cpal`] (pure-Rust: CoreAudio / WASAPI /
-//! ALSA), or macOS system audio via ScreenCaptureKit.
+//! ALSA), system audio via ScreenCaptureKit on macOS or WASAPI process loopback
+//! on Windows, or one application's audio on Windows.
 //!
 //! [`Producer::open`] opens one source, and [`Producer::consume`] creates
 //! independent readers for bus channels and encoded tracks. Drive [`Producer::run`]
@@ -27,17 +28,19 @@ use crate::Error;
 mod buffer;
 mod fanout;
 pub use fanout::{Buffer, Consumer};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod channel;
 mod permission;
 
 #[cfg(target_os = "macos")]
 mod screencapture;
+#[cfg(target_os = "windows")]
+mod wasapi;
 
 /// Where the audio comes from.
 ///
-/// The identifiers come from [`devices`]; each listed device's
-/// [`source`](Device::source) builds the matching variant.
+/// The identifiers come from [`devices`] and [`apps`]; each listed item's
+/// `source()` builds the matching variant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Source {
@@ -46,9 +49,15 @@ pub enum Source {
 	Microphone(Option<String>),
 
 	/// System (desktop) audio: everything the machine is playing, minus this
-	/// process. macOS only, and it needs the Screen Recording permission, since
-	/// that's the API Apple exposes it through.
+	/// process. Supported on macOS, where it needs the Screen Recording
+	/// permission since that's the API Apple exposes it through, and on Windows.
 	System,
+
+	/// One application's audio, by the id [`apps`] reports, including the
+	/// processes it started. Opening fails with [`Error::Device`] unless exactly
+	/// one instance of the application is running, and capture ends when that
+	/// instance exits. Windows only.
+	App(String),
 }
 
 /// The default microphone, matching the historical `Config::default()`.
@@ -124,12 +133,24 @@ pub(crate) struct Samples {
 impl Samples {
 	/// Samples whose allocation belongs to the ordinary async path.
 	#[cfg(any(test, target_os = "macos"))]
-	pub(crate) fn plain(data: Vec<f32>, gap: bool) -> Self {
+	pub(crate) fn plain(data: Vec<f32>, gap: bool, dropped_samples: u64) -> Self {
 		Self {
 			data,
 			gap,
-			dropped_samples: 0,
+			dropped_samples,
 			captured: None,
+			recycle: None,
+		}
+	}
+
+	/// Samples from the ordinary async path that carry their capture time.
+	#[cfg(target_os = "windows")]
+	pub(crate) fn timed(data: Vec<f32>, gap: bool, dropped_samples: u64, captured: Option<Instant>) -> Self {
+		Self {
+			data,
+			gap,
+			dropped_samples,
+			captured,
 			recycle: None,
 		}
 	}
@@ -191,16 +212,18 @@ fn opening_error(error: cpal::Error, device: &str, layout: Layout) -> Error {
 ///
 /// Backends stay private behind the shared capture producer.
 #[cfg_attr(
-	all(test, not(target_os = "macos")),
+	any(target_os = "windows", all(test, not(target_os = "macos"))),
 	expect(
 		clippy::large_enum_variant,
-		reason = "a synthetic stream has no device allocation; one enum per capture"
+		reason = "a loopback or synthetic stream holds less than a microphone; one enum per capture"
 	)
 )]
 pub(crate) enum Stream {
 	Microphone(Microphone),
 	#[cfg(target_os = "macos")]
 	System(screencapture::SystemAudio),
+	#[cfg(target_os = "windows")]
+	Loopback(wasapi::Loopback),
 	#[cfg(test)]
 	Test {
 		layout: Layout,
@@ -217,6 +240,8 @@ impl Stream {
 			Self::Test { .. } => None,
 			#[cfg(target_os = "macos")]
 			Self::System(_) => None,
+			#[cfg(target_os = "windows")]
+			Self::Loopback(_) => None,
 		}
 	}
 
@@ -228,6 +253,8 @@ impl Stream {
 			Self::Test { layout, .. } => *layout,
 			#[cfg(target_os = "macos")]
 			Self::System(system) => system.layout(),
+			#[cfg(target_os = "windows")]
+			Self::Loopback(loopback) => loopback.layout(),
 		}
 	}
 
@@ -244,6 +271,8 @@ impl Stream {
 			},
 			#[cfg(target_os = "macos")]
 			Self::System(system) => Ok(system.read().await),
+			#[cfg(target_os = "windows")]
+			Self::Loopback(loopback) => loopback.read().await,
 		}
 	}
 }
@@ -256,9 +285,21 @@ pub(crate) async fn open(config: &Config) -> Result<Stream, Error> {
 		Source::System => Ok(Stream::System(
 			screencapture::SystemAudio::open(config.sample_rate, config.channels).await?,
 		)),
-		#[cfg(not(target_os = "macos"))]
+		#[cfg(target_os = "windows")]
+		Source::System => Ok(Stream::Loopback(
+			wasapi::Loopback::open(wasapi::Target::System, config.sample_rate, config.channels).await?,
+		)),
+		#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 		Source::System => Err(Error::Unsupported(
-			"system audio capture is only supported on macOS".into(),
+			"system audio capture is only supported on macOS and Windows".into(),
+		)),
+		#[cfg(target_os = "windows")]
+		Source::App(id) => Ok(Stream::Loopback(
+			wasapi::Loopback::open(wasapi::Target::App(id.clone()), config.sample_rate, config.channels).await?,
+		)),
+		#[cfg(not(target_os = "windows"))]
+		Source::App(_) => Err(Error::Unsupported(
+			"application audio capture is only supported on Windows".into(),
 		)),
 	}
 }
@@ -557,6 +598,39 @@ impl Device {
 /// List the audio inputs.
 pub async fn devices() -> Result<Vec<Device>, Error> {
 	blocking(list).await
+}
+
+/// An application reported by [`apps`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct App {
+	/// Opaque identifier that stays the same when the application restarts: pass
+	/// to [`Source::App`]. On Windows, a packaged app's application user model id,
+	/// otherwise the executable's path.
+	pub id: String,
+	/// Human-readable name: the executable's file stem, e.g. "chrome".
+	pub name: String,
+}
+
+impl App {
+	/// The [`Source`] that captures this application's audio.
+	pub fn source(&self) -> Source {
+		Source::App(self.id.clone())
+	}
+}
+
+/// List the applications whose audio [`Source::App`] can capture: those with a
+/// running process that has opened an audio output, quiet or not, and exactly
+/// one running instance, so each opens. Windows only.
+pub async fn apps() -> Result<Vec<App>, Error> {
+	#[cfg(target_os = "windows")]
+	{
+		wasapi::apps().await
+	}
+	#[cfg(not(target_os = "windows"))]
+	{
+		Err(Error::Unsupported("listing applications' audio".into()))
+	}
 }
 
 /// The blocking half of [`devices`].
@@ -871,9 +945,9 @@ mod tests {
 	async fn an_empty_gap_buffer_marks_the_next_samples() {
 		let (producer, samples) = test_source();
 		let mut reader = producer.consume();
-		samples.try_push(Ok(Samples::plain(Vec::new(), true))).unwrap();
-		samples.try_push(Ok(Samples::plain(vec![0.25; 960], false))).unwrap();
-		samples.try_push(Ok(Samples::plain(vec![0.5; 960], false))).unwrap();
+		samples.try_push(Ok(Samples::plain(Vec::new(), true, 0))).unwrap();
+		samples.try_push(Ok(Samples::plain(vec![0.25; 960], false, 0))).unwrap();
+		samples.try_push(Ok(Samples::plain(vec![0.5; 960], false, 0))).unwrap();
 		tokio::select! {
 			result = producer.run() => panic!("capture stopped: {result:?}"),
 			_ = async {
@@ -932,7 +1006,7 @@ mod tests {
 		let (_samples, errors, mut reader) = reader();
 		fail(&errors, "device lost");
 
-		let result = reader.pending(Samples::plain(vec![1.0], false)).await;
+		let result = reader.pending(Samples::plain(vec![1.0], false, 0)).await;
 		let err = match result {
 			Err(err) => err,
 			Ok(_) => panic!("the pending sample hid a stream error"),

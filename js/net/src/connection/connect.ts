@@ -203,6 +203,14 @@ export function checkVersions(versions: readonly string[]): string[] {
 	return [...versions];
 }
 
+/**
+ * What a server accepts of `versions` (spelled as {@link ConnectProps.versions}): the ALPNs, and the
+ * moq-lite versions a `moql` SETUP may select. `undefined` accepts every supported version. @internal
+ */
+export function acceptable(versions?: readonly string[]): { alpns: string[]; setup: Lite.Version[] } | undefined {
+	return versions === undefined ? undefined : offer(checkVersions(versions));
+}
+
 /** Validate the transport options and snapshot an ordered version list before acquiring a connection. @internal */
 export function normalizeVersions(props?: {
 	versions?: readonly string[];

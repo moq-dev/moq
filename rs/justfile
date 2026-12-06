@@ -83,6 +83,8 @@ lint *args:
     done
     run python3 sh/rs/hakari.py & pids+=($!)
     run python3 sh/rs/crypto.py & pids+=($!)
+    run just rs bans & pids+=($!)
+    run python3 sh/rs/arch.py & pids+=($!)
     fail=0
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
     exit "$fail"
@@ -270,6 +272,11 @@ android *args:
 [positional-arguments]
 android-test *args:
     sh/rs/android-test.sh "$@"
+
+# Check deny.toml's bans, such as one rind per binary, which only a fat-LTO release link
+# would otherwise catch. `lint` runs it; advisories change without a diff, so they stay in `audit`.
+bans:
+    cargo deny --locked --log-level error check bans
 
 # Audit dependencies against deny.toml. Nightly: advisories land without a diff.
 audit:

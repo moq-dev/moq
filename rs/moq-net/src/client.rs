@@ -1288,7 +1288,7 @@ mod tests {
 		let (session, mut driver) =
 			futures::executor::block_on(client.connect_boxed(runtime.now(), task.clone())).unwrap();
 		task.close(SessionError::ProtocolViolation.to_code(), "malformed");
-		session.abort(Error::App(7));
+		session.abort(Error::Stream(crate::StreamError::App(7)));
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		let err = futures::executor::block_on(session.closed());

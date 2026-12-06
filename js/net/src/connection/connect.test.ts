@@ -616,7 +616,7 @@ test("SETUP refuses a version the client did not name", async () => {
 
 test("a server pinned to a version the client did not offer refuses the SETUP", async () => {
 	const pair = createMockTransportPair("");
-	const accepting = accept({ url, transport: pair.server, version: Lite.DRAFT_05 });
+	const accepting = accept({ url, transport: pair.server, versions: ["moq-lite-05"] });
 	// Handled now, since the refusal can land while the write below yields.
 	accepting.catch(() => {});
 	const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
@@ -624,10 +624,11 @@ test("a server pinned to a version the client did not offer refuses the SETUP", 
 	await expect(accepting).rejects.toThrow("no common version found");
 });
 
-test("a default server answers lite-08-wip in the moql SETUP only when pinned", async () => {
-	for (const pinned of [undefined, Lite.DRAFT_08]) {
+test("a default server answers lite-08-wip in the moql SETUP only when listed", async () => {
+	for (const versions of [undefined, ["moq-lite-08-wip"]]) {
+		const pinned = versions === undefined ? undefined : Lite.DRAFT_08;
 		const pair = createMockTransportPair("");
-		const accepting = accept({ url, transport: pair.server, version: pinned });
+		const accepting = accept({ url, transport: pair.server, versions });
 		accepting.catch(() => {});
 		const stream = await Stream.open(pair.client, { version: Lite.DRAFT_02 });
 		await new ClientSetup([Lite.DRAFT_08, Lite.DRAFT_07]).encode(stream.writer);

@@ -187,7 +187,7 @@ struct Written {
 }
 
 /// A passthrough that [finished](Passthrough::finish): its track has ended, and it can still be
-/// read or aborted, but it takes no more input.
+/// read, but it takes no more input.
 ///
 /// Dropping it releases the track and removes it from the catalog's `mpegts` section.
 ///
@@ -205,12 +205,6 @@ impl<E: super::Catalog> Finished<E> {
 	/// The name of the track carrying the packets.
 	pub fn track(&self) -> &str {
 		self.passthrough.track()
-	}
-
-	/// Abort the track with `err`; see [`Passthrough::abort`]. Readers still draining get the clean end
-	/// instead once every group below the end finished.
-	pub fn abort(self, err: moq_net::Error) {
-		self.passthrough.abort(err);
 	}
 }
 
@@ -391,13 +385,9 @@ impl<E: super::Catalog> Passthrough<E> {
 	/// interval before it. The catalog keeps listing the track until the [`Finished`] passthrough
 	/// drops.
 	///
-	/// A finish that fails ends the track with an error, so it can't be retried.
+	/// A finish that fails drops the track instead, so it can't be retried.
 	pub fn finish(mut self) -> crate::Result<Finished<E>> {
-		if let Err(err) = self.end() {
-			// A local reader already draining gets the objects already written, then the error.
-			let _ = self.media.end_with(Some(err.reason()));
-			return Err(err);
-		}
+		self.end()?;
 		Ok(Finished { passthrough: self })
 	}
 
@@ -410,16 +400,8 @@ impl<E: super::Catalog> Passthrough<E> {
 		self.close_object();
 		self.drain_queue()?;
 		self.reservation = None;
-		self.media.end_with(None)?;
+		self.media.finish_in_place()?;
 		Ok(())
-	}
-
-	/// Abort the track with `err` instead of finishing, so subscribers see the real cause rather
-	/// than [`moq_net::Error::Dropped`]. Consumes the importer.
-	pub fn abort(self, err: moq_net::Error) {
-		let Self { media, section, .. } = self;
-		media.abort(err);
-		drop(section);
 	}
 
 	/// Publish every whole packet in the scratch buffer, once the packet size is settled.

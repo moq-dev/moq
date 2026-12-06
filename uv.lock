@@ -603,7 +603,7 @@ docs = [
 
 [[package]]
 name = "moq-rs"
-version = "0.6.0"
+version = "0.22.0"
 source = { editable = "py/moq-rs" }
 dependencies = [
     { name = "moq-ffi" },

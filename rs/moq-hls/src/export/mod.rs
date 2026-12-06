@@ -165,16 +165,39 @@ impl Drop for Guard {
 	}
 }
 
+/// A catalog subscription handed from the server's cold-claim probe into [`WatchCatalog`], either
+/// already accepted or still opening at the probe deadline so publisher demand is not dropped.
+#[cfg_attr(
+	not(feature = "server"),
+	allow(dead_code, reason = "only `server` probes the catalog")
+)]
+pub(crate) enum InitialCatalog {
+	Subscribing(catalog::Subscribing<()>),
+	Ready(Box<catalog::Consumer<()>>),
+}
+
 impl Broadcaster {
 	/// Start tracking the own renditions of `source`'s catalog broadcast, once the returned
 	/// [`Driver`] runs.
+	///
+	/// It holds the broadcast `source` holds now for good, since its URLs name that identity.
+	/// On a cold on-demand path, resolve the job's broadcast first, as [`Server`](crate::Server)
+	/// does, or follow the path and start one per identity, rather than hand it a claim's.
 	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
-		Self::start(source, config, None)
+		Self::start(source, config, None, None)
 	}
 
-	/// [`new`](Self::new), reading includes from `origin` when given.
-	pub(crate) fn start(source: moq_mux::Source, config: Config, includes: Option<include::Sources>) -> (Self, Driver) {
-		let broadcast = source.broadcast();
+	/// [`new`](Self::new), reading includes from `origin` when given and reusing an already-started
+	/// catalog subscription when the caller probed with it.
+	pub(crate) fn start(
+		source: moq_mux::Source,
+		config: Config,
+		includes: Option<include::Sources>,
+		catalog: Option<InitialCatalog>,
+	) -> (Self, Driver) {
+		// Its URLs name this broadcast's identity, so the source holds it for good: a cold claim
+		// it would otherwise follow onto its job is served by a broadcaster of the job's own.
+		let broadcast = source.settle();
 		// An identity names the stream on every edge, so each serves it under the same URLs.
 		let token = broadcast
 			.info()
@@ -188,8 +211,10 @@ impl Broadcaster {
 		// standing catalog subscription stops when nobody's serving from this broadcaster.
 		let watcher = driver.lead(WatchCatalog::new(
 			source,
+			broadcast.clone(),
 			renditions.clone(),
 			Role::Root(include.clone().map(Box::new)),
+			catalog,
 		));
 		let broadcaster = Self {
 			broadcast,
@@ -555,9 +580,9 @@ struct WatchCatalog {
 	source: moq_mux::Source,
 	renditions: renditions::Producer,
 	role: Role,
-	/// The source's catalog broadcast, taken on the first poll, so the catalog, the media
-	/// subscriptions, and the closed check all refer to the one broadcast it was built from.
-	broadcast: Option<moq_net::broadcast::Consumer>,
+	/// The source's catalog broadcast, the one its token names and its source holds for good, so
+	/// the catalog, the media subscriptions, and the closed check all refer to it.
+	broadcast: moq_net::broadcast::Consumer,
 	/// The next retry's backoff, before jitter.
 	delay: Duration,
 	state: Watch,
@@ -568,7 +593,6 @@ struct WatchCatalog {
 	reason = "one per catalog watcher, and the reading variant is the working state"
 )]
 enum Watch {
-	Start,
 	/// Waiting for the catalog subscription, or the failure it started with.
 	Subscribing(catalog::Subscribing<()>),
 	/// Waiting out a failed subscription's backoff, unless the broadcast closes first.
@@ -581,27 +605,34 @@ enum Watch {
 }
 
 impl WatchCatalog {
-	fn new(source: moq_mux::Source, renditions: renditions::Producer, role: Role) -> Self {
+	fn new(
+		source: moq_mux::Source,
+		broadcast: moq_net::broadcast::Consumer,
+		renditions: renditions::Producer,
+		role: Role,
+		catalog: Option<InitialCatalog>,
+	) -> Self {
+		let state = match catalog {
+			Some(InitialCatalog::Ready(consumer)) => Watch::Reading {
+				consumer: *consumer,
+				latest: None,
+			},
+			Some(InitialCatalog::Subscribing(subscribing)) => Watch::Subscribing(subscribing),
+			None => Self::subscribe(&broadcast),
+		};
 		Self {
 			source,
 			renditions,
 			role,
-			broadcast: None,
+			broadcast,
 			delay: CATALOG_RETRY_MIN,
-			state: Watch::Start,
+			state,
 		}
 	}
 
-	fn broadcast(&self) -> &moq_net::broadcast::Consumer {
-		self.broadcast.as_ref().expect("taken on the first poll")
-	}
-
 	/// Subscribe to the broadcast's hang catalog track.
-	fn subscribe(&self) -> Watch {
-		Watch::Subscribing(catalog::Subscribing::new(
-			self.broadcast(),
-			catalog::CatalogFormat::Hang,
-		))
+	fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Watch {
+		Watch::Subscribing(catalog::Subscribing::new(broadcast, catalog::CatalogFormat::Hang))
 	}
 
 	/// The next catalog to sync, `Ok(None)` once the stream ends cleanly.
@@ -657,10 +688,6 @@ impl kio::Task for WatchCatalog {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
 			match &mut self.state {
-				Watch::Start => {
-					self.broadcast = Some(self.source.broadcast());
-					self.state = self.subscribe();
-				}
 				Watch::Subscribing(subscribing) => {
 					self.state = match ready!(subscribing.poll_ok(waiter)) {
 						Ok(consumer) => Watch::Reading { consumer, latest: None },
@@ -673,13 +700,12 @@ impl kio::Task for WatchCatalog {
 					};
 				}
 				Watch::Backoff(sleep) => {
-					let broadcast = self.broadcast.as_ref().expect("taken on the first poll");
-					if broadcast.poll_closed(waiter).is_ready() {
+					if self.broadcast.poll_closed(waiter).is_ready() {
 						self.renditions.close();
 						return Poll::Ready(());
 					}
 					ready!(waiter.poll_future(std::pin::Pin::new(sleep)));
-					self.state = self.subscribe();
+					self.state = Self::subscribe(&self.broadcast);
 				}
 				Watch::Reading { .. } => match ready!(self.poll_catalog(waiter)) {
 					Ok(Some(catalog)) => self.sync(catalog),
@@ -3263,6 +3289,8 @@ mod tests {
 		let mut catalog = joined();
 		catalog.video.renditions.insert("video0".to_string(), config);
 		let renditions = renditions::Producer::spawned(Config::default().window);
+		// As a broadcaster does, which holds the broadcast whose catalog lists the renditions.
+		upstream.settle();
 		renditions.sync(upstream, &catalog);
 		let rendition = renditions.get(Kind::Video, "video0").expect("rendition synced");
 		(renditions, rendition)
@@ -4032,11 +4060,9 @@ mod tests {
 			)
 		}
 
-		/// The publisher loses its session: the track fails.
+		/// The publisher drops the track unfinished, as when it loses its session.
 		fn cut(self) {
-			self.track
-				.abort(moq_net::Error::Transport("connection lost".into()))
-				.unwrap();
+			drop(self);
 		}
 
 		/// The track ends cleanly, staying retained while the handle lives.
@@ -4213,15 +4239,16 @@ mod tests {
 		let test = Groups::new();
 		let rendition = test.rendition("video0");
 		let mut segments = rendition.segments();
-		test.renditions
-			.finish(Err(crate::Error::Moq(moq_net::Error::Unroutable)));
+		test.renditions.finish(Err(crate::Error::Moq(moq_net::Error::Stream(
+			moq_net::StreamError::Unroutable,
+		))));
 		// Wrapped, so a recorder can tell the final failure from a retryable fetch error.
 		for _ in 0..2 {
 			let Err(err) = segments.next().await else {
 				panic!("a failed catalog ends the cursor");
 			};
 			assert!(
-				matches!(&err, crate::Error::CatalogFailed { source } if matches!(**source, crate::Error::Moq(moq_net::Error::Unroutable))),
+				matches!(&err, crate::Error::CatalogFailed { source } if matches!(**source, crate::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unroutable)))),
 				"{err}"
 			);
 		}
@@ -4581,7 +4608,11 @@ mod tests {
 		// Other readers ask for the keys between groups, which this test leaves unanswered.
 		let mut others = Vec::new();
 		let mut fill = async || loop {
-			let fill = requests.requested_fill().await.expect("the group is fetched again");
+			let fill = requests
+				.requested_fill()
+				.await
+				.expect("the group is fetched again")
+				.expect("a live track");
 			match fill.start().group {
 				0 => break fill.accept(0, timed()).unwrap().expect("a fresh copy"),
 				_ => others.push(fill),
@@ -4697,8 +4728,8 @@ mod tests {
 		test.listed("video0", 21).await;
 	}
 
-	// A publisher giving its track up mid-playlist with NotFound, as a retired transcode rung
-	// does, leaves each listed segment served or missing (a 404), never failed (a 500).
+	// A publisher dropping its track mid-playlist, as a retired transcode rung does, leaves each
+	// listed segment served or missing (a 404), never failed (a 500).
 	#[tokio::test(start_paused = true)]
 	async fn a_track_given_up_mid_playlist_answers_its_listed_segments_as_missing() {
 		let test = Groups::with(&["video0"], &[]);
@@ -4730,11 +4761,7 @@ mod tests {
 			at: segments::At::Sequence(segment),
 		};
 		moq_net::fuzz::evict(lost);
-		video0
-			.track
-			.clone()
-			.abort(moq_net::Error::Stream(moq_net::StreamError::NotFound))
-			.unwrap();
+		drop(video0);
 		for segment in listed {
 			let got = rendition.segment(&id(segment)).await;
 			match segment {

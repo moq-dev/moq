@@ -1967,18 +1967,6 @@ export class Consumer {
 		}
 	}
 
-	/** Reads the next frame and decodes its payload as a UTF-8 string. */
-	async readString(): Promise<string | undefined> {
-		const frame = await this.readFrame();
-		return frame ? new TextDecoder().decode(frame.payload) : undefined;
-	}
-
-	/** Reads the next frame and parses its payload as JSON. */
-	async readJson(): Promise<unknown | undefined> {
-		const frame = await this.readString();
-		return frame !== undefined ? JSON.parse(frame) : undefined;
-	}
-
 	/**
 	 * Release this handle, like dropping a Rust consumer. Never changes the group for other
 	 * readers or the producer. It drains what it buffered and then ends. Idempotent.

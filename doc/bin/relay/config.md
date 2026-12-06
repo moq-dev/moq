@@ -125,6 +125,10 @@ qlog = "/var/log/moq/qlog"           # Existing directory.
 
 `congestion_control = "unlimited"` runs no congestion control and no pacing. It
 is meant for tests and controlled links, where nothing else shares the path.
+A Rust application embedding moq-tokio can instead run its own controller by
+implementing [`kongest::Factory`](https://docs.rs/kongest) and setting
+`moq_tokio::quic::CongestionControl::Custom`; it has no TOML, flag, or
+environment form.
 
 Set `keylog` only while debugging, since the file decrypts every captured session.
 Tokio and io\_uring open the configured path at initialization. New Unix files are

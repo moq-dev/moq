@@ -4,14 +4,16 @@
 
 /// The start of a group whose first frame is at `timestamp`, its timescale, and the newest start
 /// on `track` when one is held: `timestamp` in the track's timescale. Refused with
-/// [`TimestampMismatch`](moq_net::Error::TimestampMismatch) on a scale-less track or past the
+/// [`TimestampMismatch`](moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch)) on a scale-less track or past the
 /// timescale's range.
 fn of(
 	track: &moq_net::track::Producer,
 	timestamp: moq_net::Timestamp,
 ) -> crate::Result<(moq_net::Timestamp, moq_net::Timescale, Option<u64>)> {
 	let start = track.info().rescale(timestamp)?;
-	let scale = start.scale().ok_or(moq_net::Error::TimestampMismatch)?;
+	let scale = start
+		.scale()
+		.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 	Ok((start, scale, track.largest().map(|largest| largest.group)))
 }
 
@@ -28,8 +30,11 @@ pub(crate) fn next(
 ) -> crate::Result<(u64, moq_net::Timestamp)> {
 	match of(track, timestamp)? {
 		(start, scale, Some(newest)) if start.value() <= newest => {
-			let bumped = newest.checked_add(1).ok_or(moq_net::Error::TimestampMismatch)?;
-			let at = moq_net::Timestamp::new(bumped, scale).map_err(|_| moq_net::Error::TimestampMismatch)?;
+			let bumped = newest
+				.checked_add(1)
+				.ok_or(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
+			let at = moq_net::Timestamp::new(bumped, scale)
+				.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 			Ok((bumped, at))
 		}
 		(start, _, _) => Ok((start.value(), timestamp)),
@@ -70,7 +75,8 @@ pub(crate) fn before(
 	let (start, scale, _) = of(track, timestamp)?;
 	let (floor, _, _) = of(track, floor)?;
 	let below = start.value().saturating_sub(1).max(floor.value());
-	let below = moq_net::Timestamp::new(below, scale).map_err(|_| moq_net::Error::TimestampMismatch)?;
+	let below = moq_net::Timestamp::new(below, scale)
+		.map_err(|_| moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))?;
 	next(track, below)
 }
 

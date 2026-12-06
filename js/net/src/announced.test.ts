@@ -33,7 +33,8 @@ test("a listing reports only a path becoming present or absent", async () => {
 	const producer = new Announce.Producer();
 	const listing = Announce.list(producer.consume());
 
-	const route = WireRoute.default;
+	// The origin mints every delivered route's identity.
+	const route = WireRoute.normalize({ identity: Identity.random() });
 	producer.append({ prefix: p("a"), kind: "start", route });
 	producer.append({ prefix: p("a"), kind: "update", route });
 	producer.append({ prefix: p("a"), kind: "restart", route });

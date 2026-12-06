@@ -20,6 +20,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rungs resize frames on their encoder's thread instead of a tokio worker.
 - A source flapping between sizes probes each rung shape once rather than opening an encoder on every catalog edit.
 
+## [0.1.25](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.24...moq-transcode-v0.1.25) - 2026-12-01
+
+### Other
+
+- updated the following local packages: moq-video
+
+## [0.1.24](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.23...moq-transcode-v0.1.24) - 2026-11-23
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-video
+
+## [0.1.23](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.22...moq-transcode-v0.1.23) - 2026-11-11
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-video
+
+## [0.1.22](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.21...moq-transcode-v0.1.22) - 2026-11-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-video
+
+## [0.1.21](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.20...moq-transcode-v0.1.21) - 2026-11-05
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-video
+
+## [0.1.20](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.19...moq-transcode-v0.1.20) - 2026-11-03
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-video
+
+## [0.1.19](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.18...moq-transcode-v0.1.19) - 2026-11-03
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-mux, hang, moq-video
+
+## [0.1.18](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.17...moq-transcode-v0.1.18) - 2026-10-30
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang, moq-video
+
+## [0.1.17](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.16...moq-transcode-v0.1.17) - 2026-10-28
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-video
+
+## [0.1.16](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.15...moq-transcode-v0.1.16) - 2026-10-22
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-mux, hang, moq-video
+
+## [0.1.15](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.14...moq-transcode-v0.1.15) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-video
+
+## [0.1.14](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.13...moq-transcode-v0.1.14) - 2026-10-16
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-video
+
+## [0.1.13](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.12...moq-transcode-v0.1.13) - 2026-10-14
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-video
+
+## [0.1.12](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.11...moq-transcode-v0.1.12) - 2026-10-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux, moq-video
+
+## [0.1.11](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.10...moq-transcode-v0.1.11) - 2026-10-11
+
+### Fixed
+
+- *(transcode)* refuse a fetch that starts mid-group ([#4812](https://github.com/moq-dev/moq/pull/4812))
+
 ## [0.1.10](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.9...moq-transcode-v0.1.10) - 2026-10-05
 
 ### Other

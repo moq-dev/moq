@@ -264,6 +264,17 @@ impl Consumer {
 		name: impl Into<String>,
 		options: Options,
 	) -> Result<Self, Error> {
+		Self::from_binding(&moq_mux::Binding::new(broadcast.clone()), catalog, name, options).await
+	}
+
+	/// [`new`](Self::new), subscribing through `binding`, which follows a cold on-demand claim
+	/// onto its job (see [`moq_mux::Binding::subscribe`]).
+	pub async fn from_binding(
+		binding: &moq_mux::Binding,
+		catalog: &hang::catalog::AudioConfig,
+		name: impl Into<String>,
+		options: Options,
+	) -> Result<Self, Error> {
 		// Only a codec, layout, or description the decoder refuses is a capability refusal.
 		// Codec faults and conditions learned from the subscription, such as retention,
 		// keep their original errors.
@@ -290,18 +301,19 @@ impl Consumer {
 		// start included, so a live join reaches back by it (see `next`).
 		let stated = from_millis(target.millis());
 		let playout = moq_mux::container::Playout::new(subscribed(&options, stated), warmup);
-		let track = broadcast.track(hang::catalog::Reference::track(catalog, &name))?;
 		// The whole delay from the start, as the container keeps it: the transport enforces the
 		// max too, so a narrower one while joining would drop the groups queued behind a reader
 		// slow to take its first, and the publisher should never see a stated zero min first.
-		let mut subscriber = track
+		let (_, mut subscriber) = binding
 			.subscribe(
+				hang::catalog::Reference::track(catalog, &name),
 				playout.subscription(
 					moq_net::track::Subscription::default()
 						.with_ranges([moq_net::track::Range::ALL.with_priority(options.priority)]),
 				),
 			)
-			.await?;
+			.await
+			.map_err(Error::from_mux)?;
 		// The live edge is known only once the feed is live, so wait for it rather than read the
 		// backlog of a warm copy still waiting on its source; the wait ends with the track.
 		if options.start == Start::Latest {
@@ -826,7 +838,9 @@ impl Consumer {
 			match read {
 				// A scale-less track carries group keys, not times, so there is nothing to place.
 				Some(Ok(Some(Encoded::Frame { frame, .. }))) if frame.timestamp.scale().is_none() => {
-					self.ended = Some(Some(moq_net::Error::TimestampMismatch.into()));
+					self.ended = Some(Some(
+						moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch).into(),
+					));
 				}
 				Some(Ok(Some(read))) => {
 					// The estimator times arrivals, so it learns of a declared silence as the
@@ -3753,7 +3767,7 @@ mod tests {
 		let writer = track.requests();
 		let handler = writer.clone();
 		tokio::spawn(async move {
-			while let Ok(fill) = handler.requested_fill().await {
+			while let Ok(Some(fill)) = handler.requested_fill().await {
 				fill.drop_groups(fill.start().group..fill.end());
 			}
 		});

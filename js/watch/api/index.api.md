@@ -85,6 +85,7 @@ export namespace Audio {
 		underruns: number;
 	}
 	export type Target = {
+		lang?: string;
 		name?: string;
 	};
 }

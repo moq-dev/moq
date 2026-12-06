@@ -355,6 +355,7 @@ fn audio_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 	};
 
 	let mut config = AudioConfig::new(codec, sample_rate, channel_count);
+	config.lang = track.lang.clone();
 	// MSF cannot advertise decoder warmup, so derive Opus's seek pre-roll.
 	if matches!(config.codec, AudioCodec::Opus) {
 		config.warmup = Some(crate::codec::opus::WARMUP);

@@ -1350,9 +1350,10 @@ pub mod android {
 	//! Android graphics surfaces: the [`HardwareBuffer`] behind
 	//! `Surface::HardwareBuffer`, plus the read-back to CPU I420.
 
+	use std::ffi::c_void;
+	use std::ptr::NonNull;
 	use std::sync::Arc;
 
-	use ndk::hardware_buffer::HardwareBufferRef;
 	use ndk::media::image_reader::{Image, ImageReader};
 
 	use super::I420;
@@ -1409,6 +1410,8 @@ pub mod android {
 		/// decoder has to keep the reader alive too.
 		_reader: Arc<Reader>,
 		image: Image,
+		/// The image's own `AHardwareBuffer`, borrowed: valid while `image` is.
+		buffer: NonNull<c_void>,
 		pub(crate) left: u32,
 		pub(crate) top: u32,
 		pub(crate) width: u32,
@@ -1419,25 +1422,43 @@ pub mod android {
 
 	// SAFETY: an `AImage` is an owned handle to one buffer-queue slot, so it is not
 	// tied to the thread that acquired it. Every method here is a read
-	// (`AImage_getPlane*`, `AImage_getHardwareBuffer`) of an image nothing else can
-	// reach: the decoder acquires it and hands ownership straight out, and it is
-	// never re-acquired. The reader alongside it carries its own assertion. `Sync`
+	// (`AImage_getPlane*`) of an image nothing else can reach: the decoder acquires
+	// it and hands ownership straight out, and it is never re-acquired. The cached
+	// `AHardwareBuffer*` is the image's own, only ever handed out, and valid for as
+	// long as the image is. The reader alongside it carries its own assertion. `Sync`
 	// is load-bearing the same way it is for the CoreVideo pixel buffer, since
 	// moq-transcode fans decoded frames out as `Arc<Frame>`.
 	unsafe impl Send for HardwareBuffer {}
 	unsafe impl Sync for HardwareBuffer {}
 
 	impl HardwareBuffer {
-		pub(crate) fn new(reader: Arc<Reader>, image: Image, left: u32, top: u32, width: u32, height: u32) -> Self {
-			Self {
+		/// Fails when the image has no hardware buffer behind it, which is what a
+		/// reader created without hardware buffer usage reports.
+		pub(crate) fn new(
+			reader: Arc<Reader>,
+			image: Image,
+			left: u32,
+			top: u32,
+			width: u32,
+			height: u32,
+		) -> Result<Self, Error> {
+			// The getter borrows: the handle belongs to the image and lives as long as it.
+			let buffer = image
+				.hardware_buffer()
+				.map_err(|e| Error::codec(anyhow::anyhow!("AImage_getHardwareBuffer failed: {e}")))?;
+			let buffer = NonNull::new(buffer.as_ptr())
+				.expect("AImage_getHardwareBuffer never returns null")
+				.cast();
+			Ok(Self {
 				_reader: reader,
 				image,
+				buffer,
 				left,
 				top,
 				width,
 				height,
 				color: None,
-			}
+			})
 		}
 
 		/// The visible picture's horizontal offset within the hardware buffer.
@@ -1460,29 +1481,19 @@ pub mod android {
 			self.height
 		}
 
-		/// The `AHardwareBuffer` holding the pixels, with a reference acquired for
-		/// the caller, to import as a GL image (`EGL_ANDROID_image_native_buffer`) or
-		/// a Vulkan one (`VK_ANDROID_external_memory_android_hardware_buffer`).
+		/// The borrowed `AHardwareBuffer*` holding the pixels, valid while this is
+		/// held, to import as a GL image (`EGL_ANDROID_image_native_buffer`) or a
+		/// Vulkan one (`VK_ANDROID_external_memory_android_hardware_buffer`).
 		///
-		/// The reference keeps the allocation alive, but only this surface keeps the
-		/// *picture* in it: dropping the surface returns the slot to the decoder,
-		/// which writes the next picture over the same memory. Sample the visible
-		/// rectangle reported by [`left`](Self::left), [`top`](Self::top),
+		/// A raw pointer, so this crate's NDK bindings are not part of its API. Call
+		/// `AHardwareBuffer_acquire` to keep the allocation past this surface, but
+		/// only this surface keeps the *picture* in it: dropping it returns the slot
+		/// to the decoder, which writes the next picture over the same memory. Sample
+		/// the visible rectangle reported by [`left`](Self::left), [`top`](Self::top),
 		/// [`width`](Self::width), and [`height`](Self::height) while you still hold
 		/// the surface.
-		///
-		/// # Errors
-		///
-		/// Fails when the image has no hardware buffer behind it, which is what a
-		/// software `ImageReader` allocation reports.
-		pub fn buffer(&self) -> Result<HardwareBufferRef, Error> {
-			let buffer = self
-				.image
-				.hardware_buffer()
-				.map_err(|e| Error::codec(anyhow::anyhow!("AImage_getHardwareBuffer failed: {e}")))?;
-			// The getter borrows: it hands back the image's own handle without
-			// touching the refcount, so the caller needs a reference of its own.
-			Ok(buffer.acquire())
+		pub fn buffer(&self) -> NonNull<c_void> {
+			self.buffer
 		}
 
 		/// Read the picture back to packed I420 (the CPU path).

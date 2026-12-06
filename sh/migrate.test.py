@@ -31,6 +31,7 @@ class MigrateTests(unittest.TestCase):
         self.write("rs/pkg/MIGRATE.md", GUIDE)
         self.commit()
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/release", "HEAD")
         self.git("switch", "-qc", "feature")
 
     def git(self, *args):
@@ -97,6 +98,75 @@ class MigrateTests(unittest.TestCase):
         self.commit()
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def land_cut(self):
+        self.write("rs/pkg/MIGRATE.md", GUIDE.replace("## 0.1", "## 0.2 -> 0.3\n\nNew note.\n\n## 0.1"))
+        self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def test_fix_to_an_unpublished_section_passes(self):
+        self.land_cut()
+        self.write("rs/pkg/MIGRATE.md", GUIDE.replace("## 0.1", "## 0.2 -> 0.3\n\nFixed note.\n\n## 0.1"))
+        self.commit()
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_fix_to_a_published_section_fails(self):
+        self.land_cut()
+        self.git("update-ref", "refs/remotes/origin/release", "HEAD")
+        self.write("rs/pkg/MIGRATE.md", GUIDE.replace("## 0.1", "## 0.2 -> 0.3\n\nFixed note.\n\n## 0.1"))
+        self.commit()
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rs/pkg/MIGRATE.md", result.stderr)
+
+    def test_cut_editing_published_history_fails(self):
+        self.write(
+            "rs/pkg/MIGRATE.md",
+            GUIDE.replace("## 0.1", "## 0.2 -> 0.3\n\nNew note.\n\n## 0.1").replace("Old", "Edited"),
+        )
+        self.commit()
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rs/pkg/MIGRATE.md", result.stderr)
+
+    def test_cut_replacing_unreleased_passes(self):
+        self.write("rs/pkg/MIGRATE.md", GUIDE.replace("## 0.1", "## Unreleased\n\n### A break\n\n## 0.1"))
+        self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.write(
+            "rs/pkg/MIGRATE.md",
+            GUIDE.replace("# Migrating", "# Migrating pkg").replace("## 0.1", "## 0.2 -> 0.3\n\n### A break\n\n## 0.1"),
+        )
+        self.commit()
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_first_release_section_passes(self):
+        (self.repo / "rs/new").mkdir()
+        self.write("rs/new/Cargo.toml", "[package]\n")
+        self.write("rs/new/MIGRATE.md", "# Migrating\n\n## Unreleased\n\n### A break\n")
+        self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.write("rs/new/MIGRATE.md", "# Migrating new\n\n## 0.22\n\nFirst release.\n")
+        self.commit()
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_matching_release_passes(self):
+        self.write("rs/pkg/MIGRATE.md", GUIDE + "\nPublished note.\n")
+        self.commit()
+        self.git("update-ref", "refs/remotes/origin/release", "HEAD")
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_missing_release_fails(self):
+        self.git("update-ref", "-d", "refs/remotes/origin/release")
+        self.write("rs/pkg/MIGRATE.md", GUIDE.replace("## 0.1", "## 0.2 -> 0.3\n\nNew note.\n\n## 0.1"))
+        self.commit()
+        result = self.check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("origin/release", result.stderr)
 
 
 if __name__ == "__main__":

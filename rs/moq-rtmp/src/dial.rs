@@ -29,9 +29,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use kodecs_rtmp::sessions::{
-	ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishRequestType,
-};
+use kodecs_rtmp::sessions::{ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_net::origin;
@@ -41,6 +39,7 @@ use tokio::net::TcpStream;
 use crate::Result;
 use crate::flv;
 use crate::server::{Conn, Stream};
+use crate::session::ClientSession;
 use url::Url;
 
 /// Read buffer size for pulling RTMP chunk-stream bytes off the socket.
@@ -269,9 +268,8 @@ impl<S: Stream> Client<S> {
 
 		let mut config = ClientSessionConfig::new();
 		config.tc_url = Some(tc_url);
-		let (mut session, initial) =
-			ClientSession::new(config).map_err(|e| crate::Error::Session(format!("rtmp client init: {e:?}")))?;
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::from(initial);
+		let mut session = ClientSession::new(config);
+		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		// Bytes the handshake read past its end are the first RTMP chunks; feed them
 		// so the session stays byte-aligned.
 		if !remaining.is_empty() {
@@ -293,7 +291,7 @@ impl<S: Stream> Client<S> {
 			while let Some(result) = work.pop_front() {
 				match result {
 					ClientSessionResult::OutboundResponse(packet) => stream.write_all(&packet.bytes).await?,
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
 						break 'connect;
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestRejected {
@@ -341,7 +339,7 @@ impl<S: Stream> Client<S> {
 		let path = source.broadcast().info().path.clone();
 		let request = self
 			.session
-			.request_publishing(stream_key.to_string(), PublishRequestType::Live)
+			.request_publishing(stream_key.to_string(), PublishMode::Live)
 			.map_err(|e| crate::Error::Session(format!("rtmp request publish: {e:?}")))?;
 		self.work.push_back(request);
 		self.await_event(Direction::Publish).await?;
@@ -418,8 +416,8 @@ impl<S: Stream> Client<S> {
 	/// This future resolves when the remote stream ends, so callers usually run it
 	/// on its own task.
 	///
-	/// A remote that completes the play (`NetStream.Play.Complete` or `NetStream.Play.Stop`)
-	/// ends cleanly: the finished broadcast stays up for the ingest's
+	/// A remote that completes the play (`NetStream.Play.Complete` or `NetStream.Play.Stop`, at a
+	/// non-error level) ends cleanly: the finished broadcast stays up for the ingest's
 	/// [linger](moq_mux::Ingest::linger), and the future resolves after that. Dropping the
 	/// future ends the linger early. A connection that drops first closes the broadcast at once.
 	pub async fn pull(mut self, pull: Pull<'_>) -> Result<()> {
@@ -464,12 +462,9 @@ impl<S: Stream> Client<S> {
 					tracing::debug!(%err, "error closing RTMP pull");
 				}
 			}
-			// The read loop failed (a protocol error): abort with the real cause so
-			// subscribers see it instead of a bare drop's Error::Dropped.
-			Err(err) => {
-				publisher.abort(moq_net::Error::Transport(err.to_string()));
-				return Err(crate::Error::session(err));
-			}
+			// The read loop failed (a protocol error): returning drops the publisher's tracks
+			// unfinished.
+			Err(err) => return Err(crate::Error::session(err)),
 		}
 		Ok(())
 	}
@@ -477,8 +472,8 @@ impl<S: Stream> Client<S> {
 	/// Read FLV tags from the remote and feed them to `publisher` until the remote
 	/// completes the play (`true`) or the connection closes (`false`).
 	///
-	/// Split out from [`Self::pull`] so a read/demux error propagates to the caller,
-	/// which aborts the publisher with the cause rather than dropping it silently.
+	/// Split out from [`Self::pull`] so a read/demux error propagates to the caller, which
+	/// drops the publisher unfinished rather than finishing it.
 	async fn pull_media(&mut self, publisher: &mut Publisher) -> anyhow::Result<bool> {
 		let mut buffer = [0u8; READ_BUFFER];
 
@@ -539,8 +534,14 @@ impl<S: Stream> Client<S> {
 					// data isn't forwarded.
 					ClientSessionEvent::StreamMetadataReceived { .. }
 					| ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
+					// An error level or failure code fails the play, even on a completion code.
+					ClientSessionEvent::UnhandleableOnStatusCode { code, error }
+						if error || is_status_failure(&code) =>
+					{
+						return Err(crate::Error::Session(format!("rtmp play failed by remote: {code}")));
+					}
 					// The remote's clean end of the stream it plays out, after its final media.
-					ClientSessionEvent::UnhandleableOnStatusCode { code }
+					ClientSessionEvent::UnhandleableOnStatusCode { code, .. }
 						if code == "NetStream.Play.Complete" || code == "NetStream.Play.Stop" =>
 					{
 						tracing::debug!(%code, "rtmp play completed by remote");
@@ -581,8 +582,10 @@ impl<S: Stream> Client<S> {
 								)));
 							}
 							// Benign progress codes (e.g. NetStream.Play.Reset, which precedes
-							// .Start) come through here too, so only fail on error codes.
-							(_, ClientSessionEvent::UnhandleableOnStatusCode { code }) if is_status_failure(&code) => {
+							// .Start) come through here too, so only fail on an error level or code.
+							(_, ClientSessionEvent::UnhandleableOnStatusCode { code, error })
+								if error || is_status_failure(&code) =>
+							{
 								return Err(crate::Error::Session(format!(
 									"rtmp {direction} rejected by remote: {code}"
 								)));
@@ -653,9 +656,7 @@ fn is_status_failure(code: &str) -> bool {
 /// must be fed to the session or chunk parsing desyncs.
 async fn client_handshake<S: Stream>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
 	let mut handshake = Handshake::new(PeerType::Client);
-	let p0_p1 = handshake
-		.generate_outbound_p0_and_p1()
-		.map_err(|e| anyhow::anyhow!("rtmp handshake p0/p1: {e:?}"))?;
+	let p0_p1 = handshake.generate_outbound_p0_and_p1();
 	stream.write_all(&p0_p1).await?;
 
 	let mut buffer = [0u8; 4096];
@@ -742,16 +743,6 @@ impl Publisher {
 		self.catalog.finish()?;
 		self.route.broadcast().close();
 		Ok(())
-	}
-
-	/// Abort the published tracks with `err` so subscribers see the real cause
-	/// (the remote dropped, a protocol error) rather than a generic `Error::Dropped`.
-	///
-	/// Consumes the publisher and closes the broadcast.
-	fn abort(self, err: moq_net::Error) {
-		self.catalog.abort(err.clone());
-		self.importer.abort(err);
-		self.route.broadcast().close();
 	}
 }
 
@@ -864,7 +855,7 @@ mod tests {
 
 		for direction in [Direction::Publish, Direction::Play] {
 			let (stream, _peer) = tokio::io::duplex(1);
-			let (session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+			let session = ClientSession::new(ClientSessionConfig::new());
 			let mut client = Client {
 				stream,
 				session,
@@ -888,14 +879,14 @@ mod tests {
 			assert!(matches!(futures::poll!(pull.as_mut()), std::task::Poll::Ready(Err(_))));
 			drop(pull);
 			assert_eq!(start.elapsed(), crate::server::PUBLISH_IDLE_TIMEOUT);
-			publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			drop(publisher);
 		}
 	}
 	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
 	async fn pull_metadata_drops_warn_once() {
 		let (stream, _peer) = tokio::io::duplex(1024);
-		let (mut session, _) = ClientSession::new(ClientSessionConfig::new()).unwrap();
+		let mut session = ClientSession::new(ClientSessionConfig::new());
 		// A custom script message goes through the session's own parser, ahead of
 		// Play.Start, then onMetaData follows the acceptance.
 		let mut work = VecDeque::from(session.handle_input(&crate::metadata::cue_point_packet()).unwrap());
@@ -938,6 +929,31 @@ mod tests {
 				Err(format!("warnings={warnings}, summary={summary}"))
 			}
 		});
+	}
+
+	/// A completion code ends a pull cleanly only at a non-error level.
+	#[tokio::test(start_paused = true)]
+	async fn pull_fails_on_error_level_completion() {
+		for (error, clean) in [(false, true), (true, false)] {
+			let (stream, _peer) = tokio::io::duplex(1024);
+			let session = ClientSession::new(ClientSessionConfig::new());
+			let mut client = Client {
+				stream,
+				session,
+				work: VecDeque::new(),
+				app: "live".into(),
+				metadata: crate::metadata::Dropped::new("status"),
+			};
+			let origin = moq_tokio::origin::spawn();
+			let mut publisher = Publisher::new(&origin, "status", Default::default()).unwrap();
+			let stop = ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode {
+				code: "NetStream.Play.Stop".into(),
+				error,
+			});
+			let result = client.pull_results([stop], &mut publisher).await;
+			assert_eq!(result.ok(), clean.then_some(true));
+			drop(publisher);
+		}
 	}
 
 	use crate::server::{Export, Import, Request, Server};
@@ -1194,7 +1210,7 @@ mod tests {
 		until(OLD_DELTA).await;
 		assert!(!contains(&received, NEW_IDR), "the push left its identity");
 
-		old.abort(moq_net::Error::Transport("connection lost".into()));
+		drop(old);
 		drop(old_catalog);
 		drop(old_route);
 		assert!(pushed.await.unwrap().is_err(), "the push ended cleanly");

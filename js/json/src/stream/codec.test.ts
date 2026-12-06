@@ -1,5 +1,5 @@
 import { beforeEach, expect, spyOn, test } from "bun:test";
-import { Group, Track } from "@moq/net";
+import { Group, StreamCode, Track } from "@moq/net";
 import * as z from "zod/mini";
 import { key, resetKeys } from "../key.test-util.ts";
 import { Decoder } from "./decoder.ts";
@@ -39,7 +39,7 @@ test("a record JSON cannot represent is rejected", () => {
 // A record the encoder rejects must not have published a group first: a live consumer would advance
 // into it and wait there even though nothing was ever appended.
 test("a rejected record ends the track without opening a group", async () => {
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const subscriber = track.subscribe().ordered();
 	const producer = new Producer<unknown>({ track });
 
@@ -47,16 +47,16 @@ test("a rejected record ends the track without opening a group", async () => {
 
 	// Nothing was appended, so the log has no group for a consumer to enter and wait in.
 
-	// And the log is missing a record, so the track ends rather than staying writable: a later
-	// append would present that gap as a complete log. Matches the Rust producer.
-	await expect(subscriber.nextGroup()).rejects.toThrow("not representable as JSON");
+	// And the log is missing a record, so the track closes unfinished rather than staying writable:
+	// a later append would present that gap as a complete log. Only the caller sees the cause.
+	await expect(subscriber.nextGroup()).rejects.toMatchObject({ code: StreamCode.Cancel });
 });
 
 test("a failed write on the very first record still ends the track", async () => {
 	// The first append opens group 0 and then fails its write, which is as terminal as any later
 	// one: the group is live, so leaving the track writable would let a second group present the
 	// missing record as a complete log, and leave a consumer waiting in the empty group 0.
-	const track = new Track.Producer("test");
+	const track = new Track.Producer("test", {});
 	const subscriber = track.subscribe().ordered();
 	const producer = new Producer<string>({ track });
 

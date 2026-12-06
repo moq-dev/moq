@@ -2,7 +2,7 @@
 //! session reads them.
 //!
 //! A request stream is read one whole `[type][length][body]` message at a time
-//! ([`ietf::Framed`]), at most one GOAWAY migrating it ([`ietf::Next`]), and the body is
+//! ([`ietf::Framed`]), skipping any GOAWAY migrating it ([`ietf::Next`]), and the body is
 //! decoded once the type is known ([`ietf::Body::message`]). The control stream decodes
 //! the same messages through their own length prefix, so both readings must agree.
 
@@ -22,7 +22,6 @@ pub fn request(data: &[u8]) -> bool {
 	let version = super::ietf_version(selector);
 
 	let mut any = false;
-	let mut goaway = false;
 	while !rest.is_empty() {
 		let mut reader = Decoder::new(rest, version.into());
 		let next = match ietf::Next::<ietf::Framed>::decode(&mut reader, version) {
@@ -37,9 +36,7 @@ pub fn request(data: &[u8]) -> bool {
 		any = true;
 
 		match next {
-			// A second GOAWAY ends the session, so nothing after it is read.
-			ietf::Next::GoAway { .. } if std::mem::replace(&mut goaway, true) => break,
-			ietf::Next::GoAway { .. } => {}
+			ietf::Next::GoAway => {}
 			ietf::Next::Message(framed) => {
 				let prefixed = framing(&rest[..used], &framed, version);
 				body(&framed, prefixed, version);

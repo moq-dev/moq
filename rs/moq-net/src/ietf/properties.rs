@@ -329,6 +329,23 @@ fn sealed_keys(values: &[Property], version: Version) -> impl Iterator<Item = u6
 	})
 }
 
+/// Why ingress refuses a track's properties. Readers see either as
+/// [`StreamError::NotSupported`](crate::StreamError::NotSupported); only moq-transport's
+/// refusal tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refused {
+	/// A Mandatory Track Property this endpoint does not understand: UNSUPPORTED_EXTENSION.
+	Extension,
+	/// Properties egress could not restate or carry.
+	Unsupported,
+}
+
+impl From<Refused> for crate::Error {
+	fn from(_: Refused) -> Self {
+		crate::Error::Stream(crate::StreamError::NotSupported)
+	}
+}
+
 impl TrackProperties {
 	/// The Immutable Properties block, serialized as [`Self::version`] does.
 	pub(crate) fn immutable(&self) -> Option<&Bytes> {
@@ -342,21 +359,21 @@ impl TrackProperties {
 
 	/// Why a track carrying these beside `info` is neither processed nor forwarded, if it
 	/// is not: every ingress, moq-transport or a relay hop, refuses it here.
-	pub(crate) fn refused(&self, info: &crate::track::Info) -> Option<crate::Error> {
+	pub(crate) fn refused(&self, info: &crate::track::Info) -> Option<Refused> {
 		if self.mandatory() {
-			return Some(crate::Error::UnsupportedExtension);
+			return Some(Refused::Extension);
 		}
 		// Egress forwards a sealed value in place of restating `info`, so the two must agree.
 		if self.contradicts(&Properties::restated(info)) {
-			return Some(crate::Error::Unsupported);
+			return Some(Refused::Unsupported);
 		}
 		// Egress could not restate the track's info beside them without overflowing.
 		if self.values.len() > MAX_FORWARDED {
-			return Some(crate::Error::Unsupported);
+			return Some(Refused::Unsupported);
 		}
 		// Nor could a relay hop carry them in one message.
 		if !crate::lite::ietf::fits(self) {
-			return Some(crate::Error::Unsupported);
+			return Some(Refused::Unsupported);
 		}
 		None
 	}
@@ -770,14 +787,14 @@ mod tests {
 
 		assert!(matches!(
 			unknown(MAX_FORWARDED + 1).refused(&crate::track::Info::default()),
-			Some(crate::Error::Unsupported)
+			Some(Refused::Unsupported)
 		));
 	}
 
 	/// Why a track whose publisher sealed `value` as the understood property `id` is
 	/// refused beside an info that restates 7s, 1000 Hz, priority 9, Descending, and
 	/// DYNAMIC_GROUPS.
-	fn seal(id: u64, value: u64) -> Option<crate::Error> {
+	fn seal(id: u64, value: u64) -> Option<Refused> {
 		let version = Version::Draft22;
 		let mut block = Vec::new();
 		let w = &mut Encoder::new(&mut block, version.into());
@@ -844,9 +861,9 @@ mod tests {
 	#[test]
 	fn a_sealed_timescale_matches_the_track() {
 		assert!(seal(TIMESCALE, 1000).is_none());
-		assert!(matches!(seal(TIMESCALE, 900), Some(crate::Error::Unsupported)));
+		assert!(matches!(seal(TIMESCALE, 900), Some(Refused::Unsupported)));
 		// Zero declares no timeline, which contradicts one.
-		assert!(matches!(seal(TIMESCALE, 0), Some(crate::Error::Unsupported)));
+		assert!(matches!(seal(TIMESCALE, 0), Some(Refused::Unsupported)));
 	}
 
 	#[test]
@@ -855,7 +872,7 @@ mod tests {
 		assert!(seal(DEFAULT_PUBLISHER_PRIORITY, wire).is_none());
 		assert!(matches!(
 			seal(DEFAULT_PUBLISHER_PRIORITY, wire + 1),
-			Some(crate::Error::Unsupported)
+			Some(Refused::Unsupported)
 		));
 	}
 
@@ -892,7 +909,7 @@ mod tests {
 	#[test]
 	fn sealed_dynamic_groups_match_the_track() {
 		assert!(seal(DYNAMIC_GROUPS, 1).is_none());
-		assert!(matches!(seal(DYNAMIC_GROUPS, 0), Some(crate::Error::Unsupported)));
+		assert!(matches!(seal(DYNAMIC_GROUPS, 0), Some(Refused::Unsupported)));
 	}
 
 	/// Every property the relay restates has a sealed check above.

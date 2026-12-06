@@ -153,7 +153,7 @@ impl Publisher {
 			Step::Drop | Step::Refuse | Step::Ignore => {
 				let requests = self.producer.as_ref().ok_or(moq_net::Error::Closed)?.requests();
 				self.requests.push(kio::clock::sim::spawn(async move {
-					while let Ok(fill) = requests.requested_fill().await {
+					while let Ok(Some(fill)) = requests.requested_fill().await {
 						let groups = fill.start().group..fill.end();
 						match step {
 							Step::Drop => fill.drop_groups(groups),

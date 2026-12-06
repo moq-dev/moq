@@ -175,7 +175,8 @@ async fn ending_reads_the_transport_outside_the_stats_lock() {
 		});
 
 		armed.store(true, Ordering::Relaxed);
-		pair.client.abort(moq_net::Error::GoawayTimeout);
+		pair.client
+			.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
 		kio::clock::timeout(Duration::from_secs(10), pair.server.closed())
 			.await
 			.unwrap_or_else(|_| panic!("{version}: the session's end deadlocked on the stats cell"));

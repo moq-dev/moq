@@ -390,7 +390,7 @@ impl Fill {
 					// hole the model cannot express, so neither half of the group is usable.
 					tracing::warn!(key, next, start, "the fill does not meet the live tail");
 					self.cancel();
-					return Err(Error::Unsupported);
+					return Err(Error::Stream(crate::StreamError::NotSupported));
 				}
 			}
 			// Nothing of ours: no head at all, or one for another group whose own tail may
@@ -865,9 +865,9 @@ fn accepted_info(properties: &ietf::Properties, version: Version) -> track::Info
 
 /// Why a track a `version` publisher answered with `properties` is neither processed nor
 /// forwarded, if it is not.
-fn refused(properties: &ietf::Properties, version: Version, negotiated: bool) -> Option<Error> {
+fn refused(properties: &ietf::Properties, version: Version, negotiated: bool) -> Option<ietf::properties::Refused> {
 	if properties.compress && !negotiated {
-		return Some(Error::UnsupportedExtension);
+		return Some(ietf::properties::Refused::Extension);
 	}
 	let info = accepted_info(properties, version);
 	info.properties.as_deref()?.refused(&info)
@@ -1030,7 +1030,6 @@ struct BroadcastState {
 struct IncomingNamespace {
 	msg: ietf::PublishNamespace,
 	peer: cluster::Peer,
-	declared: Option<bool>,
 	gate: crate::auth::Gate,
 }
 
@@ -1167,9 +1166,6 @@ pub(super) struct Subscriber {
 	self_origin: crate::Hop,
 	// What the peer declared in its SETUP.
 	peer_setup: peer::PeerSetup,
-	// Whether our SETUP declared MoQ Solicit, which is what makes an unsolicited
-	// PUBLISH_NAMESPACE the peer's fault.
-	solicit: bool,
 	// Local policy for what pulling from this peer costs, overriding whatever it
 	// declared. See `cluster::link_cost`.
 	cost: Option<u64>,
@@ -1287,7 +1283,6 @@ impl Subscriber {
 			peer_node,
 			self_origin,
 			peer_setup,
-			solicit: true,
 			cost,
 			state: Default::default(),
 			tasks,
@@ -1308,13 +1303,6 @@ impl Subscriber {
 		let mut epoch = 0;
 		self.tasks
 			.push(move |waiter: &kio::Waiter| this.poll_limit(&mut epoch, waiter));
-		self
-	}
-
-	/// Whether our SETUP declared MoQ Solicit. Without it an unsolicited PUBLISH_NAMESPACE
-	/// is what we invited, even from a peer that implements the extension.
-	pub fn with_solicit(mut self, solicit: bool) -> Self {
-		self.solicit = solicit;
 		self
 	}
 
@@ -1468,7 +1456,7 @@ impl Subscriber {
 	/// alias to several subscriptions of one track, which draft-22 section 3.1.3 allows and
 	/// expects the subscriber to demux by re-applying each subscription's filter. Ours are
 	/// all LargestObject, so they are indistinguishable and we cannot: that costs the one
-	/// subscription ([`Error::Unsupported`]). The same alias naming a *different* track is
+	/// subscription ([`StreamError::NotSupported`]). The same alias naming a *different* track is
 	/// the collision section 11.1 makes fatal ([`Error::Duplicate`]).
 	fn register_alias(&self, request_id: RequestId, alias: u64) -> Result<(), Error> {
 		let mut state = self.state.lock();
@@ -1478,7 +1466,7 @@ impl Subscriber {
 
 		if let Err(err) = insert_track_alias(&state.aliases, alias, request_id) {
 			return Err(match self.alias_names_same_track(&state, alias, request_id) {
-				true => Error::Unsupported,
+				true => Error::Stream(crate::StreamError::NotSupported),
 				false => err,
 			});
 		}
@@ -1613,12 +1601,8 @@ impl Subscriber {
 
 					tracing::debug!(prefix = %request.prefix, ?count, "subscribe_namespace ok");
 
-					// MoQ Active Count says how many NAMESPACE messages make up the initial set. A
-					// count the negotiation did not promise, or a missing one it did, is the peer
-					// breaking the extension. Without it, the answer is the best boundary there is.
-					if declared.active_count != count.is_some() {
-						return Poll::Ready(Err(Error::ProtocolViolation));
-					}
+					// MoQ Active Count says how many NAMESPACE messages make up the initial set.
+					// Without it, the answer is the best boundary there is.
 					let initial = count.unwrap_or(0);
 					if initial == 0 {
 						*snapshot = None;
@@ -1736,8 +1720,6 @@ impl Subscriber {
 				match ready!(Self::poll_namespace_message(request, live, waiter))? {
 					Some(Some(message)) => message,
 					None => return Poll::Ready(Ok(namespaces::Ended::Local)),
-					// A stream ending inside the counted set cut it short.
-					Some(None) if *initial > 0 => return Poll::Ready(Err(Error::ProtocolViolation)),
 					Some(None) => return Poll::Ready(Ok(namespaces::Ended::Peer)),
 				};
 			let prefix = &request.prefix;
@@ -1800,8 +1782,6 @@ impl Subscriber {
 						}
 					}
 				}
-				// Only NAMESPACE may come before the counted set is in.
-				ietf::NamespaceDone::ID if *initial > 0 => return Poll::Ready(Err(Error::ProtocolViolation)),
 				ietf::NamespaceDone::ID => {
 					let msg = ietf::NamespaceDone::decode_msg(&mut data, self.version)?;
 					let path = prefix.join(&msg.suffix)?;
@@ -1879,7 +1859,7 @@ impl NamespaceSubscription {
 	) -> Self {
 		let request = NamespaceRequest {
 			stream: stream.with_stats(this.origin.stats()),
-			messages: super::request_stream::Messages::new(this.session.clone(), this.control.client()),
+			messages: super::request_stream::Messages::new(this.session.clone()),
 			prefix,
 			request_id: None,
 			live: HashMap::new(),
@@ -1971,17 +1951,15 @@ impl Unsubscribe {
 impl Subscriber {
 	/// Handle an incoming bidi stream dispatched by the session.
 	///
-	/// `peer` and `declared` are what the peer declared in its SETUP, which the dispatcher
-	/// awaited once before accepting streams: PUBLISH_NAMESPACE cannot be parsed without
-	/// knowing whether the MoQ Cluster extension is on, and `declared` says whether an
-	/// unsolicited one is a bug (MoQ Solicit).
+	/// `peer` is what the peer declared in its SETUP, which the dispatcher awaited once
+	/// before accepting streams: PUBLISH_NAMESPACE cannot be parsed without knowing whether
+	/// the MoQ Cluster extension is on.
 	pub fn handle_stream(
 		&mut self,
 		id: u64,
 		body: ietf::Body,
 		stream: Stream<Transport, Version>,
 		peer: cluster::Peer,
-		declared: Option<bool>,
 	) -> Result<crate::util::BoxTask, Error> {
 		let this = self.clone();
 		let mut data = body.decoder(this.version);
@@ -2036,12 +2014,7 @@ impl Subscriber {
 					msg.track_namespace.clone(),
 					crate::auth::Direction::Subscribe,
 				);
-				let incoming = IncomingNamespace {
-					msg,
-					peer,
-					declared,
-					gate,
-				};
+				let incoming = IncomingNamespace { msg, peer, gate };
 				let session = this.session.clone();
 				let mut serve = ServePublishNamespace::new(this, stream, incoming);
 				Box::new(move |waiter: &kio::Waiter| {
@@ -2086,31 +2059,6 @@ impl Subscriber {
 		})
 	}
 
-	/// What the peer declared about being solicited (MoQ Solicit).
-	///
-	/// Read once by the dispatch loop and handed to each stream rather than awaited per
-	/// stream: the slot is settled by the time streams are accepted, and a stream task
-	/// that waited on it would park forever if it never were.
-	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub(super) fn poll_solicit(&self, waiter: &kio::Waiter) -> Poll<Option<bool>> {
-		self.peer_setup.poll_get(waiter).map(|peer| peer.solicit)
-	}
-
-	/// Whether an incoming PUBLISH_NAMESPACE means the peer ignored our SETUP.
-	///
-	/// Unless [`with_solicit`](Self::with_solicit) turned it off, we declare that
-	/// advertisements to us must be solicited (MoQ Solicit), and a peer that wrote the
-	/// option at all proves it implements the extension, whichever value it chose. It also
-	/// cannot have advertised before reading our SETUP, since our SETUP is what says whether
-	/// advertising unasked is allowed. So this is a bug in the peer, and a silent one on
-	/// both sides if we tolerate it.
-	fn unsolicited_is_a_violation(&self, declared: Option<bool>) -> bool {
-		if !self.solicit {
-			return false;
-		}
-		declared.is_some()
-	}
-
 	/// Handle an incoming PUBLISH_NAMESPACE on its bidi stream.
 	#[cfg(test)]
 	async fn run_publish_namespace_stream(
@@ -2118,23 +2066,13 @@ impl Subscriber {
 		stream: Stream<Transport, Version>,
 		msg: ietf::PublishNamespace,
 		peer: cluster::Peer,
-		declared: Option<bool>,
 	) -> Result<(), Error> {
 		let gate = crate::auth::Gate::new(
 			self.auth.clone(),
 			msg.track_namespace.clone(),
 			crate::auth::Direction::Subscribe,
 		);
-		let mut serve = ServePublishNamespace::new(
-			self.clone(),
-			stream,
-			IncomingNamespace {
-				msg,
-				peer,
-				declared,
-				gate,
-			},
-		);
+		let mut serve = ServePublishNamespace::new(self.clone(), stream, IncomingNamespace { msg, peer, gate });
 		kio::wait(|waiter| serve.poll(waiter)).await
 	}
 
@@ -2463,12 +2401,7 @@ impl ServePublishNamespace {
 
 	/// Decide what the request is owed before anything waits.
 	fn start(&mut self, incoming: IncomingNamespace) -> Result<ServeNamespaceState, Error> {
-		let IncomingNamespace {
-			msg,
-			peer,
-			declared,
-			gate,
-		} = incoming;
+		let IncomingNamespace { msg, peer, gate } = incoming;
 		let this = &mut self.this;
 		let stream = self.stream.as_mut().expect(SERVE_STREAM);
 		if let Some(error) = super::namespace::refusal(&msg.track_namespace, this.version) {
@@ -2480,16 +2413,15 @@ impl ServePublishNamespace {
 		}
 		let path = msg.track_namespace.to_owned();
 
-		if this.unsolicited_is_a_violation(declared) {
-			tracing::warn!(%path, "unsolicited publish_namespace from a peer that implements MoQ Solicit");
-			return Err(Error::ProtocolViolation);
-		}
-
 		// A path that already contains our own Hop ID looped back. Reject it rather
 		// than attaching a source we would then have to route around.
 		let Some(advert) = this.route(msg.params.cluster.as_ref(), &peer) else {
 			tracing::debug!(%path, "dropping reflected publish_namespace");
-			this.buffer_error(stream, &Error::Unroutable, "route loops through this relay")?;
+			this.buffer_error(
+				stream,
+				&Error::Stream(crate::StreamError::Unroutable),
+				"route loops through this relay",
+			)?;
 			return Ok(ServeNamespaceState::Close { flush: true });
 		};
 
@@ -2634,7 +2566,7 @@ impl PublishNamespaceUpdates {
 			peer,
 			admission,
 			renewal: request_update::Renewal::default(),
-			messages: super::request_stream::Messages::new(this.session.clone(), this.control.client()),
+			messages: super::request_stream::Messages::new(this.session.clone()),
 			finished: false,
 			spent: std::collections::HashSet::new(),
 			budget: kio::coop::Budget::new(32),
@@ -2727,30 +2659,11 @@ impl PublishNamespaceUpdates {
 							return Poll::Ready(Err(err));
 						}
 						spent.insert(update_id);
-						// Decoded on arrival too, so a session-fatal update still closes the session
-						// when a withdrawal drops the queue. A token refusal only refuses this
-						// announce, which waits for the update's turn.
-						let mut data = body.decoder(this.version);
-						match ietf::PublishNamespaceUpdate::decode_msg(&mut data, this.version) {
-							Err(err) if super::token::refuses_request(&err) => {}
-							msg => {
-								msg?;
-							}
-						}
-						if !data.is_empty() {
-							return Poll::Ready(Err(Error::WrongSize));
-						}
 					}
-					match renewal.queue((id, body), this.version) {
+					// End this announce, never the session.
+					match renewal.queue((id, body)) {
 						Ok(()) => continue,
-						// The dispatcher closes only on is_protocol_violation, which excludes
-						// Error::Session, so the session is closed here.
-						Err(request_update::Overflow::Session) => {
-							return Poll::Ready(Err(request_update::too_many(&mut this.session)));
-						}
-						// Drafts below 19 negotiate no limit, so this is a local memory guard, not a
-						// protocol fault: end this announce, never the session.
-						Err(request_update::Overflow::Request) => return Poll::Ready(Ok(Withdraw::Close)),
+						Err(request_update::Overflow) => return Poll::Ready(Ok(Withdraw::Close)),
 					}
 				}
 				Turn::Message(id, body) => (id, body),
@@ -2838,17 +2751,10 @@ impl PublishNamespaceUpdates {
 			// Cluster parameters and a token renewal can ride the same update, so apply the
 			// routing first, for every update that carries it, before dealing with the token.
 			// A different original publisher applies in place too: the origin drains what the
-			// old one already serves and never splices the two. The parameters exist only on a
-			// session that negotiated the extension; anywhere else they are the peer's violation.
-			let carries_cluster = msg.hops.is_some() || msg.cost.is_some();
-			*held = match &*held {
-				Some(current) => Some(msg.apply(current)),
-				None if carries_cluster => {
-					tracing::warn!(%path, "cluster parameters on a session that negotiated none");
-					return Poll::Ready(Err(Error::ProtocolViolation));
-				}
-				None => None,
-			};
+			// old one already serves and never splices the two. The parameters mean nothing on a
+			// session that negotiated no extension, so they are ignored there.
+			let carries_cluster = held.is_some() && (msg.hops.is_some() || msg.cost.is_some());
+			*held = held.as_ref().map(|current| msg.apply(current));
 
 			// Re-route only when the update actually changes the route (an omitted parameter
 			// keeps its value, so a token-only update leaves it untouched). A path that now runs
@@ -2901,7 +2807,7 @@ impl PublishNamespaceUpdates {
 					// An announce is admitted by the session or by a token, and that never
 					// changes, so a token here is refused rather than taken unread.
 					return Poll::Ready(Ok(Withdraw::Cancel(crate::auth::Refusal {
-						error: Error::Unsupported,
+						error: Error::Stream(crate::StreamError::NotSupported),
 						reason: "AUTHORIZATION TOKEN on an announce admitted without one".to_string(),
 					})));
 				};
@@ -3448,7 +3354,7 @@ impl RunBroadcast {
 		loop {
 			while let Poll::Ready(Ok(request)) = self.datagrams.poll_requested(waiter) {
 				if self.this.session.max_datagram_size() == 0 {
-					request.reject(Error::Unsupported);
+					request.reject(Error::Stream(crate::StreamError::NotSupported));
 					continue;
 				}
 				let key = (self.path.clone(), request.name().into());
@@ -4218,7 +4124,7 @@ impl SubscribeOnce {
 			}
 		};
 		let id = this.control.next_request_id();
-		let messages = super::request_stream::Messages::new(this.session.clone(), this.control.client());
+		let messages = super::request_stream::Messages::new(this.session.clone());
 		let fill = self.register(this, broadcast_path, track_name, &target, id, false);
 		Flow::Next(OnceStep::Write {
 			target,
@@ -4527,7 +4433,7 @@ impl SubscribeOnce {
 			// A track that needs a property we do not understand, or carries more than we
 			// could forward, is neither processed nor forwarded: the subscription is
 			// cancelled and the subscribers refused.
-			Ok(accepted) => match refused(&accepted.properties, this.version, sent.flate) {
+			Ok(accepted) => match refused(&accepted.properties, this.version, sent.flate).map(Error::from) {
 				Some(err) => {
 					tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, %err, "subscribe refused");
 					// Refuse before waiting on the peer to acknowledge the cancellation.
@@ -4761,8 +4667,8 @@ impl SubscribeOnce {
 			return Poll::Ready(ServeEnd::Failed(err));
 		}
 		live.poll_joining(waiter);
-		// An error is the track closing, which the arms below report.
-		if let Poll::Ready(Ok(requested)) = live.dynamic.poll_requested_fill(waiter) {
+		// The track ending, with an error or not, is for the arms below to report.
+		if let Poll::Ready(Ok(Some(requested))) = live.dynamic.poll_requested_fill(waiter) {
 			return Poll::Ready(ServeEnd::Fill(requested));
 		}
 		let _ = group_fetches.poll(waiter);
@@ -5299,7 +5205,7 @@ impl Linger {
 				LingerStep::Closed
 			} else if gate.poll_denied(waiter).is_ready() {
 				LingerStep::Revoked
-			} else if let Poll::Ready(Ok(fill)) = idle.dynamic.poll_requested_fill(waiter) {
+			} else if let Poll::Ready(Ok(Some(fill))) = idle.dynamic.poll_requested_fill(waiter) {
 				LingerStep::Fill(fill)
 			} else {
 				let _ = group_fetches.poll(waiter);
@@ -5413,7 +5319,7 @@ impl Subscriber {
 			fill,
 			progress: state.clone(),
 			validity: self.validity.start(),
-			messages: super::request_stream::Messages::new(self.session.clone(), self.control.client()),
+			messages: super::request_stream::Messages::new(self.session.clone()),
 			step: JoinStep::Open(Default::default()),
 		};
 		Some(JoiningTask {
@@ -5860,7 +5766,7 @@ impl LearnTrackStatus {
 			validity: this.validity.start(),
 			timing,
 			fetched: crate::util::Learning::new(),
-			messages: super::request_stream::Messages::new(this.session.clone(), this.control.client()),
+			messages: super::request_stream::Messages::new(this.session.clone()),
 			step: LearnStep::Open {
 				asked: Asked {
 					dynamic: request.requests(),
@@ -6031,7 +5937,7 @@ impl LearnTrackStatus {
 					drop(stream);
 					// The peer answered: a track it describes with a property we do not
 					// understand stays refused, whatever a FETCH_OK might leave out.
-					if let Some(err) = refused(&ok.properties, this.version, flate) {
+					if let Some(err) = refused(&ok.properties, this.version, flate).map(Error::from) {
 						tracing::debug!(%err, broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track status refused");
 						return asked.reject(err);
 					}
@@ -6061,7 +5967,7 @@ impl LearnTrackStatus {
 									return Poll::Pending;
 								}
 							};
-							if let Some(err) = refused(&ok.properties, this.version, flate) {
+							if let Some(err) = refused(&ok.properties, this.version, flate).map(Error::from) {
 								return asked.reject(err);
 							}
 							tracing::debug!(broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, "track known from FETCH_OK");
@@ -6096,7 +6002,7 @@ impl LearnTrackStatus {
 		group_fetches: &mut TaskSet,
 		waiter: &kio::Waiter,
 	) {
-		while let Poll::Ready(Ok(fill)) = asked.dynamic.poll_requested_fill(waiter) {
+		while let Poll::Ready(Ok(Some(fill))) = asked.dynamic.poll_requested_fill(waiter) {
 			group_fetches.push(ServeFill::new(
 				this.clone(),
 				broadcast_path.clone(),
@@ -6242,8 +6148,8 @@ impl Subscriber {
 fn end_track(track: &mut track::Producer, end: track::Position, properties: bool) -> Result<(), Error> {
 	if properties {
 		tracing::warn!(?end, "END_OF_TRACK properties are unsupported");
-		let _ = track.clone().abort(Error::Unsupported);
-		return Err(Error::Unsupported);
+		let _ = track.clone().abort(Error::Stream(crate::StreamError::NotSupported));
+		return Err(Error::Stream(crate::StreamError::NotSupported));
 	}
 	// Lower groups may still be on the wire, behind the one that carried the end: the
 	// received copy holds readers at a hole for the grace.
@@ -6345,7 +6251,7 @@ impl RecvGroup {
 
 		if group.sub_group_id != 0 {
 			tracing::warn!(sub_group_id = %group.sub_group_id, "subgroup ID is not supported, dropping stream");
-			return Poll::Ready(Err(Error::Unsupported));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 		}
 
 		// SUBSCRIBE_OK or PUBLISH can be reordered behind this stream. Hold only the
@@ -6490,12 +6396,12 @@ impl RecvGroup {
 			}
 			// The peer's fault: a group we cannot carry, or one it sent malformed.
 			Err(
-				err @ (Error::Unsupported
+				err @ (Error::Stream(crate::StreamError::NotSupported)
 				| Error::Session(SessionError::ProtocolViolation)
 				| Error::Decode(_)
 				| Error::WrongSize
-				| Error::FrameTooLarge
-				| Error::GroupTooLarge),
+				| Error::Stream(crate::StreamError::FrameTooLarge)
+				| Error::Stream(crate::StreamError::GroupTooLarge)),
 			) => {
 				tracing::warn!(%err, group = %producer.key, "refusing group");
 				let _ = producer.abort(err.clone());
@@ -6615,7 +6521,7 @@ impl OpenGroup {
 						&& id != 0
 					{
 						tracing::warn!(sub_group_id = id, "subgroup ID is not supported, dropping stream");
-						return Poll::Ready(Err(Error::Unsupported));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
 
 					// The subgroup header is enough to hand a promised head to its live tail.
@@ -6679,7 +6585,7 @@ impl OpenGroup {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							// Never arriving whole, the group is dropped so readers stop owing it.
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
-							return Poll::Ready(Err(Error::Unsupported));
+							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 						}
 						return Poll::Ready(Ok(Opened::Group(create(track)?, start)));
 					}
@@ -6699,7 +6605,7 @@ impl OpenGroup {
 								if let Ok(mut state) = fill.write() {
 									state.cancel();
 								}
-								return Poll::Ready(Err(Error::Unsupported));
+								return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 							}
 
 							return Poll::Ready(Ok(Opened::Group(create(track)?, id)));
@@ -6724,7 +6630,7 @@ impl OpenGroup {
 						(Some(start), None) => {
 							tracing::warn!(key, start, "no fill to stitch a mid-group stream onto");
 							track.give_up(key..key + 1, crate::track::Hole::Drop);
-							Err(Error::Unsupported)
+							Err(Error::Stream(crate::StreamError::NotSupported))
 						}
 						(None, Some((producer, next))) => Ok(Opened::Group(producer, next)),
 						(None, None) => Ok(Opened::Group(create(track)?, 0)),
@@ -6937,7 +6843,7 @@ impl RecvFill {
 			.ok_or(Error::Stream(crate::StreamError::NotFound))?;
 		// Once an update owns the fill, a delayed initial fill cannot claim its slot.
 		if joined.is_none() && entry.fetch_id.is_some() {
-			return Poll::Ready(Err(Error::Unsupported));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 		}
 		// A fill is one of the subscription's own data streams, so PUBLISH_DONE counts
 		// it. A joining FETCH is a request of its own.
@@ -6963,7 +6869,7 @@ impl RecvFill {
 					}
 					// We requested no fill, or this is a second stream answering the one we
 					// did. Either way its objects would duplicate a group already in flight.
-					_ => Err(Error::Unsupported),
+					_ => Err(Error::Stream(crate::StreamError::NotSupported)),
 				}),
 				// Fill is never explicitly closed, and this task holds a producer.
 				Poll::Ready(Err(_)) => {
@@ -7197,7 +7103,7 @@ impl RunFill {
 	fn take(&mut self, object: FetchedObject, track: &mut track::Producer) -> Result<FillStep, Error> {
 		if !object.datagram && !object.subgroup_ok {
 			tracing::warn!("subgroup ID is not supported, dropping fill");
-			return Err(Error::Unsupported);
+			return Err(Error::Stream(crate::StreamError::NotSupported));
 		}
 
 		// Object ID still keys off whether the wire Group ID field was present.
@@ -7244,7 +7150,7 @@ impl RunFill {
 			return Err(Error::ProtocolViolation);
 		}
 		if !self.timing.is_some() && id > expected && decoded.gap.is_none_or(|gap| gap < id - expected) {
-			return Err(Error::Unsupported);
+			return Err(Error::Stream(crate::StreamError::NotSupported));
 		}
 		let current = self
 			.head
@@ -7252,7 +7158,7 @@ impl RunFill {
 			.map(|(key, _, _)| *key)
 			.or_else(|| self.skipped.map(|(key, _)| key));
 		if current.is_some() && group.is_some_and(|group| Some(group) != current) && !self.multiple {
-			return Err(Error::Unsupported);
+			return Err(Error::Stream(crate::StreamError::NotSupported));
 		}
 		if current.is_none() || group.is_some_and(|group| Some(group) != current) {
 			if let Some((_, _, producer)) = self.head.take() {
@@ -7559,7 +7465,7 @@ impl FetchRun {
 			last: run.end - 1,
 			start,
 			draft20: Filter::is_draft20(this.version),
-			messages: super::request_stream::Messages::new(this.session.clone(), this.control.client()),
+			messages: super::request_stream::Messages::new(this.session.clone()),
 			this,
 			broadcast,
 			name,
@@ -8120,7 +8026,7 @@ impl RecvGroupFetch {
 				}
 				other => {
 					*state = other;
-					Err(Error::Unsupported)
+					Err(Error::Stream(crate::StreamError::NotSupported))
 				}
 			}),
 			Poll::Ready(Err(_)) => Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
@@ -8253,7 +8159,7 @@ impl GroupFetchObjects {
 			}
 			if !object.subgroup_ok && !object.datagram {
 				tracing::warn!("subgroup ID is not supported, dropping group fetch");
-				return Poll::Ready(Err(Error::Unsupported));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 			}
 
 			let group = resolve_fetch_group(self.prior_group, object.group)?;
@@ -8286,7 +8192,7 @@ impl GroupFetchObjects {
 			let raw = bytes::Bytes::from(object.properties.unwrap_or_default());
 			let decoded = super::object::read(&raw, self.version)?;
 			if !timing.is_some() && id > next && decoded.gap.is_none_or(|gap| gap < id - next) {
-				return Poll::Ready(Err(Error::Unsupported));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 			}
 			let payload = if writer.skip_frames > 0 {
 				writer.skip_frames -= 1;
@@ -8396,7 +8302,7 @@ impl FetchPayloadRecv {
 		let timestamp = object_time(timing, producer.key, id, decoded.tie.unwrap_or(0))?;
 		// A timed group starts at its first object's time, so that object sits at the Group ID.
 		if timing.is_some() && first && timestamp.value() != producer.key {
-			return Poll::Ready(Err(Error::TimestampMismatch));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::TimestampMismatch)));
 		}
 		let plain = id == producer.frame_count() as u64 && decoded.properties.is_empty();
 		let fields = (!plain).then(|| {
@@ -8462,7 +8368,7 @@ fn poll_fetch_object<R: crate::transport::poll::RecvStream>(
 			None => None,
 			Some(ietf::FetchObject::EndOfRange { .. }) => {
 				tracing::warn!("a fill with an End of Range cannot be stitched");
-				return Poll::Ready(Err(Error::Unsupported));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 			}
 			Some(ietf::FetchObject::EndOfGroup { track }) => {
 				if first {
@@ -8512,8 +8418,12 @@ fn resolve_fetch_group(prior: Option<u64>, wire: Option<u64>) -> Result<Option<u
 	let Some(prior) = prior else {
 		return Ok(Some(wire));
 	};
-	let step = wire.checked_add(1).ok_or(Error::Unsupported)?;
-	let group = prior.checked_add(step).ok_or(Error::Unsupported)?;
+	let step = wire
+		.checked_add(1)
+		.ok_or(Error::Stream(crate::StreamError::NotSupported))?;
+	let group = prior
+		.checked_add(step)
+		.ok_or(Error::Stream(crate::StreamError::NotSupported))?;
 	Ok(Some(group))
 }
 
@@ -8642,7 +8552,7 @@ fn object_time(timing: Option<Timescale>, key: u64, object_id: u64, tie: u64) ->
 				.checked_add(object_id)
 				.and_then(|sum| sum.checked_sub(tie))
 				.ok_or(Error::MalformedTrack)?;
-			crate::Timestamp::new(dts, timescale).map_err(|_| Error::Unsupported)
+			crate::Timestamp::new(dts, timescale).map_err(|_| Error::Stream(crate::StreamError::NotSupported))
 		}
 		None => Ok(crate::Timestamp::unscaled(key)),
 	}
@@ -8654,7 +8564,7 @@ impl GroupIngest {
 	fn check_first(&self, group: &crate::recv::Group, id: u64, timestamp: crate::Timestamp) -> Result<(), Error> {
 		let first = group.frame_count() == 0 && (self.first_object || id == 0);
 		match self.timing.is_some() && first && timestamp.value() != group.start {
-			true => Err(Error::TimestampMismatch),
+			true => Err(Error::Stream(crate::StreamError::TimestampMismatch)),
 			false => Ok(()),
 		}
 	}
@@ -8731,7 +8641,7 @@ impl GroupIngest {
 						false => self.expected_first.is_some_and(|expected| expected != id),
 					};
 					if self.prior_object.is_none() && bad_first {
-						return Poll::Ready(Err(Error::Unsupported));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
 					self.prior_object = Some(id);
 					self.properties = Default::default();
@@ -8817,7 +8727,7 @@ impl GroupIngest {
 							properties: !self.properties.is_empty(),
 						});
 					} else {
-						return Poll::Ready(Err(Error::Unsupported));
+						return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
 					}
 				}
 				IngestPhase::Payload { frame } => {
@@ -8902,8 +8812,7 @@ mod tests {
 		let session = ScriptedSession::eof(responses);
 		let (_, recv) = session.open_bi(Default::default()).await.unwrap();
 		let mut reader = Reader::new(crate::transport::boxed::RecvStream::new(recv), Version::Draft18);
-		let mut messages =
-			crate::ietf::request_stream::Messages::new(crate::driver::Transport::new(session.clone()), true);
+		let mut messages = crate::ietf::request_stream::Messages::new(crate::driver::Transport::new(session.clone()));
 		let mut done = ReadPublishDone::default();
 		let result =
 			kio::wait(|waiter| done.poll(waiter, &mut reader, Version::Draft18, &mut 0, &mut messages, |_| {})).await;
@@ -9019,78 +8928,6 @@ mod tests {
 	fn occurrences(log: &crate::lite::test_transport::Log, needle: &[u8]) -> usize {
 		let writes = log.writes.lock().unwrap();
 		writes.windows(needle.len()).filter(|window| *window == needle).count()
-	}
-
-	/// What an unsolicited advertisement means to a subscriber on `version` whose peer
-	/// declared `solicit`, when we declared MoQ Solicit ourselves.
-	fn unsolicited_is_a_violation(solicit: Option<bool>, version: Version) -> bool {
-		unsolicited_is_a_violation_to(true, solicit, version)
-	}
-
-	/// The same, for a subscriber whose own SETUP declared MoQ Solicit only if `ours`.
-	fn unsolicited_is_a_violation_to(ours: bool, solicit: Option<bool>, version: Version) -> bool {
-		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-		let session = crate::lite::test_transport::SinkSession::new(Default::default());
-		let peer_setup = peer::PeerSetup::default();
-		peer_setup.set(peer::Peer {
-			solicit,
-			..Default::default()
-		});
-		let (tasks, _task_set) = crate::util::TaskSet::new();
-
-		Subscriber::new(
-			crate::clock::sim(),
-			crate::driver::Transport::new(session.clone()),
-			origin,
-			Control::new(false),
-			crate::NodeId::TEST_PEER,
-			peer_setup,
-			crate::Hop::new(1).unwrap(),
-			None,
-			version,
-			tasks,
-			Default::default(),
-		)
-		.with_solicit(ours)
-		.unsolicited_is_a_violation(solicit)
-	}
-
-	/// A side that declined MoQ Solicit invited unsolicited advertisements, so one is
-	/// expected even from a peer that implements the extension.
-	#[kio::test]
-	async fn an_announce_to_a_side_that_declined_solicit_is_fine() {
-		for solicit in [Some(true), Some(false), None] {
-			assert!(
-				!unsolicited_is_a_violation_to(false, solicit, Version::Draft18),
-				"{solicit:?}"
-			);
-		}
-	}
-
-	/// By default we declare that advertisements to us must be solicited, so a peer that
-	/// implements the extension and announces anyway has a bug. Tolerating it is what
-	/// keeps that bug invisible on both sides, so the session goes.
-	///
-	/// Writing the option is the proof of support, whichever value it carries: an explicit
-	/// 0 says "no requirement of my own" and still says "I read yours".
-	#[kio::test]
-	async fn an_announce_from_a_peer_that_implements_solicit_is_fatal() {
-		assert!(
-			unsolicited_is_a_violation(Some(true), Version::Draft18),
-			"a peer that requires solicitation itself"
-		);
-		assert!(
-			unsolicited_is_a_violation(Some(false), Version::Draft18),
-			"an explicit 0 declares support, so ours binds it too"
-		);
-	}
-
-	/// A peer that declared nothing has never heard of the extension, so it cannot have
-	/// honored ours. Announcing at us is what it is supposed to do, and #2730 is what
-	/// happens when nobody does.
-	#[kio::test]
-	async fn an_announce_from_a_peer_that_declared_nothing_is_fine() {
-		assert!(!unsolicited_is_a_violation(None, Version::Draft18));
 	}
 
 	/// A rooted subscriber asks the peer for its permitted SCOPE. The root names where
@@ -9391,70 +9228,6 @@ mod tests {
 		);
 	}
 
-	/// MoQ Active Count is negotiated, so a REQUEST_OK that breaks the negotiation
-	/// either way is the peer's fault: a count we cannot rely on, or one missing where we
-	/// would otherwise wait on it forever.
-	#[kio::test]
-	async fn a_count_the_negotiation_did_not_promise_is_a_violation() {
-		const VERSION: Version = Version::Draft18;
-
-		for (negotiated, count) in [(true, None), (false, Some(0))] {
-			let log = crate::lite::test_transport::Log::default();
-			let mut writer = crate::coding::Writer::new(
-				crate::transport::boxed::SendStream::new(crate::lite::test_transport::SinkSend::new(log.clone())),
-				VERSION,
-			);
-			writer.varint(ietf::RequestOk::ID).await.unwrap();
-			writer
-				.encode(&ietf::RequestOk {
-					largest: None,
-					active: count,
-				})
-				.await
-				.unwrap();
-			let response = log.writes.lock().unwrap().clone();
-
-			let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
-			let session = crate::lite::test_transport::ScriptedSession::new(response);
-			let (tasks, _task_set) = crate::util::TaskSet::new();
-			let peer_setup = peer::PeerSetup::default();
-			peer_setup.set(peer::Peer {
-				active_count: negotiated,
-				..Default::default()
-			});
-			let mut subscriber = Subscriber::new(
-				crate::clock::sim(),
-				crate::driver::Transport::new(session.clone()),
-				origin,
-				Control::new(false),
-				crate::NodeId::TEST_PEER,
-				peer_setup,
-				crate::Hop::new(1).unwrap(),
-				None,
-				VERSION,
-				tasks,
-				Default::default(),
-			);
-
-			let (_live, live) = live();
-			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
-				.await
-				.unwrap();
-			let res = subscriber
-				.run_subscribe_namespace(
-					stream,
-					crate::Path::from_static(""),
-					crate::model::Snapshot::landed(),
-					live,
-				)
-				.await;
-			assert!(
-				matches!(res, Err(Error::ProtocolViolation)),
-				"negotiated {negotiated}, count {count:?}: {res:?}"
-			);
-		}
-	}
-
 	/// The peer's REQUEST_OK carrying `active`, then a NAMESPACE per suffix, or a
 	/// NAMESPACE_DONE for one prefixed with `-`.
 	async fn counted_response(version: Version, active: Option<u64>, entries: &[&str]) -> Vec<u8> {
@@ -9573,28 +9346,6 @@ mod tests {
 			settle().await;
 		}
 		assert!(cursor.is_synced());
-	}
-
-	/// A counted set cut short, by a NAMESPACE_DONE or the stream ending, is the peer's fault.
-	#[kio::test]
-	async fn a_counted_set_cut_short_is_a_violation() {
-		const VERSION: Version = Version::Draft18;
-		for (entries, fin) in [(&["a", "-a"][..], false), (&["a"][..], true)] {
-			let session =
-				crate::lite::test_transport::ScriptedSession::new(counted_response(VERSION, Some(2), entries).await);
-			if fin {
-				session.close(crate::lite::test_transport::Close::Fin);
-			}
-			let (mut subscriber, _consumer, snapshot) = counted_subscriber(VERSION, true, session.clone());
-			let (_live, live) = live();
-			let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
-				.await
-				.unwrap();
-			let res = subscriber
-				.run_subscribe_namespace(stream, crate::Path::from_static(""), snapshot, live)
-				.await;
-			assert!(matches!(res, Err(Error::ProtocolViolation)), "{entries:?}: {res:?}");
-		}
 	}
 
 	#[test]
@@ -9769,7 +9520,10 @@ mod tests {
 		subscriber.register_alias(RequestId(11), 7).unwrap();
 
 		assert!(
-			matches!(subscriber.register_alias(RequestId(13), 7), Err(Error::Unsupported)),
+			matches!(
+				subscriber.register_alias(RequestId(13), 7),
+				Err(Error::Stream(crate::StreamError::NotSupported))
+			),
 			"a shared alias must not be reported as the fatal collision",
 		);
 	}
@@ -10340,7 +10094,10 @@ mod tests {
 		settle().await;
 		drop(route);
 		serving.await.unwrap();
-		assert!(matches!(subscription.await, Err(Error::Unroutable)));
+		assert!(matches!(
+			subscription.await,
+			Err(Error::Stream(crate::StreamError::Unroutable))
+		));
 		assert_eq!(log.stops(), vec![crate::ietf::error::CANCELLED]);
 	}
 
@@ -10455,7 +10212,11 @@ mod tests {
 				let dynamic = track.requests();
 				let mut pending = Box::pin(track.consume().fetch_group(0, None));
 				assert!(futures::poll!(pending.as_mut()).is_pending());
-				let request = dynamic.requested_fill().await.expect("group request");
+				let request = dynamic
+					.requested_fill()
+					.await
+					.expect("group request")
+					.expect("a live track");
 				group = Some(pending);
 				accepted = Some(track);
 				Box::pin(subscriber.clone().run_group_fetch(
@@ -10481,7 +10242,7 @@ mod tests {
 		let expected = match cause {
 			Invalidated::Retired => {
 				drop(route);
-				Error::Unroutable
+				Error::Stream(crate::StreamError::Unroutable)
 			}
 			Invalidated::Revoked => {
 				auth.ended(0, Error::Stream(crate::StreamError::Unauthorized));
@@ -10512,11 +10273,13 @@ mod tests {
 		assert!(
 			matches!(
 				(&result, &expected),
-				(Poll::Ready(Err(Error::Unroutable)), Error::Unroutable)
-					| (
-						Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized))),
-						Error::Stream(crate::StreamError::Unauthorized)
-					)
+				(
+					Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable))),
+					Error::Stream(crate::StreamError::Unroutable)
+				) | (
+					Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized))),
+					Error::Stream(crate::StreamError::Unauthorized)
+				)
 			),
 			"{stage:?}/{version}/{cause:?}: {result:?}"
 		);
@@ -11120,7 +10883,7 @@ mod tests {
 			);
 			let info = learned_info(version, 0, status_ok, fetch_ok).await;
 			assert!(
-				matches!(info, Ok(Err(Error::UnsupportedExtension))),
+				matches!(info, Ok(Err(Error::Stream(crate::StreamError::NotSupported)))),
 				"{version}: the track was not refused: {info:?}"
 			);
 		}
@@ -11259,7 +11022,7 @@ mod tests {
 						.run_subscribe(Path::from_static("broadcast"), dynamic, None, request)
 						.await;
 					match pending.await.expect_err("TRACK_STATUS was refused") {
-						Error::Unsupported => assert_eq!(code, 3),
+						Error::Stream(crate::StreamError::NotSupported) => assert_eq!(code, 3),
 						Error::Remote(value) => assert_eq!(u64::from(value), code),
 						err => panic!("{version}, fetching: {fetching}: wrong refusal: {err:?}"),
 					}
@@ -12142,12 +11905,8 @@ mod tests {
 					params: Default::default(),
 					authorization_token: None,
 				};
-				let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(
-					stream,
-					msg,
-					cluster::Peer::default(),
-					None
-				));
+				let mut run =
+					std::pin::pin!(subscriber.run_publish_namespace_stream(stream, msg, cluster::Peer::default(),));
 				assert_eq!(
 					futures::poll!(run.as_mut()).is_ready(),
 					reset || super::super::request_stream::fin_cancels(version),
@@ -12211,7 +11970,7 @@ mod tests {
 			authorization_token: None,
 		};
 		subscriber
-			.run_publish_namespace_stream(stream, msg, cluster::Peer::default(), None)
+			.run_publish_namespace_stream(stream, msg, cluster::Peer::default())
 			.await
 			.expect_err("an unexpected message ends the stream");
 		settle().await;
@@ -13402,7 +13161,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		let mut announced = false;
@@ -13435,7 +13193,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 
 			let accepted = async { requests.next().await.expect("a request") };
@@ -13519,7 +13276,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		let mut ended = false;
@@ -13567,7 +13323,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 		let mut ended = false;
 		for _ in 0..500 {
@@ -13620,7 +13375,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 		let mut routed = false;
 		for _ in 0..500 {
@@ -13672,7 +13426,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 		let mut routed = false;
 		for _ in 0..500 {
@@ -13737,7 +13490,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		let mut next = std::pin::pin!(requests.next());
@@ -13832,7 +13584,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 
 			for _ in 0..500 {
@@ -13898,7 +13649,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		let mut routed = false;
@@ -13953,7 +13703,6 @@ mod tests {
 					stream,
 					token_publish_namespace(),
 					cluster::Peer::default(),
-					None,
 				));
 				let accepted = async { requests.next().await.expect("a request") };
 				let request = match futures::future::select(std::pin::pin!(accepted), run.as_mut()).await {
@@ -14037,7 +13786,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		for _ in 0..200 {
@@ -14086,7 +13834,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 
 			// No time is advanced: the refusal must end the announce on its own, not by letting the
@@ -14153,7 +13900,6 @@ mod tests {
 				stream,
 				tokenless_announce("other/alice"),
 				cluster::Peer::default(),
-				None
 			));
 			run_to_end(run).await.unwrap();
 			assert_eq!(
@@ -14189,7 +13935,6 @@ mod tests {
 				stream,
 				tokenless_announce("room/alice"),
 				cluster::Peer::default(),
-				None
 			));
 			run_to_end(run).await.unwrap();
 			assert_eq!(replies(&session.log, ietf::RequestOk::ID), 0, "{version}: acknowledged");
@@ -14220,7 +13965,6 @@ mod tests {
 				stream,
 				tokenless_announce("other/alice"),
 				cluster::Peer::default(),
-				None
 			));
 			for _ in 0..20 {
 				assert!(futures::poll!(run.as_mut()).is_pending());
@@ -14288,7 +14032,7 @@ mod tests {
 			}
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
-		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(stream, initial, peer, None));
+		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(stream, initial, peer));
 
 		let mut rerouted = false;
 		for _ in 0..500 {
@@ -14385,7 +14129,7 @@ mod tests {
 			}
 		};
 		let mut acceptor = std::pin::pin!(acceptor);
-		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(stream, initial, peer, None));
+		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(stream, initial, peer));
 
 		for _ in 0..200 {
 			let _ = futures::poll!(acceptor.as_mut());
@@ -14412,70 +14156,9 @@ mod tests {
 		);
 	}
 
-	/// Draft-22 advertises MAX_REQUEST_UPDATES, so a peer that leaves more outstanding than that on
-	/// an announce stream broke the negotiated limit: draft-22 section 9.1.7 closes the session
-	/// with TOO_MANY_REQUEST_UPDATES. run_publish_namespace_updates must close explicitly (the
-	/// dispatcher does not close on an Error::Session), and surface that error too.
-	#[kio::test]
-	async fn announce_renewals_past_the_advertised_limit_close_the_session() {
-		const VERSION: Version = Version::Draft22;
-
-		// Exactly one past the limit: the held renewal plus MAX_REQUEST_UPDATES queued behind it.
-		let last = 0x41 + 2 * request_update::MAX_REQUEST_UPDATES;
-		let mut script = Vec::new();
-		for rid in (0x41..=last).step_by(2) {
-			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
-		}
-		let (mut subscriber, mut requests, _cred, _consumer, session) = auth_announce_harness(VERSION, script);
-		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
-			.await
-			.unwrap();
-
-		// Accept the initial token, then never answer a renewal, so the buffer only grows.
-		let acceptor = async move {
-			let first = requests.next().await.expect("a request");
-			let _held = first.accept(publish_grant_expiring(None));
-			std::future::pending::<()>().await
-		};
-		let mut acceptor = std::pin::pin!(acceptor);
-		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(
-			stream,
-			token_publish_namespace(),
-			cluster::Peer::default(),
-			None,
-		));
-
-		let mut result = None;
-		for _ in 0..2000 {
-			let _ = futures::poll!(acceptor.as_mut());
-			if let std::task::Poll::Ready(r) = futures::poll!(run.as_mut()) {
-				result = Some(r);
-				break;
-			}
-			settle().await;
-		}
-		let Some(Err(err)) = result else {
-			panic!("flooding past the advertised limit must end the announce with an error: {result:?}");
-		};
-		assert_eq!(
-			SessionError::from(&err),
-			crate::ietf::error::session::TOO_MANY_REQUEST_UPDATES,
-			"the flood must surface TOO_MANY_REQUEST_UPDATES"
-		);
-		assert!(
-			session
-				.log
-				.closes()
-				.iter()
-				.any(|close| close.0 == crate::ietf::error::session::TOO_MANY_REQUEST_UPDATES.to_code()),
-			"the flood must close the session with TOO_MANY_REQUEST_UPDATES: {:?}",
-			session.log.closes()
-		);
-	}
-
 	/// Exactly MAX_REQUEST_UPDATES outstanding (the one being verified plus the queue) is within
-	/// the advertised limit, so a draft-22 peer holding that many is not faulted: the announce
-	/// keeps running and the session stays up.
+	/// the limit, so a peer holding that many is not faulted: the announce keeps running and the
+	/// session stays up.
 	#[kio::test]
 	async fn announce_renewals_at_the_advertised_limit_keep_the_announce() {
 		const VERSION: Version = Version::Draft18;
@@ -14500,14 +14183,13 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		for _ in 0..2000 {
 			let _ = futures::poll!(acceptor.as_mut());
 			assert!(
 				futures::poll!(run.as_mut()).is_pending(),
-				"the announce must stay up at exactly the advertised limit"
+				"the announce must stay up at exactly the limit"
 			);
 			settle().await;
 		}
@@ -14518,13 +14200,13 @@ mod tests {
 		);
 	}
 
-	/// On drafts without the option the guard is a memory backstop, not a protocol limit: a flood
-	/// past it ends the one announce by finishing the stream, never the session.
+	/// A flood past MAX_REQUEST_UPDATES ends the one announce by finishing the stream, never the
+	/// session.
 	#[kio::test]
 	async fn an_older_draft_announce_flood_past_the_guard_ends_the_announce() {
 		const VERSION: Version = Version::Draft18;
 
-		let last = 0x41 + 2 * (request_update::UNNEGOTIATED_GUARD as u64 + 1);
+		let last = 0x41 + 2 * (request_update::MAX_REQUEST_UPDATES);
 		let mut script = Vec::new();
 		for rid in (0x41..=last).step_by(2) {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
@@ -14544,7 +14226,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		let mut result = None;
@@ -14572,7 +14253,7 @@ mod tests {
 	async fn a_flood_past_the_guard_retracts_before_the_peer_reads() {
 		const VERSION: Version = Version::Draft18;
 
-		let last = 0x41 + 2 * (request_update::UNNEGOTIATED_GUARD as u64 + 1);
+		let last = 0x41 + 2 * (request_update::MAX_REQUEST_UPDATES);
 		let mut script = Vec::new();
 		for rid in (0x41..=last).step_by(2) {
 			script.extend(publish_namespace_update_token_rid(VERSION, rid, None, None).await);
@@ -14594,7 +14275,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 
 		// The announce attaches, then the flood overflows the guard, possibly within one poll.
@@ -14718,7 +14398,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 			let mut routed = false;
 			for _ in 0..500 {
@@ -14760,7 +14439,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 			let mut ended = false;
 			for _ in 0..500 {
@@ -14810,7 +14488,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 		let mut ended = false;
 		for _ in 0..500 {
@@ -14878,7 +14555,6 @@ mod tests {
 			stream,
 			token_publish_namespace(),
 			cluster::Peer::default(),
-			None,
 		));
 		let mut ended = false;
 		for _ in 0..500 {
@@ -14894,86 +14570,6 @@ mod tests {
 			control.goaway().unwrap(),
 			RequestId(7),
 			"the queued update's request ID was left unspent"
-		);
-	}
-
-	/// An update queued behind a pending renewal is decoded on arrival, so a session-fatal one
-	/// still closes the session when the peer withdraws before the queue drains.
-	#[kio::test]
-	async fn a_queued_malformed_update_is_fatal_despite_a_withdrawal() {
-		const VERSION: Version = Version::Draft18;
-		let queued = {
-			let log = crate::lite::test_transport::Log::default();
-			let mut writer = crate::coding::Writer::new(
-				crate::transport::boxed::SendStream::new(crate::lite::test_transport::SinkSend::new(log.clone())),
-				VERSION,
-			);
-			writer.varint(ietf::PublishNamespaceUpdate::ID).await.unwrap();
-			writer
-				.encode(&ietf::PublishNamespaceUpdate {
-					request_id: RequestId(5),
-					hops: None,
-					cost: None,
-					authorization_token: Some(crate::ietf::token::RequestToken(crate::setup::Token {
-						kind: 0,
-						value: Vec::new(),
-					})),
-				})
-				.await
-				.unwrap();
-			let bytes = log.writes.lock().unwrap().clone();
-			// Rewrite the by-value token (length 2: USE_VALUE, type 0) as a reference to alias 7,
-			// which was never registered.
-			let at: Vec<_> = bytes
-				.windows(3)
-				.enumerate()
-				.filter(|(_, w)| *w == [0x02, 0x03, 0x00])
-				.collect();
-			assert_eq!(at.len(), 1, "the token parameter is found once");
-			let at = at[0].0;
-			[&bytes[..at], &[0x02, 0x02, 0x07], &bytes[at + 3..]].concat()
-		};
-		let session = crate::lite::test_transport::ScriptedSession::per_stream_eof(vec![
-			[publish_namespace_update_with_token(VERSION).await, queued].concat(),
-		]);
-		let (mut subscriber, mut requests, _cred, _consumer, session) =
-			auth_announce_harness_on(VERSION, session.clone());
-		let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
-			.await
-			.unwrap();
-		let acceptor = async move {
-			let first = requests.next().await.expect("a request");
-			let _issued = first.accept(crate::auth::Grant::all());
-			let _never_answered = requests.next().await.expect("a renewal");
-			std::future::pending::<()>().await
-		};
-		let mut acceptor = std::pin::pin!(acceptor);
-		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(
-			stream,
-			token_publish_namespace(),
-			cluster::Peer::default(),
-			None,
-		));
-		let mut ended = None;
-		for _ in 0..500 {
-			let _ = futures::poll!(acceptor.as_mut());
-			if let Poll::Ready(result) = futures::poll!(run.as_mut()) {
-				ended = Some(result);
-				break;
-			}
-			settle().await;
-		}
-		let Some(result) = ended else {
-			panic!("closing the stream ends the announce");
-		};
-		assert!(
-			matches!(
-				result,
-				Err(Error::Decode(DecodeError::Session(
-					crate::ietf::error::session::UNKNOWN_AUTH_TOKEN_ALIAS
-				)))
-			),
-			"the queued update's unknown alias closes the session: {result:?}"
 		);
 	}
 
@@ -15008,7 +14604,6 @@ mod tests {
 				stream,
 				token_publish_namespace(),
 				cluster::Peer::default(),
-				None,
 			));
 			let mut ended = false;
 			for _ in 0..300 {
@@ -15044,8 +14639,7 @@ mod tests {
 		let mut msg = token_publish_namespace();
 		msg.authorization_token = None;
 
-		let mut run =
-			std::pin::pin!(subscriber.run_publish_namespace_stream(stream, msg, cluster::Peer::default(), None,));
+		let mut run = std::pin::pin!(subscriber.run_publish_namespace_stream(stream, msg, cluster::Peer::default()));
 		let mut routed = false;
 		for _ in 0..500 {
 			assert!(futures::poll!(run.as_mut()).is_pending(), "the announce ended early");
@@ -16671,7 +16265,10 @@ mod stitch_tests {
 
 		let mut stream = h.stream().await;
 		let result = h.subscriber.clone().recv_group(&mut stream).await;
-		assert!(matches!(result, Err(Error::Unsupported)), "{result:?}");
+		assert!(
+			matches!(result, Err(Error::Stream(crate::StreamError::NotSupported))),
+			"{result:?}"
+		);
 
 		let mut stream = h.stream().await;
 		h.subscriber.clone().recv_group(&mut stream).await.unwrap();
@@ -16725,7 +16322,10 @@ mod stitch_tests {
 
 			let mut stream = h.stream().await.with_version(version);
 			let result = h.subscriber.clone().recv_group(&mut stream).await;
-			assert!(matches!(result, Err(Error::Unsupported)), "{version}: {result:?}");
+			assert!(
+				matches!(result, Err(Error::Stream(crate::StreamError::NotSupported))),
+				"{version}: {result:?}"
+			);
 			assert_eq!(
 				h.track.latest_key(),
 				None,
@@ -16734,7 +16334,10 @@ mod stitch_tests {
 
 			let mut stream = h.stream().await.with_version(version);
 			let result = h.subscriber.clone().recv_group(&mut stream).await;
-			assert!(matches!(result, Err(Error::Unsupported)), "{version}: {result:?}");
+			assert!(
+				matches!(result, Err(Error::Stream(crate::StreamError::NotSupported))),
+				"{version}: {result:?}"
+			);
 			assert_eq!(
 				h.track.latest_key(),
 				None,
@@ -17086,7 +16689,10 @@ mod stitch_tests {
 		let mut serve_fill = h.subscriber.clone();
 		let (tail, head) = futures::join!(serve_tail.recv_group(&mut tail), serve_fill.recv_fill(&mut fill));
 		head.expect("fill");
-		assert!(matches!(tail, Err(Error::Unsupported)), "{tail:?}");
+		assert!(
+			matches!(tail, Err(Error::Stream(crate::StreamError::NotSupported))),
+			"{tail:?}"
+		);
 
 		let mut next = h.stream().await;
 		h.subscriber.clone().recv_group(&mut next).await.expect("next group");
@@ -17363,7 +16969,7 @@ mod stitch_tests {
 		let mut head = consumer.recv_group().await.unwrap().unwrap();
 		assert!(matches!(
 			h.subscriber.clone().recv_group(&mut again).await,
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 
 		assert!(matches!(
@@ -17599,10 +17205,13 @@ mod stitch_tests {
 		let mut head = consumer.recv_group().await.unwrap().unwrap();
 		assert!(matches!(
 			h.subscriber.clone().recv_group(&mut tail).await,
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 
-		assert!(matches!(head.read_frame().await, Err(Error::Unsupported)));
+		assert!(matches!(
+			head.read_frame().await,
+			Err(Error::Stream(crate::StreamError::NotSupported))
+		));
 	}
 
 	/// On a timed track (draft-lcurley-moq-timestamp), Object IDs are sparse timestamp offsets,
@@ -17684,7 +17293,10 @@ mod stitch_tests {
 		let mut consumer = h.track.subscribe(None);
 		let mut stream = h.stream().await;
 		let res = h.subscriber.clone().recv_fill(&mut stream).await;
-		assert!(matches!(res, Err(Error::TimestampMismatch)), "{res:?}");
+		assert!(
+			matches!(res, Err(Error::Stream(crate::StreamError::TimestampMismatch))),
+			"{res:?}"
+		);
 		if let Some(Ok(Some(mut group))) = consumer.recv_group().now_or_never() {
 			assert!(
 				!matches!(group.read_frame().now_or_never(), Some(Ok(Some(_)))),
@@ -17730,7 +17342,10 @@ mod stitch_tests {
 			assert!(futures::poll!(receiving.as_mut()).is_pending(), "{what}");
 			h.subscriber.settle_control();
 			let res = futures::FutureExt::now_or_never(receiving).expect(what);
-			assert!(tail || matches!(res, Err(Error::Unsupported)), "{what}: {res:?}");
+			assert!(
+				tail || matches!(res, Err(Error::Stream(crate::StreamError::NotSupported))),
+				"{what}: {res:?}"
+			);
 		}
 	}
 
@@ -17792,7 +17407,7 @@ mod stitch_tests {
 
 		assert!(matches!(
 			h.subscriber.clone().recv_fill(&mut fill).await,
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 	}
 
@@ -17912,7 +17527,7 @@ mod stitch_tests {
 		let mut fill = h.stream().await;
 		assert!(matches!(
 			h.subscriber.clone().recv_fill(&mut fill).await,
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 	}
 
@@ -18034,7 +17649,7 @@ mod stitch_tests {
 					.await
 					.unwrap();
 				assert!(futures::FutureExt::now_or_never(reading.recv_group()).is_none());
-				let fill = dynamic.requested_fill().await.unwrap();
+				let fill = dynamic.requested_fill().await.unwrap().expect("a live track");
 				let bounded = consumer.fetch_group(last, None);
 				let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 					fill: std::sync::Arc::new(fill),
@@ -18121,7 +17736,7 @@ mod stitch_tests {
 			let waiter = kio::Waiter::noop();
 			assert!(reader.poll_drop(&waiter).is_pending());
 			assert!(reader.poll_recv_group(&waiter).is_pending());
-			let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 				panic!("{version}: missing history was not requested");
 			};
 			assert_eq!((fill.start().group, fill.end()), (0, 3));
@@ -18174,7 +17789,7 @@ mod stitch_tests {
 			.subscribe(track::Subscription::default().with_range(0..3).with_max(None));
 		let waiter = kio::Waiter::noop();
 		assert!(reader.poll_recv_group(&waiter).is_pending());
-		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("missing history was not requested");
 		};
 		let mut fetching = run.track.consume().fetch_group(1, None);
@@ -18229,7 +17844,7 @@ mod stitch_tests {
 				.await
 				.unwrap();
 			assert!(futures::FutureExt::now_or_never(reading.recv_group()).is_none());
-			let fill = dynamic.requested_fill().await.unwrap();
+			let fill = dynamic.requested_fill().await.unwrap().expect("a live track");
 			assert_eq!(
 				(fill.start().group, fill.end()),
 				(0, 7),
@@ -18433,7 +18048,11 @@ mod stitch_tests {
 			},
 		));
 		assert!(futures::poll!(fetch.as_mut()).is_pending());
-		let fill = dynamic.requested_fill().await.expect("group request");
+		let fill = dynamic
+			.requested_fill()
+			.await
+			.expect("group request")
+			.expect("a live track");
 		let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 			fill: std::sync::Arc::new(fill),
 			timing: Some(Timescale::MILLI),
@@ -18590,7 +18209,11 @@ mod stitch_tests {
 			let dynamic = self.track.requests();
 			let mut fetch = Box::pin(self.track.consume().fetch_group(KEY, None));
 			assert!(futures::poll!(fetch.as_mut()).is_pending());
-			let fill = dynamic.requested_fill().await.expect("group request");
+			let fill = dynamic
+				.requested_fill()
+				.await
+				.expect("group request")
+				.expect("a live track");
 			let slot = kio::Producer::new(GroupFetch::Ready(RangeFetch {
 				fill: std::sync::Arc::new(fill),
 				timing: timescale,
@@ -19282,7 +18905,10 @@ mod joining_fetch_tests {
 		let [tail, next] = &mut streams[..] else { unreachable!() };
 		// Accepted, the tail's stream would park unended, so it must be refused at once.
 		let refused = run.subscriber.clone().recv_group(tail).now_or_never();
-		assert!(matches!(refused, Some(Err(Error::Unsupported))), "{refused:?}");
+		assert!(
+			matches!(refused, Some(Err(Error::Stream(crate::StreamError::NotSupported)))),
+			"{refused:?}"
+		);
 
 		// The next group's stream never ends, so read it while it is still ingesting.
 		let mut ingesting = run.subscriber.clone();
@@ -19791,7 +19417,11 @@ mod joining_fetch_tests {
 		let consumer = track.consume();
 		let mut fetch = Box::pin(consumer.fetch_group(GROUP, None));
 		assert!(futures::poll!(fetch.as_mut()).is_pending());
-		let request = dynamic.requested_fill().await.expect("group request");
+		let request = dynamic
+			.requested_fill()
+			.await
+			.expect("group request")
+			.expect("a live track");
 		let outcome = request.joined();
 		let mut run = Box::pin(subscriber.clone().run_group_fetch(
 			Path::from_static("broadcast"),
@@ -19818,7 +19448,7 @@ mod joining_fetch_tests {
 			);
 			assert!(matches!(
 				outcome.read().refused(GROUP).cloned(),
-				Some(Error::Stream(crate::StreamError::Cancel) | Error::Unroutable)
+				Some(Error::Stream(crate::StreamError::Cancel) | Error::Stream(crate::StreamError::Unroutable))
 			));
 			return;
 		}
@@ -19836,7 +19466,7 @@ mod joining_fetch_tests {
 			);
 			assert!(matches!(
 				outcome.read().refused(GROUP).cloned(),
-				Some(Error::Stream(crate::StreamError::Cancel) | Error::Unroutable)
+				Some(Error::Stream(crate::StreamError::Cancel) | Error::Stream(crate::StreamError::Unroutable))
 			));
 		} else {
 			session.push(&message_bytes(
@@ -20105,7 +19735,11 @@ mod joining_fetch_tests {
 		let consumer = track.consume();
 		let mut fetch = std::pin::pin!(consumer.fetch_group(GROUP, None));
 		assert!(futures::poll!(fetch.as_mut()).is_pending());
-		let request = dynamic.requested_fill().await.expect("no group requested");
+		let request = dynamic
+			.requested_fill()
+			.await
+			.expect("no group requested")
+			.expect("a live track");
 
 		subscriber
 			.clone()
@@ -20176,7 +19810,11 @@ mod joining_fetch_tests {
 					}
 				));
 				assert!(futures::poll!(fetch.as_mut()).is_pending());
-				let request = dynamic.requested_fill().await.expect("no group requested");
+				let request = dynamic
+					.requested_fill()
+					.await
+					.expect("no group requested")
+					.expect("a live track");
 
 				subscriber
 					.clone()
@@ -20302,7 +19940,11 @@ mod joining_fetch_tests {
 			}
 		));
 		assert!(futures::poll!(fetch.as_mut()).is_pending());
-		let request = dynamic.requested_fill().await.expect("no group requested");
+		let request = dynamic
+			.requested_fill()
+			.await
+			.expect("no group requested")
+			.expect("a live track");
 
 		let serving = kio::clock::sim::spawn(subscriber.clone().run_group_fetch(
 			Path::from_static("broadcast"),
@@ -20847,7 +20489,7 @@ mod new_group_tests {
 		let mut initial = header(subscription).await;
 		assert!(matches!(
 			relay.probe.clone().recv_fill(&mut initial).await,
-			Err(Error::Unsupported)
+			Err(Error::Stream(crate::StreamError::NotSupported))
 		));
 
 		// This update's header overtakes its REQUEST_OK and parks on the old slot.
@@ -20870,7 +20512,10 @@ mod new_group_tests {
 		assert_eq!(id, ietf::SubscribeUpdate::ID);
 		let newest = ietf::SubscribeUpdate::decode_msg(&mut body.decoder(VERSION), VERSION).unwrap();
 		assert!(newest.fill.is_some());
-		assert!(matches!(early.await, Err(Error::Unsupported)));
+		assert!(matches!(
+			early.await,
+			Err(Error::Stream(crate::StreamError::NotSupported))
+		));
 
 		// The same old header arriving after retirement has no mapping left, either.
 		let mut late = header(old.request_id).await;
@@ -21114,7 +20759,7 @@ mod track_property_tests {
 			for property in [mandatory, sealed] {
 				let (subscribed, probe) = subscribe(version, &block(version, &[property])).await;
 				assert!(
-					matches!(subscribed, Err(Error::UnsupportedExtension)),
+					matches!(subscribed, Err(Error::Stream(crate::StreamError::NotSupported))),
 					"{version}: {:?}",
 					subscribed.map(|subscriber| subscriber.info().clone())
 				);
@@ -21260,7 +20905,7 @@ mod compression_negotiation_tests {
 		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 			assert!(matches!(
 				refused(&properties, version, false),
-				Some(Error::UnsupportedExtension)
+				Some(ietf::properties::Refused::Extension)
 			));
 			assert!(refused(&properties, version, true).is_none(), "{version}");
 		}

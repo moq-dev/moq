@@ -1,5 +1,5 @@
 import { beforeEach, expect, test } from "bun:test";
-import { Track } from "@moq/net";
+import { StreamCode, Track } from "@moq/net";
 import fc from "fast-check";
 import { key, resetKeys } from "./key.test-util.ts";
 import { parse, stringify } from "./parse.ts";
@@ -150,7 +150,7 @@ test("the deepest record each encoder accepts decodes", () => {
 test("producers publish only records their consumers read", async () => {
 	for (const [name, value] of refused) {
 		// A snapshot keeps its last value and takes the next one.
-		const snapshotTrack = new Track.Producer("snapshot");
+		const snapshotTrack = new Track.Producer("snapshot", {});
 		const snapshot = new Snapshot.Producer<unknown>({ track: snapshotTrack });
 		snapshot.update({ n: 0 }, key());
 		expect(() => snapshot.update(value, key()), name).toThrow(TypeError);
@@ -160,7 +160,7 @@ test("producers publish only records their consumers read", async () => {
 		expect((await snapshots.latest())?.value, name).toEqual({ n: 1 });
 
 		// A window keeps its records and takes the next one.
-		const windowTrack = new Track.Producer("window");
+		const windowTrack = new Track.Producer("window", {});
 		const window = new Window.Producer<unknown>({ track: windowTrack });
 		window.push(0, key());
 		expect(() => window.push(value, key()), name).toThrow(TypeError);
@@ -171,17 +171,17 @@ test("producers publish only records their consumers read", async () => {
 		for (let event = await windows.next(); event; event = await windows.next()) events.push(event.value);
 		expect(events, name).toEqual([{ push: { index: 0, value: 0 } }, { push: { index: 1, value: 1 } }]);
 
-		// A log missing a record ends with the refusal rather than a frame its reader rejects. The
+		// A log missing a record ends unfinished rather than with a frame its reader rejects. The
 		// reader holds the log's group first: the aborted group leaves the cache, so a later one
-		// gets the refusal without record 0.
-		const streamTrack = new Track.Producer("stream");
+		// gets the unfinished end without record 0.
+		const streamTrack = new Track.Producer("stream", {});
 		const stream = new Stream.Producer<unknown>({ track: streamTrack });
 		const records = new Stream.Consumer<unknown>({ track: streamTrack.subscribe() });
 		stream.append(0, key());
 		expect((await records.next())?.value, name).toBe(0);
 		expect(() => stream.append(value, key()), name).toThrow(TypeError);
-		await expect(records.next(), name).rejects.toThrow(TypeError);
+		await expect(records.next(), name).rejects.toMatchObject({ code: StreamCode.Cancel });
 		const late = new Stream.Consumer<unknown>({ track: streamTrack.subscribe() });
-		await expect(late.next(), name).rejects.toThrow(TypeError);
+		await expect(late.next(), name).rejects.toMatchObject({ code: StreamCode.Cancel });
 	}
 });
