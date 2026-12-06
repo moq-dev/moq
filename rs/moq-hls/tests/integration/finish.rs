@@ -1,10 +1,6 @@
 //! A publisher that finishes cleanly leaves a complete recording, whichever of its announce
 //! `End` and its catalog's EOF reaches the export first.
 
-use std::time::Duration;
-
-use axum::http::StatusCode;
-
 use crate::support::*;
 
 /// Which reaches the export first.
@@ -47,12 +43,8 @@ async fn finish(order: Order) {
 			let track = publisher.media.take().expect("open");
 			publisher.finished = Some(track.finish().expect("finish media"));
 			publisher.route.broadcast().close();
-			// The server stops serving the identity once `End` reaches it.
-			let deadline = kio::clock::now().saturating_add(TIMEOUT);
-			while get(&app, &media).await.status() != StatusCode::NOT_FOUND {
-				assert!(kio::clock::now() < deadline, "End never reached the export");
-				kio::clock::sleep(Duration::from_millis(50)).await;
-			}
+			// The served playlist ends once `End` reaches the export, its tail still served.
+			listed(&app, &media, "#EXT-X-ENDLIST").await;
 			// The media's clean finish already ended the recording, whatever the catalog does.
 			publisher.catalog.finish().expect("finish catalog");
 		}

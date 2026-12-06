@@ -12,52 +12,24 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, within, worker};
 use moq_net::frame::Frame;
 
 use std::net::UdpSocket;
-use std::task::Poll;
-use std::time::Duration;
 
 use bytes::Bytes;
 use moq_net::{
 	Timestamp, frame, origin,
 	track::{Range, Subscription},
 };
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-lite-06";
 /// The subscriber's connection receive window.
 const WINDOW: usize = 256 * 1024;
 
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring receive credit test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
-
 fn timed() -> moq_net::track::Info {
 	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
-}
-
-/// Await `future`, failing loudly rather than hanging if it never resolves.
-async fn within<T>(handle: &moq_uring::Handle, what: &str, future: impl Future<Output = T>) -> T {
-	let mut deadline = moq_uring::Timer::after(handle, Duration::from_secs(10));
-	let mut future = std::pin::pin!(future);
-	kio::wait(|waiter| {
-		let mut cx = waiter.context();
-		if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-			return Poll::Ready(Some(value));
-		}
-		deadline.poll(waiter).map(|()| None)
-	})
-	.await
-	.unwrap_or_else(|| panic!("timed out waiting for {what}"))
 }
 
 /// The next frame's payload.
@@ -77,7 +49,9 @@ async fn next_frame(handle: &moq_uring::Handle, sub: &mut moq_net::track::Subscr
 /// stopped, and the higher-priority one completes on the credit it returns.
 #[test]
 fn partial_frame_gives_way() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("receive credit") else {
+		return;
+	};
 	let handle = worker.handle();
 
 	// The model and its origins, driven on a tokio thread as in `session.rs`.
@@ -235,11 +209,13 @@ fn partial_frame_gives_way() {
 /// later low group arrives.
 /// The worker speaks moq-lite only.
 #[test]
-#[ignore = "requires Bun; run by just test receive-credit in the interop workflow"]
+#[ignore = "requires Bun; run by just test js-peers in the interop workflow"]
 fn javascript_partial_frame_gives_way() {
 	use std::io::Write;
 
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("receive credit") else {
+		return;
+	};
 	let handle = worker.handle();
 
 	let (sub_origin, sub_driver) = origin::Producer::new(origin::Config::default());
@@ -290,7 +266,7 @@ fn javascript_partial_frame_gives_way() {
 				.await
 				.expect("handshake");
 			let session = request
-				.respond(web_transport_proto::ConnectResponse::OK.with_protocol(ALPN))
+				.respond(moq_uring::quic::web::ConnectResponse::new(http::StatusCode::OK).with_protocol(ALPN))
 				.await
 				.expect("respond");
 			let (session, driver) = moq_net::Server::new()

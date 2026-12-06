@@ -2,7 +2,7 @@
 
 use std::{num::NonZeroU64, sync::Arc};
 
-use moq_auth::{Access, Grant, Rate};
+use moq_auth::{Grant, Rate};
 use moq_net::bandwidth::{Cap, Limit};
 
 /// Why a capped grant is refused: nothing under the session would hold it to the cap.
@@ -29,20 +29,25 @@ impl Caps {
 	/// direction takes the highest cap among the grants that cap it, and a grant that
 	/// gives the direction paths without a cap lifts it. A grant naming neither has no say.
 	pub fn union<'a>(grants: impl IntoIterator<Item = &'a Grant> + Clone) -> Self {
-		fn highest<'a>(roles: impl Iterator<Item = &'a Access>) -> Option<Rate> {
+		// Each role as its cap and whether it reaches any path.
+		fn highest(roles: impl Iterator<Item = (Option<Rate>, bool)>) -> Option<Rate> {
 			let mut highest = None;
-			for role in roles {
-				match role.rate {
+			for (rate, reaches) in roles {
+				match rate {
 					Some(rate) => highest = highest.max(Some(rate)),
-					None if !role.path.is_empty() => return None,
+					None if reaches => return None,
 					None => {}
 				}
 			}
 			highest
 		}
 		Self {
-			publish: highest(grants.clone().into_iter().map(|grant| &grant.publish)),
-			subscribe: highest(grants.into_iter().map(|grant| &grant.subscribe)),
+			publish: highest(
+				(grants.clone().into_iter()).map(|grant| (grant.publish.rate, !grant.publish.path.is_empty())),
+			),
+			subscribe: highest(
+				(grants.into_iter()).map(|grant| (grant.subscribe.rate, !grant.subscribe.path.is_empty())),
+			),
 		}
 	}
 

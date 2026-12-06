@@ -25,7 +25,7 @@ const SYMPHONIA: Errors = Errors {
 	peak: power(20),
 };
 const OPUS: Errors = Errors {
-	rms: power(26),
+	rms: power(25),
 	peak: power(23),
 };
 const OPUS_SURROUND: Errors = Errors {

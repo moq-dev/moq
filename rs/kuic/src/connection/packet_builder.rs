@@ -8,6 +8,7 @@ use crate::{
 	connection::ConnectionSide,
 	frame::{self, Close, FrameStruct},
 	packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
+	path,
 };
 
 pub(super) struct PacketBuilder {
@@ -205,11 +206,10 @@ impl PacketBuilder {
 			cap.charge(size.into());
 		}
 		let congestion = (size != 0).then(|| {
-			conn.path.congestion.on_sent(congestion::Sent {
-				now,
-				bytes: size,
-				in_flight: conn.path.in_flight.bytes + u64::from(size),
-			})
+			let sent = congestion::Sent::new(now, size, conn.path.in_flight.bytes + u64::from(size));
+			let mut packet = conn.path.delivery.on_sent(sent);
+			conn.path.congestion.on_sent(sent, &mut packet);
+			packet
 		});
 
 		let packet = SentPacket {
@@ -227,7 +227,6 @@ impl PacketBuilder {
 
 		conn.path.sent(exact_number, packet, &mut conn.spaces[space_id]);
 		conn.stats.path.sent_packets += 1;
-		conn.reset_keep_alive(now);
 		if size != 0 {
 			if ack_eliciting {
 				conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
@@ -265,8 +264,11 @@ impl PacketBuilder {
 		buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
 		let encode_start = self.partial_encode.start;
 		let packet_buf = &mut buffer[encode_start..];
-		self.partial_encode
-			.finish(packet_buf, header_crypto, Some((self.exact_number, packet_crypto)));
+		self.partial_encode.finish(
+			packet_buf,
+			header_crypto,
+			Some((path::Id::ZERO, self.exact_number, packet_crypto)),
+		);
 
 		let len = buffer.len() - encode_start;
 		conn.qlog

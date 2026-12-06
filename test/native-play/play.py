@@ -21,7 +21,7 @@ from tone import MIN_RMS, MIN_SHARE, WINDOW_MS, goertzel_share
 RATE = 48000
 CHANNELS = 2
 WINDOW_BYTES = RATE * CHANNELS * 4 * WINDOW_MS // 1000
-VERSIONS = ("moq-lite-07-wip", "moq-lite-06", "moq-transport-22")
+VERSIONS = ("moq-lite-07", "moq-lite-06", "moq-transport-22")
 DELAY_MS = 50
 MONITOR_LATENCY_MS = 20
 # How long the player may take to sound a replacement once it is connected, or a fallback once
@@ -253,6 +253,76 @@ def run():
                 raise RuntimeError(f"{version}: player did not shut down cleanly on Ctrl-C")
             for child, _ in reversed(first):
                 stop(child)
+
+        # Feed the microphone independently of the sink that plays it back.
+        subprocess.run(
+            ["pactl", "load-module", "module-null-sink", "sink_name=mic", "rate=48000"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        subprocess.run(["pactl", "set-default-source", "mic.monitor"], check=True)
+        subprocess.run(["pactl", "set-default-sink", "moq-null"], check=True)
+        tone = spawn(
+            "mic-tone",
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-ac",
+                "1",
+                "-f",
+                "s16le",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+        )
+        spawn(
+            "mic-feed",
+            ["pacat", "--playback", "--device=mic", "--rate=48000", "--channels=1", "--format=s16le"],
+            stdin=tone.stdout,
+        )
+        tone.stdout.close()
+        tone.stdout = None
+
+        def client(label, path, *flags, **kwargs):
+            return spawn(label, [args.moq, "--connect", args.url, "--broadcast", path, *flags], **kwargs)
+
+        report = client("capture-report", "mic.hang", "export", "report", stdout=subprocess.PIPE, bufsize=0)
+        echo = client("play-echo", "viewers", "export", "echo", stdout=subprocess.PIPE, bufsize=0)
+        client("capture", "mic.hang", "import", "--report", "--echo-path", "viewers", "capture", "--video", "off")
+        client("feedback-player", "mic.hang", "play", "--echo", "listener", "--video", "off")
+
+        sent = 0
+        first_arrival = None
+        advanced = False
+        with selectors.DefaultSelector() as streams:
+            streams.register(report.stdout, selectors.EVENT_READ)
+            streams.register(echo.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + SETUP_S
+            while not (sent and advanced):
+                ready = streams.select(max(0, deadline - time.monotonic()))
+                if not ready or time.monotonic() >= deadline:
+                    raise RuntimeError(f"capture sent {sent} frames, player arrival advanced: {advanced}")
+                for key, _ in ready:
+                    line = key.fileobj.readline()
+                    if not line:
+                        raise RuntimeError("report reader exited before receiving media counters")
+                    value = json.loads(line)
+                    if key.fileobj is report.stdout:
+                        sent = sum(int(r.get("frames", 0)) for r in value.get("renditions", {}).values())
+                    elif value["broadcast"] == "viewers/listener.echo":
+                        for rendition in value["feedback"].get("renditions", {}).values():
+                            if int(rendition.get("decoded", 0)) and "arrival" in rendition:
+                                at = int(rendition["arrival"]["timestamp"])
+                                if first_arrival is None:
+                                    first_arrival = at
+                                advanced |= at > first_arrival
+        print(json.dumps({"captureFrames": sent, "firstArrival": first_arrival, "latestArrival": at}), flush=True)
 
 
 if __name__ == "__main__":

@@ -244,11 +244,11 @@ mod tests {
 				.into(),
 			)
 			.unwrap();
-		receiving.abort(Error::App(42)).unwrap();
+		receiving.abort(Error::Stream(crate::StreamError::App(42))).unwrap();
 		drop(frame);
 		assert!(matches!(
 			consumer.poll_read_frame(&kio::Waiter::noop()),
-			std::task::Poll::Ready(Err(Error::App(42)))
+			std::task::Poll::Ready(Err(Error::Stream(crate::StreamError::App(42))))
 		));
 	}
 }

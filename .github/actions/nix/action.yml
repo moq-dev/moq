@@ -9,7 +9,7 @@ runs:
     # uniffi-bindgen-go alone in every job that enters the dev shell. Accepting
     # it keeps flake.nix the only place that names the cache and its key. The
     # flake is this checkout, which these jobs already run as code.
-    - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+    - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
       with:
         # Packages build one derivation per crate, which leaves all but one
         # core idle at Nix's default of one job.

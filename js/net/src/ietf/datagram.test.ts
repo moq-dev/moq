@@ -234,7 +234,8 @@ test("a relay answers a mixed name from its stream track over IETF", async () =>
 		try {
 			datagrams.write({ timestamp: Timestamp.fromMillis(9), payload: Uint8Array.of(7) });
 			const group = hooks.appendNext(track);
-			group.writeFrame({ timestamp: Timestamp.fromMillis(10), payload: Uint8Array.of(8) });
+			// A timed group's first frame sits at its Group ID.
+			group.writeFrame({ timestamp: Timestamp.fromMillis(Number(group.start)), payload: Uint8Array.of(8) });
 			group.finish();
 			const receivedGroup = await subscriber.recvGroup();
 			expect((await receivedGroup?.readFrame())?.payload).toEqual(Uint8Array.of(8));

@@ -89,3 +89,29 @@ test("a fractional interval serializes as whole milliseconds, as Rust's does", (
 	const health = Health.toJSON(grade({ ...c, interval: c.interval + 0.5 })) as { interval: number };
 	expect(health.interval).toBe(c.interval);
 });
+
+test("withUptime diffs over the time between the reports' uptimes", () => {
+	const report = (uptime?: number) => ({
+		observer: { path: "room/live" as never },
+		snapshot: Stats.SnapshotSchema.parse({ transport: { uptime } }),
+	});
+	const start = { current: report(14_000), interval: Duration.ZERO, age: Duration.ZERO };
+
+	const spanned = Health.withUptime(start, report(10_000));
+	expect(spanned.previous).toEqual(report(10_000));
+	expect(spanned.interval.asMillis()).toBe(4000);
+
+	// A report without an uptime, or one that did not advance, leaves no interval to diff over.
+	for (const previous of [report(), report(14_000), report(20_000)]) {
+		const sample = Health.withUptime(spanned, previous);
+		expect(sample.previous).toBe(previous);
+		expect(sample.interval.isZero()).toBe(true);
+		expect(Health.publisher(sample).interval).toBeUndefined();
+	}
+	const unstated = Health.withUptime({ ...start, current: report() }, report(10_000));
+	expect(unstated.interval.isZero()).toBe(true);
+
+	// With no interval the pair still reports a reset, here a publisher that restarted.
+	const restarted = { observer: { path: "room/other" as never }, snapshot: report(20_000).snapshot };
+	expect(Health.publisher(Health.withUptime(start, restarted)).reset).toBe("replaced");
+});

@@ -30,9 +30,13 @@ pub enum Error {
 	#[error("read error: {0}")]
 	Read(#[from] crate::quic::recv::Error),
 
-	/// A QUIC stream or datagram the session writes failed.
+	/// A QUIC stream the session writes failed.
 	#[error("write error: {0}")]
 	Write(#[from] crate::quic::send::Error),
+
+	/// A datagram the session sends failed.
+	#[error("datagram error: {0}")]
+	Datagram(#[from] crate::quic::datagram::Error),
 }
 
 /// Why the HTTP/3 SETTINGS or CONNECT exchange failed.
@@ -53,11 +57,11 @@ pub enum HandshakeError {
 
 	/// The SETTINGS were malformed.
 	#[error("settings: {0}")]
-	Settings(#[from] web_transport_proto::SettingsError),
+	Settings(#[source] SettingsError),
 
 	/// The CONNECT request was malformed, or the response could not be encoded.
 	#[error("connect: {0}")]
-	Connect(#[from] web_transport_proto::ConnectError),
+	Connect(#[source] ConnectError),
 
 	/// An HTTP status that does not fit the answer: accepting with anything but 200, or
 	/// rejecting with one outside 400 to 599.
@@ -69,13 +73,36 @@ pub enum HandshakeError {
 	Protocol(String),
 }
 
+/// Malformed or unencodable HTTP/3 SETTINGS.
+#[derive(thiserror::Error, Debug, Clone)]
+#[error(transparent)]
+pub struct SettingsError(web_transport_proto::SettingsError);
+
+/// A malformed CONNECT request or response, or one that could not be encoded.
+#[derive(thiserror::Error, Debug, Clone)]
+#[error(transparent)]
+pub struct ConnectError(web_transport_proto::ConnectError);
+
+impl Error {
+	/// Wrap the SETTINGS codec's error without exposing its type.
+	pub(crate) fn settings(err: web_transport_proto::SettingsError) -> Self {
+		HandshakeError::Settings(SettingsError(err)).into()
+	}
+
+	/// Wrap the CONNECT codec's error without exposing its type.
+	pub(crate) fn connect(err: web_transport_proto::ConnectError) -> Self {
+		HandshakeError::Connect(ConnectError(err)).into()
+	}
+}
+
 impl Error {
 	/// The QUIC connection error this one carries, if the connection failing caused it.
 	fn connection(&self) -> Option<&crate::quic::Error> {
 		match self {
 			Self::Connection(err)
 			| Self::Read(crate::quic::recv::Error::Connection(err))
-			| Self::Write(crate::quic::send::Error::Connection(err)) => Some(err),
+			| Self::Write(crate::quic::send::Error::Connection(err))
+			| Self::Datagram(crate::quic::datagram::Error::Connection(err)) => Some(err),
 			_ => None,
 		}
 	}

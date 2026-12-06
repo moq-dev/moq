@@ -30,7 +30,7 @@ use crate::{Identity, Path};
 use super::{
 	Error, Id, Item, Kind, Metric,
 	prefix::ancestors,
-	relay::{self, Next, NodeId, Port, Role, Router},
+	relay::{self, Next, NodeName, Port, Role, Router},
 };
 
 /// One session, or one mount a session answers through.
@@ -101,7 +101,7 @@ pub(crate) struct Served {
 	pub marked: bool,
 	/// The node a request through the session names, or `None` when the peer selects:
 	/// it gave this node the claim itself.
-	pub named: Option<NodeId>,
+	pub named: Option<NodeName>,
 	/// Which showing of the claim this is: every slot of it shares one, and a claim
 	/// shown again after every slot left gets a new one, so a session still releasing
 	/// the old showing's copy never takes the new one's with it.
@@ -114,14 +114,14 @@ pub(crate) enum Output {
 	/// Serve `origin`'s claim of the broadcast through this session, or update how it is
 	/// served. Answer with [`Stream::serving`].
 	Serve {
-		origin: NodeId,
+		origin: NodeName,
 		path: Path,
 		identity: Identity,
 		served: Served,
 	},
 	/// Stop serving it, for the reason `gone` gives.
 	Unserve {
-		origin: NodeId,
+		origin: NodeName,
 		path: Path,
 		identity: Identity,
 		gone: Gone,
@@ -156,7 +156,7 @@ pub(crate) enum Via {
 	/// The origin serves it itself.
 	Here,
 	/// Along the claim the origin serves for `node`.
-	Route { node: NodeId },
+	Route { node: NodeName },
 }
 
 /// How many messages a session may leave unread beyond twice what it holds.
@@ -203,7 +203,7 @@ struct Slot {
 }
 
 /// A slot's claimant and session.
-type SlotKey = (NodeId, Key);
+type SlotKey = (NodeName, Key);
 
 struct State {
 	router: Router<Key, Identity, Attr>,
@@ -228,7 +228,7 @@ struct State {
 	stats: HashMap<Key, crate::stats::Session>,
 	/// What the router changed since the last flush, each changed route with the session
 	/// whose input first changed it.
-	rerouted: BTreeMap<NodeId, Option<Key>>,
+	rerouted: BTreeMap<NodeName, Option<Key>>,
 	redrawn: BTreeSet<Broadcast>,
 }
 
@@ -309,7 +309,7 @@ impl Node {
 
 	/// A node naming itself `me`, dating what it hears by `clock`, that carries claims
 	/// between its peers when it `forwards`, as a relay does.
-	pub fn new(me: NodeId, forwards: bool, clock: Deadlines) -> Self {
+	pub fn new(me: NodeName, forwards: bool, clock: Deadlines) -> Self {
 		debug_assert!(me.relay != 0, "a node names a relay");
 		let mut router = Router::new(me, relay::debounce(relay::HOP));
 		if !forwards {
@@ -357,7 +357,7 @@ impl Node {
 
 	/// A node for the origin whose node is `relay`, that `forwards` as the origin does.
 	pub fn origin(relay: std::num::NonZeroU64, forwards: bool, clock: Deadlines) -> Self {
-		Self::new(NodeId::new(relay.get()), forwards, clock)
+		Self::new(NodeName::new(relay.get()), forwards, clock)
 	}
 
 	/// Whether `other` is this node, rather than another origin's.
@@ -375,7 +375,7 @@ impl Node {
 	}
 
 	/// How this node names itself.
-	pub fn me(&self) -> NodeId {
+	pub fn me(&self) -> NodeName {
 		self.lock().router.me()
 	}
 
@@ -430,7 +430,7 @@ impl Node {
 	pub fn poll_forward(
 		&self,
 		tag: u64,
-		named: Option<NodeId>,
+		named: Option<NodeName>,
 		broadcast: &Broadcast,
 		waiter: &kio::Waiter,
 	) -> Poll<Option<Via>> {
@@ -653,6 +653,17 @@ impl Stream {
 		state.flush(&self.node);
 	}
 
+	/// The peer turned stale, or was heard again: while stale, what it gave ranks below
+	/// everything else.
+	pub fn stale(&self, stale: bool) {
+		let mut state = self.node.lock();
+		let now = self.now(&state);
+		state.router.clock(now);
+		state.router.stale(self.key, stale);
+		state.note(Some(self.key));
+		state.flush(&self.node);
+	}
+
 	/// The session is leaving: nothing more is queued for the peer.
 	pub fn mute(&self) {
 		let _state = self.node.lock();
@@ -675,7 +686,7 @@ impl Stream {
 	/// Whether this session now serves `origin`'s claim of `broadcast` as it was last
 	/// handed it, or may not carry it. Returns whether that newly refuses the claim, for
 	/// its stats to count once however often it is handed again.
-	pub fn serving(&self, origin: NodeId, broadcast: &Broadcast, ok: bool) -> bool {
+	pub fn serving(&self, origin: NodeName, broadcast: &Broadcast, ok: bool) -> bool {
 		let mut state = self.node.lock();
 		let key = (origin, self.key);
 		let Some(slot) = (state.lanes.get_mut(broadcast)).and_then(|slots| slots.get_mut(&key)) else {
@@ -694,7 +705,7 @@ impl Stream {
 
 	/// Leave what this session serves of `origin`'s claim of `broadcast` behind as it
 	/// closes, for the node to release once another session serves it.
-	pub fn orphan(&self, origin: NodeId, broadcast: &Broadcast, orphan: Box<dyn Orphan>) {
+	pub fn orphan(&self, origin: NodeName, broadcast: &Broadcast, orphan: Box<dyn Orphan>) {
 		let mut state = self.node.lock();
 		let key = (origin, self.key);
 		match (state.lanes.get_mut(broadcast)).and_then(|slots| slots.get_mut(&key)) {
@@ -1010,7 +1021,7 @@ impl State {
 	}
 
 	/// Where a request goes ([`Node::poll_forward`]), or `None` to wait.
-	fn forward(&self, from: Option<Key>, named: Option<NodeId>, broadcast: &Broadcast) -> Option<Option<Via>> {
+	fn forward(&self, from: Option<Key>, named: Option<NodeName>, broadcast: &Broadcast) -> Option<Option<Via>> {
 		let Some(origin) = named.or_else(|| self.router.pick(broadcast)) else {
 			return Some(None);
 		};
@@ -1060,7 +1071,7 @@ impl Slot {
 		self.stay = Stay::Leaving { ended: was || ended };
 	}
 
-	fn output(&self, origin: NodeId, (path, identity): &Broadcast) -> Output {
+	fn output(&self, origin: NodeName, (path, identity): &Broadcast) -> Output {
 		Output::Serve {
 			origin,
 			path: path.clone(),

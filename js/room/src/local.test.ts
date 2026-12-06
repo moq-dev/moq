@@ -46,7 +46,8 @@ function setup() {
 	broadcasts.length = 0;
 	const bandwidth = new Signal(undefined);
 	const local = new Local({
-		connection: { origin: new Signal(undefined), allocator: bandwidth } as never,
+		origin: new Signal(undefined),
+		bandwidth: bandwidth as never,
 		identity: Path.from("alice"),
 	});
 	const [camera, screenBroadcast] = broadcasts;
@@ -64,6 +65,7 @@ test("a screen share publishes only while joined", async () => {
 		local.screen.enabled.set(true);
 		screen.out.state.set({ kind: "live", media: { video: {} } });
 		await flush();
+		expect(broadcasts.camera).not.toHaveProperty("flip", true);
 		expect(broadcasts.camera.enabled.peek()).toBe(false);
 		expect(broadcasts.screen.enabled.peek()).toBe(false);
 		expect(screenEncoders()).toEqual([false, false, false]);
@@ -93,16 +95,16 @@ test("screen capture stays enabled while prompting and resets after a live share
 		screen.out.state.set({ kind: "prompting" });
 		await flush();
 		expect(local.screen.enabled.peek()).toBe(true);
-		expect(local.preview.peek().screen).toBe(false);
+		expect(local.out.preview.peek().screen).toBe(false);
 
 		screen.out.state.set({ kind: "live", media: { video: {} } });
 		await flush();
-		expect(local.preview.peek().screen).toBe(true);
+		expect(local.out.preview.peek().screen).toBe(true);
 
 		screen.out.state.set({ kind: "ended", reason: "stopped" });
 		await flush();
 		expect(local.screen.enabled.peek()).toBe(false);
-		expect(local.preview.peek().screen).toBe(false);
+		expect(local.out.preview.peek().screen).toBe(false);
 	} finally {
 		local.close();
 	}
@@ -118,7 +120,7 @@ test("a dismissed screen picker turns sharing off", async () => {
 		screen.out.state.set({ kind: "ended", reason: "dismissed" });
 		await flush();
 		expect(local.screen.enabled.peek()).toBe(false);
-		expect(local.preview.peek().screen).toBe(false);
+		expect(local.out.preview.peek().screen).toBe(false);
 	} finally {
 		local.close();
 	}
@@ -131,7 +133,7 @@ test("a read-only switch is refused before anything captures", () => {
 	expect(
 		() =>
 			new Local({
-				connection: { origin: new Signal(undefined), allocator: new Signal(undefined) } as never,
+				origin: new Signal(undefined),
 				identity: Path.from("alice"),
 				enabled: enabled as never,
 			}),

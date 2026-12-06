@@ -113,11 +113,13 @@ export class Group {
 	readonly start: bigint;
 
 	#inner: GroupConsumer;
-	#index = 0;
+	// Starts at the copy's first frame, which a group joined mid-way places past 0.
+	#index: number;
 
 	private constructor(inner: GroupConsumer) {
 		this.start = inner.start;
 		this.#inner = inner;
+		this.#index = hooks.groupIndex(inner);
 	}
 
 	static {
@@ -127,6 +129,11 @@ export class Group {
 	/** The index of the next frame this reader returns. */
 	get index(): number {
 		return this.#index;
+	}
+
+	/** The group's declared end in its track's timescale, or undefined until it finishes with one. */
+	get end(): bigint | undefined {
+		return this.#inner.end;
 	}
 
 	/**

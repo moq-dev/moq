@@ -446,23 +446,6 @@ impl Owned {
 			tracing::debug!(error = %err, "video track finish after capture ended");
 		}
 	}
-
-	/// End the tracks with `err`. A track that already ended has nobody left to tell.
-	fn abort(self, err: moq_net::Error) {
-		match self {
-			Self::Tracks(tracks) => {
-				for track in tracks {
-					let _ = track.abort(err.clone());
-				}
-			}
-			Self::Producers(producers) => {
-				for producer in producers {
-					producer.abort(err.clone());
-				}
-			}
-			Self::Done => {}
-		}
-	}
 }
 
 impl<E: CatalogExt> std::fmt::Debug for Driver<E> {
@@ -473,8 +456,8 @@ impl<E: CatalogExt> std::fmt::Debug for Driver<E> {
 
 impl<E: CatalogExt> Drop for Driver<E> {
 	fn drop(&mut self) {
-		// Dropped before `run` finished: say so rather than `Dropped`.
-		std::mem::replace(&mut self.owned, Owned::Done).abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		// Dropped before `run` finished: the tracks drop unfinished before the status says so.
+		drop(std::mem::replace(&mut self.owned, Owned::Done));
 		// A no-op once `run` closed the state on its own terminal status.
 		publish_status(&self.state, Status::Cancelled);
 	}
@@ -500,8 +483,8 @@ impl<E: CatalogExt> Driver<E> {
 		let owned = std::mem::replace(&mut self.owned, Owned::Done);
 		match &result {
 			Ok(()) => owned.finish().await,
-			// Abort with the real cause so subscribers see it.
-			Err(err) => owned.abort(moq_net::Error::Transport(err.to_string())),
+			// A failure drops the tracks unfinished.
+			Err(_) => drop(owned),
 		}
 		publish_status(
 			&self.state,
@@ -544,7 +527,7 @@ impl<E: CatalogExt> Driver<E> {
 		.await?;
 
 		// Each producer takes a clone, so a setup failure leaves the registered tracks for `run`
-		// to abort, and success drops ours so they never outlive the producers'.
+		// to drop, and success drops ours so they never outlive the producers'.
 		let Owned::Tracks(tracks) = &self.owned else {
 			unreachable!("a driver runs once")
 		};
@@ -599,16 +582,8 @@ fn capture_tracks<E: CatalogExt>(
 			Some(name) => broadcast.create_track(name, info).ok_or(moq_net::Error::Duplicate),
 			None => Ok(broadcast.unique_track(suffix(options.codec), info)),
 		};
-		match created {
-			Ok(track) => tracks.push(track),
-			Err(err) => {
-				// Nobody can have subscribed yet, but say why rather than drop them unfinished.
-				for track in tracks {
-					let _ = track.abort(err.clone());
-				}
-				return Err(err.into());
-			}
-		}
+		// Nobody can have subscribed yet, so a failure drops the tracks made so far unfinished.
+		tracks.push(created?);
 		priority = priority.saturating_sub(1);
 	}
 	Ok(tracks)
@@ -656,12 +631,12 @@ impl CaptureSource for DeviceSource {
 }
 
 /// An application dropping or closing its producer ends publishing normally;
-/// a specific abort (such as a transport reset) stays visible in diagnostics.
+/// any other failure (such as a transport reset) stays visible in diagnostics.
 fn log_track_ended(err: moq_net::Error) {
 	if matches!(err, moq_net::Error::Dropped | moq_net::Error::Closed) {
 		tracing::debug!("video track no longer announced; stopping capture");
 	} else {
-		tracing::warn!(error = %err, "video track aborted; stopping capture");
+		tracing::warn!(error = %err, "video track failed; stopping capture");
 	}
 }
 
@@ -1662,7 +1637,13 @@ mod tests {
 		/// A frame that only the drain at a source end returns can still move the rendition to a
 		/// new track, and capture follows it there rather than watching the ended one.
 		#[tokio::test]
+		#[expect(
+			clippy::await_holding_lock,
+			reason = "the guard only keeps other tests off the process-wide probe, and this runtime has one thread, so holding it across an await blocks nothing"
+		)]
 		async fn a_drained_frame_that_moves_the_track_is_followed() {
+			// A failed drain another test asks for would otherwise land on this test's flush.
+			let _probe = crate::encode::backend::probe::exclusive();
 			tokio::task::LocalSet::new()
 				.run_until(async {
 					let kind = encoder::Backend::Named(crate::encode::backend::probe::PIPELINED.into());
@@ -2146,7 +2127,8 @@ mod tests {
 				let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
 				run.abort();
 				assert!(run.await.unwrap_err().is_cancelled());
-				// Dropping the driver's future cancels the publication and its track.
+				// Dropping the driver's future cancels the publication and drops its track unfinished,
+				// though the driver and its producer each held a clone.
 				let error = loop {
 					match subscriber.recv_group().await {
 						Ok(Some(_)) => {}
@@ -2154,13 +2136,57 @@ mod tests {
 						Err(error) => break error,
 					}
 				};
-				assert!(format!("{error:?}").contains("Cancel"), "{error:?}");
+				assert!(matches!(error, moq_net::Error::Dropped), "{error:?}");
 				let mut last = None;
 				while let Some(state) = publication.changed().await {
 					last = Some(state);
 				}
 				assert!(matches!(last.as_ref().map(State::status), Some(Status::Cancelled)));
 				assert!(publication.is_finished());
+			})
+			.await
+		}
+
+		/// A capture whose camera fails to reopen drops its track unfinished, though the driver and
+		/// its producer each held a clone, so a waiting viewer learns the publish is over.
+		#[tokio::test(start_paused = true)]
+		async fn a_failed_source_drops_the_track() {
+			struct Failing(Option<capture::Stream>);
+			impl CaptureSource for Failing {
+				async fn open(&mut self, _config: &capture::Config) -> Result<capture::Stream, Error> {
+					self.0
+						.take()
+						.ok_or_else(|| Error::SourceUnavailable("unplugged".into()))
+				}
+			}
+
+			local(async {
+				let mut broadcast = moq_net::broadcast::Info::new().produce();
+				let consumer = broadcast.consume();
+				let catalog =
+					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+				let options = Capture {
+					backend: encoder::Backend::Software,
+					on_demand: true,
+					..Capture::default()
+				};
+				let (_probed, probe) = camera();
+				let (publication, driver) = publish_capture(broadcast.clone(), catalog, options).unwrap();
+				let run = tokio::task::spawn_local(driver.run_from(Failing(Some(probe))));
+
+				let name = rendition_name(&consumer).await;
+				// The viewer asks for the camera again, which fails.
+				let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+				assert!(matches!(run.await.unwrap(), Err(Error::SourceUnavailable(_))));
+				let error = loop {
+					match subscriber.recv_group().await {
+						Ok(Some(_)) => {}
+						Ok(None) => panic!("the failed track ended cleanly"),
+						Err(error) => break error,
+					}
+				};
+				assert!(matches!(error, moq_net::Error::Dropped), "{error:?}");
+				drop(publication);
 			})
 			.await
 		}
@@ -2485,18 +2511,33 @@ mod tests {
 					run.await
 				);
 
+				// The drain runs on the codec thread, which nothing above waits for: the rendition
+				// takes the newest frame only once it finishes, so wait for it to open its fresh
+				// encoder before pushing the frame after, which it would otherwise take instead,
+				// leaving the encoder nothing to publish its first frame with. Finishing after this
+				// viewer subscribed, it opens on 10 s, then watched, rather than on 12 s.
+				let opens = probe::pipelined_opens();
 				let mut viewer = watch(&consumer, "video/sd").await;
 				push(&camera, &run, 12_000_000).await;
+				until(|| {
+					assert!(!run.is_finished(), "the capture ended");
+					probe::pipelined_opens() > opens
+				})
+				.await;
 				camera.push_native(surface(), us(14_000_000));
-				let mut starts = Vec::new();
-				while starts.last() != Some(&(first + 12_000_000)) {
-					starts.push(viewer.recv_group().await.unwrap().expect("a group").start);
-				}
+				// The live backlog replays the group written before the drain; the first after it
+				// must be the fresh encoder's, neither the lost frame nor the unwatched 8 s one.
+				let mut before = Vec::new();
+				let start = loop {
+					let start = viewer.recv_group().await.unwrap().expect("a group").start;
+					if start >= first + 6_000_000 {
+						break start;
+					}
+					before.push(start);
+				};
 				assert!(
-					starts
-						.iter()
-						.all(|start| !(first + 6_000_000..first + 12_000_000).contains(start)),
-					"the lost frame or an unwatched one was published: {starts:?}"
+					(first + 10_000_000..=first + 12_000_000).contains(&start),
+					"group {start} after the backlog {before:?}"
 				);
 
 				assert!(!run.is_finished(), "the capture ended early: {:?}", run.await);
@@ -2682,7 +2723,13 @@ mod tests {
 		/// A camera that ends drains the encoder into the track before dropping it, so the
 		/// frame a pipelining backend still holds is published rather than lost.
 		#[tokio::test]
+		#[expect(
+			clippy::await_holding_lock,
+			reason = "the guard only keeps other tests off the process-wide probe, and this runtime has one thread, so holding it across an await blocks nothing"
+		)]
 		async fn a_source_end_publishes_the_frames_the_encoder_holds() {
+			// A failed drain another test asks for would otherwise land on this test's flush.
+			let _probe = probe::exclusive();
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
 			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 			let track = broadcast

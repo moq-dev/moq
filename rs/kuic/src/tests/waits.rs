@@ -130,7 +130,10 @@ fn open_waits_for_stream_credit() {
 	pair.client_send(client_ch, s).finish().unwrap();
 	pair.drive();
 	assert_matches!(poll_read(&mut pair, server_ch, s, &waiter), Poll::Ready(Ok(Some(_))));
-	assert_matches!(poll_read(&mut pair, server_ch, s, &waiter), Poll::Ready(Ok(None)));
+	assert_eq!(
+		pair.server_recv(server_ch, s).lease(1).unwrap_err(),
+		recv::Error::Closed
+	);
 	pair.drive();
 	assert_eq!(waiter.wakes(), 1);
 	let poll = pair
@@ -235,7 +238,7 @@ fn end_hears_a_stop() {
 	);
 	assert_eq!(
 		pair.client_send(client_ch, s).poll_write(&write, &mut &b"b"[..]),
-		Poll::Ready(Err(send::Error::Stopped))
+		Poll::Ready(Err(send::Error::Stopped(VarInt(7))))
 	);
 }
 
@@ -417,11 +420,14 @@ fn received_reset_waits_for_the_reset() {
 		pair.server_recv(server_ch, s).poll_received_reset(&waiter),
 		Poll::Ready(Ok(VarInt(5)))
 	);
-	// Observing the reset discards the stream.
+	// Observing the reset discards nothing, until a read reaches it.
 	assert_eq!(
 		pair.server_recv(server_ch, s).poll_received_reset(&waiter),
-		Poll::Ready(Err(recv::Error::Closed))
+		Poll::Ready(Ok(VarInt(5)))
 	);
+	let mut recv = pair.server_recv(server_ch, s);
+	assert_eq!(recv.test_reader().next(usize::MAX), Err(recv::Error::Reset(VarInt(5))));
+	assert_eq!(recv.poll_received_reset(&waiter), Poll::Ready(Err(recv::Error::Closed)));
 }
 
 /// A stream the connection's loss ends without a reset fails the wait.
@@ -541,7 +547,7 @@ fn stop_wakes_a_parked_reader() {
 	pair.server_recv(server_ch, s).stop(VarInt(1)).unwrap();
 	assert_eq!(waiter.wakes(), 1);
 	assert!(matches!(
-		pair.server_recv(server_ch, s).read(),
+		pair.server_recv(server_ch, s).lease(1),
 		Err(recv::Error::Closed)
 	));
 }

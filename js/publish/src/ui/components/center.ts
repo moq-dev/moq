@@ -1,8 +1,8 @@
 import type { Effect } from "@moq/signals";
 import * as DOM from "@moq/ui/dom";
-import type MoqPublish from "../../element";
-import type { SourceType } from "../../element";
-import { camera, cameraOff, file, icon, screen } from "../icons";
+import type MoqPublish from "../../element.ts";
+import type { SourceType } from "../../element.ts";
+import { camera, cameraOff, file, icon, screen } from "../icons.ts";
 
 const OPTIONS: { id: SourceType; label: string; svg: string }[] = [
 	{ id: "camera", label: "Camera", svg: camera },
@@ -12,7 +12,7 @@ const OPTIONS: { id: SourceType; label: string; svg: string }[] = [
 
 function pick(publish: MoqPublish, source: SourceType) {
 	publish.source = source;
-	publish.invisible = false;
+	publish.visible = "always";
 	// Screen capture rarely wants the microphone; the others do.
 	publish.muted = source === "screen";
 }
@@ -44,11 +44,11 @@ export function center(parent: Effect, publish: MoqPublish): HTMLElement {
 
 	parent.run((effect) => {
 		const source = effect.get(publish.controls.source);
-		const invisible = effect.get(publish.controls.invisible);
+		const hidden = effect.get(publish.controls.video.visible) === "never";
 
 		if (source === undefined) {
 			DOM.render(effect, container, sourcePicker(effect, publish));
-		} else if (invisible) {
+		} else if (hidden) {
 			DOM.render(effect, container, placeholder());
 		}
 	});

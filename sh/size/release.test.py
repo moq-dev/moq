@@ -13,7 +13,6 @@ def fixture(root, version):
         "go-lib-x86_64-unknown-linux-gnu/libmoq_ffi.so",
         "go-lib-x86_64-pc-windows-msvc/moq_ffi.lib",
         "default-lib-aarch64-linux-android/libmoq_ffi.so",
-        "dart-lib-x86_64-apple-ios/libmoq_ffi.dylib",
         f"libmoq-aarch64-unknown-linux-gnu/moq-{version}-aarch64-unknown-linux-gnu.tar.gz",
         f"moq-c-generated-x86_64-pc-windows-msvc/moq-c-{version}-x86_64-pc-windows-msvc.zip",
         f"moq-cli-x86_64-unknown-linux-gnu/moq-cli-v{version}-x86_64-unknown-linux-gnu.tar.gz",
@@ -42,7 +41,6 @@ class Release(unittest.TestCase):
             self.assertEqual(
                 sorted(sizes(a)),
                 [
-                    "release/dart-lib-x86_64-apple-ios/libmoq_ffi.dylib.deflated",
                     "release/default-lib-aarch64-linux-android/libmoq_ffi.so.deflated",
                     "release/go-lib-x86_64-pc-windows-msvc/moq_ffi.lib",
                     "release/go-lib-x86_64-unknown-linux-gnu/libmoq_ffi.a",

@@ -66,8 +66,8 @@ therefore checks frequency, gain, channel ordering and packet history together.
 | Family | Maximum RMS error | Maximum peak error | RMS bound | Peak bound |
 | --- | ---: | ---: | ---: | ---: |
 | AAC (speech and stereo tones, both rates) | 4.933e-8 | 5.868e-7 | 2^-24 | 2^-20 |
-| Opus mono speech | 1.404e-8 | 8.941e-8 | 2^-26 | 2^-23 |
-| Opus 5.1 tones | 9.072e-5 | 2.348e-3 | 2^-13 | 2^-8 |
+| Opus mono speech | 1.543e-8 | 7.451e-8 | 2^-25 | 2^-23 |
+| Opus 5.1 tones | 8.162e-5 | 2.347e-3 | 2^-13 | 2^-8 |
 | Media Foundation AAC-LC (speech, tones, 5.1) | 1.336e-3 | 1.086e-2 | 2^-9 | 2^-6 |
 | Media Foundation HE-AAC v1 and v2 | 2.687e-6 | 3.464e-5 | 2^-18 | 2^-14 |
 

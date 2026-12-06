@@ -4,12 +4,11 @@ import { ObjectDatagram } from "./ietf/datagram.ts";
 import * as Filter from "./ietf/filter.ts";
 import { GoAway } from "./ietf/goaway.ts";
 import * as Message from "./ietf/message.ts";
-import { decodeFetchObject, decodeGroupGap, Frame, Group, type GroupFlags } from "./ietf/object.ts";
+import { decodeFetchObject, decodeObjectProperties, Frame, Group, type GroupFlags } from "./ietf/object.ts";
 import { Parameters } from "./ietf/parameters.ts";
 import { PublishDone } from "./ietf/publish.ts";
 import { RequestError } from "./ietf/request.ts";
 import { Version } from "./ietf/version.ts";
-import { Fetch } from "./lite/fetch.ts";
 import { frameDecoder, Group as LiteGroup } from "./lite/group.ts";
 import * as LiteMessage from "./lite/message.ts";
 import { Probe } from "./lite/probe.ts";
@@ -140,7 +139,7 @@ for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Ver
 		// An End of Range's Object ID is any varint, since it can close out the rest of a group.
 		expect(decodeFetchObject(cursor(0x8c, 0, UNSAFE))).toMatchObject({ kind: "endOfRange", object: UNSAFE });
 		expect(() => decodeFetchObject(cursor(0, UNSAFE))).toThrow(RangeError);
-		expect(() => decodeGroupGap(cursor(0x0b, UNSAFE))).toThrow(RangeError);
+		expect(() => decodeObjectProperties(cursor(0x0b, UNSAFE))).toThrow(RangeError);
 	});
 }
 
@@ -161,23 +160,6 @@ for (const version of [Lite.DRAFT_06, Lite.DRAFT_07]) {
 			await expect(
 				SubscribeStart.decode(await framed(fields(version, 0, 1, 2, 0, UNSAFE)), version),
 			).rejects.toThrow(RangeError);
-		for (const index of [0, 1]) {
-			const body = await Writer.collect(version, async (w) => {
-				await w.string("room");
-				if (version === Lite.DRAFT_07) {
-					// No pinned identity: empty and unminted, and no node named.
-					await w.u53(0);
-					await w.bool(false);
-					await w.u62(0n);
-				}
-				await w.string("video");
-				await w.u8(0);
-				await w.u62(0n);
-				await w.u62(index === 0 ? UNSAFE : 0n);
-				await w.u62(index === 1 ? UNSAFE : 0n);
-			});
-			await expect(Fetch.decode(await framed(body), version)).rejects.toThrow(RangeError);
-		}
 		await expect(Probe.decode(await framed(fields(version, UNSAFE)), version)).rejects.toThrow(RangeError);
 		await expect(Probe.decode(await framed(fields(version, 0, UNSAFE)), version)).rejects.toThrow(RangeError);
 		await expect(TrackInfo.decode(await framed(fields(version, 0, 0, UNSAFE)), version)).rejects.toThrow(

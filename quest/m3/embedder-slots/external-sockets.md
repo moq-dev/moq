@@ -65,13 +65,20 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     `io_uring` workers.
 - **`moq-relay` (`rs/moq-relay/src/handoff.rs`, `rs/moq-relay/src/relay.rs`,
   `rs/moq-relay/src/config.rs`, `rs/moq-relay/src/runtime.rs`)**:
-  - Add an additive `#[non_exhaustive]` `Sockets` input struct (default empty)
-    with optional fields for `quic` (single `UdpSocket` or Linux worker
-    `Vec<UdpSocket>`), `cluster` (`UdpSocket`), `web_https` (`TcpListener`),
-    `web_http` (`TcpListener`), `tcp` (`TcpListener`), `unix` (`UnixListener`
-    on Unix), and `internal` (`TcpListener`), and
-    `Relay::load_with_sockets(config, sockets)` (leaving `Relay::load(config)`
-    and `runtime::Config::workers: Workers` unchanged and additive).
+  - Carry each pre-bound socket in an additive serde-skipped field beside its
+    listener's config, as `listen.cids` carries the generator: `quic` (single
+    `UdpSocket` or Linux worker `Vec<UdpSocket>`), `cluster` (`UdpSocket`),
+    `web_https` (`TcpListener`), `web_http` (`TcpListener`), `tcp`
+    (`TcpListener`), `unix` (`UnixListener` on Unix), and `internal`
+    (`TcpListener`), all read by the one `Relay::load(config)`, leaving
+    `runtime::Config::workers: Workers` unchanged. Decided 2026-12-01
+    (maintainer, /quest-import of
+    [#10152](https://github.com/moq-dev/moq/issues/10152)): ✅ serde-skipped
+    `Config` fields (rejected: a `Sockets` struct passed to
+    `Relay::load_with_sockets(config, sockets)`; see
+    [cid-generator](/quest/m3/embedder-slots/cid-generator.md)). Sockets are
+    not `Clone` while `listen::Config` is, so each field needs a cloneable
+    wrapper, such as a take-once handle; one left unconsumed still fails loud.
   - Unify socket sourcing inside `crate::handoff::Sockets` by adding an
     embedder-supplied source alongside the existing predecessor-handoff source,
     plus `Role::Cluster` and `Sockets::udp(role)` so single-socket QUIC and

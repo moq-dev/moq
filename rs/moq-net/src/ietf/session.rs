@@ -39,10 +39,11 @@ pub struct Config {
 	pub publish: Option<origin::Consumer>,
 	pub subscribe: Option<origin::Producer>,
 
-	/// The origin (hop) id to assign the peer when it declares none itself. See
-	/// `Client::with_peer_node`; a peer that negotiates the MoQ Cluster extension
-	/// declares its own, which wins.
-	pub peer_node: Option<Hop>,
+	/// The node id this end assigned the peer, which `Session::peer_node` reports: every
+	/// route the session lands is attributed to it, and it stands in for split horizon
+	/// when the peer declares none. See `Client::with_peer_node`; a peer that negotiates
+	/// the MoQ Cluster extension declares its own, which wins for split horizon.
+	pub peer_node: crate::NodeId,
 
 	/// What crossing this link costs. Declared in our SETUP (see
 	/// [`cluster::RELAY_COST`]) for the peer to charge, and charged locally on what the
@@ -261,7 +262,7 @@ struct Launch {
 	client: bool,
 	publish: Option<origin::Consumer>,
 	subscribe: Option<origin::Producer>,
-	peer_node: Option<Hop>,
+	peer_node: crate::NodeId,
 	cost: Option<u64>,
 	version: Version,
 	setup: SetupParams,
@@ -326,7 +327,6 @@ impl Launch {
 			crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 
 		let control = Control::new(client);
-		let solicit = setup.extensions.solicit;
 		// Send SETUP and retain its writer for the session's lifetime. Only a failure
 		// ends the session; the other halves report how it closed.
 		let send_setup = SendSetup::new(
@@ -373,21 +373,14 @@ impl Launch {
 			tasks,
 			goaway.going_away.clone(),
 		)
-		.with_auth(auth.clone())
-		.with_solicit(solicit);
+		.with_auth(auth.clone());
 
 		subscriber.announces = announces;
 
 		// When the peer's SETUP was pre-read (a gated server accept), monitor GOAWAY on
 		// that stream here; otherwise `Unis` does it when the SETUP arrives on the wire.
-		let goaway_recv = peer_setup_stream.map(|reader| {
-			ReadGoaways::new(
-				reader.with_stats(&stats).with_version(version),
-				version,
-				client,
-				goaway.clone(),
-			)
-		});
+		let goaway_recv = peer_setup_stream
+			.map(|reader| ReadGoaways::new(reader.with_stats(&stats).with_version(version), version, goaway.clone()));
 
 		let unis = Unis::new(
 			session.clone(),
@@ -1247,7 +1240,6 @@ impl UniServe {
 					self.step = UniStep::GoAway(ReadGoaways::new(
 						reader.with_version(version),
 						version,
-						self.uni.client,
 						self.uni.goaway.clone(),
 					));
 				}
@@ -1421,16 +1413,10 @@ impl Dispatch {
 					// PUBLISH_NAMESPACE decodes differently once the MoQ Cluster extension is
 					// negotiated, so dispatch waits for SETUP, which `Unis` reads independently.
 					let peer = ready!(subscriber.poll_peer(waiter));
-
-					// From the same slot, so this costs nothing extra: it decides whether an
-					// unsolicited advertisement is the peer ignoring our own SETUP (MoQ Solicit).
-					let declared = ready!(subscriber.poll_solicit(waiter));
-
 					let bidi = Bidi {
 						publisher: publisher.clone(),
 						subscriber: subscriber.clone(),
 						peer,
-						declared,
 						version: self.version,
 					};
 					self.state = DispatchState::Accepting(bidi);
@@ -1479,7 +1465,6 @@ struct Bidi {
 	publisher: Publisher,
 	subscriber: Subscriber,
 	peer: cluster::Peer,
-	declared: Option<bool>,
 	version: Version,
 }
 
@@ -1557,7 +1542,6 @@ impl BidiServe {
 			publisher,
 			subscriber,
 			peer,
-			declared,
 			version,
 		} = &mut self.bidi;
 		let version = *version;
@@ -1592,7 +1576,7 @@ impl BidiServe {
 			| ietf::TrackStatus::ID => BidiStep::Serve(publisher.handle_stream(id, data, stream)?),
 			// Subscriber handles: Publish, PublishNamespace
 			ietf::Publish::ID | ietf::PublishNamespace::ID => {
-				BidiStep::Serve(subscriber.handle_stream(id, data, stream, *peer, *declared)?)
+				BidiStep::Serve(subscriber.handle_stream(id, data, stream, *peer)?)
 			}
 			_ => {
 				tracing::warn!(id, "unexpected bidi stream type");
@@ -1661,18 +1645,16 @@ pub(super) fn control_stream_error(err: Error) -> Error {
 struct ReadGoaways<R: crate::transport::poll::RecvStream> {
 	reader: Reader<R, Version>,
 	version: Version,
-	client: bool,
 	goaway: crate::goaway::Protocol,
 	/// The type of the message whose body is arriving.
 	id: Option<u64>,
 }
 
 impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
-	fn new(reader: Reader<R, Version>, version: Version, client: bool, goaway: crate::goaway::Protocol) -> Self {
+	fn new(reader: Reader<R, Version>, version: Version, goaway: crate::goaway::Protocol) -> Self {
 		Self {
 			reader,
 			version,
-			client,
 			goaway,
 			id: None,
 		}
@@ -1685,7 +1667,10 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 
 	fn poll_read(&mut self, waiter: &kio::Waiter) -> Poll<Result<std::convert::Infallible, Error>> {
 		let version = self.version;
+		// A peer may send any number of GOAWAYs, so reading them must not hold the task.
+		let mut budget = kio::coop::Budget::new(32);
 		loop {
+			ready!(budget.poll_yield(waiter));
 			let id = match self.id {
 				Some(id) => id,
 				None => match ready!(self.reader.poll_varint_maybe(waiter))? {
@@ -1707,34 +1692,16 @@ impl<R: crate::transport::poll::RecvStream> ReadGoaways<R> {
 			self.reader
 				.stats()
 				.control(crate::stats::Message::Goaway, body.0.len() + 2, true);
-			tracing::info!(message = ?msg, "received GOAWAY");
 
-			// Draft-18 names the first of our own Request IDs it did not process: even for a
-			// client, odd for a server. The field is required here, on the control stream.
-			match msg.request_id {
-				None if version == Version::Draft18 => return Poll::Ready(Err(Error::ProtocolViolation)),
-				Some(request_id) if request_id.0 % 2 != u64::from(!self.client) => {
-					return Poll::Ready(Err(DecodeError::Session(
-						crate::ietf::error::session::INVALID_REQUEST_ID,
-					)
-					.into()));
-				}
-				_ => {}
+			// The first GOAWAY stands: a repeat only hurts the peer's own drain, so it is ignored.
+			if !self.goaway.going_away.is_set() {
+				tracing::info!(message = ?msg, "received GOAWAY");
+				let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
+				self.goaway.record(crate::goaway::Goaway {
+					uri: msg.new_session_uri.into_owned(),
+					timeout,
+				})?;
 			}
-
-			// Nothing may follow a GOAWAY on this stream, so bytes already here are a violation.
-			// Caught before the GOAWAY surfaces: the application acting on it can close the
-			// session first, without our code.
-			if let Poll::Ready(Ok(true)) = self.reader.poll_has_more(&kio::Waiter::noop()) {
-				return Poll::Ready(Err(Error::ProtocolViolation));
-			}
-
-			let timeout = (msg.timeout > 0).then(|| std::time::Duration::from_millis(msg.timeout));
-			// A second GOAWAY is a protocol violation the draft requires we close over.
-			self.goaway.record(crate::goaway::Goaway {
-				uri: msg.new_session_uri.into_owned(),
-				timeout,
-			})?;
 		}
 	}
 }
@@ -1831,7 +1798,7 @@ mod tests {
 				client: true,
 				publish: None,
 				subscribe: Some(origin),
-				peer_node: None,
+				peer_node: crate::NodeId::TEST_PEER,
 				cost: None,
 				version,
 				path: None,
@@ -1873,7 +1840,7 @@ mod tests {
 		);
 		let err = stop_on_error(&mut reader, Err(SessionError::ProtocolViolation.into())).unwrap_err();
 		assert_eq!(SessionError::from(&err), SessionError::ProtocolViolation);
-		assert!(stop_on_error(&mut reader, Err(Error::Unsupported)).is_ok());
+		assert!(stop_on_error(&mut reader, Err(Error::Stream(StreamError::NotSupported))).is_ok());
 		// A malformed property overflows too, but costs only its stream.
 		assert!(stop_on_error(&mut reader, Err(Error::Decode(DecodeError::BoundsExceeded))).is_ok());
 	}
@@ -1941,7 +1908,7 @@ mod tests {
 			client: true,
 			publish: None,
 			subscribe: Some(origin),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			version: VERSION,
 			path: None,
@@ -2007,7 +1974,7 @@ mod tests {
 			client: true,
 			publish: None,
 			subscribe: Some(scoped),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			version: Version::Draft18,
 			path: None,
@@ -2101,7 +2068,7 @@ mod tests {
 			client: true,
 			publish: None,
 			subscribe: Some(subscribe),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			version,
 			path: None,
@@ -2262,7 +2229,7 @@ mod tests {
 			client: true,
 			publish: Some(origin.consume()),
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			version: Version::Draft18,
 			path: None,
@@ -2357,7 +2324,7 @@ mod tests {
 			client: true,
 			publish: Some(origin.consume()),
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			version: Version::Draft18,
 			path: None,
@@ -2422,7 +2389,7 @@ mod tests {
 			client: true,
 			publish: None,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			version: VERSION,
 			path: None,
@@ -2505,7 +2472,7 @@ mod tests {
 			client: true,
 			publish: None,
 			subscribe: Some(origin),
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			version: VERSION,
 			path: None,
@@ -2552,7 +2519,7 @@ mod tests {
 			client: true,
 			publish: None,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			version,
 			path: None,
@@ -2669,7 +2636,7 @@ mod tests {
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(true),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup.clone(),
 			crate::Hop::new(1).unwrap(),
 			None,
@@ -2745,7 +2712,7 @@ mod tests {
 			crate::driver::Transport::new(local.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(true),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup.clone(),
 			crate::Hop::new(1).unwrap(),
 			None,
@@ -2795,7 +2762,7 @@ mod tests {
 			transport.clone(),
 			origin.consume(),
 			Control::new(true),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup.clone(),
 			VERSION,
 		);
@@ -2804,7 +2771,7 @@ mod tests {
 			transport.clone(),
 			origin,
 			Control::new(true),
-			None,
+			crate::NodeId::TEST_PEER,
 			peer_setup.clone(),
 			crate::Hop::new(1).unwrap(),
 			None,
@@ -2941,7 +2908,7 @@ mod tests {
 			client: true,
 			publish,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			version: Version::Draft18,
 			path: None,
@@ -3069,7 +3036,7 @@ mod tests {
 					client: false,
 					publish: None,
 					subscribe: None,
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					cost: None,
 					version,
 					path: None,
@@ -3141,7 +3108,7 @@ mod tests {
 					client: false,
 					publish: None,
 					subscribe: None,
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					cost: None,
 					version,
 					path: None,
@@ -3236,7 +3203,7 @@ mod tests {
 					client: false,
 					publish: Some(origin.consume()),
 					subscribe: None,
-					peer_node: None,
+					peer_node: crate::NodeId::TEST_PEER,
 					cost: None,
 					version,
 					path: None,
@@ -3354,10 +3321,10 @@ mod tests {
 		}
 	}
 
-	/// The SETUP stream carries one GOAWAY and nothing else: anything more, or a GOAWAY that
-	/// is malformed, closes the session as a PROTOCOL_VIOLATION. One GOAWAY leaves it up.
+	/// The SETUP stream carries GOAWAYs and nothing else: anything more, or a GOAWAY that is
+	/// malformed, closes the session as a PROTOCOL_VIOLATION. GOAWAYs leave it up.
 	#[kio::test]
-	async fn the_setup_stream_carries_at_most_one_goaway() {
+	async fn the_setup_stream_carries_only_goaways() {
 		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 			let request_id = (version == Version::Draft18).then_some(0);
 			let one = goaway(version, request_id);
@@ -3376,7 +3343,7 @@ mod tests {
 
 			for (after, expected, why) in [
 				(&one, None, "one GOAWAY"),
-				(&two, Some(SessionError::ProtocolViolation), "two GOAWAYs"),
+				(&two, None, "two GOAWAYs"),
 				(&unknown, Some(SessionError::ProtocolViolation), "an unknown message"),
 				(
 					&after_goaway,
@@ -3424,41 +3391,10 @@ mod tests {
 			let mut goaways = ReadGoaways::new(
 				Reader::new(crate::transport::boxed::RecvStream::new(recv), version),
 				version,
-				true,
 				protocol,
 			);
 			let err = control_stream_error(kio::wait(|waiter| goaways.poll(waiter)).await);
 			assert_eq!(SessionError::from(&err), SessionError::ProtocolViolation, "{version:?}");
-		}
-	}
-
-	/// A second GOAWAY arriving with the first closes the session before the first surfaces,
-	/// so an application leaving over it cannot close first, without our code.
-	#[kio::test]
-	async fn a_goaway_with_more_behind_it_never_surfaces() {
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-			let request_id = (version == Version::Draft18).then_some(0);
-			let two = [goaway(version, request_id), goaway(version, request_id)].concat();
-			let session = crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_unis(vec![two]);
-			let stream = kio::wait(|waiter| session.poll_accept_uni(waiter)).await.unwrap();
-			let (handle, protocol) = crate::goaway::Handle::new(false);
-
-			let mut goaways = ReadGoaways::new(
-				Reader::new(crate::transport::boxed::RecvStream::new(stream), version),
-				version,
-				true,
-				protocol,
-			);
-			// A second GOAWAY is fatal.
-			let err = kio::wait(|waiter| goaways.poll(waiter)).await;
-			assert_eq!(SessionError::from(&err), SessionError::ProtocolViolation, "{version:?}");
-			assert!(
-				!matches!(
-					handle.consumer().poll(&kio::Waiter::noop()),
-					std::task::Poll::Ready(Ok(_))
-				),
-				"{version:?}: the first GOAWAY surfaced"
-			);
 		}
 	}
 
@@ -3480,7 +3416,7 @@ mod tests {
 			client: true,
 			publish: None,
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			version: VERSION,
 			path: None,
@@ -3512,27 +3448,6 @@ mod tests {
 			"reset before the close: {before:?}"
 		);
 		assert!(before.stops.is_empty(), "STOP_SENDING before the close: {before:?}");
-	}
-
-	/// A draft-18 GOAWAY names one of the receiver's own Request IDs, so one with the sender's
-	/// parity closes the session with INVALID_REQUEST_ID rather than redirecting it, and one
-	/// without a Request ID closes it as a PROTOCOL_VIOLATION.
-	#[kio::test]
-	async fn a_draft18_goaway_request_id_has_the_receivers_parity() {
-		const VERSION: Version = Version::Draft18;
-		// The loop runs as a client, whose Request IDs are even.
-		for (request_id, expected) in [
-			(Some(0), None),
-			(Some(4), None),
-			(Some(1), Some(crate::ietf::error::session::INVALID_REQUEST_ID)),
-			(Some(5), Some(crate::ietf::error::session::INVALID_REQUEST_ID)),
-			// Required on the control stream.
-			(None, Some(SessionError::ProtocolViolation)),
-		] {
-			let stream = setup_stream(VERSION, ietf::Parameters::default(), &goaway(VERSION, request_id));
-			let closed = client_reads_setup_stream(VERSION, stream, false).await;
-			assert_eq!(closed, expected, "Request ID {request_id:?}");
-		}
 	}
 
 	/// Draft-18 GOAWAY names the first peer ID past every one used, preserving the peer's
@@ -3592,7 +3507,7 @@ mod tests {
 			client,
 			publish: Some(origin.consume()),
 			subscribe: None,
-			peer_node: None,
+			peer_node: crate::NodeId::TEST_PEER,
 			cost: None,
 			version,
 			path: None,
@@ -3709,14 +3624,12 @@ mod tests {
 		[frame(version, ietf::SubscribeNamespace::ID, &body), after.to_vec()].concat()
 	}
 
-	/// A request stream may carry one GOAWAY, migrating that request alone: it leaves the
-	/// session up, even on two streams at once. A second on one stream, or an unknown
-	/// message, closes the session as a PROTOCOL_VIOLATION.
+	/// A request stream GOAWAY migrating that request alone leaves the session up, even on two
+	/// streams at once. An unknown message closes the session as a PROTOCOL_VIOLATION.
 	#[kio::test]
-	async fn a_request_stream_carries_at_most_one_goaway() {
+	async fn a_request_stream_goaway_leaves_the_session_up() {
 		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
 			let one = goaway(version, None);
-			let two = [one.clone(), one.clone()].concat();
 
 			let distinct = vec![
 				subscribe_namespace_then(version, 1, &one),
@@ -3727,43 +3640,9 @@ mod tests {
 				"{version:?}: a GOAWAY on each of two streams"
 			);
 
-			let mut malformed = vec![(two, "two GOAWAYs"), (frame(version, 0x7e, &[]), "an unknown message")];
-			// Draft-18's Request ID belongs on the control stream only.
-			if version == Version::Draft18 {
-				malformed.push((goaway(version, Some(0)), "a GOAWAY with a Request ID"));
-			}
-			for (after, why) in malformed {
-				let closed = serve_bidis(version, true, vec![subscribe_namespace_then(version, 1, &after)]).await;
-				assert_eq!(closed, Some(SessionError::ProtocolViolation), "{version:?}: {why}");
-			}
-		}
-	}
-
-	/// Only a server may name a new session in a request stream GOAWAY: a client that does
-	/// closes the session as a PROTOCOL_VIOLATION.
-	#[kio::test]
-	async fn a_request_stream_goaway_redirects_only_from_a_server() {
-		for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {
-			let mut body = Vec::new();
-			ietf::GoAway {
-				new_session_uri: "https://example.com/moq".into(),
-				timeout: 0,
-				request_id: None,
-			}
-			.encode_msg(&mut crate::coding::Encoder::new(&mut body, version.into()), version)
-			.unwrap();
-			let redirect = frame(version, ietf::GoAway::ID, &body);
-
-			// A server's Request IDs are odd and a client's even.
-			for (client, request_id, expected) in [(true, 1, None), (false, 0, Some(SessionError::ProtocolViolation))] {
-				let closed = serve_bidis(
-					version,
-					client,
-					vec![subscribe_namespace_then(version, request_id, &redirect)],
-				)
-				.await;
-				assert_eq!(closed, expected, "{version:?}: served as client={client}");
-			}
+			let unknown = frame(version, 0x7e, &[]);
+			let closed = serve_bidis(version, true, vec![subscribe_namespace_then(version, 1, &unknown)]).await;
+			assert_eq!(closed, Some(SessionError::ProtocolViolation), "{version:?}");
 		}
 	}
 }

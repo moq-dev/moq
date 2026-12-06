@@ -11,15 +11,14 @@
 
 #![cfg(feature = "quic")]
 
-use crate::support;
+use crate::support::{self, within, worker};
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::Duration;
 
-use moq_uring::{Config, Error, Worker, quic, udp};
+use moq_uring::{quic, udp};
 
 const ALPN: &str = "moq-uring-mtu";
 /// The UDP payload every QUIC path must carry, and kuic's floor.
@@ -31,17 +30,6 @@ const IPV6_MIN: usize = 1232;
 const ETHERNET: usize = 1472;
 /// Enough data for full GSO trains.
 const PAYLOAD: usize = 1 << 20;
-
-fn worker() -> Option<Worker> {
-	match Worker::new(Config::default()) {
-		Ok(worker) => Some(worker),
-		Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-			eprintln!("skipping io_uring MTU test: {reason}");
-			None
-		}
-		Err(err) => panic!("worker setup failed: {err}"),
-	}
-}
 
 /// What one direction of a [`Path`] forwarded.
 #[derive(Default)]
@@ -65,7 +53,7 @@ impl Seen {
 /// larger than its MTU, which can change mid-connection.
 struct Path {
 	addr: SocketAddr,
-	mtu: Arc<AtomicUsize>,
+	mtu: Arc<[AtomicUsize; 2]>,
 	/// Toward the server, then back toward the client.
 	seen: Arc<[Seen; 2]>,
 	stop: Arc<AtomicBool>,
@@ -86,7 +74,7 @@ impl Path {
 		let front = Arc::new(front);
 		let back = Arc::new(back);
 		let client: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
-		let mtu = Arc::new(AtomicUsize::new(mtu));
+		let mtu = Arc::new([AtomicUsize::new(mtu), AtomicUsize::new(mtu)]);
 		let seen: Arc<[Seen; 2]> = Arc::default();
 		let stop = Arc::new(AtomicBool::new(false));
 
@@ -106,7 +94,7 @@ impl Path {
 						continue;
 					};
 					*client.lock().unwrap() = Some(from);
-					if len <= mtu.load(Ordering::Relaxed) && back.send(&buf[..len]).is_ok() {
+					if len <= mtu[0].load(Ordering::Relaxed) && back.send(&buf[..len]).is_ok() {
 						seen[0].forwarded(len);
 					}
 				}
@@ -123,7 +111,7 @@ impl Path {
 					let Some(to) = *client.lock().unwrap() else {
 						continue;
 					};
-					if len <= mtu.load(Ordering::Relaxed) && front.send_to(&buf[..len], to).is_ok() {
+					if len <= mtu[1].load(Ordering::Relaxed) && front.send_to(&buf[..len], to).is_ok() {
 						seen[1].forwarded(len);
 					}
 				}
@@ -140,7 +128,9 @@ impl Path {
 	}
 
 	fn set_mtu(&self, mtu: usize) {
-		self.mtu.store(mtu, Ordering::Relaxed);
+		for direction in self.mtu.iter() {
+			direction.store(mtu, Ordering::Relaxed);
+		}
 	}
 
 	/// The largest datagram forwarded either way.
@@ -165,21 +155,6 @@ impl Drop for Path {
 			let _ = thread.join();
 		}
 	}
-}
-
-/// Await `future`, failing loudly rather than hanging if it never resolves.
-async fn within<T>(handle: &moq_uring::Handle, what: &str, future: impl Future<Output = T>) -> T {
-	let mut deadline = moq_uring::Timer::after(handle, Duration::from_secs(10));
-	let mut future = std::pin::pin!(future);
-	kio::wait(|waiter| {
-		let mut cx = waiter.context();
-		if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-			return Poll::Ready(Some(value));
-		}
-		deadline.poll(waiter).map(|()| None)
-	})
-	.await
-	.unwrap_or_else(|| panic!("timed out waiting for {what}"))
 }
 
 /// A server endpoint and a dial-only client, both running `transport`, with
@@ -250,7 +225,7 @@ async fn transfer(handle: &moq_uring::Handle, from: &mut quic::Connection, to: &
 /// connects and carries data.
 #[test]
 fn a_path_at_the_ipv6_minimum_connects() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
 	let (server, client, dial, path) = endpoints(&handle, &quic::transport::Config::default(), IPV6_MIN);
 	let remote = path.addr;
@@ -269,7 +244,7 @@ fn a_path_at_the_ipv6_minimum_connects() {
 /// path would carry.
 #[test]
 fn discovery_stays_off_by_default() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
 	let (server, client, dial, path) = endpoints(&handle, &quic::transport::Config::default(), ETHERNET);
 	let remote = path.addr;
@@ -304,7 +279,7 @@ async fn discover(handle: &moq_uring::Handle, from: &mut quic::Connection, to: &
 /// trains keep batching at the larger size.
 #[test]
 fn discovery_finds_a_larger_mtu() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
 	let mut transport = quic::transport::Config::default();
 	transport.mtu_discovery = true;
@@ -345,7 +320,7 @@ fn discovery_finds_a_larger_mtu() {
 /// the connection falls back to the floor instead of stalling.
 #[test]
 fn a_shrinking_path_falls_back_to_the_floor() {
-	let Some(mut worker) = worker() else { return };
+	let Some(mut worker) = worker("MTU") else { return };
 	let handle = worker.handle();
 	let mut transport = quic::transport::Config::default();
 	transport.mtu_discovery = true;
@@ -362,4 +337,42 @@ fn a_shrinking_path_falls_back_to_the_floor() {
 			transfer(&handle, &mut accepted, &mut dialed, PAYLOAD).await;
 		})
 		.expect("worker");
+}
+
+#[test]
+fn fin_lease_survives_a_later_reset() {
+	use bytes::{Buf, Bytes};
+
+	let Some(mut worker) = worker("MTU") else { return };
+	let handle = worker.handle();
+	let (server, client, dial, path) = endpoints(&handle, &Default::default(), ETHERNET);
+	worker
+		.block_on(async move {
+			let (client, server) = connect(&handle, &server, &client, &dial, path.addr).await;
+			// Hold back ACKs until the reset has been queued on the sender.
+			path.mtu[1].store(0, Ordering::Relaxed);
+			let mut send = client.open_uni(Default::default()).await.unwrap();
+			send.write_all(Bytes::from_static(b"abc")).await.unwrap();
+			let fin = send.finish();
+			let mut recv = server.accept_uni().await.unwrap();
+			let mut lease = recv.lease(4).await.unwrap();
+			assert!(lease.is_fin());
+			fin.reset(7u32.into());
+			path.set_mtu(ETHERNET);
+			client
+				.open_uni(Default::default())
+				.await
+				.unwrap()
+				.finish()
+				.await
+				.unwrap();
+			assert!(server.stats().frame_rx.reset_stream > 0);
+			assert_eq!(lease.copy_to_bytes(1), &b"a"[..]);
+			lease.release();
+			assert!(recv.poll_received_reset(&kio::Waiter::noop()).is_pending());
+			assert_eq!(recv.read_chunk(3).await.unwrap().unwrap(), &b"bc"[..]);
+			assert!(recv.read_chunk(1).await.unwrap().is_none());
+			assert_eq!(recv.received_reset().await.unwrap(), None);
+		})
+		.unwrap();
 }

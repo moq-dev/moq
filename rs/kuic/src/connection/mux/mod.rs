@@ -18,8 +18,8 @@ use bytes::{Buf, Bytes, BytesMut};
 use tracing::{debug, trace};
 
 use super::{
-	Error as ConnectionError, KeepAlive, KeepAliveError, ThinRetransmits,
-	datagrams::DatagramState,
+	Error as ConnectionError, ThinRetransmits,
+	datagram::{self, DatagramState},
 	spaces::Retransmits,
 	stats::FrameStats,
 	streams::{Streams, StreamsState, recv, send},
@@ -200,7 +200,7 @@ impl Connection {
 			config.stream_receive_window(),
 		);
 		streams.set_ordered();
-		let timer = Timer::new(config.handshake_timeout, now);
+		let timer = Timer::new(config.handshake_timeout, config.limits.ping_interval, now);
 		Self {
 			side,
 			config,
@@ -445,28 +445,14 @@ impl Connection {
 		self.observe_credit(now);
 	}
 
-	/// Start `keep_alive` at `now`, replacing any running, measured from the last record received
-	///
-	/// A QX_PING goes out every half of `soft` while the peer stays unheard, the peer turns stale
-	/// once all of `soft` passes (see [`Self::poll_stale`]), at once if it already has, and the
-	/// connection closes as [`ConnectionError::TimedOut`] once `hard` does. Errors, changing
-	/// nothing, on draft-00, which has no QX_PING, or a `hard` longer than the negotiated idle
-	/// timeout.
-	pub fn set_keep_alive(&mut self, now: Instant, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
-		if !self.config.version.uses_records() {
-			return Err(KeepAliveError::Unsupported);
-		}
-		let old = self.timer.set_keep_alive(keep_alive, now)?;
-		let stale = self.timer.is_stale();
-		if old.map_or(stale, |old| old.is_stale() != stale) {
-			self.streams.waits.wake_stale();
-		}
-		// The driver reads the new deadline when it next polls.
-		self.streams.waits.wake_transmit();
-		Ok(())
+	/// Whether the connection can probe a quiet peer: on the drafts that carry QX_PING (01 and
+	/// later). With neither side's idle timeout nor a configured PING interval it never does, and
+	/// the peer stays live; the session is silent only with [`Config::rtt_interval`] off too.
+	pub fn probes(&self) -> bool {
+		self.config.version.uses_records()
 	}
 
-	/// Whether a [`KeepAlive`] found the peer unheard for its `soft` limit
+	/// Whether the peer went unheard for twice the probe interval
 	pub fn is_stale(&self) -> bool {
 		self.timer.is_stale()
 	}
@@ -519,8 +505,9 @@ impl Connection {
 
 	/// The most receive credit one stream may hold: the largest per-stream window ever in force,
 	/// since credit already granted outlives a shrink; see [`Limits::stream_receive_window`]
-	pub fn stream_receive_window(&self) -> u64 {
-		self.streams.peak_stream_receive_window()
+	pub fn stream_receive_window(&self) -> std::num::NonZeroU64 {
+		std::num::NonZeroU64::new(self.streams.peak_stream_receive_window())
+			.expect("stream receive windows are non-zero limits")
 	}
 
 	/// Whether [`send::Stream::reset_at`] still delivers its prefix to the peer's reader: the peer
@@ -568,7 +555,10 @@ impl Connection {
 			// A lower limit can make a credit update once deemed insignificant significant.
 			self.streams.queue_max_stream_id(&mut self.pending);
 		}
-		// MAX_DATA or MAX_STREAMS may be due.
+		if let Some(interval) = limits.ping_interval {
+			self.timer.set_ping_interval(interval);
+		}
+		// MAX_DATA or MAX_STREAMS may be due, and a new PING interval moves the timer's deadline.
 		self.streams.waits.wake_transmit();
 		Ok(())
 	}
@@ -697,16 +687,15 @@ impl Connection {
 
 		// Stream data and datagrams last, so a STREAM frame without a Length field runs to the
 		// end of the record
-		let written = self.streams.write_frames(buf, 0..budget, self.config.send_fairness);
+		let mut streams = frame::StreamMetaVec::new();
+		self.streams
+			.write_frames(buf, 0..budget, self.config.send_fairness, &mut streams);
 
 		if buf.is_empty() {
 			return None;
 		}
 		self.timer.on_send(now);
-		Some(Sent {
-			streams: written.streams,
-			resets,
-		})
+		Some(Sent { streams, resets })
 	}
 
 	/// Queue a draft-00 batch one frame per message, each STREAM frame with its Length field, the
@@ -1002,7 +991,8 @@ impl Connection {
 			),
 			false => None,
 		};
-		self.timer.established(idle, self.config.rtt_interval, now);
+		let probing = self.config.version.uses_records();
+		self.timer.established(idle, self.config.rtt_interval, probing, now);
 		self.peer = Some(peer);
 		self.streams.waits.connected();
 		Ok(())
@@ -1045,24 +1035,24 @@ impl Datagrams<'_> {
 	///
 	/// Sending never blocks: while queued datagrams overflow
 	/// [`Config::datagram_send_buffer_size`], the oldest of the lowest-priority group is
-	/// dropped. Fails with [`send::Error::ConnectionLost`] once the connection ended, even
+	/// dropped. Fails with [`datagram::Error::ConnectionLost`] once the connection ended, even
 	/// while its close is still being written.
 	///
 	/// # Panics
 	/// - when `options.group` was opened on another connection
-	pub fn send(&mut self, data: impl Buf, options: send::Options<'_>) -> Result<(), send::Error> {
+	pub fn send(&mut self, data: impl Buf, options: send::Options<'_>) -> Result<(), datagram::Error> {
 		if self.conn.is_closed() {
-			return Err(send::Error::ConnectionLost);
+			return Err(datagram::Error::ConnectionLost);
 		}
 		if self.conn.config.max_datagram_frame_size.is_none() {
-			return Err(send::Error::Unsupported);
+			return Err(datagram::Error::Unsupported);
 		}
-		let max = self.max_size().ok_or(send::Error::Unsupported)?;
+		let max = self.max_size().ok_or(datagram::Error::Unsupported)?;
 		let budget = self.conn.config.datagram_send_buffer_size;
 		// Checked before taking the payload, which copies whatever is not already `Bytes`.
 		let len = data.remaining();
 		if len > max || OutgoingDatagram::frame_size(len) > budget {
-			return Err(send::Error::TooLarge);
+			return Err(datagram::Error::TooLarge);
 		}
 		let datagram = OutgoingDatagram::new(data);
 		if !self.conn.streams.queue_datagram(datagram, options, budget) {
@@ -1080,15 +1070,15 @@ impl Datagrams<'_> {
 		Datagram::max_payload(frame).map(|payload| payload as usize)
 	}
 
-	/// Receive the next datagram
-	pub fn recv(&mut self) -> Option<Bytes> {
+	/// Receive the next datagram, if one arrived
+	pub(crate) fn recv(&mut self) -> Option<Bytes> {
 		self.conn.datagrams.recv()
 	}
 
-	/// [`Self::recv`], or wait for a datagram to arrive
+	/// Receive the next datagram, or wait for one to arrive
 	///
 	/// Datagrams that arrived stay receivable after the connection ends, and only then does
-	/// this fail.
+	/// this fail. Use `&kio::Waiter::noop()` to poll without waiting.
 	pub fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Bytes, ConnectionError>> {
 		if let Some(datagram) = self.recv() {
 			return Poll::Ready(Ok(datagram));

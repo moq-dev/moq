@@ -82,10 +82,8 @@ impl Ask {
 				.as_array()
 				.expect("ranges")
 				.iter()
-				.map(|range| Range {
-					start: start(range),
-					end: range.get("end").map(|end| end.as_u64().expect("a time")),
-					..Default::default()
+				.map(|range| {
+					Range::from(start(range)).with_end(range.get("end").map(|end| end.as_u64().expect("a time")))
 				})
 				.collect(),
 			None => vec![Range::ALL],
@@ -177,7 +175,7 @@ fn produce_origin(hop: u64, pool: Option<cache::Pool>) -> origin::Producer {
 
 /// Have `to` pull what `from` publishes over lite-07, priced at `cost` when given.
 async fn link(from: &origin::Producer, to: &origin::Producer, cost: Option<u64>) -> MockPair {
-	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07".parse::<Version>().unwrap());
 	options.server_publish = Some(from.consume());
 	options.client_subscribe = Some(to.clone());
 	options.cost = cost;
@@ -649,19 +647,11 @@ async fn chain_serves_a_placed_range_before_older_history() {
 		.expect("the case is in the table");
 	let source = Source::new();
 	source.write(&case);
-	let held = Range {
-		start: Start::Time(5000),
-		end: Some(6000),
-		..Default::default()
-	};
+	let held = Range::from(Start::Time(5000)).with_end(6000);
 	let chain = Chain::new(&source, &[Ask { ranges: vec![held] }]).await;
 
 	chain.upstream.client_transport.set_latency(UPSTREAM);
-	let older = Range {
-		start: Start::Time(1000),
-		end: Some(2000),
-		..Default::default()
-	};
+	let older = Range::from(Start::Time(1000)).with_end(2000);
 	let read = Ask {
 		ranges: vec![older, held],
 	};
