@@ -229,6 +229,15 @@ impl Tokens {
 		// A session that closed before this bound it has its answer already.
 		state.record();
 	}
+
+	/// The peer refused the latest [`commit`](Self::commit)ted dial with `err` before it built a
+	/// session, such as with HTTP 401, which answers the connection credential it carried.
+	#[cfg(feature = "async")]
+	pub(crate) fn refused(&self, err: Error) {
+		let mut state = self.handle.state.lock();
+		state.configured.as_mut().expect("built by Tokens::new").session = Some(Connected::Refused(err));
+		state.record();
+	}
 }
 
 /// The configured tokens a [`Tokens`] presents, kept on its handle's state so each verdict
@@ -243,7 +252,7 @@ pub(super) struct Configured {
 	held: Vec<(Token, u64)>,
 	/// Tokens a change replaced, kept presented until every held token has its answer.
 	retiring: Vec<(Token, u64)>,
-	/// The latest dial's session, once it connected.
+	/// The latest dial's session, once it connected or the peer refused it.
 	session: Option<Connected>,
 	/// The latest verdict that session gave the connection credential, kept past its drop.
 	kept: Option<Result<()>>,
@@ -262,6 +271,8 @@ enum Connected {
 	Accepted { link: u64 },
 	/// Its own AUTH stream on that session.
 	Slot { link: u64, id: u64 },
+	/// The peer refused the dial before any session, such as with HTTP 401.
+	Refused(Error),
 }
 
 impl Configured {
@@ -278,6 +289,7 @@ impl Configured {
 	fn credential(&self, state: &State) -> Option<Result<()>> {
 		let (link, id) = match self.session.as_ref()? {
 			Connected::Slot { link, id } => (link, id),
+			Connected::Refused(err) => return Some(Err(err.clone())),
 			Connected::Accepted { link } => {
 				let link = state.links.get(link)?;
 				let awaiting = link.acceptance == super::Acceptance::Awaiting;
@@ -544,8 +556,10 @@ pub struct TokenStatus {
 	/// once it ends: the refusal or revocation as [`Error::Session`],
 	/// [`StreamError::NotSupported`](crate::StreamError::NotSupported) when the session cannot
 	/// carry it in band, the close of a session that never answered the connection credential
-	/// it carried, or the handle's end for a token held in band. A dial that fails before it
-	/// yields a session answers nothing here: [`answered`](Tokens::answered) reports it.
+	/// it carried, the peer refusing a dial before any session (such as with HTTP 401) for the
+	/// connection credential that dial carried, or the handle's end for a token held in band.
+	/// Any other dial that fails before it yields a session answers nothing here:
+	/// [`answered`](Tokens::answered) reports it.
 	pub verdict: Option<Result<()>>,
 	/// Its own grant on the live session: `None` until the peer grants it in band, while no
 	/// session is live, and once it ends.

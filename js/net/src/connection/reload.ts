@@ -18,6 +18,7 @@ import {
 	normalizeVersions,
 	Reached,
 	reachable,
+	refusedCredential,
 	type WebSocketProps,
 	type WebTransportProps,
 } from "./connect.ts";
@@ -691,6 +692,9 @@ export class Reload {
 					} catch (err) {
 						this.#setDialing(false);
 						redirectFailed = this.#redirect.peek() !== undefined;
+						// The peer refused the credential this dial carried, which answers it.
+						const refused = refusedCredential(err);
+						if (refused !== undefined) this.#verdict.refused(refused, error(err));
 						throw err;
 					}
 

@@ -290,3 +290,42 @@ async fn each_configured_token_reports_its_own_verdict() {
 	let primary = tokens.watch(&"primary".parse().unwrap()).peek();
 	assert!(matches!(primary.verdict, Some(Ok(()))), "{primary:?}");
 }
+
+/// A dial the relay refuses for auth before any session, here with HTTP 401 to the WebSocket
+/// upgrade, answers the connection credential it carried, as the tokens' answer does.
+#[tokio::test]
+async fn a_dial_refused_before_any_session_answers_its_credential() {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	tokio::spawn(async move {
+		while let Ok((mut stream, _)) = listener.accept().await {
+			let mut buf = [0; 1024];
+			let _ = stream.read(&mut buf).await;
+			let _ = stream
+				.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				.await;
+		}
+	});
+
+	let mut config = config("moq-lite-07", &["old"]);
+	config.config.websocket.delay = Some(Duration::ZERO.into());
+	let client = config.init(Default::default()).expect("failed to init client");
+	let connection = client.connect(format!("ws://{addr}/").parse::<url::Url>().unwrap());
+	let tokens = connection.tokens();
+
+	let unauthorized = |err: &moq_net::Error| matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
+	let old = status(&tokens, "old", |status| status.verdict.is_some()).await;
+	assert!(matches!(&old.verdict, Some(Err(err)) if unauthorized(err)), "{old:?}");
+	assert_eq!(old.grant, None);
+	let answer = kio::clock::timeout(Duration::from_secs(10), tokens.answered())
+		.await
+		.expect("the refusal never answered the tokens")
+		.expect_err("the refused credential was answered");
+	assert!(unauthorized(&answer), "{answer:?}");
+	kio::clock::timeout(Duration::from_secs(10), connection)
+		.await
+		.expect("the refusal was redialed")
+		.expect_err("the refusal ended the connection cleanly");
+}

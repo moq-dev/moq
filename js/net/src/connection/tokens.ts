@@ -98,9 +98,10 @@ export interface TokenStatus {
 	 * The peer's latest verdict: undefined while it has none, such as before the first dial,
 	 * `null` once granted, in band or as the connection credential a dial carried, and an error
 	 * once it ends: the refusal or revocation, `Unsupported` when the session cannot carry it in
-	 * band, the close of a session that never answered the connection credential it carried, or
-	 * the handle's end for a token held in band. A dial that fails before it yields a session
-	 * answers nothing here: `answered()` reports it.
+	 * band, the close of a session that never answered the connection credential it carried, the
+	 * peer refusing a dial before any session (a typed `Unauthorized` close) for the connection
+	 * credential that dial carried, or the handle's end for a token held in band. Any other dial
+	 * that fails before it yields a session answers nothing here: `answered()` reports it.
 	 */
 	readonly verdict: Error | null | undefined;
 	/** Its own grant on the live session: undefined until the peer grants it in band, while no session is live, and once it ends. */
@@ -314,9 +315,11 @@ export class Verdict {
 	#fresh: string[];
 	// The first verdict on the latest set: null once granted.
 	#latched?: { outcome: Error | null };
-	// The connection credential the latest dial presented, once it connected.
+	// The connection credential the latest dial presented, once it connected or the peer refused it.
 	#dialed?: string;
 	#connected?: Connected;
+	// The peer's refusal of the latest dial before any session, which answers its connection credential.
+	#refused?: Error;
 	#held?: Held;
 	// Why the loop ended, which answers a set no session will.
 	#closed?: Error;
@@ -361,7 +364,17 @@ export class Verdict {
 		this.#gaveUp = undefined;
 		this.#dialed = undefined;
 		this.#connected = undefined;
+		this.#refused = undefined;
 		this.#release();
+		this.#notify();
+	}
+
+	/** The peer refused the latest dial with `err` before any session, which answers the connection credential `connection` it carried. */
+	refused(connection: string, err: Error): void {
+		this.#sync();
+		this.#record();
+		this.#dialed = connection;
+		this.#refused = err;
 		this.#notify();
 	}
 
@@ -462,7 +475,7 @@ export class Verdict {
 	/** The peer's verdict on the connection credential: `null` once accepted, undefined while it has none or no session is live. */
 	#credential(): Error | null | undefined {
 		const connected = this.#connected;
-		if (!connected) return undefined;
+		if (!connected) return this.#refused;
 		// A session closed before the peer answered is cut off: its close is the answer.
 		const own = connected.credential.peek();
 		return own !== undefined ? own : connected.closed;

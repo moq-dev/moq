@@ -363,10 +363,16 @@ test("a first dial the peer refuses answers with its failure", async () => {
 		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
 		return pair.client;
 	} as unknown as typeof WebTransport;
-	const reload = loop(["moq-lite-06"], new Signal<readonly string[]>(["old"]));
+	const reload = loop(["moq-lite-06"], new Signal<readonly string[]>(["old", "extra"]));
 	try {
 		const err = await clock.drive(refusal(reload.answered()));
 		expect(err?.code).toBe(SessionCode.Unauthorized);
+		// The refusal answers the connection credential that dial carried, and nothing else.
+		const old = reload.watch("old").peek();
+		expect(old.verdict).toBeInstanceOf(SessionError);
+		expect((old.verdict as SessionError).code).toBe(SessionCode.Unauthorized);
+		expect(old.grant).toBeUndefined();
+		expect(reload.watch("extra").peek().verdict).toBeUndefined();
 	} finally {
 		reload.close();
 		globalThis.WebTransport = original;
