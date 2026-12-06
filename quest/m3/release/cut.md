@@ -461,7 +461,7 @@ Decided 2026-12-06 (maintainer, answering the cut's asks):
 - ✅ The agent edits the `release` ruleset (24392632) itself, right before the cut PR queues, so `release` keeps `Check` and `Release gate` until then: require `Merge queue / CI` (GitHub Actions) in their place, and add a merge queue rule (merge method `merge`, one entry at a time, 240-minute check timeout).
 - ✅ The agent opens and lands the kixel-ai/dotfiles PR enabling the `moq-release` queue watcher once the `release` merge queue exists.
 - ✅ The agent lands the release-to-main merge with `--admin` as a merge commit, as part of "just release it" (done in [moq-dev/moq#10805](https://github.com/moq-dev/moq/pull/10805)).
-- npm trusted publishing stays with the maintainer: `bws` holds no npm token and npm needs an interactive login. It must happen within 48 hours before `release-js.yml` publishes, and does not hold the cut before then.
+- npm trusted publishing stays with the maintainer: `bws` holds no npm token and npm needs an interactive login. Done 2026-12-06 about 17:52Z: `@moq/obs` 0.0.0 published as a placeholder, the stale publishers of `@moq/clock` and `@moq/libav` revoked, and fresh ones (`release-js.yml`, moq-dev/moq, environment `npm`, publish and stage publish) created for all three, so `release-js.yml` must publish before about 2026-12-08 17:00Z.
 
 ## Closes
 
