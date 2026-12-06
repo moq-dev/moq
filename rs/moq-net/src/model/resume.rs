@@ -3848,7 +3848,7 @@ impl Reader {
 			// No front is left to replace the copy: the track ends as it does, or unroutable
 			// when no route served it. A connection ending retains its session error.
 			Some(None) => match serving.map(&done) {
-				None => return Some(Poll::Ready(Err(Error::Unroutable))),
+				None => return Some(Poll::Ready(Err(Error::Stream(StreamError::Unroutable)))),
 				Some(Some(Ok(()))) => return Some(Poll::Ready(Ok(None))),
 				Some(Some(Err(err))) => return Some(Poll::Ready(Err(err))),
 				Some(None) => {}
@@ -3902,7 +3902,7 @@ impl Reader {
 					_ => {}
 				}
 			} else if concluded.is_some() {
-				return Poll::Ready(Err(Error::Unroutable));
+				return Poll::Ready(Err(Error::Stream(StreamError::Unroutable)));
 			}
 			if !self.poll_moved(concluded.is_some(), waiter) {
 				return Poll::Pending;
@@ -5547,24 +5547,24 @@ mod test {
 			let waiter = kio::Waiter::new(wake.clone().into());
 			assert!(reading.poll_read_frame(&waiter).is_pending());
 			wake.0.store(false, std::sync::atomic::Ordering::Relaxed);
-			source.abort(Error::GroupTooLarge).unwrap();
+			source.abort(Error::Stream(StreamError::GroupTooLarge)).unwrap();
 			assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed), "routed={routed}");
 			let result = reading.poll_read_frame(&waiter);
 			assert!(
-				matches!(result, Poll::Ready(Err(Error::GroupTooLarge))),
+				matches!(result, Poll::Ready(Err(Error::Stream(StreamError::GroupTooLarge)))),
 				"routed={routed}: {result:?}"
 			);
 			assert_eq!(read(&mut finished), Some(b"history".to_vec()));
 			assert_eq!(read(&mut finished), None);
 			assert!(matches!(
 				sub.poll_finished(&waiter),
-				Poll::Ready(Err(Error::GroupTooLarge))
+				Poll::Ready(Err(Error::Stream(StreamError::GroupTooLarge)))
 			));
 			let result = sub
 				.poll_recv_group(&waiter)
 				.map(|result| result.map(|group| group.map(|group| group.start)));
 			assert!(
-				matches!(result, Poll::Ready(Err(Error::GroupTooLarge))),
+				matches!(result, Poll::Ready(Err(Error::Stream(StreamError::GroupTooLarge)))),
 				"routed={routed}: {result:?}"
 			);
 		}
@@ -7995,7 +7995,7 @@ mod test {
 				recv(&mut sub)
 			};
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
-			open.handle().abort(Error::Unroutable).unwrap();
+			open.handle().abort(Error::Stream(StreamError::Unroutable)).unwrap();
 			assert!(reading.read_frame().now_or_never().is_none(), "fetched={fetched}");
 
 			// The route still serves the track but no longer holds the group: it would refuse.
@@ -8009,10 +8009,7 @@ mod test {
 				drop(routes);
 				let res = reading.read_frame().now_or_never();
 				assert!(
-					matches!(
-						res,
-						Some(Err(Error::Unroutable | Error::Stream(StreamError::Unroutable)))
-					),
+					matches!(res, Some(Err(Error::Stream(StreamError::Unroutable)))),
 					"fetched={fetched}: {res:?}"
 				);
 				continue;
@@ -10440,9 +10437,9 @@ mod test {
 				ordered.update(since(5)).unwrap();
 				assert_eq!(next(&mut ordered), "pending", "group 2 may hold time 5");
 			}
-			a.abort(Error::FrameTooLarge).unwrap();
+			a.abort(Error::Stream(StreamError::FrameTooLarge)).unwrap();
 			assert_eq!(next(&mut ordered), "group 2", "update={update}");
-			assert_eq!(next(&mut ordered), "error FrameTooLarge", "update={update}");
+			assert_eq!(next(&mut ordered), "error Stream(FrameTooLarge)", "update={update}");
 		}
 	}
 
@@ -16880,11 +16877,11 @@ mod test {
 		routes.serve(copy().consume());
 		assert!(matches!(
 			chunks.read_chunk().now_or_never(),
-			Some(Err(Error::Unsupported))
+			Some(Err(Error::Stream(StreamError::NotSupported)))
 		));
 		assert!(matches!(
 			reading.read_frame().now_or_never(),
-			Some(Err(Error::Unsupported))
+			Some(Err(Error::Stream(StreamError::NotSupported)))
 		));
 	}
 
@@ -17004,7 +17001,7 @@ mod test {
 		routes.serve(b.consume());
 		assert!(matches!(
 			chunks.read_chunk().now_or_never(),
-			Some(Err(Error::Unsupported))
+			Some(Err(Error::Stream(StreamError::NotSupported)))
 		));
 
 		// A half-read frame 1 of a local copy (timestamp = group start) resumes onto a healthy
@@ -17093,7 +17090,7 @@ mod test {
 		routes.serve(b.consume());
 		assert!(matches!(
 			reading.read_frame().now_or_never(),
-			Some(Err(Error::Unsupported))
+			Some(Err(Error::Stream(StreamError::NotSupported)))
 		));
 
 		// A batch holding the old copy's frame hides the refusal, but the next read sees it,
@@ -17123,7 +17120,10 @@ mod test {
 					Poll::Pending => panic!("the batch parked"),
 				},
 			};
-			assert!(matches!(next, Err(Error::Unsupported)), "single={single}");
+			assert!(
+				matches!(next, Err(Error::Stream(StreamError::NotSupported))),
+				"single={single}"
+			);
 		}
 	}
 
@@ -17398,7 +17398,7 @@ mod test {
 			let err = Error::Stream(StreamError::from_code(code));
 			assert_eq!(err.retryable(), DELIVERY.contains(&code), "{code:#x}: {err:?}");
 		}
-		assert!(Error::Unroutable.retryable());
+		assert!(Error::Stream(StreamError::Unroutable).retryable());
 	}
 
 	/// A failure judging the group repeats on every copy from its route, so it ends a read or
@@ -17410,7 +17410,7 @@ mod test {
 	fn a_verdict_is_never_asked_of_its_own_route() {
 		let verdicts = [
 			Error::WrongSize,
-			Error::GroupTooLarge,
+			Error::Stream(StreamError::GroupTooLarge),
 			Error::Stream(StreamError::MalformedTrack),
 			Error::Stream(StreamError::TooFarBehind),
 			Error::Stream(StreamError::Unauthorized),
@@ -17556,10 +17556,10 @@ mod test {
 		let _open = a.create_empty(group::Info { start: 0 }).unwrap();
 		let mut reading = recv(&mut sub);
 		assert!(reading.read_frame().now_or_never().is_none());
-		routes.end(Err(Error::Unroutable));
+		routes.end(Err(Error::Stream(StreamError::Unroutable)));
 		assert!(matches!(
 			reading.read_frame().now_or_never(),
-			Some(Err(Error::Unroutable))
+			Some(Err(Error::Stream(StreamError::Unroutable)))
 		));
 	}
 
@@ -17743,10 +17743,10 @@ mod test {
 		let mut fetching = logical.consume().fetch_group(0, None);
 		let waiter = kio::Waiter::noop();
 		assert!(kio::Task::poll(&mut *fetching, &waiter).is_pending());
-		routes.end(Err(Error::Unroutable));
+		routes.end(Err(Error::Stream(StreamError::Unroutable)));
 		assert!(matches!(
 			kio::Task::poll(&mut *fetching, &waiter),
-			Poll::Ready(Err(Error::Unroutable))
+			Poll::Ready(Err(Error::Stream(StreamError::Unroutable)))
 		));
 	}
 

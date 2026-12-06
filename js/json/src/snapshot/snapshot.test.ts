@@ -195,7 +195,7 @@ test("next reads a held group out before a newer snapshot group", async () => {
 // budget whatever another reader of the track asks for: a reader that falls behind jumps to the
 // newest group.
 test("next skips every superseded group, whatever budget another reader asks for", async () => {
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI, maxAge: null });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, maxAge: null });
 	const producer = new Producer<Value>({ track, deltas: false });
 	for (let n = 1; n <= 3; n++) producer.update({ n }, Time.Timestamp.fromMillis(n * 1_000));
 	producer.finish();
@@ -216,7 +216,7 @@ test("reads skip a group the subscription still owes", async () => {
 	const installed = clock.install();
 	try {
 		for (const max of [Duration.ZERO, Duration.millis(1_000), null]) {
-			const track = new Track.Producer("test").accept({});
+			const track = new Track.Producer("test", {});
 			hooks.receiveTrack(track);
 			const other = track.subscribe({ ranges: [{ start: { live: { min: Duration.ZERO, max } } }] });
 			const latest = new Consumer<Value>({ track });
@@ -459,7 +459,7 @@ function fill(producer: Producer<Value>): void {
 }
 
 test("deltas never roll without a joiner", async () => {
-	const track = new Track.Producer("test").accept({ refresh: { ratio: 1 } });
+	const track = new Track.Producer("test", { refresh: { ratio: 1 } });
 	const producer = new Producer<Value>({ track });
 	for (let n = 0; n <= 10; n++) producer.update({ n }, key());
 	producer.finish();
@@ -473,7 +473,7 @@ test("a joiner over the ratio gets a fresh snapshot", async () => {
 		[8, [4]],
 		[1, [4, 1]],
 	] as const) {
-		const track = new Track.Producer("test").accept({ refresh: { ratio: refresh }, maxAge: null });
+		const track = new Track.Producer("test", { refresh: { ratio: refresh }, maxAge: null });
 		const producer = new Producer<Value>({ track });
 		fill(producer);
 
@@ -495,7 +495,7 @@ test("a subscriber's refresh restates the value once the interval passes", async
 	const installed = clock.install();
 	try {
 		const refresh = { interval: Duration.secs(5) };
-		const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI, refresh, maxAge: null });
+		const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, refresh, maxAge: null });
 		const producer = new Producer<Value>({ track });
 		const subscriber = track.subscribe();
 		for (let n = 0; n <= 3; n++) producer.update({ n }, Time.Timestamp.fromMillis(n * 10));
@@ -517,7 +517,7 @@ test("a subscriber's refresh restates the value once the interval passes", async
 });
 
 test("a refresh reuses the newest timestamp", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		refresh: { ratio: 1 },
 		maxAge: null,
@@ -577,7 +577,7 @@ test("a failed refresh stops publishing and releases the track", async () => {
 // timestamp is still the group's own start waits for a later update, then restates the value there. (Mirrors the Rust
 // `a_refresh_after_older_updates_waits_for_a_later_one`.)
 test("a refresh after older updates waits for a later one", async () => {
-	const track = new Track.Producer("test").accept({
+	const track = new Track.Producer("test", {
 		timescale: Time.Timescale.MILLI,
 		refresh: { ratio: 1 },
 		maxAge: null,
@@ -613,7 +613,7 @@ test("a refresh after older updates waits for a later one", async () => {
 // later update, then restates the value there. (Mirrors the Rust
 // `a_refresh_after_older_updates_waits_for_a_later_one`.)
 test("a scale-less refresh waits for an update past the open group's key", async () => {
-	const track = new Track.Producer("test").accept({ refresh: { ratio: 1 }, maxAge: null });
+	const track = new Track.Producer("test", { refresh: { ratio: 1 }, maxAge: null });
 	const producer = new Producer<Value>({ track });
 	// A snapshot and deltas, all at the open group's key.
 	for (let n = 0; n <= 3; n++) producer.update({ n }, Time.Timestamp.unscaled(5n));
@@ -644,7 +644,7 @@ test("a scale-less refresh waits for an update past the open group's key", async
 // update rides as a delta against it. (Mirrors the Rust
 // `a_refresh_after_a_rejected_update_restates_the_last_written_value`.)
 test("a refresh after a rejected update restates the last written value", async () => {
-	const track = new Track.Producer("test").accept({ refresh: { ratio: 1 }, maxAge: null });
+	const track = new Track.Producer("test", { refresh: { ratio: 1 }, maxAge: null });
 	const producer = new Producer<Value>({ track });
 	fill(producer);
 
@@ -676,7 +676,7 @@ test("no ratio never refreshes", async () => {
 });
 
 test("a compressed refresh opens a fresh group", async () => {
-	const track = new Track.Producer("test").accept({ refresh: { ratio: 0 }, compression: "deflate", maxAge: null });
+	const track = new Track.Producer("test", { refresh: { ratio: 0 }, compression: "deflate", maxAge: null });
 	const producer = new Producer<Value>({ track });
 	producer.update({ a: 1, b: 1 }, key());
 	producer.update({ a: 1, b: 2 }, key());
@@ -802,7 +802,7 @@ test("a snapshot past the budget is refused", () => {
 // A publisher gives up a group a reader is still on once a newer one supersedes it, which every
 // moq-lite version reports as OLD. The reader skips to the newer snapshot instead of failing.
 test("snapshot consumer skips a group the publisher dropped mid-read", async () => {
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 	const consumer = new Consumer<Value>({ track });
 	const first = track.appendGroup({
 		payload: new TextEncoder().encode('{"v":0}'),
@@ -819,7 +819,7 @@ test("snapshot consumer skips a group the publisher dropped mid-read", async () 
 // A failed group is that group's gap, whatever it failed with: the consumer resyncs from the next
 // snapshot, and only the track's own error ends it.
 test("snapshot consumer reads past any failed group and ends only with the track", async () => {
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 	const consumer = new Consumer<Value>({ track });
 	const group = track.appendGroup({
 		payload: new TextEncoder().encode('{"ok":true}'),
@@ -851,7 +851,7 @@ test("snapshot consumer resyncs from the next group after a frame that fails to 
 	];
 	// A held subscription, so `next()` reads the first group instead of skipping to the newest.
 	const track = (groups: Uint8Array[][]) => {
-		const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI, maxAge: null });
+		const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, maxAge: null });
 		const consumer = new Consumer<Value>({ track, delay: Duration.millis(30_000) });
 		let ms = 0;
 		for (const [first, ...rest] of groups) {
@@ -878,14 +878,14 @@ test("snapshot consumer resyncs from the next group after a frame that fails to 
 });
 
 test("a value that fails the schema rejects the read", async () => {
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 	const consumer = new Consumer({ track, schema: z.object({ n: z.number() }) });
 	track.appendGroup({ payload: new TextEncoder().encode('{"n":"x"}'), timestamp: Time.Timestamp.fromMillis(1) });
 	await expect(consumer.latest()).rejects.toBeInstanceOf(z.core.$ZodError);
 });
 
 test("a scale-less snapshot opens its group at its key, and a delta carries that key", async () => {
-	const track = new Track.Producer("test").accept({});
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Value>({ track, deltas: true });
 	producer.update({ a: 1, b: "x".repeat(64) }, Time.Timestamp.unscaled(5n));
 	// A delta names a later key, but rides in the open group under its key.
@@ -901,7 +901,7 @@ test("a scale-less snapshot opens its group at its key, and a delta carries that
 });
 
 test("a scale-less snapshot at a key not past the newest group is refused", async () => {
-	const track = new Track.Producer("test").accept({ maxAge: null });
+	const track = new Track.Producer("test", { maxAge: null });
 	const producer = new Producer<Value>({ track, deltas: false });
 	producer.update({ n: 0 }, Time.Timestamp.unscaled(5n));
 	// Two groups never share a key, and a new one must pass the newest.
@@ -918,7 +918,7 @@ test("a scale-less snapshot at a key not past the newest group is refused", asyn
 });
 
 test("an unscaled update is refused on a timed track", () => {
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 	const producer = new Producer<Value>({ track, deltas: true });
 	expect(() => producer.update({ a: 1 }, Time.Timestamp.unscaled(0n))).toThrow(NetError.TimestampMismatch);
 	producer.update({ a: 1 }, Time.Timestamp.fromMillis(1));
@@ -926,7 +926,7 @@ test("an unscaled update is refused on a timed track", () => {
 });
 
 test("a capture timestamp is written on snapshots and deltas alike", async () => {
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI });
 	const producer = new Producer<Value>({ track, deltas: true });
 	producer.update({ a: 1, b: "x".repeat(64) }, Time.Timestamp.fromMillis(1_000));
 	producer.update({ a: 2, b: "x".repeat(64) }, Time.Timestamp.fromMillis(2_000));
@@ -938,7 +938,7 @@ test("a capture timestamp is written on snapshots and deltas alike", async () =>
 });
 
 test("a scale-less state reads back with its group's key", async () => {
-	const track = new Track.Producer("test").accept({});
+	const track = new Track.Producer("test", {});
 	const producer = new Producer<Value>({ track, deltas: true });
 	producer.update({ a: 1, b: "x".repeat(64) }, Time.Timestamp.unscaled(7n));
 	producer.update({ a: 2, b: "x".repeat(64) }, Time.Timestamp.unscaled(8n));
@@ -953,7 +953,7 @@ test("a scale-less state reads back with its group's key", async () => {
 // Each state carries the timestamp of the frame that produced it, snapshot or delta, so a caller can
 // hold it back until a playhead reaches it. `latest()` reports the head's own frame.
 test("each state reads back with its frame's timestamp", async () => {
-	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI, compression: "deflate" });
+	const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, compression: "deflate" });
 	const producer = new Producer<Value>({ track, deltas: true });
 	for (let n = 1; n <= 3; n++) {
 		producer.update({ n, b: "x".repeat(64) }, Time.Timestamp.fromMillis(n * 1_000));

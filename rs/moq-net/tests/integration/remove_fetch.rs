@@ -98,11 +98,7 @@ async fn position_zero_and_exact_group_match() {
 			.unwrap()
 			.subscribe(
 				Subscription::default()
-					.with_ranges([Range {
-						start: Start::Time(500),
-						end: Some(500),
-						..Default::default()
-					}])
+					.with_ranges([Range::from(Start::Time(500)).with_end(500)])
 					.with_max(None),
 			)
 			.await
@@ -520,11 +516,7 @@ async fn relay_exact_position_fetch_past_live_edge_waits_for_the_group() {
 			.unwrap()
 			.subscribe(
 				Subscription::default()
-					.with_ranges([Range {
-						start: Start::Time(66),
-						end: None,
-						..Default::default()
-					}])
+					.with_ranges([Range::from(Start::Time(66))])
 					.with_max(None),
 			)
 			.await

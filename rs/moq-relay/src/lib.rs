@@ -49,7 +49,7 @@ pub use moq_tokio::quic::DEFAULT_MAX_STREAMS;
 
 /// Default drain window for a shutdown GOAWAY: how long an accepted session may
 /// keep running after being told to leave, before being force-closed with
-/// [`moq_net::Error::GoawayTimeout`].
+/// [`moq_net::SessionError::GoawayTimeout`].
 pub const DEFAULT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Resolve an optional stats tier label. An absent or empty label selects the

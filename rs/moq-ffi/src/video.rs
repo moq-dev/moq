@@ -1314,7 +1314,8 @@ impl MoqVideoConsumer {
 		let mut options = moq_video::decode::Options::default();
 		let backend = output.backend.map(Into::into).unwrap_or_default();
 		(options.decoder.output, options.decoder.backend) = decoder_output(output.surface, HAS_SURFACE, backend)?;
-		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
+		// Through the binding, which follows a cold claim onto its job.
+		let binding = broadcast.binding(reference.as_deref())?;
 
 		options.decoder.scale_hint = output.resize.map(|size| moq_video::Size::new(size.width, size.height));
 		options.delay = output.delay.map(Into::into).unwrap_or_default();
@@ -1325,7 +1326,7 @@ impl MoqVideoConsumer {
 
 		let consumer = broadcast
 			.driver
-			.watch(async { Ok(moq_video::decode::Consumer::new(&resolved, &cfg, id, options).await?) })
+			.watch(async { Ok(moq_video::decode::Consumer::from_binding(&binding, &cfg, id, options).await?) })
 			.await?;
 
 		Ok(Arc::new(MoqVideoConsumer {

@@ -98,12 +98,13 @@ export namespace Broadcast {
 		track(name: string): Track.Consumer;
 		tracks(): Broadcast.Tracks;
 	}
+	export type Kind = "track" | "datagrams";
 	export type Listed = {
-		datagrams?: false;
 		info: Track.Info;
+		type: "track";
 	} | {
-		datagrams: true;
 		info: Datagram.Info;
+		type: "datagrams";
 	};
 	export class Producer {
 		constructor();
@@ -126,13 +127,13 @@ export namespace Broadcast {
 	} & Broadcast.Listed | {
 		kind: "synced";
 	} | {
-		datagrams?: boolean;
 		kind: "removed";
 		name: string;
+		type: Broadcast.Kind;
 	} | {
-		datagrams?: boolean;
 		kind: "finished";
 		name: string;
+		type: Broadcast.Kind;
 	};
 }
 
@@ -148,7 +149,7 @@ export namespace Connection {
 		timeout?: Clock.Duration | null;
 		transport: WebTransport;
 		url: URL;
-		version?: number;
+		versions?: readonly string[];
 	}
 	export type Backoff = {
 		healthy?: Clock.Duration;
@@ -433,8 +434,6 @@ export namespace Group {
 		readFrameIndex(options?: Group.ReadOptions): Promise<{
 			index: number;
 		} & Group.Frame | undefined>;
-		readJson(): Promise<unknown | undefined>;
-		readString(): Promise<string | undefined>;
 		readable(): Promise<void>;
 		readonly start: bigint;
 		tryReadFrame(): Group.Frame | undefined;
@@ -590,7 +589,7 @@ export namespace Origin {
 		readonly available: boolean;
 		readonly cost: Origin.Cost;
 		readonly draining: boolean;
-		readonly identity?: Identity.Valid;
+		readonly identity: Identity.Valid;
 	}
 	export interface RouteOptions {
 		auth?: Auth.Credential;
@@ -716,13 +715,6 @@ export interface Timed<T> {
 }
 
 export namespace Track {
-	export type Bound = {
-		excluded?: never;
-		included: bigint;
-	} | {
-		excluded: bigint;
-		included?: never;
-	};
 	export type Compression = "none" | "deflate";
 	export class Consumer {
 		fetchGroup(key: bigint, options?: Track.FetchGroupOptions): Promise<Group.Consumer>;
@@ -763,10 +755,6 @@ export namespace Track {
 		readonly name: string;
 		requests(): Track.Requests;
 		subscribe(options?: Track.Subscription): Track.Subscriber;
-	}
-	export interface Groups {
-		end?: Track.Bound;
-		start?: Track.Bound;
 	}
 	export interface Info {
 		compression: Track.Compression;
@@ -812,22 +800,18 @@ export namespace Track {
 			frame: number;
 			group: bigint;
 		} & Group.Frame | undefined>;
-		readJson(): Promise<unknown | undefined>;
-		readString(): Promise<string | undefined>;
 		refresh(options?: Track.RefreshOptions): Promise<void>;
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		tryNextGroup(): Group.Consumer | undefined;
 		tryNextItem(): Track.Item | undefined;
 		update(options: Track.Subscription): void;
-		withRange(groups: Track.Groups): this;
 	}
 	export interface Position {
 		frame: number;
 		group: bigint;
 	}
 	export class Producer {
-		constructor(name: string);
-		accept(info?: Track.InfoInit): this;
+		constructor(name: string, info?: Track.InfoInit);
 		appendFrame(info: Frame.Info): Frame.Producer;
 		appendGroup(frame: Group.Frame): Group.Producer;
 		close(): void;
@@ -885,7 +869,6 @@ export namespace Track {
 		refresh(options?: Track.RefreshOptions): Promise<void>;
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		update(options: Track.Subscription): void;
-		withRange(groups: Track.Groups): this;
 	}
 	export const Subscription: {
 		default(): Track.Subscription;

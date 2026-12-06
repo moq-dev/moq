@@ -818,7 +818,8 @@ impl MoqAudioConsumer {
 		// Decoder setup checks recognized codecs after resolution, without a second codec gate.
 		let reference = catalog_audio.broadcast.clone();
 		let cfg = audio_config(catalog_audio)?;
-		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
+		// Through the binding, which follows a cold claim onto its job.
+		let binding = broadcast.binding(reference.as_deref())?;
 
 		let mut config = moq_audio::decode::Options::default();
 		config.output.format = output.format.as_ref().into();
@@ -839,7 +840,7 @@ impl MoqAudioConsumer {
 
 		let consumer = broadcast
 			.driver
-			.watch(async { Ok(moq_audio::decode::Consumer::new(&resolved, &cfg, id, config).await?) })
+			.watch(async { Ok(moq_audio::decode::Consumer::from_binding(&binding, &cfg, id, config).await?) })
 			.await?;
 
 		let delay = Arc::new(AtomicU64::new(nanos(consumer.delay())));

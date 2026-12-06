@@ -336,7 +336,7 @@ pub(crate) struct Update {
 	pub(super) request_id: super::RequestId,
 	pub(super) priority: Option<u8>,
 	/// Why the update is refused, which fails the subscription: [`Error::GoingAway`],
-	/// [`Error::Unsupported`], a
+	/// [`StreamError::NotSupported`], a
 	/// [`DecodeError::MalformedAuthToken`] for tokens that repeat, or a
 	/// [`DecodeError::MultipleAuthTokens`] for more than one token.
 	pub(super) refused: Option<Error>,
@@ -406,7 +406,10 @@ impl Update {
 	) -> (Option<Error>, Option<super::token::RequestToken>) {
 		match super::token::single(tokens) {
 			Err(err) => (Some(err.into()), None),
-			Ok(token) => (unsupported.then_some(Error::Unsupported), token),
+			Ok(token) => (
+				unsupported.then_some(Error::Stream(crate::StreamError::NotSupported)),
+				token,
+			),
 		}
 	}
 }

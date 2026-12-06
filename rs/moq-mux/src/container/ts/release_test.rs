@@ -661,7 +661,11 @@ async fn a_departure_before_the_first_pcr_preserves_the_retryable_error() {
 					.await
 					.is_err()
 			);
-			super::follower::sealed::Followed::depart(&mut release, moq_net::Error::Unroutable.into()).unwrap();
+			super::follower::sealed::Followed::depart(
+				&mut release,
+				moq_net::Error::Stream(moq_net::StreamError::Unroutable).into(),
+			)
+			.unwrap();
 		}
 		let Err(err) = kio::clock::timeout(STALL, release.next()).await.unwrap() else {
 			panic!("expected the track to end with an error");

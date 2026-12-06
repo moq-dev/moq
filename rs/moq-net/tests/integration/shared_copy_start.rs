@@ -80,11 +80,7 @@ async fn read_from_expired(version: &str) -> Vec<u64> {
 		.unwrap()
 		.unwrap();
 	let subscription = Subscription::default()
-		.with_ranges([Range {
-			start: moq_net::track::Start::Time(500),
-			end: None,
-			..Default::default()
-		}])
+		.with_ranges([Range::from(moq_net::track::Start::Time(500))])
 		.with_max(Duration::from_secs(60));
 	let mut sub = remote.track("video").unwrap().subscribe(subscription).await.unwrap();
 	play(&track, 2000..3000).await;

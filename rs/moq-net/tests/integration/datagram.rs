@@ -721,7 +721,10 @@ async fn a_datagram_track_needs_datagrams() {
 		let _producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 		let mut consumer = chain.remote().await.datagrams(TRACK).unwrap();
 		let err = recv(&mut consumer).await.unwrap_err();
-		assert!(matches!(err, Error::Unsupported), "{version}: {err:?}");
+		assert!(
+			matches!(err, Error::Stream(StreamError::NotSupported)),
+			"{version}: {err:?}"
+		);
 	}
 }
 

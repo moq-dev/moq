@@ -724,19 +724,28 @@ async fn serve_stored<S: ObjectStore>(
 		};
 		if *index == 0 && timestamp.value() != sequence {
 			tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
-			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+			fill.refuse_groups(
+				key..key + 1,
+				moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+			);
 			return true;
 		}
 		if decreases(timestamp, latest) {
 			tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
-			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+			fill.refuse_groups(
+				key..key + 1,
+				moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+			);
 			return true;
 		}
 		latest = Some(timestamp);
 	}
 	if latest.zip(end).is_some_and(|(timestamp, end)| timestamp.value() > end) {
 		tracing::warn!(sequence, "archived group ends before its last frame, refusing it");
-		fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
+		fill.refuse_groups(
+			key..key + 1,
+			moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch),
+		);
 		return true;
 	}
 	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {

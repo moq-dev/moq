@@ -149,11 +149,7 @@ async fn subscribe(broadcast: &broadcast::Producer, track: &str) -> track::Order
 
 /// Every group from the one starting at `start` on.
 fn from(start: u64) -> track::Range {
-	track::Range {
-		start: track::Start::Time(start),
-		end: None,
-		..Default::default()
-	}
+	track::Range::from(track::Start::Time(start))
 }
 
 /// The next group, past the gaps the read reports for what the archive never held.
@@ -556,7 +552,7 @@ async fn a_live_group_with_a_pruned_head_is_dropped() {
 fn refused(result: &moq_net::Result<Vec<String>>) -> bool {
 	matches!(
 		result,
-		Err(moq_net::Error::TimestampMismatch | moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
+		Err(moq_net::Error::Stream(moq_net::StreamError::TimestampMismatch))
 	)
 }
 
@@ -816,7 +812,10 @@ async fn closing_the_broadcast_ends_the_live_tracks_as_unroutable() {
 	broadcast.close();
 	run.await.unwrap().unwrap();
 	let err = group.read_frame().await.unwrap_err();
-	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
+		"{err}"
+	);
 }
 
 /// A continuation that skips frames of the open group fails the replay, and the open group ends
@@ -836,7 +835,10 @@ async fn a_gapped_continuation_drops_the_open_group() {
 	archive.object("video", 2, vec![frames(true, 0, 2..3)]).await;
 	assert!(matches!(run.await.unwrap(), Err(Error::Sequence)));
 	let err = group.read_frame().await.unwrap_err();
-	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
+		"{err}"
+	);
 }
 
 /// A store failure ends the replay, closes the broadcast, then drops every served track, the
@@ -855,11 +857,17 @@ async fn a_store_failure_drops_the_served_tracks() {
 	archive.store.inner().fail_lists();
 	assert!(run.await.unwrap().is_err());
 	let err = group.read_frame().await.unwrap_err();
-	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
+		"{err}"
+	);
 	let Err(err) = reader.next_group().await else {
 		panic!("the track is dropped");
 	};
-	assert!(matches!(err, moq_net::Error::Unroutable), "{err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Unroutable)),
+		"{err}"
+	);
 }
 
 /// A completed archive ends each track at its recorded end, mid-group included (even when the
@@ -1098,11 +1106,7 @@ async fn a_time_range_resolves_from_the_archive() {
 	stored(&archive, 0..10).await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = |start, end| track::Range {
-		start: track::Start::Time(start),
-		end,
-		..Default::default()
-	};
+	let range = |start, end| track::Range::from(track::Start::Time(start)).with_end(end);
 	assert_eq!(
 		read_range(&broadcast, "video", range(4_500, at(6_500))).await,
 		[4_000, 5_000, 6_000]
@@ -1141,12 +1145,8 @@ async fn a_failed_time_lookup_fails_the_subscription() {
 			false => drop(archive.store.inner().fail_gets(&format!("rec/{object}"))),
 		}
 		let track = broadcast.consume().track("video").unwrap();
-		let subscription = Subscription::default().with_ranges([track::Range {
-			start: track::Start::Time(4_500),
-			end: None,
-			..Default::default()
-		}
-		.with_order(Order::Ascending)]);
+		let subscription = Subscription::default()
+			.with_ranges([track::Range::from(track::Start::Time(4_500)).with_order(Order::Ascending)]);
 		let mut reader = track.subscribe(subscription).await.unwrap().ordered();
 		let read = timeout(5 * REFRESH, reader.next_group()).await.expect("answered");
 		let err = read.map(|group| group.map(|group| group.start)).unwrap_err();
@@ -1168,11 +1168,7 @@ async fn a_completed_archive_reads_a_time_range() {
 	archive.complete().await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(2_500),
-		end: None,
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(2_500));
 	assert_eq!(
 		read_range(&broadcast, "video", range).await,
 		[2_000, 3_000, 4_000, 5_000]
@@ -1188,11 +1184,7 @@ async fn a_time_before_the_archive_starts_at_its_oldest_group() {
 	stored(&archive, 3..8).await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(500),
-		end: at(4_500),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(500)).with_end(at(4_500));
 	assert_eq!(read_range(&broadcast, "video", range).await, [3_000, 4_000]);
 }
 
@@ -1207,11 +1199,7 @@ async fn a_time_before_a_pruned_head_starts_at_the_oldest_whole_group() {
 	archive.object("video", 0, vec![timed(8, 0..1)]).await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(500),
-		end: at(7_500),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(500)).with_end(at(7_500));
 	assert_eq!(read_range(&broadcast, "video", range).await, [6_000, 7_000]);
 }
 
@@ -1224,11 +1212,7 @@ async fn a_time_in_a_gap_starts_before_it() {
 	stored(&archive, [0, 1, 2, 3, 6, 7, 8, 9]).await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(4_500),
-		end: at(6_500),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(4_500)).with_end(at(6_500));
 	assert_eq!(read_range(&broadcast, "video", range).await, [3_000, 6_000]);
 }
 
@@ -1275,11 +1259,7 @@ async fn a_continuation_does_not_bound_a_group_start() {
 	stored(&archive, 2..4).await;
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(600),
-		end: at(700),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(600)).with_end(at(700));
 	assert_eq!(read_range(&broadcast, "video", range).await, [500]);
 }
 
@@ -1320,11 +1300,7 @@ async fn a_scale_less_track_looks_up_a_time_by_key() {
 	}
 
 	let (broadcast, _run) = serve(&archive.store).await;
-	let range = track::Range {
-		start: track::Start::Time(3),
-		end: at(5),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(3)).with_end(at(5));
 	assert_eq!(read_range(&broadcast, "log", range).await, [2, 5]);
 }
 
@@ -1389,11 +1365,7 @@ async fn a_seek_across_pruned_history_reaches_the_oldest_retained_group() {
 	}
 	let mock = archive.store.inner().clone();
 	mock.take();
-	let range = |start| track::Range {
-		start: track::Start::Time(start),
-		end: at(6_500),
-		..Default::default()
-	};
+	let range = |start| track::Range::from(track::Start::Time(start)).with_end(at(6_500));
 	assert_eq!(read_range(&broadcast, "video", range(4_500)).await, [6_000]);
 	let pruned = mock
 		.gets()
@@ -1467,11 +1439,7 @@ async fn a_seek_reads_a_listed_but_missing_object_once() {
 	gate.add_permits(2);
 	mock.take();
 
-	let range = track::Range {
-		start: track::Start::Time(2_500),
-		end: at(4_500),
-		..Default::default()
-	};
+	let range = track::Range::from(track::Start::Time(2_500)).with_end(at(4_500));
 	// The newest group the store serves at or before the time, then the range's end.
 	assert_eq!(read_range(&broadcast, "video", range).await, [1_000, 4_000]);
 	let stale = mock.gets().iter().filter(|get| get.contains(STALE)).count();

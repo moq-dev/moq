@@ -124,11 +124,7 @@ impl Fixture {
 	async fn subscribe(&self, index: usize) -> moq_net::track::Ordered {
 		let subscription = Subscription::default()
 			.with_max(None)
-			.with_ranges([Range {
-				start: moq_net::track::Start::Time(LIVE),
-				end: None,
-				..Default::default()
-			}])
+			.with_ranges([Range::from(moq_net::track::Start::Time(LIVE))])
 			.ordered(Order::Ascending);
 		kio::clock::timeout(
 			TIMEOUT,
@@ -213,16 +209,8 @@ async fn a_range_before_every_group_reads_past_it() {
 	let subscription = Subscription::default()
 		.with_max(None)
 		.with_ranges([
-			Range {
-				start: moq_net::track::Start::Time(10),
-				end: Some(20),
-				..Default::default()
-			},
-			Range {
-				start: moq_net::track::Start::Time(LIVE),
-				end: None,
-				..Default::default()
-			},
+			Range::from(moq_net::track::Start::Time(10)).with_end(20),
+			Range::from(moq_net::track::Start::Time(LIVE)),
 		])
 		.ordered(Order::Ascending);
 	let mut direct = fixture.track.subscribe(subscription.clone()).ordered();
@@ -270,16 +258,8 @@ async fn a_looked_up_time_start_reads_before_a_held_later_group() {
 	let subscription = Subscription::default()
 		.with_max(None)
 		.with_ranges([
-			Range {
-				start: moq_net::track::Start::Time(10),
-				end: Some(20),
-				..Default::default()
-			},
-			Range {
-				start: moq_net::track::Start::Time(LIVE),
-				end: None,
-				..Default::default()
-			},
+			Range::from(moq_net::track::Start::Time(10)).with_end(20),
+			Range::from(moq_net::track::Start::Time(LIVE)),
 		])
 		.ordered(Order::Ascending);
 	let mut reader = track.subscribe(subscription).ordered();
@@ -328,11 +308,7 @@ async fn a_time_between_held_groups_starts_where_the_publisher_would() {
 
 	let from = Subscription::default()
 		.with_max(None)
-		.with_ranges([Range {
-			start: moq_net::track::Start::Time(18),
-			end: None,
-			..Default::default()
-		}])
+		.with_ranges([Range::from(moq_net::track::Start::Time(18))])
 		.ordered(Order::Ascending);
 	let mut direct = track.subscribe(from.clone()).ordered();
 	assert_eq!(read_groups(&mut direct, 2).await, [15, 20]);

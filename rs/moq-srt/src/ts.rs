@@ -237,6 +237,8 @@ impl Subscriber {
 			Err(moq_net::Error::Closed) => return Ok(None),
 			Err(err) => return Err(err.into()),
 		};
+		// The first identity followed may be a cold claim's, which the catalog follows onto its
+		// job; the follower governs every change after that.
 		let source = moq_mux::Source::new(origin.clone(), broadcast);
 		let catalog = source.catalog::<ts::Ext>(moq_mux::catalog::CatalogFormat::Hang).await?;
 		let export = ts::Export::new(source, catalog, options.latency.max(MIN_DELAY));
@@ -655,7 +657,7 @@ mod tests {
 		assert!(
 			matches!(
 				origin.consume().request("ingest", None).await,
-				Err(moq_net::Error::Unroutable)
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unroutable))
 			),
 			"nothing is published on the bare path"
 		);

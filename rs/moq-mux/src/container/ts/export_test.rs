@@ -10148,7 +10148,7 @@ fn a_follower_fails_at_once_on_its_own_failure() {
 #[test]
 fn a_lost_route_says_the_publisher_left() {
 	let causes = [
-		moq_net::Error::Unroutable,
+		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Stream(moq_net::StreamError::Unroutable),
 		moq_net::Error::Session(moq_net::SessionError::Cancel),
 		moq_net::Error::Stream(moq_net::StreamError::Cancel),
