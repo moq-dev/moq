@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.0...moq-ffi-v0.22.1) - 2026-12-06
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video
+
 ### Added
 
 - `MoqSession::viewers` returns a `MoqViewers` that divides the receive estimate

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.0...moq-cli-v0.22.1) - 2026-12-06
+
+### Other
+
+- updated the following local packages: kio, moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video, moq-hls, moq-archive, moq-auth, moq-relay, moq-rtmp, moq-rtsp, moq-srt, moq-transcode, moq-webrtc
+
 ### Changed
 
 - `moq --listen` bounds auth admission by the listener's `--listen-timeout` handshake deadline instead of a fixed ten seconds.
