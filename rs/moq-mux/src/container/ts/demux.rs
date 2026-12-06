@@ -26,10 +26,10 @@ pub(super) struct Demux {
 	position: u64,
 	/// Packets framed so far, every PID and null stuffing included.
 	packets: u64,
-	/// When each pushed input chunk not yet wholly framed arrived, oldest first, with the input
-	/// offset it ends at. A packet is stamped with the chunk that completed it, so input held
-	/// back for a later call keeps its own arrival.
-	arrivals: VecDeque<(u64, kio::clock::Instant)>,
+	/// When each pushed input chunk not yet wholly framed arrived, and when the transport says it
+	/// was sent, oldest first, with the input offset it ends at. A packet is stamped with the chunk
+	/// that completed it, so input held back for a later call keeps its own arrival.
+	arrivals: VecDeque<(u64, kio::clock::Instant, Option<kio::clock::Wall>)>,
 	health: Multiplex,
 	pat: PatReader,
 	/// PAT sections dropped for a bad CRC.
@@ -71,12 +71,12 @@ impl Demux {
 		}
 	}
 
-	/// Append input; [`next`](Self::next) frames it.
-	pub fn push(&mut self, data: &[u8]) {
+	/// Append input, sent at `sent` when the transport says; [`next`](Self::next) frames it.
+	pub fn push(&mut self, data: &[u8], sent: Option<kio::clock::Wall>) {
 		self.scratch.extend_from_slice(data);
 		if !data.is_empty() {
 			let end = self.position + self.scratch.len() as u64;
-			self.arrivals.push_back((end, kio::clock::Instant::now()));
+			self.arrivals.push_back((end, kio::clock::Instant::now(), sent));
 		}
 	}
 
@@ -163,9 +163,16 @@ impl Demux {
 		self.pat.clone()
 	}
 
-	/// The input pushed but not yet framed: what [`next`](Self::next) would read on.
-	pub fn remainder(&self) -> Bytes {
-		Bytes::copy_from_slice(&self.scratch[self.off..])
+	/// The input pushed but not yet framed, what [`next`](Self::next) would read on, and when the
+	/// chunk holding its first byte was sent.
+	pub fn remainder(&self) -> (Bytes, Option<kio::clock::Wall>) {
+		let at = self.position + self.off as u64;
+		let sent = self
+			.arrivals
+			.iter()
+			.find(|&&(end, ..)| end > at)
+			.and_then(|&(.., sent)| sent);
+		(Bytes::copy_from_slice(&self.scratch[self.off..]), sent)
 	}
 
 	/// Drop the framed input, keeping a trailing partial packet for the next push.
@@ -175,7 +182,7 @@ impl Demux {
 		self.position += self.off as u64;
 		self.off = 0;
 		// Input a resync skipped frames no packet, so its chunks would otherwise linger.
-		while self.arrivals.front().is_some_and(|&(end, _)| end <= self.position) {
+		while self.arrivals.front().is_some_and(|&(end, ..)| end <= self.position) {
 			self.arrivals.pop_front();
 		}
 	}
@@ -221,7 +228,7 @@ mod test {
 	async fn junk_keeps_no_arrival_history() {
 		let mut demux = super::Demux::default();
 		for _ in 0..100 {
-			demux.push(&[0; 1_000]);
+			demux.push(&[0; 1_000], None);
 			while demux.next().is_some() {}
 			demux.drain();
 		}

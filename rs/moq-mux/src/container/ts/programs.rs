@@ -375,7 +375,8 @@ impl Programs {
 	}
 
 	fn decode_with(&mut self, demux: &mut Demux, data: &[u8]) -> Result<()> {
-		demux.push(data);
+		// Every program anchors at arrival, so nothing reads a send time.
+		demux.push(data, None);
 		let mut read = None;
 		while let Some(packet) = demux.next() {
 			let at = health::At {
@@ -1899,7 +1900,7 @@ mod test {
 	/// The first whole PAT in a buffer, as the parser reads it.
 	fn pat_programs(data: &[u8]) -> Option<Vec<u16>> {
 		let mut demux = Demux::new(false);
-		demux.push(data);
+		demux.push(data, None);
 		while let Some(packet) = demux.next() {
 			if let Some(pat) = packet.pat {
 				return Some(pat.programs.iter().map(|entry| entry.program_number).collect());

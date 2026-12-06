@@ -236,7 +236,7 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	scrambled: HashSet<u16>,
 	/// Whether input is still accepted: [`finish`](Self::finish) or [`abort`](Self::abort) ends it.
 	input: crate::container::Input,
-	/// When the transport says the latest input was sent; see [`set_lag`](Self::set_lag).
+	/// When the transport says the input decoded next was sent; see [`set_sent`](Self::set_sent).
 	sent: Option<kio::clock::Wall>,
 }
 
@@ -331,15 +331,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 	}
 
-	/// Tell the importer the bytes it decodes next were sent `lag` ago, as a transport that
-	/// holds them (SRT's receive latency) knows. The first timestamp places the timebase at the
-	/// send time of the input that carried it instead of at its arrival here, keeping that hold
-	/// out of the wall clock; later calls change nothing once it is placed.
-	pub fn set_lag(&mut self, lag: std::time::Duration) {
-		self.set_sent(kio::clock::wall().checked_sub(lag));
-	}
-
-	/// Record when the bytes decoded next were sent, as [`set_lag`](Self::set_lag) does.
+	/// Record when the input decoded next was sent, as a transport that holds it (SRT's receive
+	/// latency) knows. The first timestamp places the timebase at the send time of the input that
+	/// carried it instead of at its arrival here, keeping that hold out of the wall clock; later
+	/// calls change nothing once it is placed. Set through
+	/// [`Republish::set_lag`](super::Republish::set_lag).
 	pub(super) fn set_sent(&mut self, sent: Option<kio::clock::Wall>) {
 		self.sent = sent;
 	}
@@ -497,7 +493,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	fn decode_with(&mut self, demux: &mut Demux, data: &[u8]) -> Result<Option<super::Restart>> {
-		demux.push(data);
+		demux.push(data, self.sent);
 		// Route one whole packet at a time, so a PMT is parsed (and any PID it declares
 		// registered) before the packets that follow it in the same chunk route.
 		loop {
@@ -529,10 +525,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					return Ok(None);
 				}
 				super::step::Verdict::Restart(step) => {
-					let remainder = demux.remainder();
+					// Input held while the step was judged keeps the send time it came with.
+					let (remainder, sent) = demux.remainder();
 					demux.drain();
 					self.flush_batch()?;
-					return Ok(Some(super::Restart { step, remainder }));
+					return Ok(Some(super::Restart { step, remainder, sent }));
 				}
 			}
 			let Some(packet) = demux.next() else { break };

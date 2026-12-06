@@ -51,6 +51,8 @@ pub(super) struct Restart {
 	pub step: Step,
 	/// The input from the step on, which this import did not read.
 	pub remainder: Bytes,
+	/// When the transport says the input holding the step was sent, for the next identity's clock.
+	pub sent: Option<kio::clock::Wall>,
 }
 
 /// How the source changed, ending an import's identity.
@@ -698,7 +700,7 @@ mod tests {
 	/// carry timestamped PES. Returns the first restart.
 	fn judge(ts: &[u8], timed: &[u16]) -> Option<Step> {
 		let mut demux = Demux::default();
-		demux.push(ts);
+		demux.push(ts, None);
 		let mut steps = Steps::default();
 		let timed = |pid| timed.contains(&pid);
 		let routes = Routes {

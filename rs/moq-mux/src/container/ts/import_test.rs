@@ -693,7 +693,7 @@ async fn import_stream_sent(chunks: &[(&[u8], Option<std::time::Duration>)]) -> 
 	let before = kio::clock::wall();
 	for &(data, lag) in chunks {
 		if let Some(lag) = lag {
-			import.set_lag(lag);
+			import.set_sent(kio::clock::wall().checked_sub(lag));
 		}
 		import.decode(data).unwrap();
 	}
