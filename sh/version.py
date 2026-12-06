@@ -210,7 +210,8 @@ def standalone_locks(root):
 def format_json(value):
     """JSON as biome formats it: tab indents, with an array of scalars on one line."""
     text = json.dumps(value, indent="\t")
-    return re.sub(r"\[\n\s*([^\[\]{}]*?)\n\s*\]", lambda m: "[" + re.sub(r",\n\s*", ", ", m.group(1)) + "]", text) + "\n"
+    inline = lambda m: "[" + re.sub(r",\n\s*", ", ", m.group(1)) + "]"  # noqa: E731
+    return re.sub(r"\[\n\s*([^\[\]{}]*?)\n\s*\]", inline, text) + "\n"
 
 
 def bump(root, config, target):
