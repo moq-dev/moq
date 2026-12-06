@@ -119,4 +119,4 @@ would stall behind it.
   [Linux audio off cpal](/quest/m3/cpal-alsa-runtime.md), moved here from m5 (rejected:
   moving cli-packaging and nixpkgs-cli to m5, which waits for the cut).
 - m3 is not gated, unlike m4 and m5, because it holds the
-  [release cut](/quest/m3/release/cut.md) and its reviews.
+  [release cut](/quest/m3/release/cut.md) and its migration audit.

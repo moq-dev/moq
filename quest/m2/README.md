@@ -6,10 +6,8 @@ Every change that would need a semver-breaking release if it landed right
 after the next cut of `main` into `release`, and the non-breaking work the
 cut or [lite-07 finalization](https://github.com/moq-dev/moq/pull/10595) requires. A quest
 stays here only for a reason of its own: the cut waiting on m2 is not one. The
-[release cut](/quest/m3/release/cut.md), its migration audit, and its perf
-re-check wait on this milestone (plus `cut.md`'s m0 blockers and the m1 quests
-they name); the API, feature, and Cargo feature reviews start earlier and
-re-check after it. Complete it before cutting
+[release cut](/quest/m3/release/cut.md) and its migration audit wait on this
+milestone (plus `cut.md`'s m0 blockers and the m1 quests they name). Complete it before cutting
 main into release.
 
 ## Plan
@@ -168,7 +166,7 @@ that audit found. Fifteen reviewers judged about 480 work lines for a
 long-term purpose and a caller, against moq.pro's and Kixel's roadmaps; the
 maintainer decided each finding in a 15-round interview, and each quest's
 Plan records its decision with what was rejected. The audit reopened the 50
-work lines the 2026-11-14 [feature review](/quest/m3/release/feature-review.md)
+work lines the 2026-11-14 [feature review](https://github.com/moq-dev/moq/pull/8764)
 judged "ship as is". Everything below is breaking by this milestone's rule: a
 removal, a rename, or a wire, catalog, or format change that is free until
 0.22 publishes it.
