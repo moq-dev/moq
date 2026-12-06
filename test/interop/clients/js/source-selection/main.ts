@@ -48,7 +48,7 @@ effect.event(document.querySelector("#recover") as HTMLButtonElement, "click", (
 effect.event(document.querySelector("#languages") as HTMLButtonElement, "click", () =>
 	catalog.update((c) => ({
 		...c,
-		audio: { renditions: { english: { ...good, lang: "en" }, spanish: { ...good, lang: "es" } } },
+		audio: { renditions: { english: { ...good, lang: "en" }, spanish: { ...good, lang: "es-419" } } },
 	})),
 );
 effect.event(document.querySelector("#english") as HTMLButtonElement, "click", () => target.set({ lang: "en" }));

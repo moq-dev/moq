@@ -3,7 +3,7 @@ import type { Stats as Report } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import type * as Moq from "@moq/net";
-import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { type Computed, Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets.ts";
 import type { Broadcast } from "../broadcast.ts";
 import { Estimator, type Order } from "../order.ts";
@@ -101,7 +101,7 @@ export type EncoderInput = {
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
 };
 
-/** Encoder tuning knobs. All optional; the encoder picks a default for anything left unset. */
+/** Encoder settings and catalog metadata. */
 export interface Config {
 	/** Codec selection plus its encoder settings. (default: "opus") */
 	codec?: Codec;
@@ -119,6 +119,41 @@ export interface Config {
 	join?: Duration;
 }
 
+// Keep live codec and join notifications in the same turn as the input, so a new broadcast's first
+// catalog can use the new spacing. A metadata edit alone does not restart a probe or a failed encoder.
+class Settings extends Derived<[Signal<Config | undefined>], Config | undefined> {
+	constructor(config: Signal<Config | undefined>) {
+		super([config], (value) => value);
+	}
+
+	override subscribe(fn: (value: Config | undefined) => void): () => void {
+		let lang = this.peek()?.lang;
+		let previous = tuning(this.peek());
+		return super.subscribe((config) => {
+			const next = tuning(config);
+			const changed = lang === config?.lang || !sameTuning(previous, next);
+			lang = config?.lang;
+			previous = next;
+			if (changed) fn(config);
+		});
+	}
+}
+
+function tuning(config: Config | undefined): Record<string, unknown> {
+	// Copy the codec knobs so `Signal.mutate()` still compares to the prior settings.
+	return { ...normalizeCodec(config?.codec ?? "opus"), join: config?.join };
+}
+
+function sameTuning(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+	return (
+		Object.keys(a).length === Object.keys(b).length &&
+		Object.entries(a).every(([key, value]) => {
+			const other = b[key];
+			return Duration.is(value) && Duration.is(other) ? value.eq(other) : Object.is(value, other);
+		})
+	);
+}
+
 /** Constructor options: the wired inputs plus the live-editable tuning knobs. */
 export type EncoderProps = Inputs<EncoderInput> & {
 	// Linear gain applied before encoding. Seed a value or wire a Signal; also live-editable via `encoder.volume`.
@@ -127,7 +162,7 @@ export type EncoderProps = Inputs<EncoderInput> & {
 	// Send no audio while true, keeping the rendition enabled and its subscribers attached. Defaults to false.
 	muted?: boolean | Signal<boolean>;
 
-	// Codec and join tuning. Seed a value or wire a Signal; also live-editable via `encoder.config`.
+	// Encoder settings and metadata. Seed a value or wire a Signal; also live-editable via `encoder.config`.
 	config?: Config | Signal<Config | undefined>;
 };
 
@@ -184,8 +219,9 @@ export class Encoder {
 	 * at once; each muted span is a declared end, which a player fills as intentional silence.
 	 */
 	readonly muted: Signal<boolean>;
-	/** The live-editable tuning knobs. See {@link Config}. */
+	/** The live-editable settings and metadata. See {@link Config}. */
 	readonly config: Signal<Config | undefined>;
+	readonly #settings: Settings;
 
 	/**
 	 * The capture supplying this rendition, or undefined while none is wired.
@@ -289,6 +325,7 @@ export class Encoder {
 		this.volume = Signal.from(props?.volume ?? 1);
 		this.muted = Signal.from(props?.muted ?? false);
 		this.config = Signal.from(props?.config);
+		this.#settings = new Settings(this.config);
 
 		// Only the capture graph has a node to expose.
 		this.#signals.run((effect) => {
@@ -375,9 +412,9 @@ export class Encoder {
 		});
 	}
 
-	// Any notification of the encoder settings re-arms a failure, including a setting mutated in place.
+	// A settings notification re-arms a failure, including a setting mutated in place.
 	#runSettingsRecovery(effect: Effect): void {
-		effect.get(this.config);
+		effect.get(this.#settings);
 		this.#rearm();
 	}
 
@@ -539,7 +576,9 @@ export class Encoder {
 	// rather than tearing down. A config probed once is reused, so the catalog flips back without
 	// waiting on a probe.
 	#runConfig(effect: Effect): void {
-		const join = effect.get(this.config)?.join ?? Container.JOIN;
+		const settings = effect.get(this.#settings);
+		const codec = settings?.codec ?? "opus";
+		const join = settings?.join ?? Container.JOIN;
 		if (!Duration.is(join) || join.isZero()) {
 			// The broadcast reads every registered rendition's spacing, listed or not.
 			this.#spacing.set(undefined);
@@ -554,13 +593,13 @@ export class Encoder {
 			return;
 		}
 
-		const resolved = resolve(captured, effect.get(this.config)?.codec ?? "opus");
+		const resolved = resolve(captured, codec);
 		// Set before the config is listed, so the catalog's first listing declares it.
 		this.#spacing.set(groupSpacing(join, resolved));
 		const source = capture ? effect.get(capture.in.source) : undefined;
 		const kind = source ? sourceKind(source) : undefined;
 		const voice = kind === "voice";
-		const encoderConfig = toEncoderConfig(resolved, kind, this.#opusOptions(effect));
+		const encoderConfig = toEncoderConfig(resolved, kind, this.#opusOptions(codec));
 		if (resolved.catalog.codec !== "opus") {
 			this.#config.set({ ...resolved, encoder: encoderConfig, voice });
 			return;
@@ -663,10 +702,9 @@ export class Encoder {
 		effect.set(this.#out.catalog, slot.last);
 	}
 
-	// Collect the encode-only Opus knobs that are set, reading the codec through the effect so the
-	// encoder reconfigures when it changes. Undefined values are omitted so the browser keeps its defaults.
-	#opusOptions(effect: Effect): OpusEncoderConfigExt {
-		const codec = normalizeCodec(effect.get(this.config)?.codec ?? "opus");
+	// Omit unset encode-only knobs so the browser keeps its defaults.
+	#opusOptions(settings: Codec): OpusEncoderConfigExt {
+		const codec = normalizeCodec(settings);
 		const opus: OpusEncoderConfigExt = {};
 		if (codec.mime !== "opus") return opus;
 

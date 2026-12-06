@@ -1298,6 +1298,11 @@ test("an audio failure without demand still recovers under a fresh track name", 
 		const failed = net.track("audio").subscribe();
 		expect(failed.closed.peek()).toBeDefined();
 		failed.close();
+		encoder.config.update((config) => ({ ...config, lang: "es-419" }));
+		await settle();
+		expect(encoder.out.error.peek()).toBe(failure);
+		expect(encoder.out.catalog.peek()).toMatchObject({ lang: "es-419", enabled: false });
+
 		const reconfiguring = configured();
 		encoder.config.update((config) => ({ ...config, codec: { mime: "opus", bitrate: 64_000 } }));
 		await reconfiguring;

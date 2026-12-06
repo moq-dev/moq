@@ -116,8 +116,8 @@ moq --connect http://localhost:4443 --broadcast audio-languages.hang fetch catal
 ```
 
 The two tones stand in for English and Spanish audio. The source MP4 tags
-them `eng` and `spa`. The importer currently lists the two audio renditions
-without `lang` and carries the WebVTT track's language tag.
+them `eng` and `spa`. The importer currently lists the audio renditions
+without `lang` and reports the WebVTT language as the ISO 639-2 code `eng`.
 
 `import rtsp` pulls an IP camera's H.264 or H.265 video and AAC audio without
 re-encoding. RTP rides the RTSP connection, so run it on the camera's network

@@ -10,11 +10,20 @@ import { Source, type Target } from "./source.ts";
 // unless a test says otherwise.
 let answer: (config: AudioDecoderConfig) => boolean | Promise<boolean>;
 let decoder: Disposable;
+let languages: string[];
+let navigatorLanguages: PropertyDescriptor | undefined;
 beforeEach(() => {
 	answer = () => true;
 	decoder = stubSupport({ audio: (config) => answer(config) });
+	languages = [];
+	navigatorLanguages = Object.getOwnPropertyDescriptor(navigator, "languages");
+	Object.defineProperty(navigator, "languages", { configurable: true, get: () => languages });
 });
-afterEach(() => decoder[Symbol.dispose]());
+afterEach(() => {
+	decoder[Symbol.dispose]();
+	if (navigatorLanguages) Object.defineProperty(navigator, "languages", navigatorLanguages);
+	else Reflect.deleteProperty(navigator, "languages");
+});
 
 function config(codec: string, fields: Record<string, unknown> = {}): Catalog.AudioConfig {
 	return Catalog.AudioConfigSchema.parse({
@@ -95,8 +104,7 @@ test("prefers a timestamped container, falling back to raw and then cts", async 
 });
 
 test("selects a browser language before applying container preference", async () => {
-	const languages = Object.getOwnPropertyDescriptor(navigator, "languages");
-	Object.defineProperty(navigator, "languages", { configurable: true, value: ["zh-Hant-TW", "en"] });
+	languages = ["zh-Hant-TW", "en"];
 	const state = broadcast({
 		english: config("opus", { lang: "en", bitrate: 128_000 }),
 		mandarin: config("opus", { lang: "zh" }),
@@ -113,8 +121,18 @@ test("selects a browser language before applying container preference", async ()
 		expect(source.out.track.peek()).toBe("loc");
 	} finally {
 		source.close();
-		if (languages) Object.defineProperty(navigator, "languages", languages);
-		else Reflect.deleteProperty(navigator, "languages");
+	}
+});
+
+test.each(["es", "es-MX"])("matches a regional rendition before the next browser language (%s)", async (language) => {
+	languages = [language, "en"];
+	const state = broadcast({ english: config("opus", { lang: "en" }), spanish: config("opus", { lang: "es-419" }) });
+	const source = new Source({ broadcast: state.broadcast });
+	try {
+		await waitFor(source.out.track, (value) => value !== undefined);
+		expect(source.out.track.peek()).toBe("spanish");
+	} finally {
+		source.close();
 	}
 });
 

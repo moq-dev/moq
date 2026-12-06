@@ -142,6 +142,9 @@ export class Source {
 			while (tag) {
 				const match = byLanguage.get(tag);
 				if (match !== undefined) return match;
+				for (const [language, name] of byLanguage) {
+					if (language?.startsWith(`${tag}-`)) return name;
+				}
 				const shorter = tag.replace(/(?:-[a-z0-9])?-[^-]+$/, "");
 				if (shorter === tag) break;
 				tag = shorter;

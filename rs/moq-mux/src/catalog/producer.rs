@@ -1826,6 +1826,10 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 	}
 
 	for (name, config) in &catalog.audio.renditions {
+		// MSF has no disabled flag, so listing this track would make it selectable.
+		if !config.enabled {
+			continue;
+		}
 		let packaging = packaging_of(&config.container);
 
 		let init_data = match &config.container {
@@ -1895,7 +1899,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		.nth(1)
 		.is_some()
 	{
-		// Group only exported tracks. ID 1 is reserved for the video ladder.
+		// IDs group tracks within this catalog snapshot. ID 1 is reserved for the video ladder.
 		let mut groups = HashMap::new();
 		for track in unique
 			.iter_mut()
@@ -1931,6 +1935,7 @@ mod test {
 			catalog.video.insert(name, config).unwrap();
 		}
 		for (name, lang) in [
+			("disabled", Some("fr")),
 			("english-hd", Some("en-US")),
 			("english-sd", Some("EN-us")),
 			("spanish", Some("es-419")),
@@ -1938,6 +1943,7 @@ mod test {
 		] {
 			let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
 			config.lang = lang.map(str::to_owned);
+			config.enabled = name != "disabled";
 			catalog.audio.insert(name, config).unwrap();
 		}
 		let base = moq_net::Path::empty();
@@ -1948,9 +1954,14 @@ mod test {
 		let wire = serde_json::to_vec(&msf).unwrap();
 		let decoded: moq_msf::Catalog = serde_json::from_slice(&wire).unwrap();
 		let restored = crate::catalog::msf::from_msf(&decoded, &base).unwrap();
-		for (name, config) in &catalog.audio.renditions {
+		assert!(!restored.audio.renditions.contains_key("disabled"));
+		for (name, config) in catalog.audio.enabled() {
 			assert_eq!(restored.audio.renditions[name].lang, config.lang);
 		}
+
+		catalog.audio.renditions.get_mut("disabled").unwrap().enabled = true;
+		let msf = to_msf_media::<()>(&catalog, &base);
+		assert!(msf.tracks.iter().any(|track| track.name == "disabled"));
 	}
 
 	#[tokio::test(start_paused = true)]
