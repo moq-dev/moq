@@ -116,7 +116,8 @@ def check(root: Path = ROOT) -> list[str]:
             ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
             cwd=root,
             check=True,
-            capture_output=True,
+            # Leave stderr on the terminal so a cargo failure explains itself.
+            stdout=subprocess.PIPE,
             text=True,
         ).stdout
     )
@@ -146,8 +147,8 @@ def check(root: Path = ROOT) -> list[str]:
             # moq-relay is media-agnostic.
             if name == "moq-relay" and kind != "dev" and dep_name in members and dep_name not in RELAY_DEP_ALLOWLIST:
                 errors.append(
-                    f"moq-relay: `{dep_name}` is not in RELAY_DEP_ALLOWLIST; "
-                    "media logic belongs in a gateway or moq-mux"
+                    f"moq-relay: `{dep_name}` is not in RELAY_DEP_ALLOWLIST; media logic belongs in a gateway "
+                    "or moq-mux, and a crate with none may join the allowlist"
                 )
 
             # moq-net library stays runtime-agnostic (no normal tokio dependency).

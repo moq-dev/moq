@@ -69,6 +69,10 @@ function literal(value: unknown): string | undefined {
 	return typeof cooked === "string" ? cooked : undefined;
 }
 
+function dynamicImport(call: Record<string, unknown>): boolean {
+	return node(call.callee) && call.callee.type === "Import";
+}
+
 function typeOnly(specifiers: unknown): boolean {
 	return (
 		Array.isArray(specifiers) &&
@@ -87,6 +91,9 @@ function visit(value: unknown, found: string[], types: boolean) {
 	if (!types && (value.importKind === "type" || value.exportKind === "type" || value.type === "TSImportType")) return;
 	// Without `verbatimModuleSyntax`, a declaration whose every specifier is `type` is erased too.
 	if (!types && typeOnly(value.specifiers)) return;
+	// A dynamic `import()` loads lazily, so it evaluates nothing when its importer does.
+	if (!types && (value.type === "ImportExpression" || (value.type === "CallExpression" && dynamicImport(value))))
+		return;
 
 	if (
 		value.type === "ImportDeclaration" ||
@@ -182,6 +189,9 @@ export function sideEffectLeaks(dir: string, pkg: Manifest): string[] {
 	// The walk compares resolved files, so it cannot follow a pattern; fail rather than skip one.
 	const globs = pkg.sideEffects.filter((file) => /[*?[\]{}]/.test(file));
 	if (globs.length > 0) return globs.map((file) => `sideEffects entry ${file} is a glob; list each file`);
+	// A stale entry would silently stop guarding the file it once named.
+	const missing = pkg.sideEffects.filter((file) => !existsSync(resolve(dir, file)));
+	if (missing.length > 0) return missing.map((file) => `sideEffects entry ${file} names a missing file`);
 	const entryRel = pkg.exports?.["."];
 	if (entryRel === undefined) return [];
 	// The walk needs one source file to start from; fail rather than skip a shape it cannot follow.
@@ -209,8 +219,8 @@ export function sideEffectLeaks(dir: string, pkg: Manifest): string[] {
 			const target = resolveLocal(current, path);
 			if (!target) {
 				leaks.add(`${relative(dir, current)} imports unresolved ${specifier}`);
-			} else if (query !== undefined) {
-				// A query import (`?worklet`) loads the file as a separate asset, evaluating nothing here.
+			} else if (query !== undefined || !SOURCE.test(target)) {
+				// A query import (`?worklet`) or a non-script file (CSS, JSON) loads as an asset, evaluating no code here.
 			} else if (forbidden.has(target)) {
 				leaks.add(`${relative(dir, current)} -> ${relative(dir, target)}`);
 			} else if (!seen.has(target)) {

@@ -12,6 +12,7 @@ pub(crate) struct Scope {
 \t#[serde(skip_serializing_if = "String::is_empty")]
 \troot: String,
 \t// A comment holding } and a field: name.
+\t#[serde(rename = r#"a"}"#, with = '"')]
 \tpublish: Option<HashMap<String, u64>>,
 }
 """

@@ -104,6 +104,7 @@ describe("sideEffectLeaks", () => {
 			writeFileSync(join(dir, "src/index.ts"), 'export * from "./helper.ts";\n');
 			writeFileSync(join(dir, "src/helper.ts"), helper);
 			writeFileSync(join(dir, "src/element.ts"), "export type T = 1;\nexport const el = 1;\n");
+			writeFileSync(join(dir, "src/data.json"), "{}\n");
 			return sideEffectLeaks(dir, { exports: { ".": "./src/index.ts" }, sideEffects });
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
@@ -123,6 +124,16 @@ describe("sideEffectLeaks", () => {
 
 	test("reports relative imports it cannot resolve", () => {
 		expect(leaks('import "./missing.ts";\n')).toEqual(["src/helper.ts imports unresolved ./missing.ts"]);
+	});
+
+	test("does not follow lazy dynamic imports or non-script files", () => {
+		expect(leaks('export const load = () => import("./element.ts");\nimport "./data.json";\n')).toEqual([]);
+	});
+
+	test("rejects sideEffects entries naming missing files", () => {
+		expect(leaks("export const ok = 1;\n", ["./src/gone.ts"])).toEqual([
+			"sideEffects entry ./src/gone.ts names a missing file",
+		]);
 	});
 
 	test("rejects glob sideEffects entries", () => {

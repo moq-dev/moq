@@ -19,7 +19,12 @@ OPEN = "([{"
 CLOSE = ")]}"
 
 
-def blank(source: str, quotes: str) -> str:
+def ident(source: str, i: int) -> bool:
+    """Whether the character before `i` continues an identifier."""
+    return i > 0 and (source[i - 1].isalnum() or source[i - 1] == "_")
+
+
+def blank(source: str, quotes: str, rust: bool = False) -> str:
     """Spaces over comments and string contents, keeping every offset and newline."""
     out = list(source)
 
@@ -42,6 +47,16 @@ def blank(source: str, quotes: str) -> str:
                 raise ValueError("unterminated block comment")
             space(i, end + 2)
             i = end + 2
+        elif rust and not ident(source, i) and (raw := re.match(r'b?r(#*)"', source[i:])):
+            end = source.find('"' + raw.group(1), i + raw.end())
+            if end < 0:
+                raise ValueError("unterminated raw string literal")
+            space(i + raw.end(), end)
+            i = end + 1 + len(raw.group(1))
+        elif rust and (char := re.match(r"'(\\.[^']*|[^'\\])'", source[i:])):
+            # A char literal; a lone `'` is a lifetime.
+            space(i + 1, i + char.end() - 1)
+            i += char.end()
         elif c in quotes:
             j = i + 1
             while j < len(source) and source[j] != c:
@@ -94,7 +109,7 @@ def fields(original: str, blanked: str, span: tuple[int, int], pattern: str, ope
 
 
 def rust_fields(source: str) -> list[str]:
-    blanked = blank(source, '"')
+    blanked = blank(source, '"', rust=True)
     m = re.search(r"\bstruct\s+Scope\s*\{", blanked)
     if not m:
         raise ValueError("could not locate `struct Scope`")

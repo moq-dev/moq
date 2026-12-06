@@ -2020,7 +2020,7 @@ mod test {
 		writer
 			.segments
 			.iter()
-			// SAFETY: Every pointer in `writer.segments` points to a live leaked Box<Segment<T>> owned by `writer`.
+			// SAFETY: the writer's segments are live while `writer` is borrowed.
 			.map(|segment| unsafe { segment.as_ref() })
 			.map(|segment| (segment.start, segment.start + segment.capacity as u64))
 			.collect()

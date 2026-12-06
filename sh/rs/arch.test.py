@@ -100,7 +100,10 @@ class ArchLintTest(unittest.TestCase):
         errors = self.run_arch(hang | {"rs/moq-relay/Cargo.toml": relay})
         self.assertEqual(
             errors,
-            ["error: moq-relay: `hang` is not in RELAY_DEP_ALLOWLIST; media logic belongs in a gateway or moq-mux"],
+            [
+                "error: moq-relay: `hang` is not in RELAY_DEP_ALLOWLIST; media logic belongs in a gateway "
+                "or moq-mux, and a crate with none may join the allowlist"
+            ],
         )
 
         # Test harnesses may use any crate.
