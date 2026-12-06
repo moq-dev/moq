@@ -110,6 +110,14 @@ for (const [version, alpn] of [
 			await request.writer.u53(SubscribeNamespaceEntry.id);
 			await new SubscribeNamespaceEntry({ suffix: Path.from("room") }).encode(request.writer, version);
 			expect((await announced.next())?.prefix).toBe(Path.from("room"));
+			// Any number of GOAWAYs between entries are skipped.
+			for (let i = 0; i < 2; i++) {
+				await request.writer.u53(GoAway.id);
+				await new GoAway({ newSessionUri: "" }).encode(request.writer, version);
+			}
+			await request.writer.u53(SubscribeNamespaceEntry.id);
+			await new SubscribeNamespaceEntry({ suffix: Path.from("lobby") }).encode(request.writer, version);
+			expect((await announced.next())?.prefix).toBe(Path.from("lobby"));
 		} finally {
 			announced.close();
 			connection.abort();
