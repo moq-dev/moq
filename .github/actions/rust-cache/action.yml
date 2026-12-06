@@ -85,6 +85,11 @@ runs:
           # and a refused restore compiles again and re-uploads objects the
           # bucket already holds, each another version B2 keeps for a day.
           echo "MBX_GC_MAX_SIZE=20GiB"
+          # As the agents and self-hosted runners build (kixel-ai/dotfiles'
+          # mbx/config.toml): mbx 2.0's CI default packs rustc's incremental
+          # state into each workspace crate's result, which nearly tripled
+          # the store in a replay of moq's queue and resumed no compilation.
+          echo "MBX_SHARED_INCREMENTAL=false"
           if [ "$WRITE" = "true" ]; then
             echo "MBX_REMOTE_MODE=read-write"
             # mbx trusts only a push to a protected branch, which leaves out
