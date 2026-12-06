@@ -8,15 +8,18 @@ import { supported } from "./supported.ts";
 
 /** What the viewer wants from the audio rendition. */
 export type Target = {
-	// Optional manual override for the selected rendition name.
+	/** Prefer this rendition by name when it is enabled and supported. */
 	name?: string;
+
+	/** Prefer this exact BCP-47 language tag when the named rendition is unavailable or unset. */
+	lang?: string;
 };
 
 /** Signals the source reads. */
 export type SourceInput = {
 	broadcast: Getter<Broadcast | undefined>;
 
-	// The desired rendition/bitrate of the audio.
+	// The desired audio rendition or language.
 	target: Getter<Target | undefined>;
 };
 
@@ -105,8 +108,11 @@ export class Source {
 			Object.entries(effect.get(this.#out.available)).filter(([, config]) => config.enabled !== false),
 		);
 
-		const track = target?.name && target.name in available ? target.name : this.#select(available);
-		if (!track) return;
+		const track =
+			target?.name !== undefined && Object.hasOwn(available, target.name)
+				? target.name
+				: this.#select(available, target?.lang);
+		if (track === undefined) return;
 
 		const config = available[track];
 		effect.set(this.#out.track, track);
@@ -114,17 +120,34 @@ export class Source {
 		effect.set(this.#out.jitter, config.jitter !== undefined ? Duration.millis(config.jitter) : undefined);
 	}
 
-	/**
-	 * Select rendition based on the configured strategy.
-	 */
-	#select(renditions: Record<string, Catalog.AudioConfig>): string | undefined {
+	#select(renditions: Record<string, Catalog.AudioConfig>, lang?: string): string | undefined {
 		const entries = Object.entries(renditions);
+		const byLanguage = new Map<string | undefined, string>();
 		// Raw and CTS time frames by the transport alone, so they are picked only when nothing else fits.
 		for (const kind of ["legacy", "loc", "cmaf", "raw", "cts"]) {
-			const found = entries.find(([, config]) => config.container.kind === kind);
-			if (found) return found[0];
+			for (const [name, config] of entries) {
+				if (config.container.kind !== kind) continue;
+				const language = config.lang?.toLowerCase();
+				if (!byLanguage.has(language)) byLanguage.set(language, name);
+			}
 		}
-		return undefined;
+
+		const requested = lang === undefined ? undefined : byLanguage.get(lang.toLowerCase());
+		if (requested !== undefined) return requested;
+
+		for (const preferred of globalThis.navigator?.languages ?? []) {
+			// RFC 4647 lookup tries the exact tag, then strips trailing subtags including any
+			// extension singleton left at the end.
+			let tag = preferred.toLowerCase();
+			while (tag) {
+				const match = byLanguage.get(tag);
+				if (match !== undefined) return match;
+				const shorter = tag.replace(/(?:-[a-z0-9])?-[^-]+$/, "");
+				if (shorter === tag) break;
+				tag = shorter;
+			}
+		}
+		return byLanguage.values().next().value;
 	}
 
 	/** Stop and release everything this holds. */

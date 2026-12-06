@@ -106,6 +106,9 @@ export interface Config {
 	/** Codec selection plus its encoder settings. (default: "opus") */
 	codec?: Codec;
 
+	/** The BCP-47 language tag to advertise in the catalog, if known. */
+	lang?: string;
+
 	/**
 	 * The time between join points: the minimum audio each group carries. The frame that reaches it
 	 * closes the group, so the relay sees it finish without waiting for the next, and frames still
@@ -635,6 +638,7 @@ export class Encoder {
 	// reopened capture reports its format, so a capture that never reopens leaves it disabled.
 	#runCatalog(effect: Effect): void {
 		const estimate = effect.get(this.#estimate);
+		const lang = effect.get(this.config)?.lang;
 		const enabled = effect.get(this.in.enabled) && !effect.get(this.#out.error);
 		const muted = effect.get(this.muted);
 		const slot = this.#current(effect);
@@ -643,7 +647,10 @@ export class Encoder {
 		if (!config) {
 			const last = this.#held ? slot.last : undefined;
 			const stillEnabled = enabled && muted;
-			effect.set(this.#out.catalog, last && { ...last, ...estimate, ...(!stillEnabled && { enabled: false }) });
+			effect.set(
+				this.#out.catalog,
+				last && { ...last, lang, ...estimate, ...(!stillEnabled && { enabled: false }) },
+			);
 			return;
 		}
 		this.#held = false;
@@ -652,7 +659,7 @@ export class Encoder {
 		// retunes the encoder without lowering what the catalog advertises.
 		slot.bitrate = Math.max(slot.bitrate, config.bitrate ?? 0);
 		const bitrate = slot.bitrate > 0 ? Catalog.u53(slot.bitrate) : undefined;
-		slot.last = { ...config, bitrate, ...estimate };
+		slot.last = { ...config, lang, bitrate, ...estimate };
 		effect.set(this.#out.catalog, slot.last);
 	}
 

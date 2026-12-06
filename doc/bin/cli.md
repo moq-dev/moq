@@ -105,6 +105,20 @@ MP4 parser. `import fmp4 --cmaf` publishes each fragment whole as
 [`cmaf`](/concept/hang#container) instead, keeping the source's exact sample
 timing.
 
+With FFmpeg and GPAC installed, publish a 12-second test picture, two AAC
+tracks, and English WebVTT captions through `moq import fmp4`. Start the
+[local relay](/setup/dev) first.
+
+```bash
+just pub audio-languages http://localhost:4443
+# While it runs, read the catalog from another terminal.
+moq --connect http://localhost:4443 --broadcast audio-languages.hang fetch catalog.json | jq
+```
+
+The two tones stand in for English and Spanish audio. The source MP4 tags
+them `eng` and `spa`. The importer currently lists the two audio renditions
+without `lang` and carries the WebVTT track's language tag.
+
 `import rtsp` pulls an IP camera's H.264 or H.265 video and AAC audio without
 re-encoding. RTP rides the RTSP connection, so run it on the camera's network
 and the camera needs no inbound port. Credentials go in the URL

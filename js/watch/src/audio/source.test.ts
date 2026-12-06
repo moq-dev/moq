@@ -4,7 +4,7 @@ import { Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
 import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
-import { Source } from "./source.ts";
+import { Source, type Target } from "./source.ts";
 
 // What the stubbed WebCodecs decoder says about each config the source probes: every rendition plays
 // unless a test says otherwise.
@@ -89,6 +89,55 @@ test("prefers a timestamped container, falling back to raw and then cts", async 
 		state.catalog.set({ audio: { renditions: { cts: container("cts"), raw: container("raw") } } });
 		await waitFor(source.out.track, (value) => value === "raw");
 		expect(source.out.track.peek()).toBe("raw");
+	} finally {
+		source.close();
+	}
+});
+
+test("selects a browser language before applying container preference", async () => {
+	const languages = Object.getOwnPropertyDescriptor(navigator, "languages");
+	Object.defineProperty(navigator, "languages", { configurable: true, value: ["zh-Hant-TW", "en"] });
+	const state = broadcast({
+		english: config("opus", { lang: "en", bitrate: 128_000 }),
+		mandarin: config("opus", { lang: "zh" }),
+		disabled: config("opus", { lang: "zh-Hant-TW", enabled: false }),
+		unsupported: config("unsupported", { lang: "zh-Hant-TW" }),
+		raw: config("opus", { lang: "zh-Hant", container: { kind: "raw" } }),
+		loc: config("opus", { lang: "zh-hant", container: { kind: "loc" } }),
+	});
+	answer = (c) => c.codec !== "unsupported";
+	const source = new Source({ broadcast: state.broadcast });
+	try {
+		await waitFor(source.out.available, (value) => Object.hasOwn(value, "loc"));
+		await waitFor(source.out.track, (value) => value !== undefined);
+		expect(source.out.track.peek()).toBe("loc");
+	} finally {
+		source.close();
+		if (languages) Object.defineProperty(navigator, "languages", languages);
+		else Reflect.deleteProperty(navigator, "languages");
+	}
+});
+
+test("an available name overrides the language target, which overrides automatic selection", async () => {
+	const state = broadcast({
+		original: config("opus"),
+		spanish: config("opus", { lang: "es-419" }),
+		disabled: config("opus", { lang: "es-419", enabled: false }),
+	});
+	const target = new Signal<Target | undefined>({ lang: "ES-419" });
+	const source = new Source({ broadcast: state.broadcast, target });
+	try {
+		await waitFor(source.out.track, (value) => value !== undefined);
+		expect(source.out.track.peek()).toBe("spanish");
+
+		for (const [preferred, selected] of [
+			[{ name: "original", lang: "es-419" }, "original"],
+			[{ name: "disabled", lang: "es-419" }, "spanish"],
+			[{ lang: "fr" }, "original"],
+		] as const) {
+			target.set(preferred);
+			await waitFor(source.out.track, (value) => value === selected);
+		}
 	} finally {
 		source.close();
 	}

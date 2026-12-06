@@ -1825,7 +1825,6 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		tracks.push(track);
 	}
 
-	let has_multiple_audio = catalog.audio.renditions.len() > 1;
 	for (name, config) in &catalog.audio.renditions {
 		let packaging = packaging_of(&config.container);
 
@@ -1844,13 +1843,13 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.namespace = namespace;
 		track.is_live = true;
 		track.role = Some(moq_msf::Role::Audio);
+		track.lang = config.lang.clone();
 		track.codec = Some(config.codec.to_string());
 		track.samplerate = Some(config.sample_rate);
 		track.channel_config = Some(config.channel_count.to_string());
 		track.bitrate = config.bitrate;
 		track.init_data = init_data.map(Into::into);
 		track.render_group = Some(1);
-		track.alt_group = if has_multiple_audio { Some(1) } else { None };
 		track.max_grp_sap_starting_type = Some(1);
 		track.max_obj_sap_starting_type = Some(1);
 		track.jitter = config.jitter.filter(|jitter| !jitter.is_zero());
@@ -1890,6 +1889,23 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 			}
 		}
 	}
+	if unique
+		.iter()
+		.filter(|track| track.role == Some(moq_msf::Role::Audio))
+		.nth(1)
+		.is_some()
+	{
+		// Group only exported tracks. ID 1 is reserved for the video ladder.
+		let mut groups = HashMap::new();
+		for track in unique
+			.iter_mut()
+			.filter(|track| track.role == Some(moq_msf::Role::Audio))
+		{
+			let lang = track.lang.as_ref().map(|lang| lang.to_ascii_lowercase());
+			let next = groups.len() as u32 + 2;
+			track.alt_group = Some(*groups.entry(lang).or_insert(next));
+		}
+	}
 	moq_msf::Catalog::with_ext(unique, E::default())
 }
 
@@ -1906,6 +1922,36 @@ mod test {
 	use hang::catalog::{AudioCodec, AudioConfig, Container, H264, VideoConfig};
 
 	use super::*;
+
+	#[test]
+	fn msf_preserves_audio_language_and_groups_only_alternates() {
+		let mut catalog = hang::Catalog::default();
+		for name in ["video-hd", "video-sd"] {
+			let config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
+			catalog.video.insert(name, config).unwrap();
+		}
+		for (name, lang) in [
+			("english-hd", Some("en-US")),
+			("english-sd", Some("EN-us")),
+			("spanish", Some("es-419")),
+			("untagged", None),
+		] {
+			let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+			config.lang = lang.map(str::to_owned);
+			catalog.audio.insert(name, config).unwrap();
+		}
+		let base = moq_net::Path::empty();
+		let msf = to_msf_media::<()>(&catalog, &base);
+		let groups: Vec<_> = msf.tracks.iter().map(|track| track.alt_group.unwrap()).collect();
+		assert_eq!(groups, [1, 1, 2, 2, 3, 4]);
+
+		let wire = serde_json::to_vec(&msf).unwrap();
+		let decoded: moq_msf::Catalog = serde_json::from_slice(&wire).unwrap();
+		let restored = crate::catalog::msf::from_msf(&decoded, &base).unwrap();
+		for (name, config) in &catalog.audio.renditions {
+			assert_eq!(restored.audio.renditions[name].lang, config.lang);
+		}
+	}
 
 	#[tokio::test(start_paused = true)]
 	async fn msf_publishes_the_referenced_namespace() {

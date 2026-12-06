@@ -37,6 +37,7 @@ export namespace Audio {
 	export interface Config {
 		codec?: Audio.Codec;
 		join?: Clock.Duration;
+		lang?: string;
 	}
 	export type Constraints = Omit<MediaTrackConstraints, "aspectRatio" | "backgroundBlur" | "displaySurface" | "facingMode" | "frameRate" | "height" | "width">;
 	export class Encoder {
