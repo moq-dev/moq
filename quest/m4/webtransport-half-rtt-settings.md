@@ -1,8 +1,8 @@
-# [M] Emit server 0.5-RTT HTTP/3 SETTINGS in kuic and moq-tokio
+# [M] Emit server 0.5-RTT HTTP/3 SETTINGS in moq-tokio and kuic
 
 ## Goal
 
-A `kuic` server can send 0.5-RTT 1-RTT-protected stream data alongside Server Finished (keeping replayable client 0-RTT early data disabled), and `moq-tokio`'s WebTransport server writes its HTTP/3 `SETTINGS` frame in that 0.5-RTT flight so native Rust and browser WebTransport clients receive server `SETTINGS` at t = 1.0 RTT and send HTTP/3 `CONNECT` immediately, saving 1 full startup RTT while remaining RFC 9297-compliant.
+`moq-tokio`'s WebTransport server queues its HTTP/3 `SETTINGS` frame through `kuic`'s existing 1-RTT transmit path as soon as server Data keys are installed alongside Server Finished (keeping replayable client 0-RTT early data disabled), so native Rust and browser WebTransport clients receive server `SETTINGS` at t = 1.0 RTT and send HTTP/3 `CONNECT` immediately, saving 1 full startup RTT while remaining RFC 9297-compliant and keeping `CONNECT` / auth admission gated on handshake completion.
 
 Non-goals: enabling replayable client 0-RTT session resumption (rejected 2026-11-26 in `/quest/m4/quic-l4s-accecn.md`), changing public `moq-tokio` APIs, or sending non-compliant optimistic client `CONNECT` before server `SETTINGS`.
 
@@ -12,17 +12,17 @@ Decided 2026-12-06 (maintainer, `/quest-plan` of the latency audit): ✅ emit se
 
 Current bottleneck:
 - `rs/moq-tokio/src/quic/web/session.rs:213-216` awaits `Settings::connect(&conn)` (writing client `SETTINGS` and reading server `SETTINGS`) before calling `Connected::open(&conn, request)`.
-- `rs/moq-tokio/src/quic/web/server.rs:24-27` only accepts the connection and writes server `SETTINGS` once `kuic` enters `State::Established` after Client Finished arrives at t = 1.5 RTT (`rs/kuic/src/connection/mod.rs:3493-3526`).
+- `kuic` already transmits queued 1-RTT frames as soon as server `SpaceId::Data` keys are installed (subject to RFC 9000 anti-amplification limits), but `moq-tokio`'s server accept path (`rs/moq-tokio/src/quic/web/server.rs:24-27` and driver `Incoming` / `Connecting`) waits for `State::Established` (Client Finished at t = 1.5 RTT) before opening the HTTP/3 control stream and writing `SETTINGS`.
 - Result: native Rust WebTransport pays 4 RTTs before MoQ streams start (QUIC -> H3 `SETTINGS` -> H3 `CONNECT` -> MoQ) instead of 3 RTTs.
 
 Implementation guidance:
-- Add server 0.5-RTT transmit support to `kuic` (RFC 9001 section 4.6.2): once server 1-RTT write keys are installed alongside Server Finished, allow the server endpoint to open the HTTP/3 control stream and transmit `SETTINGS` before Client Finished arrives, subject to RFC 9000 anti-amplification limits.
-- Wire `moq-tokio`'s WebTransport server accept path to write `SETTINGS` at 0.5 RTT, waiting for Client Finished / `Established` only when handshake confirmation is required (e.g. completing `CONNECT` / auth admission).
+- Expose a 0.5-RTT handoff in `moq-tokio`'s QUIC driver (once `handshake_data` / server `SpaceId::Data` keys are available, before Client Finished) so `moq-tokio`'s WebTransport server opens the HTTP/3 control stream and queues server `SETTINGS` into `kuic`'s existing transmit path before the first server flight flushes, while keeping `CONNECT` / auth admission gated on handshake completion (`Established`).
+- Add only the minimal `kuic` state/notification hook needed if `kuic` does not yet surface 0.5-RTT readiness to the driver; verify RFC 9000 anti-amplification bounds are respected.
 - Verify with a `kuic` sim test and a `moq-tokio` WebTransport RTT-counting test asserting that `SETTINGS` arrives in the server's first 1-RTT flight (t = 1.0 RTT) and native WebTransport completes in 1 fewer RTT than before.
 
-Public API: none (internal `kuic` / `moq-tokio` handshake behavior; any new `kuic` helper stays additive or crate-internal). Wire: none (standard RFC 9001 0.5-RTT + RFC 9297).
+Public API: none (internal `moq-tokio` / `kuic` handshake behavior). Wire: none (standard RFC 9001 0.5-RTT + RFC 9297).
 
 ## Related
 
-- [Eliminate extra startup RTTs and control-stream priority tie in moq-net](/quest/m3/net-startup-rtt-fixes.md) - removes the companion +1 RTT in Rust `moq-lite-07` discovery
+- [Eliminate extra startup RTTs in moq-net discovery and IETF subscribe](/quest/m3/net-startup-rtt-fixes.md) - removes the companion +1 RTT in Rust `moq-lite-07` discovery
 - [Add L4S and AccECN support (ECT(1) and per-ACK CE counts) to kuic and kongest](/quest/m4/quic-l4s-accecn.md) - records the 2026-11-26 rejection of client 0-RTT early data
