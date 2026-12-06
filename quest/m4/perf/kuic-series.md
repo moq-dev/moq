@@ -72,9 +72,10 @@ What this quest adds:
    retired ([kixel-ai/kixel.quest#312](https://github.com/kixel-ai/kixel.quest/pull/312)),
    so the run judges its own night: a row outside its A/A fails the run,
    which bisects the night's range on this host, one step at a time, and
-   reports the culprit PR the way [the batch count](/quest/m3/landing-counts/batch-count.md)
-   does, so a red run files an m0 quest. It still uploads `kixel-metrics`
-   as evidence. A cycles change with no change in instructions or refills
+   reports the culprit PR. The series is signal, not a release check, so
+   a red run files in m3 as a signal-only suite does
+   ([questline](/quest/README.md)), never in m0. It still uploads
+   `kixel-metrics` as evidence. A cycles change with no change in instructions or refills
    is checked against more copies of each binary before anything is
    tuned.
 

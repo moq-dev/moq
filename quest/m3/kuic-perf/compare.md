@@ -46,7 +46,8 @@ Recommended, for the implementer to confirm:
 - **Bounds from the rule, in one place.** No row more than 1% over for a
   connection that negotiated no extension; the control rows unmoved unless
   the PR touched their code; cycles and refills per instruction inside the
-  A/A. A miss prints the functions that moved (a Callgrind diff of the
+  A/A, and wall clock (`task-clock` and the paired relay rounds) too.
+  A miss prints the functions that moved (a Callgrind diff of the
   symbol builds, `cargo bloat`).
 - **Rows a PR adds, and rows only the head can run,** follow the rule in
   the epic's README: bench-only commits applied to the merge-base where it

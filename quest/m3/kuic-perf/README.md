@@ -120,6 +120,8 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    - No more events a pass than the CPU has counters free: five on `g14`,
      where the NMI watchdog holds the sixth. One more multiplexes them
      all, which `perf stat` shows as a running share under 100%.
+   - Wall clock is each run's `task-clock`, from the same interleaved
+     runs, so base and head alternate and share the A/A.
    - Events, user space only: `instructions`, `cycles`, `branch-misses`,
      and for the instruction cache `ic_cache_fill_l2` plus
      `ic_cache_fill_sys`. Two copies of one binary agree on those refills
@@ -139,9 +141,10 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
      judging by them.
    The four rows took about ten minutes for a base, one copy, and a head;
    each further copy adds a few minutes.
-4. **Wall clock**, whenever step 3 runs: `just bench <merge-base> quic`,
-   the paired thread-CPU rounds of kuic's benches and the relay workloads
-   over QUIC, one-path traffic on both sides, within noise. A relay's
+4. **Relay**, whenever step 3 runs: `just bench-relay <merge-base> quic`,
+   the relay workloads over QUIC in paired rounds, one-path traffic on both
+   sides, within noise. (`just bench` would also time every workspace
+   Criterion target, base first.) A relay's
    instruction footprint is many times a bench's, so it is where a larger
    hot path costs time first, with or without more refills.
 5. **A miss is attributed.** A Callgrind diff between the two symbol
