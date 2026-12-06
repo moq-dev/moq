@@ -70,6 +70,18 @@ impl Config {
 		};
 		Self { policy, probe }
 	}
+
+	/// Name this config in a child process's environment, as [`from_env`](Self::from_env) reads it.
+	pub fn apply(&self, command: &mut std::process::Command) {
+		let policy = match &self.policy {
+			Policy::Fifo => "fifo".to_string(),
+			Policy::Random => "random".to_string(),
+			Policy::Pct { depth, steps } => format!("pct:{depth}:{steps}"),
+		};
+		command
+			.env("KIO_SIM_SCHEDULE", policy)
+			.env("KIO_SIM_PROBE", u8::from(self.probe).to_string());
+	}
 }
 
 /// The environment settings beyond the seed that replay a run, each with a leading space.

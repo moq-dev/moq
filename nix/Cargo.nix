@@ -15982,6 +15982,11 @@ rec {
             features = [ "derive" ];
           }
           {
+            name = "serde_json";
+            packageId = "serde_json";
+            optional = true;
+          }
+          {
             name = "serde_with";
             packageId = "serde_with";
             optional = true;
@@ -16022,10 +16027,6 @@ rec {
             ];
           }
           {
-            name = "serde_json";
-            packageId = "serde_json";
-          }
-          {
             name = "test-env";
             packageId = "test-env";
           }
@@ -16057,6 +16058,8 @@ rec {
           "sim" = [
             "async"
             "dep:futures"
+            "dep:serde"
+            "dep:serde_json"
           ];
         };
         resolvedDefaultFeatures = [
