@@ -255,6 +255,7 @@ class QueryTests(unittest.TestCase):
             "uv",
             "xml2rfc",
             "zig",
+            "cargo-deny",
         ):
             path = self.bin / tool
             path.write_text("#!/bin/sh\nexit 0\n")
@@ -304,6 +305,12 @@ class QueryTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return (self.root / "calls").read_text().splitlines()
+
+    def test_deny_policy_alone_runs_its_bans_without_the_rust_build(self):
+        self.change("deny.toml")
+        calls = self.run_ci()
+        self.assertIn("rs bans", calls)
+        self.assertFalse(any(call.startswith(("rs lint-changed", "rs test-changed")) for call in calls), calls)
 
     def test_carla_bridge_follows_the_rs_crates_it_builds(self):
         for path, checked in (
@@ -839,11 +846,12 @@ esac
             with self.subTest(filter=filter):
                 self.env["CHECK_MODULES"] = filter
                 calls = self.run_ci("--all")
-                # cargo_nix and rs_cross are modules of their own that run recipes of rs/justfile.
+                # cargo_nix, rs_cross, and deny are modules of their own that run recipes of rs/justfile.
                 rs = [
                     call
                     for call in calls
-                    if call.startswith("rs ") and not call.startswith(("rs cargo-nix", "rs cross-lint-changed"))
+                    if call.startswith("rs ")
+                    and not call.startswith(("rs cargo-nix", "rs cross-lint-changed", "rs bans"))
                 ]
                 self.assertEqual(rs, expected)
                 # Every other module runs in the job that does not name one.

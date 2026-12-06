@@ -1,7 +1,7 @@
 # cargo-deny configuration. See https://embarkstudios.github.io/cargo-deny/
 #
-# `just rs lint` checks the bans on every Rust diff; `just rs audit` runs every
-# check nightly.
+# `just rs bans` checks the bans, which the gate runs on every Rust diff and on any
+# change here; `just rs audit` runs every check nightly.
 
 [graph]
 all-features = true
