@@ -7,7 +7,7 @@ import { randomHop } from "../hop.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
-import { Reader, Stream } from "../stream.ts";
+import { Reader, Stream, Writer } from "../stream.ts";
 import { withMax } from "../subscription.test-util.ts";
 import { Timescale } from "../time.ts";
 import type { Range } from "../track.ts";
@@ -19,6 +19,7 @@ import {
 	Subscribe,
 	SubscribeDrop,
 	SubscribeEnd,
+	SubscribeOld,
 	type SubscribeResponse,
 	SubscribeSkip,
 	SubscribeStart,
@@ -469,6 +470,85 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			expect(await reader.closed).toBeInstanceOf(ProtocolViolation);
 		}
 	});
+});
+
+// The publisher answers a missing group on both the subscription a fetch's update lowered and the
+// fill's recovery: the recovery, asked with no max delay, says what the reader gets, whichever lands
+// first, and its own trailing SUBSCRIBE_DROP leaves the START's answer standing. Mirrors the Rust
+// `a_fill_recovery_answers_a_group_the_subscription_drops`.
+test.each([Version.DRAFT_05, Version.DRAFT_06])(
+	"%s: a fill's recovery answers a group its subscription drops meanwhile",
+	async (version) => {
+		using clock = manual();
+		// A reader of group 2 alone, as an earlier fetch asks.
+		const { subscriber, track, reader, respond, accept } = await subscribed(version, null, { start: 2n, end: 2n });
+		await respond({ start: answer(version, 2n) });
+		const held = groupStream(subscriber, 2n);
+		held.write("2.0");
+		held.finish();
+		await held.handled;
+		expect(await readAll(await reader.recvGroup())).toEqual(["2.0"]);
+
+		const fetching = track.fetchGroup(1n).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+		const opening = accept();
+		expect(await settlesWithin(opening, clock, Duration.ZERO)).toBe(true);
+		const recovery = await opening;
+		if (!recovery) throw new Error("the fill never opened a recovery");
+		expect(await recovery.reader.u53()).toBe(StreamId.Subscribe);
+		await Subscribe.decode(recovery.reader, version);
+
+		// The subscription's drop lands first.
+		await respond({ drop: new SubscribeDrop({ start: 1n, end: 2n }) });
+		await settle();
+		expect(await settlesWithin(fetching, clock, Duration.ZERO)).toBe(false);
+
+		// The recovery starts past the group and names it dropped too in the same read, as a publisher
+		// holding the drop until its start does.
+		const chunks: Uint8Array[] = [];
+		const buffer = new Writer(new WritableStream({ write: (chunk) => void chunks.push(chunk.slice()) }), version);
+		await encodeSubscribeResponse(buffer, { start: answer(version, 2n) }, version);
+		await encodeSubscribeResponse(buffer, { drop: new SubscribeDrop({ start: 1n, end: 2n }) }, version);
+		await recovery.writer.write(new Uint8Array(chunks.flatMap((chunk) => [...chunk])));
+		recovery.writer.close();
+		expect(await settlesWithin(fetching, clock, Duration.ZERO)).toBe(true);
+		expect(await fetching).toMatchObject({ code: StreamCode.NotFound });
+		reader.close();
+	},
+);
+
+// A group a fill asked for is recovered on its own, so a SUBSCRIBE_OLD naming it records no drop
+// a reader settles on meanwhile, while the rest of the run is recorded. Mirrors the Rust
+// `ServeLoop::apply_response`.
+test("lite-07 SUBSCRIBE_OLD leaves a group a fill asked for to its recovery", async () => {
+	using clock = manual();
+	const version = Version.DRAFT_07;
+	const budget = Duration.millis(1000);
+	// A live join reaching back to the oldest group, which settles on a drop judged under its budget.
+	const { subscriber, track, reader, respond, update } = await subscribed(version, budget, { end: 10n });
+	await respond({ start: answer(version, 0n) });
+	const newest = groupStream(subscriber, 3n);
+	newest.write("3.0");
+	newest.finish();
+	await newest.handled;
+	expect(await readAll(await reader.recvGroup())).toEqual(["3.0"]);
+
+	// A fetch of group 1 rides the subscription as a fill of its own range.
+	const fetching = track.fetchGroup(1n);
+	const asked = update();
+	expect(await settlesWithin(asked, clock, Duration.ZERO)).toBe(true);
+	await asked;
+
+	await respond({ old: new SubscribeOld({ start: 1n, end: 3n, maxAge: budget.asMillis() }) });
+	await settle();
+	expect(hooks.nextSettledDrop(reader, 1n, 2n)).toBeUndefined();
+	expect(hooks.nextSettledDrop(reader, 2n, 3n)).toMatchObject({ start: 2n, end: 3n });
+
+	// Closing the reader leaves the fetch unanswered.
+	void fetching.catch(() => {});
+	reader.close();
 });
 
 test("lite-07 settles a skipped group with SUBSCRIBE_DROP", async () => {

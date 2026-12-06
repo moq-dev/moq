@@ -30,14 +30,26 @@ test("copies delay onto the hang rendition", () => {
 	expect(toHang(catalog).audio?.renditions.audio?.delay).toBe(u53(80));
 });
 
-test.each(["loc", "legacy"])("derives 80 ms Opus decoder warmup from %s MSF audio", (packaging) => {
+test.each(["loc", "legacy"])("reads language and derives Opus decoder warmup from %s MSF audio", (packaging) => {
 	for (const samplerate of [8000, 48000]) {
 		const catalog: Msf.Catalog = {
-			tracks: [{ name: "audio", packaging, role: "audio", codec: "opus", samplerate, delay: 3, jitter: 4 }],
+			tracks: [
+				{
+					name: "audio",
+					packaging,
+					role: "audio",
+					codec: "opus",
+					samplerate,
+					lang: "es-419",
+					delay: 3,
+					jitter: 4,
+				},
+			],
 		};
 		const audio = toHang(catalog).audio?.renditions.audio;
 		expect(audio?.warmup).toBe(u53(80));
 		expect(audio?.sampleRate).toBe(u53(samplerate));
+		expect(audio?.lang).toBe("es-419");
 		expect(audio?.delay).toBe(u53(3));
 		expect(audio?.jitter).toBe(u53(4));
 	}

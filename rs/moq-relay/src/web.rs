@@ -1110,7 +1110,20 @@ async fn serve_fetch(
 			FetchGroup::Num(start) => Some(start),
 			FetchGroup::Latest => None,
 		};
-		let group = match async { crate::fetch::fetch_group(&broadcast.track(&track)?, start).await }.await {
+		let result = match async { crate::fetch::fetch_group(&broadcast.track(&track)?, start).await }.await {
+			// A cold on-demand path resolves through a peer's claim, whose read this relay
+			// refuses once the job it starts announces its own route here. That route is in the
+			// table by then, so asking the path once finds the job. Follow only another identity,
+			// so a path hands off at most once.
+			Err(err) if err.retry() == moq_net::Retry::Reroute => match origin.request("", None).await {
+				Ok(next) if next.info().identity != broadcast.info().identity => {
+					async { crate::fetch::fetch_group(&next.track(&track)?, start).await }.await
+				}
+				_ => Err(err),
+			},
+			result => result,
+		};
+		let group = match result {
 			Ok(group) => group,
 			// A miss upstream arrives as the stream reset that refused the FETCH. A group past
 			// the track's max age is gone, so it is a miss too.
@@ -1658,6 +1671,158 @@ mod tests {
 		.into_response()
 		.status();
 		assert_eq!(status, StatusCode::NOT_FOUND);
+	}
+
+	/// A cold HTTP `/fetch` through a peer's claim follows onto the job the claim starts instead
+	/// of failing `Unroutable` as 500, waking the worker once per path, and reports a missing
+	/// track on the job as 404 without retrying again.
+	#[tokio::test(start_paused = true)]
+	async fn http_fetch_follows_a_cold_claim_onto_its_job() {
+		let dir = TempDir::new().unwrap();
+		let (_, cert, _) = make_certs(&dir);
+		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(cert).unwrap()).unwrap();
+		let auth = crate::auth::Config {
+			public_subscribe: vec![moq_auth::Prefix::all()],
+			..Default::default()
+		}
+		.init("test", &moq_tokio::tls::Connect::default(), false)
+		.unwrap();
+		let cluster = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+
+		// A remote worker publishing a prefix claim.
+		let (worker_origin, worker_driver) = moq_net::origin::Producer::new(Default::default());
+		let worker_origin_task = tokio::spawn(moq_net::clock::run(worker_driver));
+		let claim = worker_origin.claim("job", Default::default()).unwrap();
+		let answered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+		let answered_worker = answered.clone();
+		let worker = tokio::spawn(async move {
+			let mut held = Vec::new();
+			while let Some(request) = claim.requested().await {
+				let path = request.path().to_string();
+				answered_worker.lock().unwrap().push(path.clone());
+				let route = request.route(Default::default()).unwrap();
+				let track = if path != "job/p3" {
+					let track = route
+						.broadcast()
+						.create_track("live", moq_net::track::Info::default())
+						.unwrap();
+					let group = track
+						.append_group(Frame::new(moq_net::Timestamp::unscaled(0), b"hello".as_ref()))
+						.unwrap();
+					group.finish().unwrap();
+					Some(track)
+				} else {
+					None
+				};
+				route.announce().unwrap();
+				held.push((route, track));
+			}
+			held
+		});
+
+		// The worker reaches the relay through another relay. A reset skips each link's
+		// latency, so a refusal of the claim's read sent before the job's route would beat it
+		// here, and the single ask on `Reroute` would find the claim again.
+		let mid = cluster::Cluster::spawn(crate::cluster::Options::default()).unwrap();
+		let links = [
+			link(worker_origin.consume(), mid.origin.clone()).await,
+			link(mid.origin.consume(), cluster.origin.clone()).await,
+		];
+
+		let state = Builder::new(auth, cluster, certificates, Config::default())
+			.build()
+			.state;
+
+		// Cold fetch of a served job succeeds on the first try (both Latest and explicit group).
+		for (path, group, uri) in [
+			("job/p1/live", FetchGroup::Latest, "/fetch/job/p1/live"),
+			("job/p2/live", FetchGroup::Num(0), "/fetch/job/p2/live?group=0"),
+		] {
+			let response = serve_fetch(
+				Path(path.into()),
+				Query(FetchParams {
+					auth: AuthQuery { jwt: None },
+					group,
+				}),
+				None,
+				None,
+				ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+				uri.parse().unwrap(),
+				http::HeaderMap::new(),
+				State(state.clone()),
+			)
+			.await
+			.expect("cold fetch follows the claim onto its job")
+			.into_response();
+			assert_eq!(response.status(), StatusCode::OK);
+			let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+			assert_eq!(&body[..], b"hello");
+		}
+
+		// Cold fetch of a missing track on the job reports 404 instead of 500 or retrying again.
+		let status = serve_fetch(
+			Path("job/p3/missing".into()),
+			Query(FetchParams {
+				auth: AuthQuery { jwt: None },
+				group: FetchGroup::Latest,
+			}),
+			None,
+			None,
+			ConnectInfo("127.0.0.1:1234".parse().unwrap()),
+			"/fetch/job/p3/missing".parse().unwrap(),
+			http::HeaderMap::new(),
+			State(state),
+		)
+		.await
+		.map(|_| ())
+		.into_response()
+		.status();
+		assert_eq!(status, StatusCode::NOT_FOUND);
+		assert_eq!(
+			*answered.lock().unwrap(),
+			vec!["job/p1", "job/p2", "job/p3"],
+			"each cold path wakes the worker once"
+		);
+
+		worker.abort();
+		worker_origin_task.abort();
+		for (publisher, subscriber) in links {
+			publisher.abort();
+			subscriber.abort();
+		}
+	}
+
+	/// Link `publisher` to `subscriber` over an in-memory lite session with latency, returning
+	/// the tasks driving each side.
+	async fn link(
+		publisher: moq_net::origin::Consumer,
+		subscriber: moq_net::origin::Producer,
+	) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+		let version: moq_net::Version = moq_net::ALPNS[0].parse().unwrap();
+		let mut config = moq_net::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config.latency = std::time::Duration::from_millis(50);
+		let (client_link, server_link) = moq_net::transport::memory::pair(config);
+		let server = tokio::spawn(async move {
+			let handshake = moq_net::Server::new()
+				.with_versions(version.into())
+				.handshake(moq_net::clock::Instant::now(), server_link)
+				.await
+				.unwrap();
+			let (_session, driver) = handshake.with_subscriber(subscriber).ok().await.unwrap();
+			let _ = moq_net::clock::run(driver).await;
+		});
+		let (session, driver) = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(publisher)
+			.connect(moq_net::clock::Instant::now(), client_link)
+			.await
+			.unwrap();
+		let client = tokio::spawn(async move {
+			let _session = session;
+			let _ = moq_net::clock::run(driver).await;
+		});
+		(client, server)
 	}
 
 	#[tokio::test(start_paused = true)]

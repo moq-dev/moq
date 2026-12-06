@@ -1305,34 +1305,28 @@ async function session(alpn: string) {
 }
 
 for (const alpn of [Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07]) {
-	// flaky: /quest/m0/flaky/moq-lite-05-fetch-reads-a-group-the-publisher-never-cached.md
-	(alpn === Lite.ALPN_05 ? test.skip : test)(
-		`fill: ${alpn} FETCH reads a group the publisher never cached, and NotFound for one it lacks`,
-		async () => {
-			const peer = await session(alpn);
-			try {
-				const group = await peer.remote.track("video").fetchGroup(2n);
-				const frame = await group.readFrame();
-				expect(dec.decode(frame?.payload)).toBe("old 2");
-				// Lite-05/06 drop timestamps on receipt, so the frame carries its group's key.
-				expect(frame?.timestamp).toEqual(
-					alpn === Lite.ALPN_07 ? Timestamp.fromMillis(2) : Timestamp.unscaled(2n),
-				);
-				expect(await group.readFrame()).toBeUndefined();
+	test(`fill: ${alpn} FETCH reads a group the publisher never cached, and NotFound for one it lacks`, async () => {
+		const peer = await session(alpn);
+		try {
+			const group = await peer.remote.track("video").fetchGroup(2n);
+			const frame = await group.readFrame();
+			expect(dec.decode(frame?.payload)).toBe("old 2");
+			// Lite-05/06 drop timestamps on receipt, so the frame carries its group's key.
+			expect(frame?.timestamp).toEqual(alpn === Lite.ALPN_07 ? Timestamp.fromMillis(2) : Timestamp.unscaled(2n));
+			expect(await group.readFrame()).toBeUndefined();
 
-				const missing = await peer.remote
-					.track("video")
-					.fetchGroup(1n)
-					.then(
-						() => undefined,
-						(err: unknown) => err,
-					);
-				expect(toStreamCode(missing)).toBe(StreamCode.NotFound);
-			} finally {
-				peer.close();
-			}
-		},
-	);
+			const missing = await peer.remote
+				.track("video")
+				.fetchGroup(1n)
+				.then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+			expect(toStreamCode(missing)).toBe(StreamCode.NotFound);
+		} finally {
+			peer.close();
+		}
+	});
 }
 
 test("fill: a lite-07 ranged subscription reads history the publisher never cached", async () => {

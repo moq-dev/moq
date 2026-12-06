@@ -18,8 +18,7 @@ path = "../src/lib.rs"
 arrayvec = "0.7"
 bytes = "1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
-hashbrown = { version = "0.17.1", default-features = false }
-hashlink = "0.12.2"
+hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher"] }
 kio = { path = "../../kio", features = ["macros"] }
 num_enum = "0.7"
 rand = "0.10.1"

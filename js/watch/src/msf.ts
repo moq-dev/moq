@@ -138,6 +138,7 @@ function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
 		codec: track.codec,
 		container,
 		description,
+		lang: track.lang,
 		sampleRate: positive("samplerate", track.samplerate ?? derived?.sampleRate ?? DEFAULT_SAMPLE_RATE),
 		numberOfChannels: positive(
 			"channelConfig",

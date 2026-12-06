@@ -70,7 +70,7 @@ function withClock(fn: (clock: Manual) => void) {
 }
 
 test("an ordered read reports what it gives up, in key order, but no skip", () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(producer, 0n);
 	put(producer, 3n);
@@ -89,7 +89,7 @@ test("an ordered read reports what it gives up, in key order, but no skip", () =
 });
 
 test("nextGroup and tryNextGroup pass the gaps nextItem reports", async () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(producer, 0n);
 	drop(producer, 1n, 2n);
@@ -126,7 +126,7 @@ test("a read waits on a START pending at no floor rather than hand out the first
 });
 
 test("a group held behind a gap is not returned once the reader closes", () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(producer, 0n);
 	drop(producer, 1n, 2n);
@@ -175,7 +175,7 @@ test("a gap waits behind what is owed below it, and goes out before the end", ()
 
 test("the last gap goes out before the end, and the read then ends", async () => {
 	using clock = manual();
-	const local = new TrackProducer("test");
+	const local = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(local, 0n);
 	drop(local, 1n, 2n);
@@ -211,7 +211,7 @@ test("finish ends past the publisher's own drops, skipping the keys up to them",
 		["a drop below the newest", [0n, 2n], [[1n, 2n]], 3n, ["group 0", "gap 1..2 (not found)", "group 2"]],
 	];
 	for (const [name, groups, drops, end, read] of cases) {
-		const local = new TrackProducer("test");
+		const local = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 		// Held throughout: readers end without waiting for it to go.
 		const requests = local.requests();
 		const reader = local.subscribe(withMax({ delay: { max: null } })).ordered();
@@ -227,7 +227,7 @@ test("finish ends past the publisher's own drops, skipping the keys up to them",
 });
 
 test("a publisher's own drop and end never cross, and a refused one records nothing", () => {
-	const local = new TrackProducer("test");
+	const local = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const requests = local.requests();
 	const read = local.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(local, 0n);
@@ -254,11 +254,11 @@ test("a publisher's own drop and end never cross, and a refused one records noth
 	// archive replay does for a last group that lost frame 0), the next group may not, and a closed
 	// track still refuses the drop.
 	const mid = { group: 2n, frame: 3 };
-	const before = new TrackProducer("test");
+	const before = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	put(before, 0n);
 	before.requests().dropGroups(2n, 3n);
 	before.finishAt(mid);
-	const after = new TrackProducer("test");
+	const after = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const afterRequests = after.requests();
 	const afterRead = after.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(after, 0n);
@@ -273,7 +273,7 @@ test("a publisher's own drop and end never cross, and a refused one records noth
 
 	// A fill's miss past the newest group answers a reader that asked past what the source had,
 	// not the publisher: the end forgets it rather than refusing.
-	const missed = new TrackProducer("test");
+	const missed = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	missed.requests();
 	const missedRead = missed.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(missed, 0n);
@@ -283,7 +283,7 @@ test("a publisher's own drop and end never cross, and a refused one records noth
 });
 
 test("no group follows its gap, whether the gap went out alone or below a held group", () => {
-	const alone = new TrackProducer("test");
+	const alone = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const first = alone.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(alone, 0n);
 	drop(alone, 1n, 2n);
@@ -292,7 +292,7 @@ test("no group follows its gap, whether the gap went out alone or below a held g
 	put(alone, 2n);
 	expect(items(first)).toEqual(["group 2"]);
 
-	const held = new TrackProducer("test");
+	const held = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const second = held.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(held, 0n);
 	drop(held, 1n, 2n);
@@ -377,7 +377,7 @@ test("a gap reports when what it gives up landed", () =>
 
 // Rust reports it Old; JS keeps no record below the read, so its memory stays bounded.
 test("a local track's late arrival is no gap", () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(producer, 0n);
 	put(producer, 5n);
@@ -389,7 +389,7 @@ test("a local track's late arrival is no gap", () => {
 });
 
 test("a gap is clipped to the reader's range", () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const ordered = producer
 		.subscribe(withMax({ delay: { max: null } }))
 		.ordered()
@@ -400,7 +400,7 @@ test("a gap is clipped to the reader's range", () => {
 });
 
 test("the frame helpers read past a gap", async () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(producer, 0n);
 	drop(producer, 1n, 2n);
@@ -428,7 +428,7 @@ test("a local track waits for what it asked a fill for, and reports a gap once t
 	}));
 
 test("a gap moves the read past it, so a group landing there after is no group", () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(producer, 0n);
 	expect(items(ordered)).toEqual(["group 0"]);
@@ -441,7 +441,7 @@ test("a gap moves the read past it, so a group landing there after is no group",
 });
 
 test("a group held past a gap, under a cap lowered off it, still sees the read end", async () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
 	put(producer, 0n);
 	drop(producer, 1n, 2n);
@@ -478,7 +478,7 @@ test("a stale group passes the owed holes below it as gaps", () =>
 	}));
 
 test("an ordered read's record holds only what lies ahead of it", () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const sub = producer.subscribe(withMax({ delay: { max: null } }));
 	const ordered = sub.ordered();
 	// Keyed apart, as audio by timestamp is: each group would be a run of its own.
@@ -550,7 +550,7 @@ test("a gap the bounds left out below the read never pins its record", () => {
 });
 
 test("a key-order read draining its drops folds its record", () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const sub = producer.subscribe(withMax({ delay: { max: null } }));
 	// Keyed apart with the keys between skipped, so each skip is a run of its own.
 	for (let i = 0n; i < 3000n; i++) {
@@ -565,7 +565,7 @@ test("a key-order read draining its drops folds its record", () => {
 });
 
 test("a read returning only gaps keeps its handed-out record compact", () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
 	const sub = producer.subscribe(withMax({ delay: { max: null } }));
 	const ordered = sub.ordered();
 	put(producer, 0n);
@@ -1031,7 +1031,7 @@ const between = withMax({ ranges: [{ start: 1500n, end: 1999n }], delay: { max: 
 
 test("a time end between two groups ends an ordered read once the publisher created one past it", async () => {
 	using clock = manual();
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { maxAge: null });
 	const ordered = producer.subscribe(between).ordered();
 	const arrival = producer.subscribe(between);
 	put(producer, 1000n, false);
@@ -1059,7 +1059,7 @@ test("a time end between two groups ends an ordered read once the publisher crea
 });
 
 test("a time end between appended groups ends either read at once", async () => {
-	const producer = new TrackProducer("test");
+	const producer = new TrackProducer("test", { maxAge: null });
 	for (const key of [1000n, 2000n]) {
 		const group = hooks.appendEmpty(producer, Timestamp.unscaled(key));
 		group.writeFrame(textFrame("x", Timestamp.unscaled(key)));

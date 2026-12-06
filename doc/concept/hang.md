@@ -39,7 +39,7 @@ whether or not its session carries the compression.
   },
   "audio": {
     "renditions": {
-      "en": { "codec": "opus", "sampleRate": 48000, "numberOfChannels": 2, "container": { "kind": "legacy" } }
+      "en": { "lang": "en", "codec": "opus", "sampleRate": 48000, "numberOfChannels": 2, "container": { "kind": "legacy" } }
     }
   }
 }
@@ -63,6 +63,7 @@ publishers take a new name. A player can configure its decoder once per track.
 A few things the catalog can express beyond decoder config:
 
 - **Labels.** Any rendition may carry a human-readable `label` for a track picker. The map key stays the rendition's ID, so labels need not be unique and renaming one doesn't rename the track.
+- **Audio languages.** Set a BCP-47 `lang` on each audio rendition whose language is known. A track picker can group renditions by tag. Watch first looks for a supported, enabled rendition matching the browser's language preferences, then falls back to its usual container and catalog order. Use `watch.controls.audio.target.set({ lang: "es-419" })` to choose a language or `{ name: "audio/es" }` to pin one rendition. See [publishing alternate audio and captions](/lib/js/publish#alternate-audio-and-captions).
 - **Renditions in another broadcast.** A rendition may point at a relative broadcast path, so a transcoder can publish a ladder that adds low rungs and references the source's original rendition without re-publishing its bytes. The path resolves against where the consumer found the catalog, so a reference that escapes above the root names nothing and the catalog is rejected. `@moq/watch` and `moqsrc` follow a referenced path's announcements like their own, restarting the rendition on each identity that serves it; every other reader, such as `moq play`, the exporters, and the bindings, waits for the first one announced and keeps it, and an exporter ends the rendition with it. Which [stream](/concept/moq-lite#publisher-identities) serves the path comes from its announcements, never the catalog; see [identity and recovery](/concept/identity).
 - **Whole includes.** A root `include` map names whole broadcasts, such as transcoded renditions of the source, by the same relative path as a rendition's reference. They share the listing catalog's PTS timeline and root settings, including its clock and join interval. Listing one opens nothing, so an include produced on demand starts only once a viewer selects it. `@moq/watch` selects every include it lists, as an HLS master does: it reads each include's catalog and offers its video and audio renditions beside the broadcast's own, as `<include>/<id>`, to the same rendition selection, subscribing media only for the rendition it picks. `broadcast.include(effect, id)` reads one include as a broadcast of its own. Its rendition IDs stay its own.
 - **Track names.** The map key is a rendition's ID and, by default, its track name. A rendition sets `track` only when the two must differ, such as two renditions of same-named tracks in different broadcasts, or a rendition whose media changed and so needs a new name; readers subscribe to `track` when present. An ID can't name both a video and an audio rendition.

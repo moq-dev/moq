@@ -14,5 +14,4 @@ Found by the 2026-11-07 API shape audit (bindings). Dump the properties for
 each ref with `gst-inspect-1.0` on a built plugin (or a small Rust test that
 walks the elements' `ParamSpec`s, which avoids a GStreamer install
 difference between refs) and diff the dumps in `sh/api-diff/`. The missing
-`encoder` MIGRATE entry itself is in
-[migrate-audit](/quest/m3/release/migrate-audit.md).
+`encoder` MIGRATE entry itself is in `rs/moq-gst/MIGRATE.md`.

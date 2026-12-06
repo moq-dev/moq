@@ -73,7 +73,7 @@ Beyond "does not panic":
   end, where no block length is hidden, every byte is a frame, a header field, or a
   property block.
 - A request-stream message is its type, its draft's length field (a varint in draft-23,
-  two bytes in earlier drafts), and exactly that body. At most one GOAWAY migrates it.
+  two bytes in earlier drafts), and exactly that body. Any GOAWAY before it is skipped.
   The request and control stream readers agree on whether the body decodes and on the
   decoded message. The REQUEST\_UPDATE readers stop where the framing did.
 

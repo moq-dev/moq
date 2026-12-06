@@ -7299,6 +7299,14 @@ impl Producer {
 		self.modify().unwrap().forget_drops(groups);
 	}
 
+	/// The parts of `groups` a fill of whole groups out, queued or taken, still owes.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn fills_owe(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
+		// Unlocked from the track before the fills, as their other readers do.
+		let fills = self.state.read().fills.clone();
+		fills.read().owing(groups)
+	}
+
 	/// Record `groups` given up as `hole` describes, returning the runs recorded; see
 	/// [`Writer::give_up`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
