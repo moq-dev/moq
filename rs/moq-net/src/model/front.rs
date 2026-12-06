@@ -1223,9 +1223,8 @@ impl Front {
 	/// it reads delivers, and a track whose new route stalls too can still move back. Only a
 	/// read payload track has one, while a serving source stands: a metadata reader never
 	/// branches into standbys of its own. The driver subscribes the standby only while the
-	/// track has a payload subscription or waits on its first copy, so a relay whose only
-	/// reader of the track is a downstream standby, which holds the track for its info alone,
-	/// subscribes none once that copy answers.
+	/// track has a payload subscription, so a relay whose only reader of the track is a
+	/// downstream standby, which holds the track for its info alone, subscribes none.
 	fn standby_route(&self, name: &track::Key, track: &Track) -> Option<u64> {
 		if !self.standby || name.meta || !track.wanted || track.ended.is_some() || self.serving_closing {
 			return None;

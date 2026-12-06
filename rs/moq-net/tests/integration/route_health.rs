@@ -12,6 +12,7 @@
 use super::route_change::{Delivery, link, payload, priced_link, read, settle, timed};
 use crate::WithMax as _;
 use crate::support::EveryRange;
+use crate::support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 use futures::channel::mpsc;
 use moq_net::clock::Instant;
-use moq_net::{Error, StreamError, Timestamp, Version, origin, track};
+use moq_net::{Error, StreamError, Timestamp, Version, origin, stats, track};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -270,6 +271,25 @@ async fn a_standby_watches_a_route_known_before_the_reader() {
 	);
 }
 
+/// `origin`'s handle on the track, once `live` is announced to it.
+async fn video(origin: &origin::Producer) -> track::Consumer {
+	let consumer = origin.consume();
+	let remote = consumer
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	remote.track("video").unwrap()
+}
+
+/// A live subscription to the track at `origin` under `budget`, once answered.
+async fn subscribe(origin: &origin::Producer, budget: Duration) -> track::Subscriber {
+	let prefs = track::Subscription::default().with_max(budget);
+	video(origin).await.subscribe(prefs).await.unwrap()
+}
+
 /// How `M1` stops delivering payload to `E` while every session stays up.
 #[derive(Clone, Copy, Debug)]
 enum Stall {
@@ -364,18 +384,6 @@ async fn payload_stall(stall: Stall, span: Duration, budget: Duration, standby: 
 	let m1_e = link(version, &m1, &e).await;
 	let m2_w = link(version, &m2, &w).await;
 
-	async fn subscribe(origin: &origin::Producer, budget: Duration) -> track::Subscriber {
-		let consumer = origin.consume();
-		let remote = consumer
-			.follow("live", None)
-			.unwrap()
-			.available()
-			.await
-			.unwrap()
-			.unwrap();
-		let prefs = track::Subscription::default().with_max(budget);
-		remote.track("video").unwrap().subscribe(prefs).await.unwrap()
-	}
 	let mut e_sub = subscribe(&e, budget).await;
 	let mut e_rx = read(subscribe(&e, budget).await);
 	let mut w_sub = subscribe(&w, budget).await;
@@ -548,4 +556,171 @@ async fn a_moved_track_moves_back_once_its_new_route_stalls() {
 			);
 		}
 	}
+}
+
+/// The stream type of a lite SUBSCRIBE, which a standby's metadata subscription is too.
+const SUBSCRIBE: u8 = 2;
+
+/// The diamond with `P` writing one group a second, `E` keeping standbys, and `M2`'s link to `E`
+/// priced to stand by and counting the subscriptions `M2` serves `E` over it.
+struct Diamond {
+	o: origin::Producer,
+	e: origin::Producer,
+	m1_e: MockPair,
+	m2_e: MockPair,
+	registry: stats::Registry,
+	_held: (origin::Route, [origin::Producer; 3], [MockPair; 3]),
+}
+
+impl Diamond {
+	async fn new() -> Self {
+		let version: Version = "moq-lite-07".parse().unwrap();
+		let (p, o, m1, m2, e) = (
+			relay(1, false),
+			relay(2, false),
+			relay(3, false),
+			relay(4, false),
+			relay(5, true),
+		);
+		let broadcast = p.route("live", moq_net::origin::RouteOptions::hidden()).unwrap();
+		let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+		broadcast.announce().unwrap();
+		kio::clock::sim::spawn(async move {
+			// A minute, longer than any test here reads.
+			for key in 0..60 {
+				let mut group = crate::support::LazyGroup::append(&track);
+				for frame in 0..FRAMES {
+					let timestamp = Timestamp::from_millis((key * FRAMES + frame) * STEP.as_millis() as u64).unwrap();
+					group.write_frame(timestamp, payload(key, frame)).unwrap();
+					kio::clock::sleep(STEP).await;
+				}
+				group.finish().unwrap();
+			}
+		});
+		let p_o = link(version, &p, &o).await;
+		let o_m1 = link(version, &o, &m1).await;
+		let o_m2 = link(version, &o, &m2).await;
+		let m1_e = link(version, &m1, &e).await;
+		let registry = stats::Registry::new(Default::default());
+		let mut options = MockConnectOptions::new(version);
+		options.server_publish = Some(m2.consume());
+		options.client_subscribe = Some(e.clone());
+		options.cost = Some(1_000);
+		options.server_stats = registry
+			.tier(stats::Tier::new(moq_net::Path::from_static("m2_e")))
+			.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
+		let m2_e = connect_mock(options).await;
+		settle().await;
+		Self {
+			o,
+			e,
+			m1_e,
+			m2_e,
+			registry,
+			_held: (broadcast, [p, m1, m2], [p_o, o_m1, o_m2]),
+		}
+	}
+
+	/// The subscriptions `M2` serves `E` now: a standby's, or a track that moved there.
+	fn on_m2(&self) -> u64 {
+		(self.registry.snapshot().traffic())
+			.into_iter()
+			.filter(|(_, role, _)| *role == stats::Role::Publisher)
+			.map(|(_, _, traffic)| traffic.active_subscriptions())
+			.sum()
+	}
+}
+
+/// A relay whose only reader of a track is a downstream standby, which holds the track for its
+/// info alone, opens no standby of its own, neither while its first copy is unanswered nor
+/// after: nothing about the track reaches the wire to its alternate.
+#[kio::test]
+async fn an_info_only_reader_opens_no_standby() {
+	let version: Version = "moq-lite-07".parse().unwrap();
+	let diamond = Diamond::new().await;
+	// `D` reads through `O` and stands by on `E`.
+	let d = relay(6, true);
+	let _o_d = link(version, &diamond.o, &d).await;
+	let e_d = priced_link(version, &diamond.e, &d, Some(1_000)).await;
+	settle().await;
+	let quiet = diamond.m2_e.client_transport.bidi_types();
+	let asked = diamond.m1_e.client_transport.bidi_types().len();
+	// What `E` asks `M1` goes unanswered for now.
+	diamond.m1_e.client_transport.hold_bidis();
+	let mut rx = read(subscribe(&d, Duration::from_secs(2)).await);
+	settle().await;
+	assert!(
+		e_d.client_transport.bidi_types().contains(&SUBSCRIBE),
+		"D stands by on E"
+	);
+	assert!(
+		diamond.m1_e.client_transport.bidi_types().len() > asked,
+		"E asked M1 for the track"
+	);
+	assert_eq!(
+		diamond.m2_e.client_transport.bidi_types(),
+		quiet,
+		"E asked M2 before its first copy"
+	);
+	diamond.m1_e.client_transport.release_bidis();
+	kio::clock::sleep(Duration::from_secs(4)).await;
+	assert_eq!(
+		diamond.m2_e.client_transport.bidi_types(),
+		quiet,
+		"E asked M2 after its first copy"
+	);
+	let mut seen = BTreeMap::new();
+	drain(&mut rx, &mut seen);
+	assert!(!seen.is_empty(), "D read nothing");
+}
+
+/// `E` opens a standby on `M2` with the track's first payload subscription and closes it once
+/// the last one leaves.
+#[kio::test]
+async fn a_standby_lasts_while_a_payload_subscription_does() {
+	let diamond = Diamond::new().await;
+	assert_eq!(diamond.on_m2(), 0);
+	let first = subscribe(&diamond.e, Duration::from_secs(2)).await;
+	let second = subscribe(&diamond.e, Duration::from_secs(2)).await;
+	settle().await;
+	assert_eq!(diamond.on_m2(), 1, "one standby for both readers");
+	drop(first);
+	settle().await;
+	assert_eq!(diamond.on_m2(), 1, "the standby left with a reader still subscribed");
+	drop(second);
+	settle().await;
+	assert_eq!(diamond.on_m2(), 0, "the standby outlived its readers");
+}
+
+/// A subscription whose first query `M1` never answers moves to `M2` once a frame the standby
+/// reported is a budget late, though the track never had a copy to compare against.
+#[kio::test]
+async fn an_unanswered_first_query_moves_to_the_standby() {
+	const BUDGET: Duration = Duration::from_secs(2);
+	let diamond = Diamond::new().await;
+	diamond.m1_e.client_transport.hold_bidis();
+	let asked = kio::clock::now();
+	let track = video(&diamond.e).await;
+	let subscribing = track.subscribe(track::Subscription::default().with_max(BUDGET));
+	let (tx, mut rx) = mpsc::unbounded();
+	kio::clock::sim::spawn(async move {
+		let _track = track;
+		let mut inner = read(subscribing.await.unwrap());
+		while let Some(delivery) = futures::StreamExt::next(&mut inner).await {
+			if tx.unbounded_send(delivery).is_err() {
+				return;
+			}
+		}
+	});
+	let mut seen = BTreeMap::new();
+	while kio::clock::now() - asked < BUDGET * 3 {
+		kio::clock::sleep(STEP).await;
+		drain(&mut rx, &mut seen);
+	}
+	let first = seen.values().min().copied().expect("the track never moved");
+	let waited = first - asked;
+	assert!(
+		waited >= BUDGET && waited <= BUDGET + HANDOVER + STEP,
+		"the first frame arrived {waited:?} after the subscription"
+	);
 }

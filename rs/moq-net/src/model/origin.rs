@@ -178,7 +178,8 @@ pub struct Config {
 	/// which nothing else does. A standby about doubles a track's subscription state and sends
 	/// its headers down a second path: a node on links that stall turns it on, a CDN tier
 	/// leaves it off. Off, it costs nothing. Only a route that carries the broadcast's identity
-	/// (moq-lite-07) can be a standby.
+	/// (moq-lite-07) can be a standby. A reader that only fetches groups, or only asks a
+	/// track's info, gets no standby: its track stays on its route as it would with this off.
 	pub standby: bool,
 }
 
@@ -4554,9 +4555,9 @@ struct TrackIo {
 struct Watching {
 	source: Option<u64>,
 	patience: u32,
-	/// Open only while the track has a payload subscription or no copy yet: a reader holding
-	/// the track for its info alone, such as a downstream standby's metadata request,
-	/// subscribes nothing here once the first copy answers it.
+	/// Open only while the track has a payload subscription: a reader holding the track
+	/// without one, such as a fetch or a downstream standby's metadata request, subscribes
+	/// nothing here.
 	standby: Option<super::standby::Standby>,
 }
 
@@ -5426,16 +5427,10 @@ impl FrontServe {
 					return Some(FrontStep::Ended(name.clone(), *source, result, delivered));
 				}
 				if let Some(watch) = &mut io.watch {
-					// Judged against the readers' budget as it stands, which their edits move. A
-					// reader without a subscription, such as a fetch, still waits on the track's
-					// first copy, whose query the standby can move; one holding the track for its
-					// info alone is answered by that copy, and holds no standby past it.
-					let widest = match io.weak.poll_budget(waiter) {
-						Some(widest) => Some(widest),
-						None if io.copy.is_none() => Some(Duration::MAX),
-						None => None,
-					};
-					match widest {
+					// Judged against the readers' budget as it stands, which their edits move. Only
+					// a payload subscription opens one: a fetch or a downstream standby's info
+					// lookup holds the track without one, and gets no standby.
+					match io.weak.poll_budget(waiter) {
 						None => watch.standby = None,
 						Some(widest) => {
 							let budget = super::standby::budget(widest);
