@@ -8935,6 +8935,35 @@ fn write_aac(producer: &mut Producer<HangWire>, ms: u64) {
 	producer.cut(None).unwrap();
 }
 
+/// A blocked reader still owes the media it already buffered before catching up the PCR grid.
+#[tokio::test(start_paused = true)]
+async fn a_blocked_sink_keeps_buffered_audio_ahead_of_its_decode_clock() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "a.aac");
+	let mut export = open_export(crate::source::announced(&consumer).await, Duration::from_millis(500))
+		.await
+		.unwrap()
+		.with_replay();
+	let start = kio::clock::now();
+	for ms in (0..200).step_by(20) {
+		write_aac(&mut audio, ms);
+	}
+	let mut frames = drain_frames(&mut export).await;
+	assert_eq!(pes_count(&frames), 10);
+
+	let ms = start.elapsed().as_millis() as u64;
+	write_aac(&mut audio, ms);
+	frames.extend(poll_frames(&mut export));
+	assert_eq!(pes_count(&frames), 10, "the new PES is still buffered");
+	let due = export.next_due().expect("the new PES waits in the jitter buffer");
+	kio::clock::sleep_until(due.saturating_add(Duration::from_millis(200))).await;
+	frames.extend(drain_frames(&mut export).await);
+	assert_eq!(pes_count(&frames), 11);
+	assert_eq!(assert_on_time(&frames), 11);
+}
+
 /// Count the PES packets across `frames`.
 fn pes_count(frames: &[Frame]) -> usize {
 	let bytes: Vec<u8> = frames.iter().flat_map(|f| f.payload.iter().copied()).collect();

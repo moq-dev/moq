@@ -1387,6 +1387,7 @@ async fn a_blocked_sink_skips_overdue_slots_during_a_hole() {
 		let mut leg = live.join(Duration::ZERO).await;
 		live.run(8 * GOP, &mut [&mut leg], |_| false);
 		live.fall_silent(3 * DELAY, &mut [&mut leg]);
+		let quiet_before = leg.export.stats().streams[&AUDIO_PID].quiet.unwrap();
 
 		let resume = kio::clock::now().saturating_add(Duration::from_secs(3));
 		leg.busy = Some(resume);
@@ -1401,6 +1402,11 @@ async fn a_blocked_sink_skips_overdue_slots_during_a_hole() {
 		let slot = (rate / 8 / 40).max(188) as usize;
 		assert!((1..=2 * slot).contains(&burst), "{rate} b/s: {burst} bytes on resuming");
 		assert_eq!(flagged(&leg, resume), 1, "{rate} b/s");
+		let quiet_after = leg.export.stats().streams[&AUDIO_PID].quiet.unwrap();
+		assert!(
+			quiet_after - quiet_before >= Duration::from_secs(3),
+			"{rate} b/s: {quiet_before:?} to {quiet_after:?}"
+		);
 	}
 }
 

@@ -295,9 +295,8 @@ struct Tally {
 	index: u128,
 	/// The rate used to lay out this slot, before any tables in it take effect.
 	rate: Option<u64>,
-	/// The frame's PCR in 27 MHz ticks, and whether a declared marker, rewind, or program
-	/// switch started a new time base.
-	pcr: (u64, bool),
+	/// The frame's PCR in 27 MHz ticks.
+	pcr: u64,
 	/// The PID of each access unit whose packets begin in the frame.
 	units: Vec<u16>,
 	/// The last program tables to finish in the frame.
@@ -2111,12 +2110,11 @@ where
 		let opening = spread.sent() == 0;
 		let run = ready!(spread.poll_take(&mut self.program.slot_timer, waiter, false));
 		if opening {
-			self.program.emitted_epoch = self.program.epoch;
-			let (pcr, discontinuity) = tally.pcr;
-			if discontinuity {
+			if self.program.emitted_epoch != self.program.epoch {
 				self.program.liveness.discontinuity();
+				self.program.emitted_epoch = self.program.epoch;
 			}
-			self.program.liveness.written_pcr(pcr);
+			self.program.liveness.written_pcr(tally.pcr);
 		}
 		let sent = spread.sent() / TsPacket::SIZE;
 		while tally.charges.front().is_some_and(|(through, _)| *through <= sent) {
@@ -4328,7 +4326,7 @@ where
 
 	/// Rejoin an empty clock grid after its input or reader stopped advancing it.
 	fn skip_clock_hole(&mut self) {
-		if !self.program.schedule.is_empty() || self.packing() || self.program.schedule.ended() {
+		if !self.program.schedule.is_empty() || self.packing() || self.program.schedule.ended() || self.held.is_some() {
 			return;
 		}
 		let Some((known, due)) = self.slot_due() else {
@@ -4337,7 +4335,14 @@ where
 		// Use the longest wall-clock slot so the new start is already due even
 		// if the source's clock runs slow.
 		let span = PCR_INTERVAL.mul_f64(1.0 + jitter::MAX_DRIFT).as_nanos();
-		let skipped = kio::clock::now().saturating_duration_since(due).as_nanos() / span;
+		// The packet schedule can be empty while media still waits in the jitter buffer.
+		let now = kio::clock::now();
+		let until = self
+			.jitter
+			.reporting()
+			.front_deadline()
+			.map_or(now, |media| now.min(media));
+		let skipped = until.saturating_duration_since(due).as_nanos() / span;
 		if skipped > 0 {
 			self.program.schedule.skip_empty(known - 1 + skipped);
 			// The program clock still maps to the same wall time. Only the PCR
@@ -4458,7 +4463,7 @@ where
 			let tally = Tally {
 				index: slot.index,
 				rate: slot.rate,
-				pcr: (slot.pcr, discontinuity),
+				pcr: slot.pcr,
 				units: slot.units,
 				tables,
 				charges,
