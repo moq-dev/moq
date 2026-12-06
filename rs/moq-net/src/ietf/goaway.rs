@@ -15,7 +15,7 @@ pub struct GoAway<'a> {
 	/// Timeout in milliseconds before closing the session.
 	pub timeout: u64,
 	/// Draft-18 only: the smallest of the receiver's Request IDs the sender has not
-	/// processed. Required on the control stream and absent on a request stream.
+	/// processed. Decoded when present; no caller checks it.
 	pub request_id: Option<RequestId>,
 }
 
@@ -53,8 +53,8 @@ impl<'a> Message<'a> for GoAway<'a> {
 			return Err(DecodeError::InvalidValue);
 		}
 		let (timeout, request_id) = match version {
-			// The Request ID is present only on the control stream; each caller checks it
-			// against the stream it read from.
+			// The draft puts the Request ID only on the control stream; whichever stream
+			// carries it, it is decoded when present and otherwise ignored.
 			Version::Draft18 => {
 				let timeout = r.varint()?;
 				let request_id = match r.is_empty() {
