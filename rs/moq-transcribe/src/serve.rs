@@ -1,0 +1,644 @@
+//! Serving the transcript track.
+//!
+//! Nothing is transcribed until someone asks, through the two demand paths moq-net exposes:
+//!
+//! - A subscriber reaching the live edge starts a live session: the source audio streams to the
+//!   backend from its newest group on, and each utterance it hears is published as it is heard. The
+//!   session ends once no subscriber reaches the live edge, finalizing the utterance in progress so
+//!   its group ends whole.
+//! - A reader missing a past span (a fetch, or a time start no held group places) gets a fill. A
+//!   group the transcriber kept answers it as published. A span no run heard is transcribed from a
+//!   lead-in before it, up to the next span a run heard, whose start ends any utterance running
+//!   into it: groups never overlap, and a kept group never changes.
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use moq_net::track::{FillGroups, Requests};
+use tokio::time::Instant;
+
+use crate::Error;
+use crate::audio::Source;
+use crate::backend::{self, Backend, Command, Format};
+use crate::recognize::{self, Output, Recognizer};
+use crate::store::{Kept, Store};
+use crate::timeline::Timeline;
+
+/// How long the source may send no audio before the session is kept alive. Deepgram closes a
+/// stream idle for ten seconds. The first idle tick with an utterance open finalizes it instead,
+/// since the backend can't hear its end without audio.
+const KEEPALIVE: Duration = Duration::from_secs(3);
+
+/// How long a closing session may take to deliver its last results.
+const DRAIN: Duration = Duration::from_secs(10);
+
+/// How much audio past the span asked for a run hears before it may stop, so an utterance that
+/// starts in the span is heard to its end.
+const MARGIN: Duration = Duration::from_secs(2);
+
+/// What every serving task shares.
+#[derive(Clone)]
+pub(crate) struct Context {
+	/// The source rendition being transcribed, once the catalog has one.
+	pub source: tokio::sync::watch::Receiver<Option<Source>>,
+	pub backend: Backend,
+	pub sessions: crate::Sessions,
+	pub lead_in: Duration,
+	pub store: Store,
+	/// The language the final segments agreed on, for the catalog.
+	pub lang: tokio::sync::watch::Sender<Option<String>>,
+	/// Runs into past spans take turns, so two never transcribe the same gap.
+	pub runs: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Serve the transcript track until it closes or a session fails.
+pub(crate) async fn serve(ctx: Context, request: moq_net::track::Request) -> Result<(), Error> {
+	// Taken before accepting, so a fill racing the acceptance queues instead of failing.
+	let requests = request.requests();
+	let claims = requests.clone();
+	let producer = request.accept(hang::container::track_info(hang::catalog::PRIORITY.text));
+	// A failed session ends the track, which a subscriber still wanting it asks for again.
+	tokio::select! {
+		result = live(&ctx, &producer, &claims) => result,
+		result = fills(&ctx, requests) => result,
+	}
+}
+
+/// Whether `subscription` reaches the live edge: some range follows it or joins at it. A range
+/// wholly in the past reads history, which fills serve.
+fn reaches_live(subscription: &moq_net::track::Subscription) -> bool {
+	subscription
+		.ranges
+		.iter()
+		.any(|range| range.end.is_none() || matches!(range.start, moq_net::track::Start::Live { .. }))
+}
+
+/// Wait until a subscriber reaches the live edge, or none does, returning at once if that holds.
+/// Errors once the track closed.
+async fn wanted(producer: &moq_net::track::Producer, wanted: bool) -> moq_net::Result<()> {
+	// Read through the change cursor alone, so a change after any read is reported. A clone
+	// copies it, and nothing polls the accepted track's, so it starts at no subscriber.
+	let mut cursor = producer.clone();
+	let mut subscription = None;
+	let noop = kio::Waiter::noop();
+	while let std::task::Poll::Ready(changed) = cursor.poll_subscription_changed(&noop) {
+		subscription = changed?;
+	}
+	while subscription.as_ref().is_some_and(reaches_live) != wanted {
+		subscription = cursor.subscription_changed().await?;
+	}
+	Ok(())
+}
+
+/// The live path: a session while a subscriber reaches the live edge.
+async fn live(ctx: &Context, producer: &moq_net::track::Producer, claims: &Requests) -> Result<(), Error> {
+	loop {
+		if wanted(producer, true).await.is_err() {
+			// The track closed: nothing left to serve.
+			return Ok(());
+		}
+		let mut sources = ctx.source.clone();
+		let source = tokio::select! {
+			source = sources.wait_for(Option::is_some) => match source {
+				Ok(source) => source.clone().expect("waited for a source"),
+				// The transcriber is ending.
+				Err(_) => return Ok(()),
+			},
+			_ = wanted(producer, false) => continue,
+		};
+		let _session = tokio::select! {
+			session = ctx.sessions.acquire() => session,
+			_ = wanted(producer, false) => continue,
+		};
+		session(ctx, &source, producer, claims).await?;
+	}
+}
+
+/// One live session, until no subscriber reaches the live edge or the source ends.
+async fn session(
+	ctx: &Context,
+	source: &Source,
+	producer: &moq_net::track::Producer,
+	claims: &Requests,
+) -> Result<(), Error> {
+	let mut reader = source.live().await?;
+	let (mut sender, mut receiver) = ctx.backend.open(&Format { rate: reader.rate() }).await?;
+	let mut timeline = Timeline::new(reader.rate());
+	// A run may have heard past where this session starts: its groups start no earlier.
+	let mut recognizer = Recognizer::new(ctx.store.end(), None);
+	let mut writer = Writer::new(claims, ctx);
+	let mut start = None;
+
+	let result: Result<(), Error> = async {
+		let mut idle = Instant::now() + KEEPALIVE;
+		// Whether the backend was asked to finalize since it last heard audio.
+		let mut finalized = true;
+		let mut closing: Option<Instant> = None;
+		loop {
+			let deadline = closing.unwrap_or(idle);
+			tokio::select! {
+				chunk = reader.next(), if closing.is_none() => match chunk? {
+					Some(chunk) => {
+						if start.is_none() {
+							start = Some(chunk.timestamp);
+							ctx.store.live(start);
+						}
+						timeline.push(chunk.timestamp, chunk.len());
+						sender.send(Command::Audio(chunk.samples)).await?;
+						idle = Instant::now() + KEEPALIVE;
+						finalized = false;
+					}
+					// The source track ended.
+					None => {
+						sender.send(Command::Close).await?;
+						closing = Some(Instant::now() + DRAIN);
+					}
+				},
+				event = receiver.recv() => match event? {
+					Some(event) => {
+						if let Some(event) = map(&timeline, event) {
+							writer.apply(recognizer.event(event))?;
+						}
+					}
+					None => return Ok(()),
+				},
+				_ = wanted(producer, false), if closing.is_none() => {
+					sender.send(Command::Close).await?;
+					closing = Some(Instant::now() + DRAIN);
+				}
+				() = tokio::time::sleep_until(deadline) => {
+					if closing.is_some() {
+						return Err(Error::Backend("the session did not close".into()));
+					}
+					let command = match recognizer.open().is_some() && !finalized {
+						true => Command::Finalize,
+						false => Command::KeepAlive,
+					};
+					finalized = true;
+					sender.send(command).await?;
+					idle = Instant::now() + KEEPALIVE;
+				}
+			}
+		}
+	}
+	.await;
+
+	let heard_to = match &result {
+		Ok(()) => {
+			writer.apply(recognizer.close())?;
+			timeline.end()
+		}
+		// What was heard up to the last whole group is kept; the group cut short is not.
+		Err(_) => {
+			writer.abort();
+			Some(writer.finished)
+		}
+	};
+	ctx.store.live(None);
+	if let (Some(start), Some(end)) = (start, heard_to) {
+		ctx.store.hear(start..end);
+	}
+	result
+}
+
+/// The fetch path: serve each fill as it arrives.
+async fn fills(ctx: &Context, requests: Requests) -> Result<(), Error> {
+	let mut tasks = tokio::task::JoinSet::new();
+	loop {
+		tokio::select! {
+			fill = requests.requested_fill() => match fill {
+				Ok(Some(fill)) => {
+					let (ctx, claims) = (ctx.clone(), requests.clone());
+					tasks.spawn(async move {
+						if let Err(err) = serve_fill(&ctx, &claims, &fill).await {
+							tracing::warn!(%err, "transcript fill failed");
+							fill.refuse_groups(fill.floor()..fill.end(), moq_net::Error::Stream(moq_net::StreamError::Internal));
+						}
+					});
+				}
+				// The track ended.
+				Ok(None) | Err(_) => return Ok(()),
+			},
+			Some(result) = tasks.join_next() => if let Err(err) = result {
+				tracing::warn!(%err, "transcript fill panicked");
+			},
+		}
+	}
+}
+
+/// Answer one fill from what was kept, transcribing what no run heard.
+async fn serve_fill(ctx: &Context, claims: &Requests, fill: &FillGroups) -> Result<(), Error> {
+	let cancel = moq_net::Error::Stream(moq_net::StreamError::Cancel);
+	let Some(source) = ctx.source.borrow().clone() else {
+		// Nothing to transcribe yet: a later reader asks again.
+		fill.refuse_groups(fill.floor()..fill.end(), cancel);
+		return Ok(());
+	};
+	let _turn = ctx.runs.lock().await;
+	match fill.is_time_start() {
+		true => time_start(ctx, &source, claims, fill).await,
+		false => span(ctx, &source, claims, fill).await,
+	}
+}
+
+/// A reader's time start: the group containing the time, or the silence it falls in.
+async fn time_start(ctx: &Context, source: &Source, claims: &Requests, fill: &FillGroups) -> Result<(), Error> {
+	let time = fill.start().group;
+	let floor = fill.floor();
+	if let Some((key, kept)) = ctx.store.containing(time).filter(|(key, _)| *key >= floor) {
+		publish(claims, Some(fill), key, &kept)?;
+		return Ok(());
+	}
+	if ctx.store.heard(time) {
+		// A run heard silence here.
+		fill.drop_groups(time..time + 1);
+		return Ok(());
+	}
+
+	let Some(edge) = source.edge()? else {
+		fill.refuse_groups(time..time + 1, moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		return Ok(());
+	};
+	let lo = ctx.store.floor(time).max(floor);
+	let ceiling = ctx.store.ceiling(time);
+	let from = lo.max(time.saturating_sub(ctx.lead_in.as_micros() as u64));
+	let heard = run(
+		ctx,
+		source,
+		Run {
+			from,
+			to: ceiling.unwrap_or(edge),
+			ceiling,
+			until: time,
+			time: Some(time),
+		},
+	)
+	.await?;
+
+	let mut answered = false;
+	for (key, kept) in heard {
+		let contains = key >= floor && key <= time && (key == time || kept.end > time);
+		publish(claims, contains.then_some(fill), key, &kept)?;
+		answered |= contains;
+	}
+	if !answered {
+		fill.drop_groups(time..time + 1);
+	}
+	Ok(())
+}
+
+/// A run of keys: every kept group starting in it, transcribing the parts no run heard.
+async fn span(ctx: &Context, source: &Source, claims: &Requests, fill: &FillGroups) -> Result<(), Error> {
+	let keys = fill.start().group..fill.end();
+	let mut answered = std::collections::BTreeSet::new();
+	for (key, kept) in ctx.store.groups(keys.clone()) {
+		publish(claims, Some(fill), key, &kept)?;
+		answered.insert(key);
+	}
+
+	let edge = source.edge()?;
+	for gap in ctx.store.unheard(keys.clone()) {
+		// Past the source's newest group there is nothing to hear yet.
+		let Some(edge) = edge.filter(|edge| *edge >= gap.start) else {
+			break;
+		};
+		let ceiling = ctx.store.ceiling(gap.start);
+		let to = ceiling.unwrap_or(edge);
+		let from = ctx
+			.store
+			.floor(gap.start)
+			.max(gap.start.saturating_sub(ctx.lead_in.as_micros() as u64));
+		let heard = run(
+			ctx,
+			source,
+			Run {
+				from,
+				to,
+				ceiling,
+				until: gap.end.min(to),
+				time: None,
+			},
+		)
+		.await?;
+		for (key, kept) in heard {
+			let inside = keys.contains(&key);
+			publish(claims, inside.then_some(fill), key, &kept)?;
+			if inside {
+				answered.insert(key);
+			}
+		}
+	}
+
+	// Every heard key that starts no group is silence. What is still unheard lies past the
+	// source's audio: refused for now, since nothing says no group will start there.
+	let unheard = ctx.store.unheard(keys.clone());
+	let mut at = keys.start;
+	for gap in unheard.iter().cloned().chain(std::iter::once(keys.end..keys.end)) {
+		drop_between(fill, at..gap.start, &answered);
+		at = gap.end;
+	}
+	for gap in unheard {
+		fill.refuse_groups(gap, moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	}
+	Ok(())
+}
+
+/// Drop every key in `span` but those `answered`.
+fn drop_between(fill: &FillGroups, span: Range<u64>, answered: &std::collections::BTreeSet<u64>) {
+	let mut at = span.start;
+	for key in answered.range(span.clone()) {
+		if *key > at {
+			fill.drop_groups(at..*key);
+		}
+		at = key + 1;
+	}
+	if at < span.end {
+		fill.drop_groups(at..span.end);
+	}
+}
+
+/// Publish a kept group: through `fill` when it answers the fill, or else straight onto the track.
+/// A group the track already holds is left alone.
+fn publish(claims: &Requests, fill: Option<&FillGroups>, key: u64, kept: &Kept) -> Result<(), Error> {
+	let (group, skip) = match fill {
+		Some(fill) => (fill.accept(key, None)?, fill.frame_start(key) as usize),
+		None => {
+			let Some(first) = kept.frames.first() else {
+				return Ok(());
+			};
+			(claims.claim_group(first.clone())?, 1)
+		}
+	};
+	let Some(mut group) = group else {
+		return Ok(());
+	};
+	for frame in kept.frames.iter().skip(skip) {
+		group.write_frame(frame.clone())?;
+	}
+	group.finish_at(kept.end)?;
+	Ok(())
+}
+
+/// One run into a past span.
+struct Run {
+	/// Where the audio sent starts, a lead-in before the span asked for. Groups starting before it
+	/// are not published.
+	from: u64,
+	/// The source group containing this time is the last read.
+	to: u64,
+	/// The next heard span or live session, which no group reaches.
+	ceiling: Option<u64>,
+	/// The run may stop once its audio passes this, with nothing left open.
+	until: u64,
+	/// A time start, which the run hears until a group contains or follows it.
+	time: Option<u64>,
+}
+
+/// Transcribe one past span, keeping and returning the groups it heard, oldest first.
+async fn run(ctx: &Context, source: &Source, run: Run) -> Result<Vec<(u64, Kept)>, Error> {
+	let _session = ctx.sessions.acquire().await;
+	let mut reader = source.span(run.from, run.to).await?;
+	let (mut sender, mut receiver) = ctx.backend.open(&Format { rate: reader.rate() }).await?;
+	let mut timeline = Timeline::new(reader.rate());
+	let mut recognizer = Recognizer::new(0, run.ceiling);
+	let mut collector = Collector::default();
+	let ceiling = run.ceiling.unwrap_or(u64::MAX);
+	let until = run.until.saturating_add(MARGIN.as_micros() as u64);
+
+	let mut closing: Option<Instant> = None;
+	loop {
+		let deadline = closing.unwrap_or_else(|| Instant::now() + DRAIN);
+		tokio::select! {
+			chunk = reader.next(), if closing.is_none() => match chunk? {
+				Some(chunk) if chunk.timestamp < ceiling => {
+					timeline.push(chunk.timestamp, chunk.len());
+					sender.send(Command::Audio(chunk.samples)).await?;
+				}
+				// The span is read, or reached the next heard one.
+				_ => {
+					sender.send(Command::Close).await?;
+					closing = Some(Instant::now() + DRAIN);
+				}
+			},
+			event = receiver.recv() => match event? {
+				Some(event) => {
+					if let Some(event) = map(&timeline, event) {
+						collector.apply(recognizer.event(event))?;
+					}
+					let past = timeline.end().is_some_and(|end| end >= until);
+					let found = run.time.is_none_or(|time| collector.groups.iter().any(|(_, kept)| kept.end > time));
+					if closing.is_none() && past && found && recognizer.open().is_none() {
+						sender.send(Command::Close).await?;
+						closing = Some(Instant::now() + DRAIN);
+					}
+				}
+				None => break,
+			},
+			() = tokio::time::sleep_until(deadline), if closing.is_some() => {
+				return Err(Error::Backend("the session did not close".into()));
+			}
+		}
+	}
+	collector.apply(recognizer.close())?;
+	if let Some(lang) = collector.lang.take() {
+		ctx.lang.send_replace(Some(lang));
+	}
+
+	// What this run heard reliably starts where its audio did, past any kept group before it.
+	let start = run.from;
+	let end = timeline.end().unwrap_or(start).min(ceiling);
+	let groups: Vec<_> = collector.groups.into_iter().filter(|(key, _)| *key >= start).collect();
+	for (key, kept) in &groups {
+		ctx.store.insert(*key, kept.clone());
+	}
+	ctx.store.hear(start..end);
+	Ok(groups)
+}
+
+/// A backend event on the source clock, or `None` when it falls before the audio still mapped.
+fn map(timeline: &Timeline, event: backend::Event) -> Option<recognize::Event> {
+	Some(match event {
+		backend::Event::Onset(at) => recognize::Event::Onset(timeline.source(at)?),
+		backend::Event::End(at) => recognize::Event::End(timeline.source(at)?),
+		backend::Event::Heard(heard) => {
+			let words = heard
+				.words
+				.into_iter()
+				.map(|word| {
+					Some(recognize::Word {
+						text: word.text,
+						start: timeline.source(word.start)?,
+						end: timeline.source(word.end)?,
+						confidence: word.confidence,
+						lang: word.lang,
+					})
+				})
+				.collect::<Option<Vec<_>>>()?;
+			recognize::Event::Heard(recognize::Heard {
+				start: timeline.source(heard.start)?,
+				end: timeline.source(heard.end)?,
+				final_: heard.final_,
+				finalized: heard.finalized,
+				text: heard.text,
+				words,
+			})
+		}
+	})
+}
+
+/// A frame of `payload` presented at `timestamp`, in the hang framing, riding the transport at the
+/// newest time its group reached so the group's times never decrease.
+fn wire(timestamp: u64, payload: Bytes, latest: Option<u64>) -> Result<moq_net::frame::Frame, Error> {
+	let mut buf = BytesMut::with_capacity(8 + payload.len());
+	hang::container::Frame {
+		timestamp: moq_net::Timestamp::from_micros(timestamp)?,
+		payload,
+	}
+	.encode(&mut buf)?;
+	let transport = latest.map_or(timestamp, |latest| latest.max(timestamp));
+	Ok(moq_net::frame::Frame::new(
+		moq_net::Timestamp::from_micros(transport)?,
+		buf.freeze(),
+	))
+}
+
+/// The group a writer is filling.
+struct Open {
+	key: u64,
+	/// `None` when another writer already holds the key: this group's frames are dropped.
+	group: Option<moq_net::group::Producer>,
+	frames: Vec<moq_net::frame::Frame>,
+	latest: u64,
+}
+
+/// Writes a live session's groups onto the track as they are heard, keeping each once finished.
+struct Writer<'a> {
+	claims: &'a Requests,
+	ctx: &'a Context,
+	open: Option<Open>,
+	/// Where the latest finished group ends.
+	finished: u64,
+}
+
+impl<'a> Writer<'a> {
+	fn new(claims: &'a Requests, ctx: &'a Context) -> Self {
+		Self {
+			claims,
+			ctx,
+			open: None,
+			finished: 0,
+		}
+	}
+
+	fn apply(&mut self, outputs: Vec<Output>) -> Result<(), Error> {
+		for output in outputs {
+			match output {
+				Output::Frame {
+					group,
+					timestamp,
+					payload,
+				} => match &mut self.open {
+					Some(open) if open.key == group => {
+						let frame = wire(timestamp, payload, Some(open.latest))?;
+						open.latest = open.latest.max(timestamp);
+						if let Some(producer) = &mut open.group {
+							producer.write_frame(frame.clone())?;
+						}
+						open.frames.push(frame);
+					}
+					_ => {
+						self.abort();
+						let frame = wire(timestamp, payload, None)?;
+						let producer = self.claims.claim_group(frame.clone())?;
+						self.open = Some(Open {
+							key: group,
+							group: producer,
+							frames: vec![frame],
+							latest: timestamp,
+						});
+					}
+				},
+				Output::Finish { group, end } => {
+					let Some(open) = self.open.take_if(|open| open.key == group) else {
+						continue;
+					};
+					if let Some(producer) = open.group {
+						producer.finish_at(end)?;
+						self.ctx.store.insert(
+							group,
+							Kept {
+								end,
+								frames: open.frames,
+							},
+						);
+					}
+					self.finished = end;
+				}
+				Output::Lang(lang) => {
+					self.ctx.lang.send_replace(Some(lang));
+				}
+			}
+		}
+		Ok(())
+	}
+
+	/// Abandon the group in progress: it never ended, so it is incomplete.
+	fn abort(&mut self) {
+		if let Some(Open {
+			group: Some(producer), ..
+		}) = self.open.take()
+		{
+			producer.abort();
+		}
+	}
+}
+
+/// Collects a run's groups, published only once the run ends.
+#[derive(Default)]
+struct Collector {
+	open: Option<Open>,
+	groups: Vec<(u64, Kept)>,
+	lang: Option<String>,
+}
+
+impl Collector {
+	fn apply(&mut self, outputs: Vec<Output>) -> Result<(), Error> {
+		for output in outputs {
+			match output {
+				Output::Frame {
+					group,
+					timestamp,
+					payload,
+				} => match &mut self.open {
+					Some(open) if open.key == group => {
+						open.frames.push(wire(timestamp, payload, Some(open.latest))?);
+						open.latest = open.latest.max(timestamp);
+					}
+					_ => {
+						self.open = Some(Open {
+							key: group,
+							group: None,
+							frames: vec![wire(timestamp, payload, None)?],
+							latest: timestamp,
+						});
+					}
+				},
+				Output::Finish { group, end } => {
+					if let Some(open) = self.open.take_if(|open| open.key == group) {
+						self.groups.push((
+							group,
+							Kept {
+								end,
+								frames: open.frames,
+							},
+						));
+					}
+				}
+				Output::Lang(lang) => self.lang = Some(lang),
+			}
+		}
+		Ok(())
+	}
+}

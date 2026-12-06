@@ -1,0 +1,296 @@
+//! End-to-end tests over an in-process source, with the fake backend standing in for Deepgram.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use bytes::{BufMut, BytesMut};
+use moq_net::track::{Range, Start, Subscription};
+
+use super::*;
+use crate::backend::fake;
+
+/// Sample rate of the test source.
+const RATE: u32 = 16_000;
+/// Each source packet, and group, plays this long.
+const PACKET: u64 = 100_000;
+
+/// A live source broadcast with one mono PCM audio rendition.
+struct Source {
+	broadcast: moq_net::broadcast::Producer,
+	_catalog: moq_mux::catalog::Producer,
+	track: moq_net::track::Producer,
+	/// Where the next packet starts, in microseconds.
+	at: u64,
+}
+
+impl Source {
+	fn new() -> Self {
+		let mut broadcast = moq_net::broadcast::Info::default().produce();
+		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		{
+			let mut guard = catalog.modify(None).unwrap();
+			let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, RATE, 1);
+			guard.audio.insert("audio", config).unwrap();
+		}
+		Self {
+			broadcast,
+			_catalog: catalog,
+			track,
+			at: 0,
+		}
+	}
+
+	/// Publish `packets` packets of speech when `loud`, or of silence, one group each.
+	fn publish(&mut self, packets: u64, loud: bool) {
+		let samples = (RATE as u64 * PACKET / 1_000_000) as usize;
+		let level = if loud { 0.5f32 } else { 0.0 };
+		for _ in 0..packets {
+			let mut pcm = BytesMut::with_capacity(samples * 4);
+			for _ in 0..samples {
+				pcm.put_f32_le(level);
+			}
+			let timestamp = moq_net::Timestamp::from_micros(self.at).unwrap();
+			let mut buf = BytesMut::new();
+			hang::container::Frame {
+				timestamp,
+				payload: pcm.freeze(),
+			}
+			.encode(&mut buf)
+			.unwrap();
+			let group = self
+				.track
+				.append_group(moq_net::frame::Frame::new(timestamp, buf.freeze()))
+				.unwrap();
+			group.finish_at(self.at + PACKET).unwrap();
+			self.at += PACKET;
+		}
+	}
+}
+
+/// A transcriber over `source` with the fake backend, its output, and the backend's counters.
+fn transcriber(source: &Source, config: impl FnOnce(&mut Config)) -> (Transcriber, moq_net::broadcast::Producer, fake::Backend) {
+	let output = moq_net::broadcast::Info::default().produce();
+	let fake = fake::Backend::default();
+	let mut settings = Config::new(deepgram::Config::new("unused"));
+	config(&mut settings);
+	let transcriber = Transcriber::with_backend(
+		source.broadcast.consume(),
+		output.clone(),
+		settings,
+		backend::Backend::Fake(fake.clone()),
+	)
+	.unwrap();
+	(transcriber, output, fake)
+}
+
+/// One transcript frame: its timestamp in microseconds and its segment.
+fn segment(frame: moq_net::frame::Frame) -> (u64, serde_json::Value) {
+	let frame = hang::container::Frame::decode(frame.payload).unwrap();
+	(frame.timestamp.as_micros().unwrap() as u64, serde_json::from_slice(&frame.payload).unwrap())
+}
+
+/// Every frame of `group`, until it ends.
+async fn frames(group: &mut moq_net::group::Consumer) -> Vec<(u64, serde_json::Value)> {
+	let mut frames = Vec::new();
+	while let Some(frame) = group.read_frame().await.unwrap() {
+		frames.push(segment(frame));
+	}
+	frames
+}
+
+/// Wait until `catalog` lists the transcript, returning its entry.
+async fn transcript_entry(output: &moq_net::broadcast::Producer) -> hang::catalog::TextConfig {
+	let track = output.consume().track(hang::Catalog::DEFAULT_NAME).unwrap();
+	let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(track);
+	loop {
+		let snapshot = catalogs.next().await.unwrap().expect("a catalog");
+		if let Some(entry) = snapshot.value.text.renditions.get(catalog::TRACK) {
+			return entry.clone();
+		}
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_catalog_lists_a_generated_caption_rendition_beside_the_source() {
+	let source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |config| {
+		config.source = Some(moq_net::path::Relative::new(".").unwrap());
+	});
+	tokio::spawn(transcriber.run());
+
+	let entry = transcript_entry(&output).await;
+	assert_eq!(entry.format, hang::catalog::TextFormat::Transcript);
+	assert_eq!(entry.role, hang::catalog::TextRole::Caption);
+	assert_eq!(entry.label.as_deref(), Some("Auto-generated"));
+
+	let track = output.consume().track(hang::Catalog::DEFAULT_NAME).unwrap();
+	let snapshot = moq_mux::catalog::Consumer::<()>::hang(track).next().await.unwrap().unwrap();
+	let audio = &snapshot.value.audio.renditions["audio"];
+	assert_eq!(audio.broadcast, Some(moq_net::path::Relative::new(".").unwrap()));
+
+	// A catalog alone transcribes nothing.
+	assert_eq!(fake.opened.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_subscriber_gets_one_group_per_utterance_until_it_leaves() {
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+	source.publish(5, false);
+
+	let mut subscriber = output.consume().track(catalog::TRACK).unwrap().subscribe(None).await.unwrap();
+	// The session opens once a subscriber reaches the live edge; give it the newest group.
+	while fake.opened.load(Ordering::SeqCst) == 0 {
+		tokio::time::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+
+	let speech = source.at;
+	source.publish(12, true);
+	source.publish(12, false);
+
+	let mut group = subscriber.recv_group().await.unwrap().expect("an utterance");
+	let frames = frames(&mut group).await;
+	// The group starts with the speech, and its first frame carries that key.
+	assert_eq!(group.start, speech);
+	assert_eq!(frames[0].0, speech);
+	assert_eq!(frames[0].1["id"], 0);
+	assert_eq!(frames[0].1["final"], false);
+	assert_eq!(frames[0].1["start"], speech as f64 / 1e6);
+	// Twelve words: two final segments of five, then the last two finalized at the pause.
+	let finals: Vec<_> = frames.iter().filter(|(_, segment)| segment["final"] == true).collect();
+	assert_eq!(finals.len(), 3);
+	assert_eq!(finals[2].1["text"], "w10 w11");
+	assert_eq!(finals.last().unwrap().1["end"], (speech + 12 * PACKET) as f64 / 1e6);
+	// Every revision is self-contained, and no segment ends before it starts.
+	for (_, segment) in &frames {
+		assert!(segment["end"].as_f64() >= segment["start"].as_f64());
+	}
+
+	// The last subscriber leaving ends the session.
+	drop(group);
+	drop(subscriber);
+	while fake.open.load(Ordering::SeqCst) != 0 {
+		tokio::time::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+	assert_eq!(fake.opened.load(Ordering::SeqCst), 1);
+}
+
+/// Subscribe live until one utterance is published, so the track holds a group: a time start
+/// on a track holding none waits for one, as moq-net places a time among the groups held.
+async fn utter_live(source: &mut Source, output: &moq_net::broadcast::Producer, fake: &fake::Backend) {
+	let opened = fake.opened.load(Ordering::SeqCst);
+	let mut subscriber = output.consume().track(catalog::TRACK).unwrap().subscribe(None).await.unwrap();
+	while fake.opened.load(Ordering::SeqCst) == opened {
+		tokio::time::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+	source.publish(5, true);
+	source.publish(12, false);
+	let mut group = subscriber.recv_group().await.unwrap().expect("a live utterance");
+	frames(&mut group).await;
+	drop(subscriber);
+	while fake.open.load(Ordering::SeqCst) != 0 {
+		tokio::time::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+}
+
+/// Read the group containing `time` with a time start, returning its start and frames.
+async fn read_time(output: &moq_net::broadcast::Producer, time: u64) -> (u64, Vec<(u64, serde_json::Value)>) {
+	let range = Range::from(Start::Time(time)).with_end(time);
+	let mut subscriber = output
+		.consume()
+		.track(catalog::TRACK)
+		.unwrap()
+		.subscribe(Subscription::default().with_ranges([range]))
+		.await
+		.unwrap();
+	let mut group = subscriber.recv_group().await.unwrap().expect("the utterance");
+	let frames = frames(&mut group).await;
+	(group.start, frames)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_time_start_transcribes_the_past_utterance_containing_it_once() {
+	let mut source = Source::new();
+	let (transcriber, output, fake) = transcriber(&source, |_| {});
+	tokio::spawn(transcriber.run());
+	transcript_entry(&output).await;
+
+	// Two utterances in ten seconds of past audio, nobody listening.
+	source.publish(20, false);
+	source.publish(10, true);
+	source.publish(30, false);
+	source.publish(10, true);
+	source.publish(30, false);
+	assert_eq!(fake.opened.load(Ordering::SeqCst), 0);
+	utter_live(&mut source, &output, &fake).await;
+	assert_eq!(fake.opened.load(Ordering::SeqCst), 1);
+
+	let (start, frames) = read_time(&output, 6_500_000).await;
+	assert_eq!(start, 6_000_000);
+	assert_eq!(frames[0].0, 6_000_000);
+	let last = &frames.last().unwrap().1;
+	assert_eq!((last["final"].as_bool(), last["end"].as_f64()), (Some(true), Some(7.0)));
+	assert_eq!(fake.opened.load(Ordering::SeqCst), 2);
+
+	// Asking again answers from what was published, transcribing nothing.
+	let (again, repeat) = read_time(&output, 6_500_000).await;
+	assert_eq!((again, repeat.len()), (start, frames.len()));
+	// The run heard from its lead-in on, so the earlier utterance takes a run of its own, once.
+	let (earlier, _) = read_time(&output, 2_500_000).await;
+	assert_eq!(earlier, 2_000_000);
+	assert_eq!(fake.opened.load(Ordering::SeqCst), 3, "a new run for the unheard span");
+	let (_, _) = read_time(&output, 2_500_000).await;
+	assert_eq!(fake.opened.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_budget_holds_a_second_session_until_the_first_ends() {
+	let mut source = Source::new();
+	let sessions = Sessions::new(std::num::NonZeroUsize::MIN);
+	let (first, first_output, fake) = transcriber(&source, |config| config.sessions = sessions.clone());
+	let (second, second_output, second_fake) = transcriber(&source, |config| config.sessions = sessions.clone());
+	tokio::spawn(first.run());
+	tokio::spawn(second.run());
+	transcript_entry(&first_output).await;
+	transcript_entry(&second_output).await;
+	source.publish(5, false);
+
+	let a = first_output.consume().track(catalog::TRACK).unwrap().subscribe(None).await.unwrap();
+	while fake.open.load(Ordering::SeqCst) == 0 {
+		tokio::time::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+	let b = second_output.consume().track(catalog::TRACK).unwrap().subscribe(None).await.unwrap();
+	for _ in 0..20 {
+		tokio::time::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+	assert_eq!(second_fake.opened.load(Ordering::SeqCst), 0, "past the budget");
+
+	drop(a);
+	while second_fake.open.load(Ordering::SeqCst) == 0 {
+		tokio::time::sleep(Duration::from_millis(10)).await;
+		source.publish(1, false);
+	}
+	drop(b);
+}
+
+#[test]
+fn a_config_without_a_key_is_refused() {
+	let source = moq_net::broadcast::Info::default().produce();
+	let output = moq_net::broadcast::Info::default().produce();
+	let config = Config::new(deepgram::Config::new(""));
+	assert!(matches!(
+		Transcriber::new(source.consume(), output, config),
+		Err(Error::MissingKey)
+	));
+}

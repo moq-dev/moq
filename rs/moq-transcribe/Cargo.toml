@@ -1,0 +1,47 @@
+[package]
+name = "moq-transcribe"
+description = "Just-in-time live transcription for hang broadcasts over Media over QUIC"
+authors = ["Luke Curley <kixelated@gmail.com>"]
+repository = "https://github.com/moq-dev/moq"
+license = "MIT OR Apache-2.0"
+
+version = "0.22.0"
+edition = "2024"
+rust-version.workspace = true
+
+keywords = ["quic", "media", "transcription", "captions", "speech"]
+categories = ["multimedia", "multimedia::audio"]
+
+[dependencies]
+bytes = { workspace = true }
+futures = { workspace = true }
+hang = { workspace = true }
+kio = { workspace = true }
+moq-audio = { workspace = true }
+# The rustls provider the transport crates share, for the `wss://` dial to Deepgram.
+moq-crypto = { workspace = true, features = ["provider"] }
+moq-json = { workspace = true }
+moq-mux = { workspace = true }
+moq-net = { workspace = true }
+rustls = { version = "0.23", default-features = false }
+# The OS trust store verifies Deepgram's certificate, as moq-tokio and qmux verify theirs.
+rustls-platform-verifier = "0.7"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }
+# Only rustls itself: the dial always passes its own config, so tungstenite loads no roots.
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "__rustls-tls"] }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+moq-tokio = { path = "../moq-tokio" }
+# test-util unlocks tokio::time::pause for the deterministic tests.
+tokio = { workspace = true, features = ["full", "test-util"] }
+usage-rs = { workspace = true }
+workspace-hack = { path = "../workspace-hack" }
+
+[lints]
+workspace = true
