@@ -7634,23 +7634,25 @@ async fn pcr_rides_the_bytes_it_labels() {
 	);
 }
 
-/// The other half of #3334: a PCR's *release* has to track the interval its own
-/// value asserts. The exporter only stamps; the caller paces on the stamps (see
-/// [`moq_mux::Pacer`]), so the property here is that consecutive clock packets are
-/// stamped exactly one grid interval apart. Frames are emitted whole and a slot's
-/// bytes are only all in hand once media past it has arrived, so a stamp that
-/// tracked frame arrival was already in the past and its sleep was a no-op.
+/// The other half of #3334: a PCR's release stamp tracks the byte interval its
+/// value asserts, including the difference between short and long padded slots.
 #[tokio::test(start_paused = true)]
-async fn pcr_stamps_step_by_the_grid() {
+async fn padded_pcr_stamps_track_the_byte_clock() {
 	let frames = export_cbr_video().await;
 	let pcrs = collect_pcrs(&frames);
+	assert_pcr_byte_stamps(&pcrs);
+}
 
-	let steps: Vec<i128> = pcrs.windows(2).map(|w| w[1].2 as i128 - w[0].2 as i128).collect();
-	let interval = PCR_INTERVAL.as_micros() as i128;
-	assert!(
-		steps.iter().all(|&step| step == interval),
-		"every clock packet must be stamped one grid interval past the last: {steps:?}"
-	);
+fn assert_pcr_byte_stamps(pcrs: &[(usize, u64, u128)]) {
+	for (i, pair) in pcrs.windows(2).enumerate() {
+		let packets = (pair[1].0 - pair[0].0) as u128;
+		let expected = packets * 188 * 8 * 1_000_000 / 20_000_000;
+		let actual = pair[1].2 - pair[0].2;
+		assert!(
+			actual.abs_diff(expected) <= 1,
+			"PCR {i}: {actual} µs for {packets} packets"
+		);
+	}
 }
 
 /// #2984: a TS byte stream carries no per-frame timing, so the slices have to go out at the
@@ -7728,13 +7730,7 @@ async fn pcr_stays_among_the_bytes_across_reordered_tracks() {
 		"no clock packet may sit adjacent to the previous one: {gaps:?}"
 	);
 
-	// Stamps step by exactly one slot.
-	let interval = PCR_INTERVAL.as_micros() as i128;
-	let off = pcrs
-		.windows(2)
-		.filter(|w| w[1].2 as i128 - w[0].2 as i128 != interval)
-		.count();
-	assert!(off <= 1, "{off} clock packets are stamped off the grid");
+	assert_pcr_byte_stamps(&pcrs);
 }
 
 /// A clock packet carries no payload, so ISO 13818-1 2.4.3.3 says it must repeat
@@ -8672,7 +8668,10 @@ async fn a_skipped_group_flags_the_clock() {
 			let mut out = Vec::new();
 			// 100 ms groups of five 20 ms frames, a minute in, with two short or long holes.
 			for sequence in 0..80 + 2 * missing {
-				kio::clock::sleep_until(start.saturating_add(Duration::from_millis(sequence * 100))).await;
+				let at = start.saturating_add(Duration::from_millis(sequence * 100));
+				while let Ok(frame) = kio::clock::timeout_at(at, export.next()).await {
+					out.push(frame.unwrap().expect("the source is still open"));
+				}
 				if !(20..20 + missing).contains(&sequence) && !(40 + missing..40 + 2 * missing).contains(&sequence) {
 					let mut group = Lazy::new(&track);
 					for k in 0..5u64 {
@@ -9409,7 +9408,8 @@ async fn same_identity_returns(finish: bool) {
 	end.unwrap();
 
 	assert_eq!(pes_count(&frames), 20, "every frame of both spans went out");
-	assert_skip_discontinuity(&frames, 0);
+	// The blocked reader skips obsolete clock slots after each gap in its reads.
+	assert_skip_discontinuity(&frames, 2);
 	assert_eq!(export.discontinuity(), 0);
 	assert!(
 		pats(&frames).iter().all(|&(version, _)| version == 0),
@@ -9488,7 +9488,7 @@ async fn a_return_keeps_catalog_and_group_history() {
 	frames.extend(rest);
 	end.expect("the publisher's final finish is clean");
 	assert_eq!(pes_count(&frames), 20, "each span goes out exactly once");
-	assert_skip_discontinuity(&frames, 0);
+	assert_skip_discontinuity(&frames, 1);
 	assert_eq!(export.discontinuity(), 0);
 	assert!(pats(&frames).iter().all(|&(version, _)| version == 0));
 	assert!(pmts(&frames).iter().all(|(version, _)| *version == 0));

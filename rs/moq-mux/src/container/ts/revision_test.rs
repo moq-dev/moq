@@ -54,12 +54,19 @@ struct Span<'a> {
 /// after the last. Returns every PMT it wrote, each run of repeats once.
 async fn reexport(spans: &[Span<'_>], intervals: u64) -> Vec<Table> {
 	let spans: Vec<_> = spans.iter().map(|span| (PMT_PID, span)).collect();
-	tables(&reexport_frames(&spans, OPENING, intervals, None).await, PMT_PID)
+	tables(&reexport_frames(&spans, OPENING, intervals, Feed::Live).await, PMT_PID)
+}
+
+enum Feed {
+	/// Publish each span at its time on the source clock.
+	Live,
+	/// Push revisions as soon as the export waits, so they can replace unsettled tables.
+	Buffered { rate: u64 },
 }
 
 /// [`reexport`], each span's PAT naming its PMT on the PID beside it and the first running for
-/// `opening` intervals, at `rate` if given. Returns every frame the export wrote.
-async fn reexport_frames(spans: &[(u16, &Span<'_>)], opening: u64, intervals: u64, rate: Option<u64>) -> Vec<Frame> {
+/// `opening` intervals. Returns every frame the export wrote.
+async fn reexport_frames(spans: &[(u16, &Span<'_>)], opening: u64, intervals: u64, feed: Feed) -> Vec<Frame> {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(
@@ -70,11 +77,20 @@ async fn reexport_frames(spans: &[(u16, &Span<'_>)], opening: u64, intervals: u6
 	let mut import = super::Import::new(broadcast, catalog.reserve());
 
 	let mut ticks = 1_000 * MS;
+	let start = kio::clock::now();
 	// Where each audio stream's next frame presents, in 90 kHz ticks.
 	let mut audio = std::collections::HashMap::new();
-	let mut export = None;
+	let mut export: Option<super::Export<crate::catalog::Consumer<Ext>>> = None;
 	let mut frames = Vec::new();
 	for (version, &(pmt_pid, span)) in spans.iter().enumerate() {
+		if matches!(feed, Feed::Live)
+			&& let Some(export) = &mut export
+		{
+			let at = start.saturating_add(Duration::from_millis(ticks / MS - 1_000));
+			while let Ok(frame) = kio::clock::timeout_at(at, export.next()).await {
+				frames.push(frame.unwrap().expect("the source is still open"));
+			}
+		}
 		let mut mux = Mux::default();
 		mux.pat(&[(1, pmt_pid)])
 			.pmt_at(version as u8 % 32, pmt_pid, 1, CLOCK_PID, span.streams, 0);
@@ -112,9 +128,9 @@ async fn reexport_frames(spans: &[(u16, &Span<'_>)], opening: u64, intervals: u6
 				let opened = super::export_test::open_ts(source, crate::catalog::CatalogFormat::Hang, DELAY)
 					.await
 					.unwrap();
-				let opened = match rate {
-					Some(rate) => opened.with_mux_rate(rate).unwrap(),
-					None => opened,
+				let opened = match feed {
+					Feed::Live => opened,
+					Feed::Buffered { rate } => opened.with_mux_rate(rate).unwrap(),
 				};
 				let export = export.insert(opened.with_replay());
 				// The first frame out carries the tables built from this span alone.
@@ -396,7 +412,7 @@ async fn a_descriptor_change_revises_the_entry_and_keeps_the_clock() {
 	let fra = Span {
 		streams: &[(AUDIO, AUDIO_PID, FRA)],
 	};
-	let frames = reexport_frames(&[(PMT_PID, &eng), (PMT_PID, &fra)], OPENING, 25, None).await;
+	let frames = reexport_frames(&[(PMT_PID, &eng), (PMT_PID, &fra)], OPENING, 25, Feed::Live).await;
 	let clocks: Vec<u16> = packets(&frames)
 		.filter(|packet| packet[3] & 0x20 != 0 && packet[4] > 0 && packet[5] & 0x10 != 0)
 		.map(pid)
@@ -1517,7 +1533,13 @@ async fn a_pmt_moved_before_its_tables_go_out_moves_every_copy() {
 	// the move lands.
 	// Whether the first unit out already leads with the tables depends on where its pack starts
 	// against the join, so the first assert checks the opening leaves them queued behind it.
-	let frames = reexport_frames(&[(PMT_PID, &span), (MOVED_PMT_PID, &span)], OPENING, 25, Some(75_200)).await;
+	let frames = reexport_frames(
+		&[(PMT_PID, &span), (MOVED_PMT_PID, &span)],
+		OPENING,
+		25,
+		Feed::Buffered { rate: 75_200 },
+	)
+	.await;
 	assert!(pats(&frames[..1]).is_empty(), "the tables went out before the move");
 	assert_eq!(pats(&frames), [(0, MOVED_PMT_PID)]);
 	assert_eq!(

@@ -133,7 +133,7 @@ Each media frame is placed as early as the receiver's buffers admit, up to
 `--delay` (default 1 s) ahead of its decode time. The export trails the source
 by that delay and releases the multiplex across each PCR interval in runs of
 up to seven packets. A slot goes out whole with `--delay 0` or without an
-adjacent successor. Send each run as it arrives, for example with
+adjacent successor at the same rate. Send each run as it arrives, for example with
 `tsp --realtime --max-input-packets 7 -I file - -O ip HOST:PORT`.
 Audio's decoder buffer fills no faster than the multiplex, so a slow
 padded multiplex sends audio up to half of `--delay` ahead, spreading it across
@@ -227,7 +227,9 @@ what the network drops, so random packet loss alone loses no content.
 
 - **Semantic:** with a delay, the PCR continues on its grid through a media
   hole while the source stays open. An empty slot carries its PCR and, if
-  padded, null packets. A group cut short keeps what arrived. Video resumes at its next
+  padded, null packets. After a reader stall or a clock that stopped during a
+  publisher outage, the export skips overdue empty slots and flags the first
+  PCR after the jump. A group cut short keeps what arrived. Video resumes at its next
   keyframe, dropping H.264 and H.265 leading pictures that reference the group
   before; MPEG-2 video goes out whole. Other tracks carry on. On a path slower
   than the media, whole groups are shed and the latency holds.

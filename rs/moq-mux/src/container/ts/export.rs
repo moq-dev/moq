@@ -4340,7 +4340,8 @@ where
 		let skipped = kio::clock::now().saturating_duration_since(due).as_nanos() / span;
 		if skipped > 0 {
 			self.program.schedule.skip_empty(known - 1 + skipped);
-			self.program.epoch += 1;
+			// The program clock still maps to the same wall time. Only the PCR
+			// on the wire needs to declare the skipped bytes.
 			self.program.pcr_discontinuity = true;
 		}
 	}
