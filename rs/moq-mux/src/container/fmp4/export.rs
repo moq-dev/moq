@@ -4,7 +4,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
-use hang::catalog::{AudioCodec, AudioConfig, Catalog, Container, VideoConfig};
+use hang::catalog::{AudioCodec, AudioConfig, Catalog, Container, TextConfig, VideoConfig};
 use mp4_atom::DecodeMaybe;
 
 use crate::Result;
@@ -64,6 +64,14 @@ const INIT_SHARE: usize = crate::container::consumer::DEFAULT_MAX_BUFFER;
 /// the new track's first sync sample past what was read. A new rendition, a changed sample
 /// entry, or a return that replays media already written fails the export.
 ///
+/// Text renditions in `vtt`, `utf8`, and `transcript` are written as WebVTT tracks (`wvtt`, ISO/IEC
+/// 14496-30), whose samples tile the timeline: one per run of time over which the same cues show,
+/// and an empty one for a run with none. A text track is described from the catalog alone, so it
+/// never holds back the init, and each sample leaves as a fragment of its own once no cue can still
+/// change it, so sparse text never holds back the other tracks' fragments. A text rendition that
+/// joins after the init is ignored rather than failing the export, and other text formats,
+/// TTML included, are not written.
+///
 /// A rendition whose track fails ends alone while another track still reads, and a new
 /// rendition of its medium continues it the same way, under its declared track: a publisher
 /// that loses a source, such as a microphone, lists a replacement under a new name. A new
@@ -96,8 +104,8 @@ pub struct Export<S: Stream> {
 	/// ([`Phase::Lost`]), and fails the export once none is left that could.
 	spares: HashMap<String, Rendition>,
 
-	/// Failed renditions ignored while still listed: one a spare replaced, or one whose track
-	/// failed before the init described it.
+	/// Renditions ignored while still listed: a failed one a spare replaced, one whose track
+	/// failed before the init described it, or a text rendition that joined after the init.
 	retired: HashSet<String>,
 
 	init: Init,
@@ -258,6 +266,16 @@ pub struct Fragment {
 enum Rendition {
 	Video(VideoConfig),
 	Audio(AudioConfig),
+	/// In a format [`wvtt::supports`](super::wvtt::supports).
+	Text(TextConfig),
+}
+
+/// The kind of media a track carries, ordered as the init declares them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Medium {
+	Video,
+	Audio,
+	Text,
 }
 
 impl Rendition {
@@ -265,6 +283,7 @@ impl Rendition {
 		match self {
 			Rendition::Video(config) => ExportSource::for_fmp4_video(source, name, config, delay),
 			Rendition::Audio(config) => ExportSource::for_audio(source, name, config, delay),
+			Rendition::Text(config) => ExportSource::for_text(source, name, config, delay),
 		}
 	}
 
@@ -273,11 +292,16 @@ impl Rendition {
 		match self {
 			Rendition::Video(config) => export.reads(source, name, config),
 			Rendition::Audio(config) => export.reads(source, name, config),
+			Rendition::Text(config) => export.reads(source, name, config),
 		}
 	}
 
-	fn is_video(&self) -> bool {
-		matches!(self, Rendition::Video(_))
+	fn medium(&self) -> Medium {
+		match self {
+			Rendition::Video(_) => Medium::Video,
+			Rendition::Audio(_) => Medium::Audio,
+			Rendition::Text(_) => Medium::Text,
+		}
 	}
 
 	/// Whether frames may present out of decode order: what the catalog's `reorder` declares,
@@ -288,7 +312,7 @@ impl Rendition {
 				Some(depth) => depth > 0,
 				None => crate::codec::video::max_reorder(config) > 0,
 			},
-			Rendition::Audio(_) => false,
+			Rendition::Audio(_) | Rendition::Text(_) => false,
 		}
 	}
 
@@ -299,6 +323,8 @@ impl Rendition {
 				Duration::from_secs_f64(1.0 / super::usable_video_framerate(config).unwrap_or(30.0))
 			}
 			Rendition::Audio(config) => super::audio_default_frame(config),
+			// Every text sample states its duration.
+			Rendition::Text(_) => Duration::ZERO,
 		}
 	}
 }
@@ -327,6 +353,24 @@ enum Phase {
 	Departed(Resume),
 	/// [`Export::stop`] ended the read.
 	Stopped,
+}
+
+impl Phase {
+	/// The source signalled end-of-track.
+	fn end(&mut self) {
+		*self = match std::mem::replace(self, Phase::Stopped) {
+			Phase::Reading(subscription) => Phase::Ended(subscription),
+			phase => phase,
+		};
+	}
+
+	/// The track failed: its rendition reads no more, unless a later one of its medium continues it.
+	fn lose(&mut self) {
+		*self = match std::mem::replace(self, Phase::Stopped) {
+			Phase::Reading(subscription) => Phase::Lost(subscription),
+			phase => phase,
+		};
+	}
 }
 
 /// A track's subscription to its rendition.
@@ -430,9 +474,12 @@ struct Fmp4Track {
 
 	buffer: Buffer,
 
-	/// True if this track is video. Its samples are independently decodable only
-	/// at a keyframe; audio samples always are.
-	is_video: bool,
+	/// What the track carries. Video samples are independently decodable only at a keyframe;
+	/// audio and text samples always are.
+	medium: Medium,
+
+	/// Turns a text track's frames into its samples, which never wait in `pending`.
+	text: Option<super::wvtt::Writer>,
 
 	/// True for Opus audio, whose packets carry their duration in the TOC byte.
 	opus: bool,
@@ -467,13 +514,19 @@ impl Fmp4Track {
 		let timescale = match &config {
 			Rendition::Video(config) => catalog_timescale_video(config)?,
 			Rendition::Audio(config) => catalog_timescale_audio(config)?,
+			Rendition::Text(_) => super::wvtt::TIMESCALE.as_u64(),
+		};
+		let text = match &config {
+			Rendition::Text(config) => Some(super::wvtt::Writer::new(&config.format)?),
+			_ => None,
 		};
 		Ok(Self {
 			phase: Phase::Reading(Subscription {
 				source,
 				described: false,
 			}),
-			is_video: config.is_video(),
+			medium: config.medium(),
+			text,
 			opus: matches!(&config, Rendition::Audio(config) if matches!(config.codec, AudioCodec::Opus)),
 			default_frame: config.default_frame(),
 			config,
@@ -527,18 +580,12 @@ impl Fmp4Track {
 
 	/// The source signalled end-of-track.
 	fn end(&mut self) {
-		self.phase = match std::mem::replace(&mut self.phase, Phase::Stopped) {
-			Phase::Reading(subscription) => Phase::Ended(subscription),
-			phase => phase,
-		};
+		self.phase.end();
 	}
 
 	/// The track failed: its rendition reads no more, unless a later one of its medium continues it.
 	fn lose(&mut self) {
-		self.phase = match std::mem::replace(&mut self.phase, Phase::Stopped) {
-			Phase::Reading(subscription) => Phase::Lost(subscription),
-			phase => phase,
-		};
+		self.phase.lose();
 	}
 
 	fn lost(&self) -> bool {
@@ -556,8 +603,11 @@ impl Fmp4Track {
 
 	/// Apply a newer catalog entry for the same rendition.
 	fn reconfigure(&mut self, name: &str, config: Rendition) -> Result<()> {
-		if config.is_video() != self.is_video {
+		if config.medium() != self.medium {
 			return Err(Error::TrackChanged(name.to_string()).into());
+		}
+		if let (Rendition::Text(config), Some(text)) = (&config, &mut self.text) {
+			text.reformat(&config.format)?;
 		}
 		if let (Rendition::Video(video), Some(subscription)) = (&config, self.subscription_mut())
 			&& !subscription.source.note_catalog(video)
@@ -567,6 +617,67 @@ impl Fmp4Track {
 		self.default_frame = config.default_frame();
 		self.config = config;
 		self.describe(name)
+	}
+
+	/// Read a text track until it makes a sample, which goes out as a fragment of its own: it
+	/// states its duration, so nothing read later changes it. Once the track reads no more, the
+	/// samples its cues reach are written out.
+	///
+	/// Returns the error a failed track ended with: its source was lost, or a frame its format
+	/// refuses, which fails the rendition alone.
+	fn read_text(&mut self, waiter: &kio::Waiter, waiting: bool) -> Result<Option<crate::Error>> {
+		let Self {
+			text: Some(text),
+			phase,
+			buffer,
+			held,
+			..
+		} = self
+		else {
+			return Ok(None);
+		};
+		loop {
+			if let Some(sample) = text.next(!matches!(phase, Phase::Reading(_)))? {
+				if waiting {
+					*held += crate::container::consumer::frame_cost(&sample);
+				}
+				buffer.push(sample);
+				buffer.close();
+				return Ok(None);
+			}
+			let Phase::Reading(subscription) = phase else {
+				return Ok(None);
+			};
+			let event = match subscription.source.poll_event(waiter) {
+				Poll::Ready(Err(err)) if subscription.source.lost() => {
+					phase.lose();
+					return Ok(Some(err));
+				}
+				event => event?,
+			};
+			let decoded = match event {
+				Poll::Ready(Some(Event::Frame { frame, .. })) => text.decode(&frame),
+				Poll::Ready(Some(Event::FrameEnd { end, .. })) => text.end(end),
+				Poll::Ready(Some(Event::GroupEnd | Event::Cut { .. })) => {
+					text.group_end();
+					Ok(())
+				}
+				Poll::Ready(None) => {
+					phase.end();
+					Ok(())
+				}
+				Poll::Pending => return Ok(None),
+			};
+			if let Err(err) = decoded {
+				phase.lose();
+				return Ok(Some(err));
+			}
+		}
+	}
+
+	/// Whether the track holds media still to write.
+	fn holds(&self) -> bool {
+		self.pending.is_some() || !self.buffer.is_empty() || self.text.as_ref().is_some_and(super::wvtt::Writer::holds)
 	}
 
 	/// End what the rendition read from the track it moved off: the frame read ahead is
@@ -653,6 +764,11 @@ impl Fmp4Track {
 				}
 				other => return Err(crate::Error::unsupported_container(other)),
 			},
+			// Text needs no codec configuration, so it is described at once.
+			Rendition::Text(config) => {
+				let trak = super::wvtt::trak(self.track_id, config);
+				return Ok(Some(Declaration::synthesized(trak)));
+			}
 		};
 
 		let mut ftyp = None;
@@ -879,6 +995,12 @@ impl<S: Stream> Export<S> {
 				if track.pending.is_some() || track.buffer.is_closed() || (waiting && track.held >= INIT_SHARE) {
 					continue;
 				}
+				if track.text.is_some() {
+					if let Some(err) = track.read_text(waiter, waiting)? {
+						lost.push((name.clone(), err));
+					}
+					continue;
+				}
 				while let Phase::Reading(subscription) = &mut track.phase {
 					let event = match subscription.source.poll_event(waiter) {
 						Poll::Ready(Err(err)) if subscription.source.lost() => {
@@ -904,7 +1026,7 @@ impl<S: Stream> Export<S> {
 							break;
 						}
 						Poll::Ready(Some(Event::FrameEnd { end, .. })) => {
-							if track.is_video
+							if track.medium == Medium::Video
 								&& let Some(last) = track.buffer.last_mut()
 								&& last.duration.is_none()
 							{
@@ -992,7 +1114,7 @@ impl<S: Stream> Export<S> {
 				.iter()
 				.filter_map(|(name, t)| {
 					let f = t.pending.as_ref()?;
-					Some((crate::container::time(f.timestamp)?, !t.is_video, name.clone()))
+					Some((crate::container::time(f.timestamp)?, t.medium, name.clone()))
 				})
 				.min()
 				.map(|(_, _, name)| name);
@@ -1010,7 +1132,7 @@ impl<S: Stream> Export<S> {
 						let cut = emit_fragment(&name, track, &mut self.sequence_number, batch, Some(&frame))?;
 						track.pending = Some(frame);
 						cut
-					} else if track.is_video && frame.duration.is_none() {
+					} else if track.medium == Medium::Video && frame.duration.is_none() {
 						track.buffer.push(frame);
 						continue;
 					} else {
@@ -1046,7 +1168,7 @@ impl<S: Stream> Export<S> {
 				.iter()
 				.filter_map(|(name, t)| {
 					let first = crate::container::time(t.buffer.first()?.timestamp)?;
-					(t.finished() || t.buffer.is_closed()).then(|| (first, !t.is_video, name.clone()))
+					(t.finished() || t.buffer.is_closed()).then(|| (first, t.medium, name.clone()))
 				})
 				.min()
 				.map(|(_, _, name)| name);
@@ -1117,7 +1239,7 @@ impl<S: Stream> Export<S> {
 					|| track.buffer.is_closed()
 					|| (self.fragment_duration == Some(Duration::ZERO)
 						&& track.buffer.last().is_some_and(|frame| frame.duration.is_some()));
-				complete.then_some((first, !track.is_video, name))
+				complete.then_some((first, track.medium, name))
 			})
 			.filter(|(start, _, _)| *start <= earliest)
 			.min()
@@ -1136,6 +1258,9 @@ impl<S: Stream> Export<S> {
 			.audio
 			.renditions
 			.retain(|name, config| crate::catalog::hang::supported(name, &config.container));
+		catalog.text.renditions.retain(|name, config| {
+			super::wvtt::supports(&config.format) && crate::catalog::hang::supported(name, &config.container)
+		});
 		self.source.retain_selectable(&mut catalog);
 
 		let video = catalog
@@ -1148,12 +1273,17 @@ impl<S: Stream> Export<S> {
 			.renditions
 			.into_iter()
 			.map(|(name, config)| (name, Rendition::Audio(config)));
+		let text = catalog
+			.text
+			.renditions
+			.into_iter()
+			.map(|(name, config)| (name, Rendition::Text(config)));
 
 		let mut active = HashSet::new();
 		let mut listed = HashSet::new();
 		let mut spares = HashMap::new();
-		for (name, config) in video.chain(audio) {
-			// A name used by both a video and an audio rendition is the video one.
+		for (name, config) in video.chain(audio).chain(text) {
+			// A name several media use is the video one, else the audio one.
 			if active.contains(&name) || !listed.insert(name.clone()) || self.retired.contains(&name) {
 				continue;
 			}
@@ -1162,6 +1292,12 @@ impl<S: Stream> Export<S> {
 				&& self.init.written()
 				&& !self.late
 			{
+				// Text is no medium a spare continues, and a late one is not worth failing for.
+				if config.medium() == Medium::Text {
+					tracing::warn!(track = %name, "text rendition joined after the init; ignoring it");
+					self.retired.insert(name);
+					continue;
+				}
 				if !self.spares.contains_key(&name) {
 					tracing::warn!(track = %name, "rendition joined after the init; it waits to continue a failed one");
 				}
@@ -1228,9 +1364,9 @@ impl<S: Stream> Export<S> {
 					}
 				}
 				// A departed track still holding media waits for the next catalog to move.
-				let drained = self.tracks.extract_if(|_, track| {
-					track.subscription().is_none() && track.pending.is_none() && track.buffer.is_empty()
-				});
+				let drained = self
+					.tracks
+					.extract_if(|_, track| track.subscription().is_none() && !track.holds());
 				for (name, track) in drained {
 					if track.written.is_some() || track.track_id < *first_late {
 						self.departed.insert(name, track);
@@ -1290,8 +1426,8 @@ impl<S: Stream> Export<S> {
 		names.sort();
 		let mut continued = false;
 		for name in names {
-			let is_video = self.spares[&name].is_video();
-			let medium = |track: &Fmp4Track| track.is_video == is_video;
+			let of = self.spares[&name].medium();
+			let medium = |track: &Fmp4Track| track.medium == of;
 			let pick = |tracks: &HashMap<String, Fmp4Track>, phase: fn(&Phase) -> bool| {
 				tracks
 					.iter()
@@ -1365,7 +1501,7 @@ impl<S: Stream> Export<S> {
 	/// the order its renditions joined.
 	fn build_init(&self) -> Result<Bytes> {
 		let mut tracks: Vec<&Fmp4Track> = self.tracks.values().collect();
-		tracks.sort_by_key(|track| (!track.is_video, track.track_id));
+		tracks.sort_by_key(|track| (track.medium, track.track_id));
 
 		let mut traks = Vec::new();
 		let mut trexs = Vec::new();
@@ -1488,10 +1624,10 @@ fn encode_fragment(
 		track_id: track.track_id,
 		timescale,
 		sequence_number: *sequence_number,
-		kind: if track.is_video {
-			super::Kind::Video
-		} else {
-			super::Kind::Audio
+		// Text, like audio, carries only sync samples.
+		kind: match track.medium {
+			Medium::Video => super::Kind::Video,
+			Medium::Audio | Medium::Text => super::Kind::Audio,
 		},
 	};
 	let (data, decode_end) = super::encode_at(info, base_dts, &frames)?;
@@ -1519,9 +1655,9 @@ fn emit_fragment(
 	apply_codec_durations(&mut frames, track.opus);
 	// A run that starts or ends inside a GOP sees only part of its reordering.
 	let partial = !independent || successor.is_some_and(|next| !next.keyframe);
-	// Every audio sample is independently decodable, so every audio fragment is
+	// Every audio and text sample is independently decodable, so every such fragment is
 	// independent; video is only when its buffer opened on a keyframe (a GOP boundary).
-	let independent = !track.is_video || independent;
+	let independent = track.medium != Medium::Video || independent;
 	if let (Some(first), Some(written)) = (frames.first(), track.written) {
 		let start = Duration::try_from(first.timestamp)?;
 		if independent && start <= written {
