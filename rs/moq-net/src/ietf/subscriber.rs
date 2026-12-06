@@ -19700,6 +19700,11 @@ mod joining_fetch_tests {
 					.unwrap();
 				objects.extend_from_slice(&payload[..]);
 			}
+			if version == Version::Draft23 {
+				ietf::FetchObject::EndOfGroup { track: false }
+					.encode(&mut crate::coding::Encoder::new(&mut objects, version.into()), version)
+					.unwrap();
+			}
 
 			let session = ScriptedSession::per_stream_eof(vec![refused, ok, objects]);
 			let (tasks, _task_set) = crate::util::TaskSet::new();
