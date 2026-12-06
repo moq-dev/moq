@@ -59,18 +59,22 @@ the center and LFE.
 ## Alignment and measured error
 
 Reference PCM includes all decoded AAC padding and excludes the Opus `dOps`
-pre-skip. Backend tests remove exactly the backend's declared delay. Consumer
+pre-skip. Backend tests remove exactly the backend's declared delay and any lag its bound records. Consumer
 tests decode from each track's first packet, which trims no warmup, so they
 compare against the whole reference. No correlation search, gain fitting, channel permutation,
 or per-run tolerance adjustment is allowed.
 
 AudioToolbox trims its decoders' own latency, which FFmpeg's raw output keeps: 962
-frames of SBR filter banks for HE-AAC, 529 of MP3's synthesis filter, and 256 of the
-AC-3 and E-AC-3 transform overlap. Each such bound skips exactly that many leading
-reference frames. The HE-AAC figure was checked against the source: FFmpeg's output
-sits 962 frames behind the 2112-frame core priming afconvert's edit list declares,
-and AudioToolbox's on it. AudioToolbox also flushes that latency at the end, which
-FFmpeg drops, except for AC-3 and E-AC-3, whose last 32 frames it never returns.
+frames of SBR filter banks for HE-AAC, 529 of MP3's synthesis filter, and 288 of the
+AC-3 and E-AC-3 transform overlap. The backend pads that much silence in front of its
+first output so it stays sample-aligned with a raw decoder, as encoders expect, and
+those bounds require that padding to be exact silence and compare only what follows. The
+HE-AAC figure was checked against the source: FFmpeg's output sits 962 frames behind
+the 2112-frame core priming afconvert's edit list declares, and AudioToolbox's on it.
+AudioToolbox also flushes that latency at the end, which FFmpeg drops, so those bounds
+expect as many extra frames. AC-3 and E-AC-3 are the exception: AudioToolbox trims 256
+frames of the overlap and holds back the last 32 frames, never returning them, so their
+output trails the reference by 32 frames.
 
 The following maxima were measured on x86-64 Linux with the pinned Nix toolchain,
 across fresh backends and their consumer path. Bounds are the next binary power

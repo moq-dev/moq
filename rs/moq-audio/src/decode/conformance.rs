@@ -18,12 +18,13 @@ struct Errors {
 #[derive(Clone, Copy)]
 struct Bound {
 	errors: Errors,
-	/// Frames of decoder latency FFmpeg keeps at the start of the reference, which this
-	/// backend trims.
-	lead: usize,
-	/// Frames this backend returns past the reference's end: the latency it flushes, which
-	/// FFmpeg never does, or less than zero for frames it never returns.
-	tail: isize,
+	/// Frames this backend's output trails the reference by.
+	lag: usize,
+	/// Frames this backend returns past the reference's end: decoder latency it flushes,
+	/// which FFmpeg never does.
+	tail: usize,
+	/// Leading frames of silence this backend pads where FFmpeg emits decoder warmup.
+	silence: usize,
 }
 
 impl Bound {
@@ -31,17 +32,20 @@ impl Bound {
 	const fn exact(errors: Errors) -> Self {
 		Self {
 			errors,
-			lead: 0,
+			lag: 0,
 			tail: 0,
+			silence: 0,
 		}
 	}
 
-	/// Trims `latency` frames FFmpeg keeps, and flushes `tail` relative to FFmpeg's end.
-	const fn shifted(errors: Errors, latency: usize, tail: isize) -> Self {
+	/// Pads `silence` frames, trails the reference by `lag` frames, and returns `tail`
+	/// frames past its end.
+	const fn shifted(errors: Errors, silence: usize, lag: usize, tail: usize) -> Self {
 		Self {
 			errors,
-			lead: latency,
+			lag,
 			tail,
+			silence,
 		}
 	}
 }
@@ -162,7 +166,7 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/aac-he.f32"),
 		rate: 48_000,
 		channels: 2,
-		bounds: &[(AUDIOTOOLBOX, Bound::shifted(AUDIOTOOLBOX_HE, 962, 962))],
+		bounds: &[(AUDIOTOOLBOX, Bound::shifted(AUDIOTOOLBOX_HE, 962, 0, 962))],
 	},
 	Vector {
 		name: "aac-hev2",
@@ -170,7 +174,7 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/aac-hev2.f32"),
 		rate: 48_000,
 		channels: 2,
-		bounds: &[(AUDIOTOOLBOX, Bound::shifted(AUDIOTOOLBOX_HE, 962, 962))],
+		bounds: &[(AUDIOTOOLBOX, Bound::shifted(AUDIOTOOLBOX_HE, 962, 0, 962))],
 	},
 	Vector {
 		name: "aac-surround",
@@ -186,7 +190,7 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/ac3-surround.f32"),
 		rate: 48_000,
 		channels: 6,
-		bounds: &[(AUDIOTOOLBOX, Bound::shifted(AUDIOTOOLBOX_DOLBY, 256, -32))],
+		bounds: &[(AUDIOTOOLBOX, Bound::shifted(AUDIOTOOLBOX_DOLBY, 288, 32, 0))],
 	},
 	Vector {
 		name: "eac3-surround",
@@ -194,7 +198,7 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/eac3-surround.f32"),
 		rate: 48_000,
 		channels: 6,
-		bounds: &[(AUDIOTOOLBOX, Bound::shifted(AUDIOTOOLBOX_DOLBY, 256, -32))],
+		bounds: &[(AUDIOTOOLBOX, Bound::shifted(AUDIOTOOLBOX_DOLBY, 288, 32, 0))],
 	},
 	Vector {
 		name: "mp3-stereo",
@@ -202,7 +206,7 @@ const VECTORS: &[Vector] = &[
 		reference: include_bytes!("test_data/mp3-stereo.f32"),
 		rate: 44_100,
 		channels: 2,
-		bounds: &[(AUDIOTOOLBOX, Bound::shifted(AUDIOTOOLBOX_MP3, 529, 529))],
+		bounds: &[(AUDIOTOOLBOX, Bound::shifted(AUDIOTOOLBOX_MP3, 529, 0, 529))],
 	},
 	Vector {
 		name: "flac-stereo",
@@ -254,11 +258,20 @@ fn samples(bytes: &[u8]) -> Vec<f32> {
 
 fn compare(vector: &Vector, name: &str, bound: Bound, got: &[f32]) {
 	let channels = vector.channels as usize;
-	let reference = &samples(vector.reference)[bound.lead * channels..];
-	let expected = reference.len() as isize + bound.tail * channels as isize;
-	assert_eq!(got.len() as isize, expected, "{} {name}: sample count", vector.name);
-	// Past the reference's end lies only what this backend flushed and FFmpeg dropped.
-	let got = &got[..got.len().min(reference.len())];
+	let reference = samples(vector.reference);
+	let expected = reference.len() + bound.tail * channels;
+	assert_eq!(got.len(), expected, "{} {name}: sample count", vector.name);
+	let (silence, got) = got.split_at(bound.silence * channels);
+	assert!(
+		silence.iter().all(|&sample| sample == 0.0),
+		"{} {name}: padded warmup is not silent",
+		vector.name
+	);
+	// Compare where both hold decoded frames: past the reference's end lies only what this
+	// backend flushed and FFmpeg dropped.
+	let reference = &reference[(bound.silence - bound.lag) * channels..];
+	let reference = &reference[..got.len().min(reference.len())];
+	let got = &got[..reference.len()];
 	let errors = bound.errors;
 	let mut square = 0.0f64;
 	let mut peak = 0.0f64;
@@ -482,7 +495,7 @@ async fn consumer_preserves_reference_samples_and_timeline() {
 		let mut bound = vector.bound(decoder.name());
 		// The consumer ends output where the track's last packet does, clipping a flushed
 		// tail that runs past it.
-		bound.tail = bound.tail.min(0);
+		bound.tail = 0;
 		let mut pcm = Vec::new();
 		let mut first = None;
 		while let Some(read) = decoder.read().await.unwrap() {

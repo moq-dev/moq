@@ -1571,6 +1571,8 @@ int main()
 		disabled_audio.enabled = false;
 		disabled_audio.bitrate = 10000000;
 		catalog.audio.emplace("a", disabled_audio);
+		// FLAC: off Apple platforms nothing decodes it, and AudioToolbox refuses it without the
+		// STREAMINFO description this rendition lacks.
 		auto flac_audio = audio;
 		flac_audio.codec = "flac";
 		flac_audio.bitrate = 6000000;

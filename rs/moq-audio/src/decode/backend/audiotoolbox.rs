@@ -5,12 +5,14 @@
 //! reordered into the canonical [`Layout`] order.
 //!
 //! AudioToolbox's decoders trim their own latency from the start of the output
-//! and answer `kAudioConverterPrimeInfo` with zero (they refuse
-//! `kAudioConverterPrimeMethod` outright), so a stream's first output comes back
-//! short of its packet. The backend puts that much silence back ahead of it and
-//! reports it as the startup delay, which the front end trims the way it trims
-//! Opus pre-skip, so every output spans its own packet. AAC-LC and FLAC trim
-//! nothing, and AAC-LC comes out sample-aligned with symphonia's output on the
+//! after every (re)start and answer `kAudioConverterPrimeInfo` with zero (they
+//! refuse `kAudioConverterPrimeMethod` outright), so the first output comes back
+//! short of its packet. The backend puts that much silence back in front, where a
+//! raw decoder such as FFmpeg's or symphonia emits its warmup, so every output
+//! spans its own packet and every sample sits where the packet timestamps put it.
+//! That latency is the decoder's, not priming the encoder declared, so the backend
+//! reports no startup delay and the front end has nothing to track. AAC-LC and FLAC
+//! trim nothing, and AAC-LC comes out sample-aligned with symphonia's output on the
 //! same stream.
 
 use std::collections::VecDeque;
@@ -72,8 +74,8 @@ pub(super) struct AudioToolbox {
 	reorder: Option<Vec<usize>>,
 	/// Frames the converter withholds from its first output after each start.
 	latency: usize,
-	/// Frames of silence owed ahead of the next output, standing in for the latency
-	/// the converter trimmed since it last started.
+	/// Frames of silence owed ahead of the next output, standing in for what the
+	/// converter withheld since it last started.
 	pad: usize,
 	/// Frames to ask the converter for per call: one packet's worth.
 	chunk: u32,
@@ -242,6 +244,14 @@ impl AudioToolbox {
 		}))
 	}
 
+	/// Drop the converter's history, which makes it trim its latency again.
+	fn restart(&mut self) -> Result<(), Error> {
+		self.converter.reset()?;
+		self.input.feed = Feed::Starved;
+		self.pad = self.latency;
+		Ok(())
+	}
+
 	/// Run the converter until it asks for input it doesn't have, readying what it
 	/// decoded, and return whether that was anything.
 	fn pull(&mut self) -> Result<bool, Error> {
@@ -283,9 +293,9 @@ impl AudioToolbox {
 				// The converter consumed the packet and wants another.
 				STARVED => break,
 				status => {
-					// The converter may still point into the packet; a reset lets it go
-					// before the buffer is reused.
-					self.reset()?;
+					// The converter may still point into the packet; a restart lets it go
+					// before the buffer is reused. Output already readied stays.
+					self.restart()?;
 					return Err(Error::Decode(format!("audiotoolbox: {}", fourcc(status))));
 				}
 			}
@@ -346,20 +356,13 @@ impl Backend for AudioToolbox {
 	fn flush(&mut self) -> Result<(), Error> {
 		self.input.feed = Feed::End;
 		self.pull()?;
-		// A converter that has seen the end of input takes no more until it is reset,
-		// after which it trims its latency again.
-		self.converter.reset()?;
-		self.input.feed = Feed::Starved;
-		self.pad = self.latency;
-		Ok(())
+		// A converter that has seen the end of input takes no more until it restarts.
+		self.restart()
 	}
 
 	fn reset(&mut self) -> Result<(), Error> {
-		self.converter.reset()?;
-		self.input.feed = Feed::Starved;
-		self.pad = self.latency;
 		self.ready.clear();
-		Ok(())
+		self.restart()
 	}
 
 	fn sample_rate(&self) -> u32 {
@@ -368,10 +371,6 @@ impl Backend for AudioToolbox {
 
 	fn layout(&self) -> Layout {
 		self.layout
-	}
-
-	fn delay(&self) -> usize {
-		self.latency
 	}
 
 	fn name(&self) -> &str {
@@ -555,10 +554,16 @@ impl ChannelLayout {
 		if offset + count * size_of::<AudioChannelDescription>() > size.min(self.0.len() * 8) {
 			return Err(Error::Codec("audiotoolbox channel layout is truncated".into()));
 		}
-		// SAFETY: bounds checked above; descriptions follow the header contiguously.
+		// SAFETY: the descriptions lie within the buffer, checked above, contiguous after the
+		// header at a multiple of their alignment, and the pointer is derived from the whole
+		// buffer rather than from the header's one-element array.
 		let descriptions = unsafe {
 			std::slice::from_raw_parts(
-				std::ptr::from_ref(&self.header().mChannelDescriptions).cast::<AudioChannelDescription>(),
+				self.0
+					.as_ptr()
+					.cast::<u8>()
+					.add(offset)
+					.cast::<AudioChannelDescription>(),
 				count,
 			)
 		};

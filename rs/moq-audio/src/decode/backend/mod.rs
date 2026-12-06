@@ -146,6 +146,8 @@ fn candidates<'a>(choice: Choice, platform: &'a [Candidate], software: &'a [Cand
 fn select(catalog: &AudioConfig, attempts: Vec<Attempt>) -> Result<Box<dyn Backend>, Error> {
 	let codec = &catalog.codec;
 	let mut refused = Vec::new();
+	// The platform decoders among `refused`, which the fallback warning names.
+	let mut skipped = Vec::new();
 
 	for Attempt { candidate, platform } in attempts {
 		if !(candidate.supports)(codec) {
@@ -155,8 +157,7 @@ fn select(catalog: &AudioConfig, attempts: Vec<Attempt>) -> Result<Box<dyn Backe
 			Ok(backend) => {
 				// A platform decoder that refuses the track is otherwise invisible, since
 				// `Auto` hands back a working software decoder and says nothing more.
-				if !platform && !refused.is_empty() {
-					let skipped: Vec<String> = refused.iter().map(|(name, err)| format!("{name}: {err}")).collect();
+				if !platform && !skipped.is_empty() {
 					tracing::warn!(
 						decoder = candidate.name,
 						skipped = %skipped.join(", "),
@@ -167,6 +168,9 @@ fn select(catalog: &AudioConfig, attempts: Vec<Attempt>) -> Result<Box<dyn Backe
 			}
 			Err(err) => {
 				tracing::debug!(decoder = candidate.name, error = %err, "audio decoder unavailable, trying next");
+				if platform {
+					skipped.push(format!("{}: {err}", candidate.name));
+				}
 				refused.push((candidate.name, err));
 			}
 		}
@@ -288,11 +292,13 @@ mod tests {
 		);
 	}
 
-	/// Software opening first is the expected path, not a fallback worth a warning.
+	/// Software opening first, or past another software refusal, is no platform fallback.
 	#[tracing_test::traced_test]
 	#[test]
 	fn software_opening_first_does_not_warn() {
 		let name = pick(Choice::Auto, &[PCM_ONLY], &[SOFTWARE_STUB]).unwrap();
+		assert_eq!(name, "software");
+		let name = pick(Choice::Software, &[], &[REFUSING, SOFTWARE_STUB]).unwrap();
 		assert_eq!(name, "software");
 		assert!(!logs_contain("falling back to software"));
 	}
