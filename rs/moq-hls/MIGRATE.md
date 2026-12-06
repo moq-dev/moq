@@ -34,7 +34,7 @@ A `Broadcaster` from `Server::broadcaster` keeps its path followed while it or a
 `Broadcaster::master_playlist` and `Broadcaster::manifest` render the new layout.
 An embedder that answers through `Server::respond` needs no change; one that routes rendition URLs itself must percent-decode the token after splitting the `@{token}` segment from the path.
 Token delimiters such as `/`, `?`, `%`, and `#` are percent-encoded, just like rendition names.
-A session mints a different identity on each server for a publisher that names none, so a fleet of servers behind one name sets `server::Config::named`, which refuses a minted identity with `409 Conflict`, and has publishers name theirs.
+A session mints a different identity on each server for a publisher that names none, so a fleet of servers behind one name sets `server::Config::named`, which refuses a minted identity with `409 Conflict`, and has publishers name theirs. Enable it only once every relay hop runs moq-lite-07: a moq-lite-06 hop drops the publisher's identity, so the server sees a minted one and refuses the live stream.
 
 ### Segment requests carry a timeline reference
 
@@ -76,7 +76,7 @@ DASH, `Broadcaster::new`, and the recorder cursor continue serving the broadcast
 ### A failed timeline fails its listings
 
 `export::Broadcaster::manifest` and `export::Rendition::media_playlist` return `Result<Option<String>>`.
-Answer `Err(Error::MediaFailed { .. })` with an uncacheable error (the server router uses 500 with `Cache-Control: no-store`) instead of serving a playlist.
+Answer `Err(Error::MediaFailed { .. })` with an uncacheable error instead of serving a playlist: the server router uses 403 for a wrapped authorization denial and 500 otherwise, both with `Cache-Control: no-store`.
 `Rendition::playlist` fails the same way.
 A failed timeline no longer ends a playlist with `EXT-X-ENDLIST` or turns the DASH manifest `static`; only a clean finish does.
 A rendition whose own timeline failed is left out of the manifest and master playlist, while its siblings keep serving.

@@ -191,17 +191,26 @@ while let Some(update) = announced.next().await {
         play(consumer.request_broadcast(&update.prefix).await?);
     }
 }
-// After
+// After: one follower task per present path, stopped when the path goes absent.
+let mut playing = HashMap::new();
 while let Some(event) = announced.next().await {
-    if let announce::Event::Present(a) = event {
-        let mut following = consumer.follow(&a.prefix, None)?;
-        // A follower runs until its path goes offline, so give each one its own task.
-        tokio::spawn(async move {
-            while let Some(broadcast) = following.available().await? {
-                play(broadcast);
+    match event {
+        announce::Event::Present(a) => {
+            let mut following = consumer.follow(&a.prefix, None)?;
+            let task = tokio::spawn(async move {
+                while let Some(broadcast) = following.available().await? {
+                    play(broadcast);
+                }
+                Ok::<_, moq_net::Error>(())
+            });
+            playing.insert(a.prefix, task);
+        }
+        announce::Event::Absent(a) => {
+            if let Some(task) = playing.remove(&a.prefix) {
+                task.abort();
             }
-            Ok::<_, moq_net::Error>(())
-        });
+        }
+        _ => {}
     }
 }
 ```
@@ -458,7 +467,7 @@ A caller that holds the group behind `&mut` can write a whole frame with `write_
 
 Dropping the last `track::Producer` without a finish ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`.
 
-While a reader still wants it, a track a `broadcast::Requests` handler handed out is asked for again through that handler; one created with `create_track` or `reserve_track` is not, so serve a track from `broadcast::Requests` if it should renew. Otherwise the reader reads `Error::Dropped`, or `Unroutable` once the broadcast closed. A relay reads `Dropped` as `StreamError::Internal` and asks the same source again, and reroutes only on `Unroutable`: where `abort(Error::Unroutable)` sent relays to another route, call `broadcast::Producer::close()` before dropping the track.
+While a reader still wants it, a track a `broadcast::Requests` handler handed out is asked for again through that handler; one created with `create_track` or `reserve_track` is not, so serve a track from `broadcast::Requests` if it should renew. Otherwise the reader reads `Error::Dropped`, or `Unroutable` once the broadcast closed. A relay reads `Dropped` as `StreamError::Internal` and asks the same source again, and reroutes only on `Unroutable`, so a per-track `abort(Error::Unroutable)` that sent relays to another route has no direct replacement. Closing the broadcast (`broadcast::Producer::close()`) still reroutes, but withdraws every track in it, so use it only to withdraw the whole broadcast.
 
 A re-requested track accepted with an `Info` other than the one it was first accepted with aborts with `Error::MalformedTrack`.
 

@@ -184,7 +184,7 @@ Every frame still carries a `Time.Timestamp`. On an untimed track it is `Time.Ti
 
 ### Authored tracks default to a zero `maxAge` ([#7729](https://github.com/moq-dev/moq/pull/7729), [#4242](https://github.com/moq-dev/moq/pull/4242), [#10607](https://github.com/moq-dev/moq/pull/10607))
 
-`Broadcast.Producer.createTrack(name, info)` and `new Track.Producer(name, info)` take a `Track.InfoInit`. `Track.Producer.accept(info)` is gone: pass the info to the constructor instead of chaining `new Track.Producer(name).accept(info)`.
+`Broadcast.Producer.createTrack(name, info)` and `new Track.Producer(name, info)` take a `Track.InfoInit`. `Track.Producer.accept(info)` is gone: pass the info to the constructor instead of chaining `new Track.Producer(name).accept(info)`. `new Track.Producer(name, info)` requires `info` ([#10786](https://github.com/moq-dev/moq/pull/10786)): pass the track's `Track.InfoInit`, or `{}` for the defaults. The defaults are untimed with a zero `maxAge`, as the notes above and below describe.
 
 An omitted `maxAge` is now zero instead of 5 seconds, and `Track.DEFAULT_MAX_AGE_MS` is gone: a superseded group is stale as soon as its successor arrives, so readers get only the live edge. The newest group never goes stale, so a track that writes one snapshot stays readable to a late joiner.
 `maxAge` is a `Clock.Duration | null`: pass `null` for no publisher limit, or a window. A track whose readers reach back for superseded groups (a live range's `max`, a fetch, a range from a time, or a bounded range) sets it when it creates the track: a superseded group past it is refused as `StreamCode.Old`. A received `Track.Info` reports `maxAge: null` for none and serves onward unchanged.
