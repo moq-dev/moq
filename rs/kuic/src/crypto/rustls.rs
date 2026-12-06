@@ -793,7 +793,7 @@ mod tests {
 					self.seal(Nonce::for_path(path, &self.iv, packet), header, payload)
 				}
 				Paths::Ignored => self.encrypt_in_place(packet, header, payload),
-				Paths::Default => Err(rustls::Error::EncryptError),
+				Paths::Default => unreachable!("a Default key is a Single, which keeps rustls's refusal"),
 			}
 		}
 
@@ -817,7 +817,8 @@ mod tests {
 				Paths::All => self.open(Nonce::for_path(path, &self.iv, packet), header, payload),
 				Paths::Ignored => self.decrypt_in_place(packet, header, payload),
 				Paths::Unchecked => Ok(payload),
-				Paths::Default | Paths::SealOnly => Err(rustls::Error::DecryptError),
+				Paths::SealOnly => Err(rustls::Error::DecryptError),
+				Paths::Default => unreachable!("a Default key is a Single, which keeps rustls's refusal"),
 			}
 		}
 
@@ -921,18 +922,23 @@ mod tests {
 				paths: paths(inner.common.suite),
 				built,
 			};
-			*suite = SupportedCipherSuite::Tls13(Box::leak(Box::new(Tls13CipherSuite {
-				common: CipherSuiteCommon {
-					suite: inner.common.suite,
-					hash_provider: inner.common.hash_provider,
-					confidentiality_limit: inner.common.confidentiality_limit,
-				},
-				hkdf_provider: inner.hkdf_provider,
-				aead_alg: inner.aead_alg,
-				quic: Some(Box::leak(Box::new(quic))),
-			})));
+			*suite = with_quic(inner, Some(Box::leak(Box::new(quic))));
 		}
 		(Arc::new(provider), built)
+	}
+
+	/// `inner` with `quic` as its QUIC keys, or none
+	fn with_quic(inner: &Tls13CipherSuite, quic: Option<&'static dyn rustls::quic::Algorithm>) -> SupportedCipherSuite {
+		SupportedCipherSuite::Tls13(Box::leak(Box::new(Tls13CipherSuite {
+			common: CipherSuiteCommon {
+				suite: inner.common.suite,
+				hash_provider: inner.common.hash_provider,
+				confidentiality_limit: inner.common.confidentiality_limit,
+			},
+			hkdf_provider: inner.hkdf_provider,
+			aead_alg: inner.aead_alg,
+			quic,
+		})))
 	}
 
 	/// The QUIC suites `provider` offers, each with keys whose sending side is the client
@@ -979,7 +985,9 @@ mod tests {
 	}
 
 	/// Only a provider whose every QUIC suite seals and opens per path, with a nonce of the path's
-	/// own, supports multipath: a provider may implement either method alone or answer only path 0.
+	/// own, supports multipath: a provider may refuse both, seal without opening, ignore the path, or
+	/// open without checking the tag. A TLS 1.3 suite without QUIC keys never runs on QUIC, so the
+	/// probe skips it.
 	#[test]
 	fn multipath_needs_every_suite_per_path() {
 		assert!(multipath(&provider(|_| Paths::All).0));
@@ -995,6 +1003,23 @@ mod tests {
 		let mut tls12 = (*provider(|_| Paths::All).0).clone();
 		tls12.cipher_suites.retain(|suite| suite.tls13().is_none());
 		assert!(!multipath(&tls12), "a provider without QUIC suites");
+
+		let without_quic = |suite: &mut SupportedCipherSuite| {
+			if let SupportedCipherSuite::Tls13(inner) = *suite {
+				*suite = with_quic(inner, None);
+			}
+		};
+		let mut partly = (*provider(|_| Paths::All).0).clone();
+		without_quic(
+			partly
+				.cipher_suites
+				.iter_mut()
+				.find(|suite| suite.tls13().is_some())
+				.unwrap(),
+		);
+		assert!(multipath(&partly), "one TLS 1.3 suite without QUIC keys");
+		partly.cipher_suites.iter_mut().for_each(without_quic);
+		assert!(!multipath(&partly), "TLS 1.3 suites, none with QUIC keys");
 	}
 
 	/// rind-rustls's provider, which `moq_crypto` installs as the process default, seals and opens
@@ -1028,6 +1053,7 @@ mod tests {
 	fn configs_probe_once_off_the_handshake() {
 		let identity = identity();
 		let params = TransportParameters::default();
+		let mut probed = Vec::new();
 		for paths in [Paths::All, Paths::Default] {
 			let (provider, built) = provider(|_| paths);
 			let client = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -1052,13 +1078,16 @@ mod tests {
 
 			let expected = paths == Paths::All;
 			assert_eq!(crypto::ClientConfig::multipath(&*client), expected);
-			let probed = built.load(Ordering::Relaxed);
-			assert!(probed > 0);
+			let once = built.load(Ordering::Relaxed);
+			assert!(once > 0);
 			assert_eq!(crypto::ClientConfig::multipath(&*client), expected);
 			assert_eq!(crypto::ServerConfig::multipath(&*server), expected);
 			assert_eq!(crypto::ServerConfig::multipath(&*server), expected);
-			assert_eq!(built.load(Ordering::Relaxed), 2 * probed, "{paths:?}");
+			assert_eq!(built.load(Ordering::Relaxed), 2 * once, "{paths:?}");
+			probed.push(once);
 		}
+		// Passing probes all three suites; the first refusal ends it after one.
+		assert_eq!(probed[0], 3 * probed[1]);
 	}
 
 	/// Path 0 seals the bytes kuic sealed before paths on every suite of rind-rustls's provider,
@@ -1119,6 +1148,16 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	/// A key that refuses to seal on another path panics rather than leave the packet unsealed. Only
+	/// a provider whose probe passed is asked to, so this is a provider breaking its own answer.
+	#[test]
+	#[should_panic(expected = "the provider sealed the packet")]
+	fn refused_seal_panics() {
+		let (provider, _) = provider(|_| Paths::Default);
+		let (send, _) = key_pair(&suites(&provider).remove(0).1);
+		seal(&send, path::Id(3), 9);
 	}
 
 	/// kuic's seal on path 2 matches picoquic's `multipath_aead_test`, the vector rustls checks

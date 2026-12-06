@@ -251,7 +251,7 @@ moq-lite change.
 
 ## Required
 
-- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last piece split out of this PR; it waits on the others, including per-path packet protection ([moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)), which carries the keys every non-zero path seals with
+- [Per-path state on the one-path route](/quest/m3/quic-multipath/per-path-state.md) - the last piece split out of this PR; it waits on the others, including per-path packet protection ([moq-dev/moq#10551](https://github.com/moq-dev/moq/pull/10551)), which seals and opens each non-zero path through rind-rustls's per-path methods (on `main` since [moq-dev/moq#10725](https://github.com/moq-dev/moq/pull/10725)) and probes whether a provider can
 
 ## Related
 
