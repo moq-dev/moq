@@ -770,7 +770,9 @@ impl<S: Stream> Publish<S> {
 	///
 	/// Unlike [`accept`](Self::accept) and [`forward`](Self::forward), the caller owns fanout
 	/// and failure policy: feed messages into any number of [`Importer`]s and [`Forward`]s
-	/// independently.
+	/// independently. The client is told its publish succeeded here, so open the sinks it
+	/// needs first ([`Import::open`] reserves the broadcast path) and [`reject`](Self::reject)
+	/// when one fails.
 	pub async fn open(mut self) -> Result<Published<S>> {
 		let results = self
 			.session
@@ -803,20 +805,20 @@ impl<S: Stream> Publish<S> {
 		tracing::info!(peer = %self.peer, app = %without_query(&self.app), "rtmp publish opened");
 
 		Ok(Published {
-			stream: self.stream,
-			session: self.session,
-			work: remaining,
-			reply: None,
-			unflushed: false,
-			ready: None,
-			buffer: vec![0u8; READ_BUFFER].into_boxed_slice(),
-			media_deadline: kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT),
+			state: State::Live(Box::new(Live {
+				stream: self.stream,
+				session: self.session,
+				work: remaining,
+				reply: None,
+				unflushed: false,
+				ready: None,
+				buffer: vec![0u8; READ_BUFFER].into_boxed_slice(),
+				media_deadline: kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT),
+			})),
 			app: self.app,
 			stream_key: self.stream_key,
 			tc_url: self.tc_url,
 			peer: self.peer,
-			unpublished: false,
-			done: false,
 		})
 	}
 
@@ -845,13 +847,32 @@ impl<S: Stream> Publish<S> {
 ///
 /// Build it with [`Publish::open`]. Pull messages with [`next`](Self::next) until it
 /// returns `Ok(None)`, then check [`unpublished`](Self::unpublished) to distinguish a clean
-/// unpublish (`closeStream`/`deleteStream`) from an abrupt disconnect.
+/// unpublish (`closeStream`/`deleteStream`) from an abrupt disconnect. The connection closes
+/// once `next` ends, or when this is dropped.
 pub struct Published<S = Conn> {
+	state: State<S>,
+	app: String,
+	stream_key: String,
+	tc_url: Option<String>,
+	peer: SocketAddr,
+}
+
+/// Where a [`Published`] is. Only a live one holds the connection, so ending drops it.
+enum State<S> {
+	Live(Box<Live<S>>),
+	/// The client unpublished cleanly.
+	Unpublished,
+	/// The client disconnected, or reading failed.
+	Ended,
+}
+
+/// The connection of a live [`Published`] and what its reader has in flight.
+struct Live<S> {
 	stream: S,
 	session: ServerSession,
 	work: VecDeque<ServerSessionResult>,
-	/// A control reply being written and how much of it is out, kept here so a [`next`](Self::next)
-	/// cancelled mid-write resumes it instead of losing its tail.
+	/// A control reply being written and how much of it is out, kept here so a
+	/// [`Published::next`] cancelled mid-write resumes it instead of losing its tail.
 	reply: Option<(Vec<u8>, usize)>,
 	/// Replies were written since the last flush.
 	unflushed: bool,
@@ -860,17 +881,18 @@ pub struct Published<S = Conn> {
 	ready: Option<Ready>,
 	buffer: Box<[u8]>,
 	media_deadline: kio::clock::Instant,
-	app: String,
-	stream_key: String,
-	tc_url: Option<String>,
-	peer: SocketAddr,
-	unpublished: bool,
-	done: bool,
 }
 
 enum Ready {
 	Message(Message),
 	Unpublished,
+}
+
+/// What [`Live::next`] read.
+enum Next {
+	Message(Message),
+	Unpublished,
+	Disconnected,
 }
 
 impl<S: Stream> Published<S> {
@@ -897,7 +919,7 @@ impl<S: Stream> Published<S> {
 	/// `true` if the stream ended because the client cleanly unpublished (`deleteStream` /
 	/// `closeStream`), `false` if it is still running or disconnected abruptly.
 	pub fn unpublished(&self) -> bool {
-		self.unpublished
+		matches!(self.state, State::Unpublished)
 	}
 
 	/// Read the next RTMP media or AMF0 data [`Message`], or `None` once the client finishes
@@ -907,17 +929,29 @@ impl<S: Stream> Published<S> {
 	/// Cancel-safe: a call dropped midway loses no message and the next call resumes any
 	/// reply it was writing. An error is terminal; later calls return `Ok(None)`.
 	pub async fn next(&mut self) -> Result<Option<Message>> {
-		if self.done {
+		let State::Live(live) = &mut self.state else {
 			return Ok(None);
+		};
+		match live.next(self.peer).await {
+			Ok(Next::Message(message)) => Ok(Some(message)),
+			Ok(Next::Unpublished) => {
+				self.state = State::Unpublished;
+				Ok(None)
+			}
+			Ok(Next::Disconnected) => {
+				self.state = State::Ended;
+				Ok(None)
+			}
+			Err(err) => {
+				self.state = State::Ended;
+				Err(err)
+			}
 		}
-		let result = self.advance().await;
-		if !matches!(result, Ok(Some(_))) {
-			self.done = true;
-		}
-		result
 	}
+}
 
-	async fn advance(&mut self) -> Result<Option<Message>> {
+impl<S: Stream> Live<S> {
+	async fn next(&mut self, peer: SocketAddr) -> Result<Next> {
 		let blocked = || crate::Error::Session("peer blocked RTMP control output before the media deadline".into());
 		loop {
 			// `write` is cancel-safe and the offset lives in `self`, so no reply byte is lost or repeated.
@@ -946,11 +980,8 @@ impl<S: Stream> Published<S> {
 					self.unflushed = false;
 				}
 				return Ok(match self.ready.take() {
-					Some(Ready::Message(message)) => Some(message),
-					_ => {
-						self.unpublished = true;
-						None
-					}
+					Some(Ready::Message(message)) => Next::Message(message),
+					_ => Next::Unpublished,
 				});
 			}
 
@@ -967,10 +998,10 @@ impl<S: Stream> Published<S> {
 						self.ready = Some(Ready::Message(Message::new(MessageKind::Data, data, timestamp.value)));
 					}
 					ServerSessionEvent::PublishStreamFinished { .. } => self.ready = Some(Ready::Unpublished),
-					other => tracing::trace!(peer = %self.peer, ?other, "ignoring RTMP event"),
+					other => tracing::trace!(%peer, ?other, "ignoring RTMP event"),
 				},
 				Some(ServerSessionResult::UnhandleableMessageReceived(_)) => {
-					tracing::trace!(peer = %self.peer, "ignoring unhandleable RTMP message");
+					tracing::trace!(%peer, "ignoring unhandleable RTMP message");
 				}
 				None => {
 					if self.unflushed {
@@ -979,20 +1010,19 @@ impl<S: Stream> Published<S> {
 							.map_err(|_| blocked())??;
 						self.unflushed = false;
 					}
-					// Input already waiting wins over a deadline that passed while the caller
-					// handled earlier messages.
+					// Checked before each read, so input that keeps arriving without audio or
+					// video cannot hold the publish open past the deadline.
+					if kio::clock::Instant::now() >= self.media_deadline {
+						return Err(crate::Error::Session(format!(
+							"peer {peer} sent no RTMP media for {PUBLISH_IDLE_TIMEOUT:?}"
+						)));
+					}
 					let n = tokio::select! {
-						biased;
 						res = self.stream.read(&mut self.buffer) => res?,
-						_ = kio::clock::sleep_until(self.media_deadline) => {
-							return Err(crate::Error::Session(format!(
-								"peer {} sent no RTMP media for {:?}",
-								self.peer, PUBLISH_IDLE_TIMEOUT
-							)));
-						}
+						_ = kio::clock::sleep_until(self.media_deadline) => continue,
 					};
 					if n == 0 {
-						return Ok(None);
+						return Ok(Next::Disconnected);
 					}
 					let results = self
 						.session
@@ -1328,7 +1358,7 @@ pub struct Importer {
 }
 
 impl Importer {
-	/// Demux one [`Message`] into the broadcast; AMF0 data messages are ignored.
+	/// Demux one [`Message`] into the broadcast; AMF0 data messages are counted as dropped.
 	pub fn push(&mut self, message: &Message) -> Result<()> {
 		match message.kind {
 			MessageKind::Audio => self
@@ -1339,7 +1369,8 @@ impl Importer {
 				.publisher
 				.push(flv::TAG_VIDEO, message.timestamp, &message.data)
 				.map_err(crate::Error::session)?,
-			MessageKind::Data => {}
+			// The FLV importer reads codec config from the sequence headers, so script data is dropped.
+			MessageKind::Data => self.publisher.metadata.record(),
 		}
 		Ok(())
 	}
@@ -1693,6 +1724,7 @@ async fn pump<S: Stream, R: Stream>(
 	let mut media_deadline = kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT);
 	loop {
 		let mut finished = false;
+		let mut replied = false;
 		while let Some(result) = work.pop_front() {
 			// Writes to either peer share the media deadline, so neither can stall the other
 			// past it by not reading.
@@ -1701,6 +1733,7 @@ async fn pump<S: Stream, R: Stream>(
 					kio::clock::timeout_at(media_deadline, stream.write_all(&packet.bytes))
 						.await
 						.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
+					replied = true;
 					None
 				}
 				ServerSessionResult::RaisedEvent(event) => match event {
@@ -1747,6 +1780,12 @@ async fn pump<S: Stream, R: Stream>(
 					.await
 					.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
 			}
+		}
+		// A buffering transport such as TLS can hold a reply the client waits on until flushed.
+		if replied {
+			kio::clock::timeout_at(media_deadline, stream.flush())
+				.await
+				.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
 		}
 		// One flush per batch, so a TLS forward coalesces the batch's messages.
 		if let Some(forward) = forward.as_deref_mut() {
@@ -4154,7 +4193,7 @@ mod tests {
 					// The remote hangs up after its second message: wait until the forward sees
 					// it, so every later message reaches the local import with the forward gone.
 					if seen.len() == 2 {
-						while fwd.read().await.is_ok() {}
+						while fwd.read().await.is_ok() && fwd.flush().await.is_ok() {}
 						forward.take().unwrap().close().await;
 						failed_after = Some(seen.len());
 					}
@@ -4257,20 +4296,20 @@ mod tests {
 	fn published<S: Stream>(stream: S, work: Vec<ServerSessionResult>) -> Published<S> {
 		let (session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		Published {
-			stream,
-			session,
-			work: work.into(),
-			reply: None,
-			unflushed: false,
-			ready: None,
-			buffer: vec![0u8; READ_BUFFER].into_boxed_slice(),
-			media_deadline: kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT),
+			state: State::Live(Box::new(Live {
+				stream,
+				session,
+				work: work.into(),
+				reply: None,
+				unflushed: false,
+				ready: None,
+				buffer: vec![0u8; READ_BUFFER].into_boxed_slice(),
+				media_deadline: kio::clock::Instant::now().saturating_add(PUBLISH_IDLE_TIMEOUT),
+			})),
 			app: "live".into(),
 			stream_key: "cam0".into(),
 			tc_url: None,
 			peer: "127.0.0.1:1935".parse().unwrap(),
-			unpublished: false,
-			done: false,
 		}
 	}
 

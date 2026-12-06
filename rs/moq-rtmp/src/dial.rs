@@ -731,7 +731,8 @@ impl<S: Stream> Forward<S> {
 
 	/// Read the remote's next input into the session, queueing what it produces for
 	/// [`flush`](Self::flush). Cancel-safe, so it can race other futures in a `select!`.
-	/// Returns an error if the remote closes the connection.
+	/// Returns an error if the remote closes the connection, or if the previous read's
+	/// input was not flushed yet, so a remote cannot queue replies without bound.
 	pub async fn read(&mut self) -> Result<()> {
 		let result = self.input().await;
 		self.failed |= result.is_err();
@@ -739,6 +740,11 @@ impl<S: Stream> Forward<S> {
 	}
 
 	async fn input(&mut self) -> Result<()> {
+		if !self.work.is_empty() {
+			return Err(crate::Error::Session(
+				"the RTMP forward was read again before its input was flushed".into(),
+			));
+		}
 		let n = self.stream.read(&mut self.buffer).await?;
 		if n == 0 {
 			return Err(crate::Error::Session("remote closed the forwarded publish".into()));

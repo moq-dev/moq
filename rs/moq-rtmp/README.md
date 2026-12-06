@@ -114,7 +114,7 @@ let dial = async {
 let dial = async {
     kio::clock::timeout(Duration::from_secs(5), dial)
         .await
-        .map_err(|_| anyhow::anyhow!("the remote did not accept in time"))?
+        .map_err(|_| moq_rtmp::Error::Session("the remote did not accept in time".into()))?
 };
 publish.forward(moq_rtmp::Import::new(&origin, path), dial).await?;
 ```
@@ -127,7 +127,9 @@ nothing is transcoded, so the remote must take the client's codecs and framing.
 For custom fanout, independent failure isolation, or mid-stream target switching,
 call `Publish::open` to read raw `Message`s (`Audio`, `Video`, `Data`) directly
 and feed them into any number of `Import::open` (`Importer`) and `Client::forward`
-(`Forward`) sinks under your own scheduling and failover policy.
+(`Forward`) sinks under your own scheduling and failover policy. `open` tells the
+client its publish succeeded, so open the sinks it needs first (`Import::open`
+reserves the broadcast path) and `reject` the publish when one fails.
 
 ## CLI
 
