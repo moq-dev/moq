@@ -23,6 +23,7 @@ pub(crate) const MIN_REVALIDATE: Duration = Duration::from_secs(1);
 ///
 /// Each prefix is written as the subtree pattern a relay before 0.22 reads (`alice/**`,
 /// `**`), and read back alike, as [`Claims`](crate::Claims) are.
+// Do not add routing cost, transport keep-alive or liveness tuning, or other non-auth controls to `Grant`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(try_from = "crate::wire::Object<crate::wire::Grant>", into = "crate::wire::Grant")]
 #[non_exhaustive]

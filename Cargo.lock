@@ -4300,6 +4300,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windows",
+ "windows-core",
  "workspace-hack",
 ]
 

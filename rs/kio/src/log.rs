@@ -1925,8 +1925,8 @@ impl<T: Send + Sync + 'static> Writer<T> {
 		if index < self.base() || index >= self.end() {
 			return None;
 		}
-		// SAFETY: the writer's segments are live.
 		let at = self.segments.partition_point(|segment| {
+			// SAFETY: the writer's segments are live while `&self` is borrowed.
 			let segment = unsafe { segment.as_ref() };
 			segment.start + segment.filled.unverified().load(Ordering::Relaxed) as u64 <= index
 		});
@@ -2020,6 +2020,7 @@ mod test {
 		writer
 			.segments
 			.iter()
+			// SAFETY: the writer's segments are live while `writer` is borrowed.
 			.map(|segment| unsafe { segment.as_ref() })
 			.map(|segment| (segment.start, segment.start + segment.capacity as u64))
 			.collect()
