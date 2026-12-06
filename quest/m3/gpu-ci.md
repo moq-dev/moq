@@ -57,7 +57,8 @@ skipping inside the Nix shell.
   [GPU runners](/quest/m3/video-quality/gpu-runners.md) plans for the quality
   job (rejected: (b) a VFIO-passthrough VM from `github-runner-vm`, which
   conflicts with the [CI epic](/quest/m3/ci/README.md)'s choice of kernel
-  sandboxing over a VM).
+  sandboxing over a VM). The container-over-VM choice still holds; the
+  2026-12-06 entry replaces only which runner it is.
 - Decided 2026-11-30 (maintainer, /quest-run,
   https://github.com/moq-dev/moq/pull/10004#issuecomment-7270073808): kaapi,
   kodecs-nvenc, and kodecs-v4l move to moq-dev/kodecs in m2 with their hardware tests
@@ -84,15 +85,16 @@ skipping inside the Nix shell.
   runs it beside the other NVENC tests and passes alone, on `main` too. Find
   the root cause (likely a concurrent-session limit or a loader race) before
   the job gates, rather than serializing the tests to hide it.
-
 - Decided 2026-12-06 (maintainer, `/quest-run`): the NVIDIA tests gate in
   the merge queue on kixel-ai/dotfiles' generic `public-nvidia` runner class
   on `nixos` (`moq-dev` group `public-nvidia`, labels `public-nvidia` and
-  `nixos`), a `public`-class guest on the host's shared public Nix store with
-  the NVIDIA device nodes and driver libraries bound in. Its group admits only
+  `nixos`), a sandboxed `public`-class container (`ci-slot` guest, not a VM) on the
+  host's shared public Nix store with the NVIDIA device nodes and driver
+  libraries bound in. Its group admits only
   allowlisted `@refs/heads/main` workflows (dotfiles'
-  `nixos/modules/ci-nvidia-workflows.nix`), so this quest's queue job adds its
-  workflow there; kodecs's NVENC queue job uses the same class. This replaces
+  `nixos/modules/ci-nvidia-workflows.nix`), so this quest's queue job lives in
+  a reusable workflow that `queue.yml` calls at `@main`, as it does
+  `queue-build.yml`, and that file is the one allowlisted; kodecs's NVENC queue job uses the same class. This replaces
   the 2026-10-20 and 2026-11-15 choices of a runner registered only to this
   repository (rejected: GitHub's paid NVIDIA runners nightly; a moq-only
   self-hosted runner). dotfiles' `quest/m0/runner-classes/nixos-slots.md`
@@ -103,4 +105,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Video hardware validation](/quest/m5/video-hardware.md) - hardware paths nothing runs yet
-- [Video quality hardware rows](/quest/m3/video-quality/hardware.md) - the nightly quality job that also needs this runner's GPU
+- [Video quality hardware rows](/quest/m3/video-quality/hardware.md) - the nightly quality job; `public-nvidia` admits only allowlisted queue workflows, so that quest's Waiting decides how its `nixos` row runs
