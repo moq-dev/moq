@@ -121,7 +121,7 @@ impl Demux {
 }
 
 /// A listening socket a [`WebRtc`] answers through.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Answer {
 	slot: Arc<Slot>,
 	/// The address it is bound to. An AF_INET6 socket needs an IPv4 destination in its
@@ -182,9 +182,16 @@ impl WebRtc {
 	/// ([`kuic_sock::udp::is_unreachable_err`]) comes back, and anything else is logged.
 	#[kio::wrapper]
 	pub fn poll_send(&self, waiter: &kio::Waiter, transmit: &Transmit<'_>) -> Poll<io::Result<()>> {
-		// Any member of a reuseport group answers from the same port.
-		let sockets = self.sockets.lock().unwrap();
-		let Some(socket) = sockets.iter().find(|socket| !socket.slot.is_released()) else {
+		// Any member of a reuseport group answers from the same port. Copy it out so the
+		// send runs without the lock, which every session's send shares.
+		let socket = self
+			.sockets
+			.lock()
+			.unwrap()
+			.iter()
+			.find(|socket| !socket.slot.is_released())
+			.cloned();
+		let Some(socket) = socket else {
 			return Poll::Ready(Ok(()));
 		};
 		let destination = match (transmit.destination, socket.local.is_ipv6()) {
