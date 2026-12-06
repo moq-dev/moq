@@ -115,13 +115,27 @@ fn quote_for_powershell(answer: &mut usage_rs::complete::Completions<'_>) {
 		if candidate
 			.value
 			.chars()
-			.any(|c| c.is_whitespace() || "'\"`$&|;,(){}@#<>".contains(c))
+			.any(|c| c.is_whitespace() || POWERSHELL_SINGLE_QUOTES.contains(c) || "\"`$&|;,(){}@#<>".contains(c))
 		{
 			candidate.display.get_or_insert_with(|| candidate.value.clone().into());
-			candidate.value = format!("'{}'", candidate.value.replace('\'', "''"));
+			let mut quoted = String::with_capacity(candidate.value.len() + 2);
+			quoted.push('\'');
+			for c in candidate.value.chars() {
+				// Inside a single-quoted string, each of these ends it unless doubled.
+				if POWERSHELL_SINGLE_QUOTES.contains(c) {
+					quoted.push(c);
+				}
+				quoted.push(c);
+			}
+			quoted.push('\'');
+			candidate.value = quoted;
 		}
 	}
 }
+
+/// PowerShell reads the typographic single quotes as `'`, so each opens or
+/// closes a single-quoted string.
+const POWERSHELL_SINGLE_QUOTES: &str = "'\u{2018}\u{2019}\u{201A}\u{201B}";
 
 /// Answer one request against the grammar its cursor is in.
 async fn complete(request: &CompletionRequest, staged: Option<usize>) -> usage_rs::complete::Completions<'static> {
@@ -374,6 +388,8 @@ mod tests {
 			candidates: vec![
 				Candidate::described(r"C:\Program Files\Mozilla Firefox\firefox.exe", "firefox"),
 				Candidate::new("it's"),
+				Candidate::new("C:\\O\u{2019}Neil\\tone.exe"),
+				Candidate::new("\u{2018}a\u{201A}b\u{201B}"),
 				Candidate::new("plain"),
 			],
 			files: None,
@@ -392,6 +408,11 @@ mod tests {
 					Some(r"C:\Program Files\Mozilla Firefox\firefox.exe")
 				),
 				("'it''s'", Some("it's")),
+				("'C:\\O\u{2019}\u{2019}Neil\\tone.exe'", Some("C:\\O\u{2019}Neil\\tone.exe")),
+				(
+					"'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'",
+					Some("\u{2018}a\u{201A}b\u{201B}")
+				),
 				("plain", None),
 			]
 		);
