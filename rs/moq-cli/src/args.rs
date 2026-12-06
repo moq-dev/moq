@@ -418,6 +418,12 @@ impl Invocation {
 					anyhow::bail!("a video elementary stream has no audio; remove {flag}");
 				}
 			}
+			if let Some(stdout) = export.sink.container()
+				&& matches!(stdout.format, SubscribeFormat::Vtt | SubscribeFormat::Subrip)
+				&& let Some(flag) = export.select.media_flag()
+			{
+				anyhow::bail!("a text sidecar has no video or audio; remove {flag}");
+			}
 			if let Some(sink) = export.sink.ignores_selection()
 				&& let Some(flag) = export.select.flag()
 			{
@@ -1069,7 +1075,9 @@ impl Export {
 			ExportSink::Mkv(args) => found.extend(args.container.deprecated()),
 			ExportSink::Ts(args) => found.extend(args.deprecated()),
 			ExportSink::Flv(args) => found.extend(args.deprecated()),
-			ExportSink::H264(args) | ExportSink::H265(args) => found.extend(args.deprecated()),
+			ExportSink::H264(args) | ExportSink::H265(args) | ExportSink::Vtt(args) | ExportSink::Subrip(args) => {
+				found.extend(args.deprecated())
+			}
 			ExportSink::Rtmp(rtmp) => found.extend(rtmp.deprecated()),
 			ExportSink::Hls(hls) => found.extend(hls.deprecated()),
 			ExportSink::Rtc(_) => found.flag("export rtc", None, "export webrtc"),
@@ -1097,6 +1105,10 @@ pub enum ExportSink {
 	H264(Container),
 	/// H.265 Annex-B elementary stream to stdout.
 	H265(Container),
+	/// One text rendition as a WebVTT file to stdout.
+	Vtt(Container),
+	/// One text rendition as a SubRip (`.srt`) file to stdout.
+	Subrip(Container),
 	/// Serve HLS / LL-HLS and DASH over HTTP.
 	Hls(crate::hls::ExportArgs),
 	/// RTMP: push to a remote (`--connect`) or serve plays (`--listen`).
@@ -1122,7 +1134,14 @@ impl ExportSink {
 	/// The sink's name when it doesn't apply selection, so the selection flags would be ignored.
 	fn ignores_selection(&self) -> Option<&'static str> {
 		Some(match self {
-			Self::Fmp4(_) | Self::Mp4(_) | Self::Mkv(_) | Self::Flv(_) | Self::H264(_) | Self::H265(_) => return None,
+			Self::Fmp4(_)
+			| Self::Mp4(_)
+			| Self::Mkv(_)
+			| Self::Flv(_)
+			| Self::H264(_)
+			| Self::H265(_)
+			| Self::Vtt(_)
+			| Self::Subrip(_) => return None,
 			Self::Ts(_) => "ts",
 			Self::Hls(_) => "hls",
 			Self::Rtmp(_) => "rtmp",
@@ -1200,6 +1219,8 @@ impl ExportSink {
 			Self::Flv(args) => buffered(SubscribeFormat::Flv, args),
 			Self::H264(args) => container(SubscribeFormat::H264, args),
 			Self::H265(args) => container(SubscribeFormat::H265, args),
+			Self::Vtt(args) => container(SubscribeFormat::Vtt, args),
+			Self::Subrip(args) => container(SubscribeFormat::Subrip, args),
 			_ => return None,
 		})
 	}

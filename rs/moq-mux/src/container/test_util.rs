@@ -34,17 +34,15 @@ impl Live {
 			)
 			.unwrap();
 		insert(&mut catalog, track.name().to_string());
-		let kind = if catalog
-			.modify(None)
-			.unwrap()
-			.video
-			.renditions
-			.contains_key(track.name())
-		{
+		let snapshot = catalog.modify(None).unwrap();
+		let kind = if snapshot.video.renditions.contains_key(track.name()) {
 			crate::container::Kind::Video
+		} else if snapshot.text.renditions.contains_key(track.name()) {
+			crate::container::Kind::Data
 		} else {
 			crate::container::Kind::Audio
 		};
+		drop(snapshot);
 		let format = crate::catalog::hang::Wire::legacy(kind);
 		Self {
 			track: crate::container::Producer::new(track, format),
@@ -94,6 +92,14 @@ impl Live {
 		config.container = Container::Legacy;
 		Self::new(".audio", |catalog, name| {
 			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
+		})
+	}
+
+	/// One Legacy text rendition.
+	pub(crate) fn text(mut config: hang::catalog::TextConfig) -> Self {
+		config.container = Container::Legacy;
+		Self::new(".text", |catalog, name| {
+			catalog.modify(None).unwrap().text.renditions.insert(name, config);
 		})
 	}
 

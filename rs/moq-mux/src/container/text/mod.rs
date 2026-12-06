@@ -1,14 +1,100 @@
-//! Timed text reconstructed from container sample metadata.
+//! Timed text: the cues a text rendition carries, whatever its [format](hang::catalog::TextFormat).
+//!
+//! A [`Decoder`] turns each text-native format into [`Cue`]s once, so every exporter writes the
+//! same cues: `vtt` passes through, `utf8` cues each end at the next, `ttml` becomes a cue per
+//! paragraph, and a `transcript` becomes one cue per final segment. Interim transcript revisions
+//! never become cues. The [WebVTT](crate::container::vtt) and [SubRip](crate::container::srt)
+//! sidecars write one rendition's cues in start order, each once every cue starting before it is
+//! final, which [`Decoder::settled`] tells a segmented exporter too.
+
+mod decode;
+mod reader;
+mod transcript;
+
+pub use decode::Decoder;
+pub(crate) use reader::Reader;
 
 use moq_net::Timestamp;
 use std::ops::Range;
 
-pub(super) struct Cue<'a> {
+/// A text cue or payload this build can't convert.
+#[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+	/// The rendition's format carries no text cues this build reads.
+	#[error("unsupported text format: {0}")]
+	UnsupportedFormat(String),
+
+	/// A WebVTT payload is malformed.
+	#[error("invalid WebVTT: {0}")]
+	InvalidVtt(&'static str),
+
+	/// A TTML document is malformed or outside the supported profile.
+	#[error("invalid TTML: {0}")]
+	InvalidTtml(&'static str),
+
+	/// A `utf8` payload is not UTF-8.
+	#[error("invalid UTF-8 text cue")]
+	InvalidUtf8,
+
+	/// A transcript revision violates the format.
+	#[error("invalid transcript revision: {0}")]
+	InvalidTranscript(String),
+
+	/// A cue time is outside what the output can represent.
+	#[error("cue timestamp overflow")]
+	Overflow,
+}
+
+/// One timed text cue, shown from `start` until `end`.
+///
+/// `text` is WebVTT cue text: markup such as `<i>` and `<v Speaker>` spans and character
+/// references, so `&`, `<`, and `>` in plain text arrive escaped. The SubRip writer converts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Cue {
+	/// When the cue appears, on the broadcast clock.
 	pub start: Timestamp,
+	/// When the cue disappears, after `start`.
 	pub end: Timestamp,
-	pub body: &'a str,
-	pub id: &'a str,
-	pub settings: &'a str,
+	/// The WebVTT cue identifier, or empty.
+	pub id: String,
+	/// The WebVTT cue settings (position, alignment), or empty.
+	pub settings: String,
+	/// The cue text, as WebVTT cue text.
+	pub text: String,
+}
+
+impl Cue {
+	/// A cue showing `text` (WebVTT cue text) from `start` until `end`, with no identifier or settings.
+	pub fn new(start: Timestamp, end: Timestamp, text: impl Into<String>) -> Self {
+		Self {
+			start,
+			end,
+			id: String::new(),
+			settings: String::new(),
+			text: text.into(),
+		}
+	}
+
+	/// Whether the cue shows during any of `span`.
+	pub fn overlaps(&self, span: &Range<Timestamp>) -> bool {
+		self.start < span.end && self.end > span.start
+	}
+}
+
+/// Escape plain text as WebVTT cue text.
+pub(crate) fn escape(text: &str) -> String {
+	let mut output = String::with_capacity(text.len());
+	for c in text.chars() {
+		match c {
+			'&' => output.push_str("&amp;"),
+			'<' => output.push_str("&lt;"),
+			'>' => output.push_str("&gt;"),
+			c => output.push(c),
+		}
+	}
+	output
 }
 
 /// A cue time's microseconds, refused when [unscaled](Timestamp::unscaled): a scale-less track's
@@ -31,7 +117,7 @@ fn format_millis(millis: u128) -> String {
 	)
 }
 
-pub(super) fn header(value: &str) -> Result<String, &'static str> {
+pub(crate) fn header(value: &str) -> Result<String, &'static str> {
 	let value = newlines(value.trim_start_matches('\u{feff}'));
 	let first = value.lines().next().ok_or("missing WEBVTT header")?;
 	if first != "WEBVTT" && !first.starts_with("WEBVTT ") && !first.starts_with("WEBVTT\t") {
@@ -44,7 +130,7 @@ pub(super) fn header(value: &str) -> Result<String, &'static str> {
 }
 
 /// The role a normalized WebVTT header's `Kind` metadata declares; subtitles when absent.
-pub(super) fn role(header: &str) -> hang::catalog::TextRole {
+pub(crate) fn role(header: &str) -> hang::catalog::TextRole {
 	let kind = header
 		.lines()
 		.skip(1)
@@ -63,21 +149,21 @@ fn newlines(value: &str) -> String {
 	value.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-pub(super) fn append(output: &mut String, cue: Cue<'_>) -> Result<(), &'static str> {
+pub(crate) fn append(output: &mut String, cue: &Cue) -> Result<(), &'static str> {
 	if cue.end <= cue.start {
 		return Err("cue duration must be positive");
 	}
-	for field in [cue.id, cue.settings] {
+	for field in [&cue.id, &cue.settings] {
 		if field.contains(['\r', '\n', '\0']) || field.contains("-->") {
 			return Err("invalid cue identifier or settings");
 		}
 	}
-	let body = newlines(cue.body);
+	let body = newlines(&cue.text);
 	if body.contains('\0') || body.contains("\n\n") || body.contains("-->") {
 		return Err("invalid WebVTT cue text");
 	}
 	if !cue.id.is_empty() {
-		output.push_str(cue.id);
+		output.push_str(&cue.id);
 		output.push('\n');
 	}
 	// WebVTT has millisecond precision: round the end up so a sub-millisecond cue stays positive.
@@ -88,7 +174,7 @@ pub(super) fn append(output: &mut String, cue: Cue<'_>) -> Result<(), &'static s
 	output.push_str(&format_millis(end));
 	if !cue.settings.is_empty() {
 		output.push(' ');
-		output.push_str(cue.settings);
+		output.push_str(&cue.settings);
 	}
 	output.push('\n');
 	output.push_str(body.trim_end_matches('\n'));
@@ -97,14 +183,14 @@ pub(super) fn append(output: &mut String, cue: Cue<'_>) -> Result<(), &'static s
 }
 
 /// Whether cue text contains an inline `<timestamp>` tag.
-pub(super) fn has_timestamp(body: &str) -> bool {
+pub(crate) fn has_timestamp(body: &str) -> bool {
 	body.split('<')
 		.skip(1)
 		.any(|tag| tag.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Rebase inline timestamps from their source origin onto the cue's presentation time.
-pub(super) fn rebase(body: &str, cue: Range<Timestamp>, origin: Timestamp) -> Result<String, &'static str> {
+pub(crate) fn rebase(body: &str, cue: Range<Timestamp>, origin: Timestamp) -> Result<String, &'static str> {
 	let start = cue.start;
 	let end = cue.end;
 	let scale = start.scale().ok_or("cue timestamp has no timescale")?;
@@ -137,7 +223,7 @@ pub(super) fn rebase(body: &str, cue: Range<Timestamp>, origin: Timestamp) -> Re
 }
 
 /// Parse a WebVTT timestamp.
-pub(super) fn timestamp(value: &str) -> Result<Timestamp, &'static str> {
+pub(crate) fn timestamp(value: &str) -> Result<Timestamp, &'static str> {
 	let mut parts: Vec<&str> = value.split(':').collect();
 	if !(2..=3).contains(&parts.len()) {
 		return Err("invalid inline timestamp");
@@ -174,7 +260,7 @@ pub(super) fn timestamp(value: &str) -> Result<Timestamp, &'static str> {
 }
 
 /// Append a validated WebVTT comment block.
-pub(super) fn comments(output: &mut String, value: &str) -> Result<(), &'static str> {
+pub(crate) fn comments(output: &mut String, value: &str) -> Result<(), &'static str> {
 	if !value.starts_with("NOTE") || value.contains("-->") || value.contains('\0') {
 		return Err("invalid cue comments");
 	}
@@ -226,12 +312,12 @@ mod tests {
 			assert!(
 				append(
 					&mut String::new(),
-					Cue {
+					&Cue {
 						start,
 						end,
-						id,
-						settings,
-						body
+						id: id.into(),
+						settings: settings.into(),
+						text: body.into(),
 					}
 				)
 				.is_err()

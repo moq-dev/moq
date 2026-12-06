@@ -23,7 +23,6 @@ mod producer;
 mod source;
 #[cfg(test)]
 pub(crate) mod test_util;
-mod text;
 mod ttml;
 mod writer;
 
@@ -35,7 +34,10 @@ pub mod loc;
 pub mod mkv;
 pub mod mp4;
 pub mod raw;
+pub mod srt;
+pub mod text;
 pub mod ts;
+pub mod vtt;
 
 pub use consumer::{Consumer, DELAY_MAX, Delay, Playout};
 pub use group::GroupConsumer;
