@@ -925,8 +925,10 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 			moq_source_read_audio(ctx, conn, track);
 			return false;
 		}
+		// A stall is not a refusal, so the rendition stays selectable: the next catalog may
+		// pick it again.
 		LOG_WARNING("Replacement audio track stalled, keeping the current one");
-		moq_source_fail_audio(ctx, conn, conn->pending_audio);
+		conn->pending_audio.reset();
 	}
 	// A frame further back than any join reaches is on a timeline that does not continue the
 	// old one, so it plays whole.
