@@ -5,8 +5,8 @@
 use crate::{Claims, Grant, Key, KeySet};
 use kio::clock::Wall;
 use serde::Deserialize;
-use std::cell::Cell;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::str::FromStr;
 

@@ -63,23 +63,18 @@ export const ScopeWireSchema = z.strictObject({
  * subtrees as the tokens the key signs. {@link Scope.allows} reads either spelling.
  */
 export const ScopeSchema = z.pipe(
-	z
-		.pipe(
-			ScopeWireSchema,
-			z.transform(decodeGrants),
-		)
-		.check(
-			z.refine((data) => (data.publish?.length ?? 0) > 0 || (data.subscribe?.length ?? 0) > 0, {
-				message: "Either publish or subscribe must contain at least one prefix",
-			}),
-			z.superRefine((data, ctx) => {
-				try {
-					Path.validate(data.root);
-				} catch (error) {
-					ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : String(error) });
-				}
-			}),
-		),
+	z.pipe(ScopeWireSchema, z.transform(decodeGrants)).check(
+		z.refine((data) => (data.publish?.length ?? 0) > 0 || (data.subscribe?.length ?? 0) > 0, {
+			message: "Either publish or subscribe must contain at least one prefix",
+		}),
+		z.superRefine((data, ctx) => {
+			try {
+				Path.validate(data.root);
+			} catch (error) {
+				ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : String(error) });
+			}
+		}),
+	),
 	z.transform(writtenScope),
 );
 
