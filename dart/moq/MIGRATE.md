@@ -57,7 +57,7 @@ A value the native side cannot use throws `ConfigMoqException`, a bad bind addre
 - `Transport` loses `iroh` and gains `webTransport` (`quic` now means raw QUIC only), `tls`, and `unknown`.
 - A panic in a background task throws `TaskMoqException`, and other objects keep running. A call on a request after `accept` or `reject` throws `AlreadyRespondedMoqException`.
 - New: `e.isAuth`, `e.isShutdown`, and `e.retry`.
-- `CancelledMoqException` now means only that you cancelled that handle yourself. A cancelled stream, whether its publisher, the peer, or this side cancelled it (a group `abort()` included), throws a `ProtocolMoqException` whose `details.kind` is `ProtocolKind.cancel`, and a cleanly closed session, `cancel(code: 0)` included, throws `ClosedMoqException`. A NOT\_FOUND or UNAUTHORIZED code from the peer throws `NotFoundMoqException` or `UnauthorizedMoqException` instead of `ProtocolMoqException`.
+- `CancelledMoqException` now means only that you cancelled that handle yourself. A cancelled stream, whether its publisher, the peer, or this side cancelled it (a group `abort()` included), throws a `ProtocolMoqException` whose `details.kind` is `ProtocolKind.cancel`, and a cleanly closed session, `cancel(code: 0)` included, throws `ClosedMoqException`. A NOT\_FOUND or UNAUTHORIZED code from the peer throws `NotFoundMoqException` or `UnauthorizedMoqException` instead of `ProtocolMoqException`. <!-- pending #10682 -->A stream a peer resets with NOT\_SUPPORTED throws `UnsupportedMoqException` instead of a `ProtocolMoqException`.<!-- /pending -->
 
 ### Publishing goes through a route
 

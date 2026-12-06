@@ -385,7 +385,7 @@ With deltas on, the track carries a refresh ratio of 8 and the producer restates
 
 ### `MOQ_PROTOCOL_KIND_KEY_VALUE_FORMATTING` is removed ([#8955](https://github.com/moq-dev/moq/pull/8955))
 
-That code arrives as `MOQ_PROTOCOL_KIND_UNKNOWN`; compare `moq_protocol_error.code` instead. New kinds (values 25 to 32) and error codes (`MOQ_ERROR_EXPIRED` through `MOQ_ERROR_UNSUPPORTED`, -42 to -46) are added, so handle unknown values where you switch on either.
+That code arrives as `MOQ_PROTOCOL_KIND_UNKNOWN`; compare `moq_protocol_error.code` instead. New kinds (values 25 to 32) and error codes (`MOQ_ERROR_EXPIRED` through `MOQ_ERROR_UNSUPPORTED`, -42 to -46) are added, so handle unknown values where you switch on either. <!-- pending #10682 -->A stream a peer resets with NOT\_SUPPORTED returns `MOQ_ERROR_UNSUPPORTED` instead of `MOQ_ERROR_MOQ`.<!-- /pending -->
 
 ### Background panics are reported ([#5562](https://github.com/moq-dev/moq/pull/5562))
 
