@@ -502,6 +502,8 @@ impl Backend for MediaCodec {
 
 	fn applied(&self) -> Applied {
 		// Hints an older device drops silently, and the NDK does not say which.
+		// Plain CBR rather than `BITRATE_MODE_CBR_FD` asks for no frame drops,
+		// but a vendor's rate control may still drop, so they stay allowed.
 		let qp = match (self.qp.min, self.qp.max) {
 			(Some(min), Some(max)) => format!(", QP {min}-{max} requested"),
 			(Some(min), None) => format!(", QP floor {min} requested"),
