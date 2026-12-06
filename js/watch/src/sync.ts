@@ -2,7 +2,7 @@ import { Duration, Instant, now, sleep } from "@moq/clock";
 import { Container } from "@moq/hang";
 import type * as Catalog from "@moq/hang/catalog";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
-import { state, Timeline, type TimelineState, type Verdict } from "./timeline.ts";
+import { state, Timeline, type TimelineState, type Verdict, zeroOf } from "./timeline.ts";
 
 /**
  * How far playback trails the live edge.
@@ -178,6 +178,9 @@ export type Part = {
 	window?: Window;
 	// The anchor when it last dropped far enough to restart the wait for its timeline to settle.
 	mark?: number;
+	// The catalog clock's PTS zero when its timeline's first arrival anchored it: its anchor and
+	// evidence place it on that clock only.
+	zero?: number;
 	// Whether its arrivals settled: see `Evidence`. The owner's is the clock's.
 	evidence?: Evidence;
 	// The publisher finished it and its last frame played: its anchor still paces the others, but it
@@ -256,6 +259,10 @@ export class Clock {
 	// the reference reads its new owner's. Cleared with the reference.
 	readonly settled = new Signal(false);
 
+	// The PTS zero the reference was read on: its owner's. A catalog clock that changed since, as a
+	// replacement catalog landing before the old track resets, puts the reference on another clock.
+	readonly zero = new Signal<number | undefined>(undefined);
+
 	// The strongest kind of live track holding an anchor, which decides whether this places a
 	// timeline's playhead: none while nothing live arrives, as a hidden or finished tile.
 	readonly holds = new Signal<"video" | "audio" | undefined>(undefined);
@@ -286,6 +293,7 @@ export class Clock {
 	// Derive `settled` from the owner's evidence, and `holds` from the tracks holding an anchor.
 	settle(): void {
 		this.settled.set(steady(this.owner?.evidence));
+		this.zero.set(this.owner?.zero);
 		let holds: "video" | "audio" | undefined;
 		for (const part of this.parts.peek()) {
 			if (part.anchor === undefined || part.finished) continue;
@@ -355,6 +363,7 @@ export class Clock {
 			}
 			evidence.latest = at;
 		}
+		if (before === undefined) part.zero = zeroOf(this.in.clock.peek());
 		if (before === undefined || part.mark === undefined) part.mark = part.anchor;
 		if (before === undefined || part.mark - part.anchor > this.need.peek().asMillis() / 2) {
 			part.mark = part.anchor;
@@ -450,6 +459,7 @@ export class Clock {
 	#end(part: Part): void {
 		part.epoch.update((epoch) => epoch + 1);
 		part.anchor = undefined;
+		part.zero = undefined;
 		part.floor = undefined;
 		part.window = undefined;
 		part.evidence = undefined;
@@ -499,6 +509,7 @@ export class Clock {
 	reset(): void {
 		for (const part of this.parts.peek()) {
 			part.anchor = undefined;
+			part.zero = undefined;
 			part.floor = undefined;
 			part.evidence = undefined;
 			part.finished = undefined;
@@ -573,10 +584,12 @@ export class Clock {
 
 	// In step with a timeline, hold a frame at `timestamp` encoded until it sits within the need of its
 	// turn: a member waiting seconds for a slower one then holds no more decoded pictures than it would
-	// alone at its own delay. Resolves at once alone, where nothing arrives further ahead than the need.
+	// alone at its own delay. Resolves at once alone, where nothing arrives further ahead than the need,
+	// and for a frame within the need of `opening`, the first fed to the codec since it opened, so a
+	// joining tile shows its poster at once without decoding its whole wait before the codec answers.
 	// Never drops a frame: whether it presents is `wait()`'s call once decoded, and a frame whose
 	// timeline ended meanwhile goes on at once, for `wait()` to drop.
-	async ready(part: Part, timestamp: Duration, signal?: AbortSignal): Promise<void> {
+	async ready(part: Part, timestamp: Duration, opening: Duration, signal?: AbortSignal): Promise<void> {
 		const epoch = this.epoch.peek();
 		const own = part.epoch.peek();
 		for (;;) {
@@ -584,7 +597,9 @@ export class Clock {
 			if (this.epoch.peek() !== epoch || part.epoch.peek() !== own) return;
 			const lock = this.lock();
 			if (lock === undefined) return;
-			const sleep = lock + timestamp.asMillis() - this.need.peek().asMillis() - wall();
+			const need = this.need.peek().asMillis();
+			if (timestamp.asMillis() - opening.asMillis() <= need) return;
+			const sleep = lock + timestamp.asMillis() - need - wall();
 			if (sleep < 5) return;
 			// A rising need releases it sooner; the verdict carries any move of the lock.
 			await this.sleep(part, sleep, signal, [this.need]);
@@ -668,10 +683,11 @@ export class Track {
 	/**
 	 * Resolve once a frame at `timestamp` may be decoded: at once alone, and in step with a timeline
 	 * once it sits within this player's own delay of its turn, so the gap to a slower member is held
-	 * encoded. Never drops it; {@link Track.wait} decides that once it is decoded.
+	 * encoded. A frame within that delay of `opening`, the first fed to the codec since it opened,
+	 * decodes at once. Never drops it; {@link Track.wait} decides that once it is decoded.
 	 */
-	ready(timestamp: Duration, signal?: AbortSignal): Promise<void> {
-		return this.#clock.ready(this.#part, timestamp, signal);
+	ready(timestamp: Duration, opening: Duration, signal?: AbortSignal): Promise<void> {
+		return this.#clock.ready(this.#part, timestamp, opening, signal);
 	}
 
 	/**
@@ -885,8 +901,7 @@ export class Sync {
 		const lock = verdict.kind === "joined" ? verdict.lock : undefined;
 		const reference = lock === undefined ? undefined : effect.get(clock.out.reference);
 		// A reference read on another clock says nothing about this one.
-		const catalog = effect.get(this.in.clock);
-		const zero = catalog ? (catalog.wall * 1000) / catalog.timescale : undefined;
+		const zero = zeroOf(effect.get(this.in.clock));
 		if (zero !== undefined && zero !== this.#zero) this.#read = undefined;
 		if (zero !== undefined) this.#zero = zero;
 		if (lock === undefined) this.#read = undefined;

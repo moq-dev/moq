@@ -896,8 +896,17 @@ describe("group", () => {
 		await flush();
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(3020));
 
-		// A's frame at 1000 is due at 8020: it may decode from 8000, 20 ms ahead of its turn, not on arrival.
-		const ready = a.video.ready(Duration.millis(1000));
+		// A codec opened on the frame at 1000 decodes what sits within A's 20 ms target of it at once, so
+		// its poster shows, though each is due 3 s later.
+		await a.video.ready(Duration.millis(1000), Duration.millis(1000));
+		await a.video.ready(Duration.millis(1020), Duration.millis(1000));
+		const past = a.video.ready(Duration.millis(1021), Duration.millis(1000));
+		await flush();
+		expect(Bun.peek.status(past)).toBe("pending");
+
+		// One opened earlier holds the frame at 1000, due at 8020: it may decode from 8000, 20 ms ahead
+		// of its turn, not on arrival.
+		const ready = a.video.ready(Duration.millis(1000), Duration.ZERO);
 		const due = a.video.wait(Duration.millis(1000));
 		await clock.advance(Duration.millis(2999));
 		expect(Bun.peek.status(ready)).toBe("pending");
@@ -906,13 +915,15 @@ describe("group", () => {
 		expect(Bun.peek.status(due)).toBe("pending");
 		await clock.advance(Duration.millis(20));
 		expect(await due).toBe(true);
+		await clock.advance(Duration.millis(1));
+		await past;
 
 		// The slowest member decodes as its frames arrive, and a player alone whenever asked.
-		await b.video.ready(Duration.millis(1000));
-		await alone.video.ready(Duration.millis(9000));
+		await b.video.ready(Duration.millis(1000), Duration.ZERO);
+		await alone.video.ready(Duration.millis(9000), Duration.ZERO);
 
 		// Its own target rising lets a parked frame decode that much sooner.
-		const later = a.video.ready(Duration.millis(2000));
+		const later = a.video.ready(Duration.millis(2000), Duration.ZERO);
 		await clock.advance(Duration.millis(500));
 		expect(Bun.peek.status(later)).toBe("pending");
 		a.target.set(Duration.millis(600));
@@ -1299,6 +1310,11 @@ describe("group", () => {
 			if (order === "before") {
 				clock.set(zero(500));
 				await flush();
+				// Its reference is still the old track's, read on the old clock: paired with the new zero it
+				// would put B 500 ms later and hold A that much longer. It waits for an arrival on the new
+				// clock, playing its old frames at its own delay meanwhile.
+				expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+				expect(b.sync.out.delay.peek()).toEqual(Duration.millis(20));
 				b.video.reset();
 			} else {
 				b.video.reset();

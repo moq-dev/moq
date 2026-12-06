@@ -1,5 +1,6 @@
 import { Duration } from "@moq/clock";
 import { Container } from "@moq/hang";
+import type * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Clock } from "./sync.ts";
 
@@ -34,7 +35,7 @@ export type TimelineState = { kind: "none" } | { kind: "joined" } | { kind: "apa
 
 /**
  * The timeline's call on one member, which pacing reads: `waiting` before the timeline has a
- * playhead or the member a clock, `joined` to play at the playhead, given as `lock` in the member's
+ * playhead or the member a clock, or arrivals on it, `joined` to play at the playhead, given as `lock` in the member's
  * own reference domain, `alone` when that is out of its reach, `apart` when it has no place on the
  * timeline at all (playing media without a clock, or refused), which owes nothing to come back.
  * @internal
@@ -59,6 +60,11 @@ export function state(verdict: Verdict): TimelineState {
 		case "apart":
 			return verdict.error ? { kind: "apart", error: verdict.error } : { kind: "apart" };
 	}
+}
+
+/** The PTS zero a catalog `sync.clock` puts on the wall, in milliseconds. @internal */
+export function zeroOf(clock: Catalog.Clock | null | undefined): number | undefined {
+	return clock ? (clock.wall * 1000) / clock.timescale : undefined;
 }
 
 // The most a cap may be: as long as an `"auto"` delay may grow, so a grouped member never holds more
@@ -246,7 +252,10 @@ export class Timeline {
 		// Its timeline as the group judges it: a new one, or its reference handed to a later anchor.
 		const era = effect.get(source.era);
 		const holds = effect.get(source.holds);
-		let zero = clock && !refused ? (clock.wall * 1000) / clock.timescale : undefined;
+		// The zero its reference was read on: another than its clock's, as when a replacement catalog
+		// lands before the old track resets, places nothing on this clock.
+		const read = effect.get(source.zero);
+		let zero = refused ? undefined : zeroOf(clock);
 
 		let standing = member.standing;
 		if (standing.kind === "placed") {
@@ -261,9 +270,14 @@ export class Timeline {
 		else if (clock === null) member.zero = undefined;
 		else if (clock === undefined && !refused && reference !== undefined) zero = member.zero;
 		if (reference === undefined && clock === undefined) member.zero = undefined;
-		// A member whose tracks all finished holds a reference no live track arrives on: it follows.
+		// A member whose tracks all finished holds a reference no live track arrives on: it follows. One
+		// whose reference was read on another clock has no place or settled arrivals on this one until
+		// an arrival anchors it again: it waits.
+		const matched = read === undefined || read === zero;
 		const fresh =
-			zero === undefined || reference === undefined || holds === undefined ? undefined : reference - zero;
+			zero === undefined || reference === undefined || holds === undefined || !matched
+				? undefined
+				: reference - zero;
 		if (standing.kind === "placed" && fresh !== undefined && zero !== undefined && holds !== undefined) {
 			standing = { kind: "placed", zero, era, holds, place: fresh };
 		}
@@ -274,10 +288,11 @@ export class Timeline {
 		return {
 			reason,
 			apart: refused || clock === null || (zero === undefined && reference !== undefined),
+			stale: !matched && reference !== undefined,
 			zero,
 			fresh,
 			era,
-			settled,
+			settled: settled && matched,
 			holds,
 			own: own.min(CAP_MAX),
 		};
@@ -352,8 +367,9 @@ export class Timeline {
 				const standing = member.standing;
 				if (reason !== undefined) return this.#apart(member, reason);
 				if (apart) return { kind: "apart" };
-				// No clock yet, as before its catalog arrives: nowhere to place it, nothing to flag.
-				if (zero === undefined) return { kind: "waiting" };
+				// No clock yet, as before its catalog arrives, or arrivals read on another clock, as a restarting
+				// publisher's old track: nowhere to place it, nothing to flag, until an arrival on this one.
+				if (zero === undefined || m.stale) return { kind: "waiting" };
 				// Its own target is past its reach: nowhere within the cap, whatever the others do, frames
 				// received or not.
 				if (target > reach) return { kind: "alone" };

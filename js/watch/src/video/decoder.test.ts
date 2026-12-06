@@ -1929,14 +1929,20 @@ for (const kind of ["legacy", "cmaf"] as const) {
 describe("Decoder in a group", () => {
 	// A tile 3 s ahead of the group's slowest member waits that long for it: its frames wait encoded,
 	// and only those within its own target of their turn are decoded.
-	it("holds a tile's wait for a slower one encoded, not as decoded pictures", async () => {
+	// A codec answering at once, and one that returns nothing for its first 2 s of input, as a hardware
+	// decoder may hold its first output: the gate keys on what was fed, so neither decodes the 3 s wait.
+	it.each([
+		["at once", 0],
+		["after 2 s of input", 60],
+	] as const)("holds a tile's wait for a slower one encoded, a codec answering %s", async (_, deferred) => {
 		const clock = manualAt(1000);
 		const group = new Timeline();
 		const zero = { wall: Catalog.u53(0), timescale: 1_000_000 };
 		const slow = new Sync({ timeline: group, clock: zero });
 		const behind = slow.track({ target: new Signal<Duration | undefined>(Duration.millis(20)), video: true });
 		const feeds = new Feeds();
-		const playback = await guardedPlayback("legacy", [], [], false, 0, {
+		const owed = Array.from({ length: deferred }, (_, i) => (Math.round((i * 1000) / 30) + 3000) * 1000);
+		const playback = await guardedPlayback("legacy", [], owed, false, 0, {
 			initial: "auto",
 			feeds,
 			timeline: group,

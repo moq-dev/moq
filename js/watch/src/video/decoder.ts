@@ -640,6 +640,9 @@ class Rendition {
 	#holed = false;
 	// The newest timestamp fed to the codec since it last opened.
 	#submitted?: Duration;
+	// The first timestamp fed to the codec since it last opened or the timeline restarted: frames
+	// within the delay of it decode before the gate holds any, so the poster shows at once.
+	#opening?: Duration;
 	// The group the publisher declared the media ends with. It stays in force through holes until a
 	// later group starts a new timeline.
 	readonly ended = new Signal<bigint | undefined>(undefined);
@@ -959,12 +962,13 @@ class Rendition {
 		});
 	}
 
-	// Hold `frame` encoded until the clock lets it decode, once the first picture shows: a tile in step
-	// with a slower one would otherwise hold the whole gap as decoded pictures, which a hardware
-	// decoder's frame pool may not have. The opening decodes at once, so a joining tile shows its poster.
+	// Hold `frame` encoded until the clock lets it decode: a tile in step with a slower one would
+	// otherwise hold the whole gap as decoded pictures, which a hardware decoder's frame pool may not
+	// have. Only frames within the delay of the opening decode at once, so a joining tile shows its
+	// poster without feeding its whole wait to a codec that has yet to answer.
 	// Reports whether to keep decoding: false once torn down or the codec closed.
 	async #ready(effect: Effect, decoder: VideoDecoder, frame: Container.ReceivedFrame): Promise<boolean> {
-		if (this.first.peek() !== undefined) await this.clock.ready(frame.timestamp, effect.abort);
+		await this.clock.ready(frame.timestamp, this.#opening ?? frame.timestamp, effect.abort);
 		return !effect.abort.aborted && decoder.state !== "closed";
 	}
 
@@ -1036,6 +1040,7 @@ class Rendition {
 	#onBreak(): void {
 		this.#generation++;
 		this.first.set(undefined);
+		this.#opening = undefined;
 		this.timestamp.set(undefined);
 		this.#buffered.set([]);
 		// Restarts video's timeline, leaving audio's.
@@ -1062,6 +1067,7 @@ class Rendition {
 	// Feed `frame` to the codec, noting the newest timestamp it holds.
 	#submit(decoder: VideoDecoder, frame: Container.ReceivedFrame): void {
 		this.#submitted = this.#submitted?.max(frame.timestamp) ?? frame.timestamp;
+		this.#opening ??= frame.timestamp;
 		decoder.decode(
 			new EncodedVideoChunk({
 				type: frame.keyframe ? "key" : "delta",
@@ -1091,6 +1097,7 @@ class Rendition {
 	#configure(decoder: VideoDecoder): void {
 		if (this.#codec === undefined) throw new Error("video: configured before the codec was accepted");
 		this.#submitted = undefined;
+		this.#opening = undefined;
 		decoder.configure({
 			codec: this.#codec,
 			description: this.#description,
