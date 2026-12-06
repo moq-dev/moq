@@ -17,7 +17,7 @@ Decided 2026-12-01 (maintainer, /quest-import of [#10155](https://github.com/moq
 Scope of implicit invariants to extract and check:
 1. **`rs/kio` primitives outside `log.rs`** (`channel.rs`, `queue.rs`, `watch.rs`, `waiter.rs`, `shared.rs`, `task.rs`, `lock.rs`, `producer.rs`, `consumer.rs`, `clock/sim.rs`):
    - Lost-wakeup freedom (every parked waiter is woken before its producer drops or publishes state it waited on), checked via `kla` interleaving and liveness machines and Verus state invariants.
-   - Cancellation/drop safety, close-before-drop ordering, and every `unsafe` block's safety invariant (extending `rs/kio/verify/` with attribute-syntax Verus proofs so plain builds compile no Verus crate, per `rs/kio/AGENTS.md`).
+   - Cancellation/drop safety, close-before-drop ordering, and every `unsafe` block's safety invariant (extending `rs/kio/verify/` with attribute-syntax Verus proofs so plain builds compile no Verus crate, per `rs/kio/verify/README.md`).
 2. **`rs/moq-uring` submission/completion and buffer ownership** (`worker.rs`, `udp.rs`, `timer.rs`, `park.rs`, `quic/driver/`):
    - Every `unsafe` SQE/CQE handoff: submitted buffers stay pinned and alive until their completion (or cancellation completion) arrives, ring/slot indices never alias in-flight operations, and drop/shutdown cancels before freeing.
    - Park/unpark and timer wakeup state machines never lose a wake between polling completions and sleeping in `io_uring_enter`, checked with `kla::live`.
