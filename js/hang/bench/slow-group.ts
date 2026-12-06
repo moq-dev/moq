@@ -8,7 +8,7 @@ import { Format } from "../src/container/legacy.ts";
 
 console.log("groups,warnings,bytes,catchup_ms");
 for (const count of [1, 16, 256, 1024]) {
-	const track = new Track.Producer("tone", {});
+	const track = new Track.Producer("tone", { maxAge: null });
 	const delay = new Signal<Delay>({ max: Duration.millis(30_000) });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),

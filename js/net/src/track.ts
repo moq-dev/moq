@@ -1601,6 +1601,8 @@ export class Producer {
 	 * every default.
 	 */
 	constructor(name: string, info: InfoInit) {
+		// Plain JavaScript can still omit it, which would otherwise commit the defaults unasked.
+		if (info === undefined) throw new TypeError("Track.Producer needs its info: pass {} for the defaults");
 		checkName(name);
 		this.name = name;
 		// Whatever serves the track reading a request sends it.
@@ -2378,7 +2380,8 @@ export class Producer {
 	 * Commit the immutable publisher properties, resolving {@link info}. An omitted `maxAge` is
 	 * zero, the live edge only; see {@link InfoInit.maxAge}. Returns `this`.
 	 *
-	 * @internal Broadcasts and tests only: a track `createTrack` returned is already accepted.
+	 * @internal Only for a producer made by `hooks.pendingTrack`: every other one commits its
+	 * info when constructed.
 	 */
 	accept(info: InfoInit = {}): this {
 		if (this.#state.closed.peek() !== undefined) return this;
