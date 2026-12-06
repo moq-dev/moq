@@ -173,7 +173,7 @@ Replace `moq-nvenc = "0.1"` with `kodecs-nvenc = "0.1"` and `moq_nvenc::` with `
 
 - Binds sessions and their buffers to one thread: `Buffer`, `Bitstream`, `RegisteredResource`, and `Submission` are no longer `Send`. Create the `Session` and its buffers on the thread that encodes with them.
 - Makes `Session::register_cuda_resource` `unsafe` (the caller vouches that `pitch` is the row stride in bytes and that the allocation covers every plane of the session's format at that stride, e.g. 1.5 × `pitch` × height for NV12), and has `Session::encode_picture` and `end_of_stream` take `&mut self`; `encode_picture`'s error is `Rejected<I>`, which hands back `.input` and `.output` to retry after `EncoderBusy`. Encoding after `end_of_stream` fails with `ErrorKind::InvalidCall`.
-- No longer maps a resource when registering it: call `RegisteredResource::map()` before each `encode_picture` and pass the returned `MappedResource`; it unmaps when `Submission::finish` hands it back and it drops. Write the allocation only while it is unmapped, and synchronize writes queued on any non-default CUDA stream before `map()`, which waits only for the default stream.
+- No longer maps a resource when registering it: call `RegisteredResource::map()` before each `encode_picture` and pass the returned `MappedResource`; it unmaps when `Submission::finish` hands it back and it drops. Write the allocation only while it is unmapped.
 - Drops Windows: it no longer loads `nvEncodeAPI64.dll` or `nvcuvid.dll`, and loading fails there with `LoadError`, as on macOS.
 
 #### moq-v4l is now kodecs-v4l ([#10052](https://github.com/moq-dev/moq/pull/10052), [#7459](https://github.com/moq-dev/moq/pull/7459), [#9366](https://github.com/moq-dev/moq/pull/9366))
