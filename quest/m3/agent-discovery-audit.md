@@ -20,10 +20,11 @@ so it measures what users can install (rejected: quarterly; one-off).
   `codex exec --skip-git-repo-check` with a fresh `CODEX_HOME` holding only
   `auth.json` and the model and provider settings (no `AGENTS.md`, hooks, or
   plugins), `-s read-only` for phases 1-2 and `-s danger-full-access` for
-  phase 3, so it can clone, write, and download dependencies in its empty
-  directory. Confirm first that each loads no instructions.
-- Run phase 3 through `quest gate`, each agent in its own empty directory,
-  and afterwards stop the processes it left behind by PID.
+  phase 3, so it can clone, write, and download dependencies. Confirm first
+  that each loads no instructions.
+- Run phase 3 for each agent in its own disposable VM (Windows for the Windows
+  runs) with network access and no other sessions or workspaces, so its full
+  permissions reach nothing else, and discard the VM afterwards.
 - Keep prompts one or two sentences, phrased as a user would ask.
 
 ### Prompts (run each on both agents)

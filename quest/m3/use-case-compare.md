@@ -10,9 +10,10 @@ and gaps stated by the project instead of third-party blogs.
 
 - Found by the 2026-12-04 agent discovery audit: across 20 answers, the
   decisive factors were browser coverage, production maturity, latency
-  evidence, and DRM. One agent wrongly said older iOS cannot play, because only
-  `doc/concept/transport.md` explains that Safari stays on the WebSocket
-  fallback.
+  evidence, and DRM. One agent wrongly said older iOS cannot play, missing
+  that Safari plays over the WebSocket fallback, which only
+  `doc/concept/transport.md` and the JS library's browser table
+  (`doc/lib/js/index.md`) explain.
 - Decided 2026-12-04 (maintainer, `/quest-plan`): ✅ add this page, interactive
   live, and IP cameras (rejected for now: native apps and games). Agents draft
   this technical docs prose; it is not marketing copy.
