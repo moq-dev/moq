@@ -2,7 +2,7 @@
 
 ## Goal
 
-A relay with demand for an Instance advertises it on the announce stream to
+A relay with demand for an Instance advertises it on Kixel's Route Stream (`kixel-01-wip`) to
 each peer or upstream that could take it. A relay with a reader of its own
 ranks it by its route cost to the Instance, then its Node ID, and every
 pull, advert, and subscribe answer carries the lowest rank its sender feeds.
@@ -13,8 +13,8 @@ publishers stop changing, the pulls settle. A later step lets an edge query
 its other upstreams when it gains demand, once the conditions below hold. A
 relay that sends no rank or warm signal is treated as cold and behaves as it
 does today, and a relay it pulls through takes its route. Relays export how many
-upstream copies they hold and what each choice was for. The wire targets the
-first wip version after lite-07, subject to the decision under Waiting.
+upstream copies they hold and what each choice was for. The wire targets
+`kixel-01-wip` (retargeted from `moq-lite-08-wip` on 2026-12-06), subject to the decision under Waiting.
 
 ## Plan
 
@@ -290,7 +290,7 @@ query is the one part that only an edge with more than one upstream uses.
 
 | part | on the wire | relay state | bounded by | without it |
 |---|---|---|---|---|
-| advert | offer, path, mark, and rank on the announce stream, in order with the route messages, and its withdrawal | one heard per neighbour per Instance the relay has a route for | neighbours; the path by the hop limit | path joins: drones in turn 5 uplinks against 1, a ring 48 against 8, tiers 1191 against 1095 |
+| advert | opt-in multicast-demand offer, path, mark, and rank on Kixel's Route Stream (`kixel-01-wip`), in order with the route messages, and its withdrawal | one heard per neighbour per Instance the relay has a route for | neighbours; the path by the hop limit | path joins: drones in turn 5 uplinks against 1, a ring 48 against 8, tiers 1191 against 1095 |
 | the rank | a route cost and a Node ID on each SUBSCRIBE, advert, and subscribe answer, and an update message for a subscription's rank | one per served subscription and per heard advert or answer, and the rank last told on each pull | as the adverts | the rule never settles (`Orderless.cfg`); without moving for price at all, settled pulls drift +3.4% / +16.2% / +5.4% |
 | the route layer's mark on adverts | one bit on the advert, the answer, and the query's answer, as a route's offer carries | the bit with each heard advert and live pull | one per offer | an edge carries a copy between its cores, which no route would: 51 readers in 400 churned regions fed that way under the pick |
 | offer on the subscribe answer | a cost, path, mark, and rank on the answer, and an update on each change; none when the parent lost its upstream | one per pull | one per subscription | a relay cannot keep its current parent by its answer once that parent stops advertising to it, and a lost parent cannot say so |
@@ -323,11 +323,11 @@ outright.
 - **Adverts.** While R has demand for an Instance besides N, N has not
   marked R upstream, and R has not both marked N upstream and a copy whose
   mark is set, it tells N its offer and the lowest rank it feeds besides N on
-  the announce stream when `O(R→N) + cold(R, N)` is below N's route cost for
+  Kixel's Route Stream (`kixel-01-wip`) when `O(R→N) + cold(R, N)` is below N's route cost for
   the Instance, or equals it through a next hop other than R. It tells again
   on each change, and withdraws when the demand, its upstream, or that test
   ends. Adverts keep their order with the route layer's messages on the same
-  announce stream. The audience is priced from the publisher, unlike the
+  Kixel Route Stream. The audience is priced from the publisher, unlike the
   choice, so a warm core never tells another core whose own route is
   cheaper. R knows N's route cost from what N announces it, and computes it
   when N's route runs through R. The mark is the route layer's own rule:
