@@ -253,6 +253,10 @@ export namespace Connection {
 		rtt?: Clock.Duration;
 	}
 	export type Status = "connecting" | "connected" | "disconnected";
+	export interface TokenStatus {
+		grant: Auth.Grant | undefined;
+		verdict: Error | null | undefined;
+	}
 	export type Transport = "webtransport" | "websocket";
 	export interface WebSocketProps {
 		delay?: Clock.Duration;
@@ -296,6 +300,7 @@ export class Connection {
 	url: Signals.Signal<URL | undefined>;
 	versions: Signals.Signal<readonly string[] | undefined>;
 	readonly viewers: Signals.Getter<Pick<Bandwidth.Viewers, "watch" | "setTarget" | "target"> | undefined>;
+	watch(token: string): Signals.Getter<Connection.TokenStatus>;
 }
 
 export namespace Datagram {

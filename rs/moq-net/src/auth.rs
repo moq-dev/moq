@@ -47,7 +47,7 @@ use crate::{Error, Prefixes, Result, SessionError, clock::Instant};
 mod tokens;
 
 pub(crate) use tokens::{Dial, locate};
-pub use tokens::{EmptyToken, Token, Tokens};
+pub use tokens::{EmptyToken, Token, TokenStatus, TokenWatch, Tokens};
 
 /// Classify malformed AUTH messages separately from transport and local failures.
 pub(crate) fn protocol_error(err: Error) -> Error {

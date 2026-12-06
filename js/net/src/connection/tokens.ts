@@ -1,5 +1,5 @@
 import { type Getter, Signal } from "@moq/signals";
-import { type Handle, Unsupported } from "../auth.ts";
+import { type Grant, type Handle, Unsupported } from "../auth.ts";
 import { ending, type Pending } from "../auth_session.ts";
 import { error } from "../error.ts";
 import { wireOf } from "../wire.ts";
@@ -89,6 +89,24 @@ export function extra(credential: Presentation, tokens: readonly string[]): stri
 	return [...new Set(tokens)].filter((token) => token !== credential.connection && token !== reserved);
 }
 
+/**
+ * Where the peer stands on one configured token, from `Connection.watch`. Mirrors the Rust
+ * `moq_net::auth::TokenStatus`.
+ */
+export interface TokenStatus {
+	/**
+	 * The peer's latest verdict: undefined while it has none, such as before the first dial or
+	 * while a refusal that may pass is presented again, `null` once granted, in band or as the
+	 * connection credential a dial carried, and the refusal or revocation once it ends, or
+	 * `Unsupported` when the session cannot carry it in band.
+	 */
+	verdict: Error | null | undefined;
+	/** Its own grant on the live session: undefined until the peer grants it in band, while no session is live, and once it ends. */
+	grant: Grant | undefined;
+}
+
+const UNPRESENTED: TokenStatus = { verdict: undefined, grant: undefined };
+
 interface Entry {
 	auth?: Pending;
 	pending: boolean;
@@ -114,7 +132,7 @@ export class Held {
 	#handle: Handle;
 	#credential: Presentation;
 	#entries = new Map<string, Entry>();
-	#retiring: Entry[] = [];
+	#retiring: [string, Entry][] = [];
 	#changed = new Signal(0);
 
 	constructor(handle: Handle, credential: Presentation) {
@@ -145,6 +163,13 @@ export class Held {
 		return this.#entries.get(token)?.answer;
 	}
 
+	/** Where the peer stands on `token` while it rides its own AUTH stream, retiring ones included. */
+	status(token: string): TokenStatus | undefined {
+		const entry = this.#entries.get(token) ?? this.#retiring.find(([retiring]) => retiring === token)?.[1];
+		if (!entry) return undefined;
+		return { verdict: entry.end ?? entry.answer, grant: entry.auth?.grant.peek() };
+	}
+
 	/** Why the peer ended the first of `tokens` that is held, for good. */
 	ended(tokens: readonly string[]): Error | undefined {
 		for (const token of tokens) {
@@ -171,10 +196,11 @@ export class Held {
 			// Only a granted token keeps the grant wide; one refused or still unanswered, such as
 			// one retrying while its backend fails, is withdrawn at once so repeated updates never
 			// pile up retrying streams.
-			if (entry.auth?.held) this.#retiring.push(entry);
+			if (entry.auth?.held) this.#retiring.push([token, entry]);
 			else this.#withdraw(entry);
 		}
 		this.#entries = next;
+		this.#changed.update((n) => n + 1);
 		this.#settle();
 	}
 
@@ -227,9 +253,10 @@ export class Held {
 	}
 
 	#settle() {
-		if ([...this.#entries.values()].some((entry) => entry.pending)) return;
-		for (const entry of this.#retiring) this.#withdraw(entry);
+		if (this.#retiring.length === 0 || [...this.#entries.values()].some((entry) => entry.pending)) return;
+		for (const [, entry] of this.#retiring) this.#withdraw(entry);
 		this.#retiring = [];
+		this.#changed.update((n) => n + 1);
 	}
 }
 
@@ -258,6 +285,8 @@ export function heldOf(connection: Session): Held | undefined {
 /** The latest dial's session, whose own answer to the connection credential counts. */
 interface Connected {
 	credential: Getter<Error | null | undefined>;
+	/** The connection credential's own grant on that session. */
+	grant: Getter<Grant | undefined>;
 	/** Why the session closed, once it did. */
 	closed?: Error;
 }
@@ -341,7 +370,8 @@ export class Verdict {
 		if (held && held !== this.#held) this.#stops.push(held.changed.subscribe(() => this.#notify()));
 		this.#held = held;
 		this.#dialed = held?.connection;
-		const connected: Connected = { credential: wireOf(session).auth.credential };
+		const auth = wireOf(session).auth;
+		const connected: Connected = { credential: auth.credential, grant: auth.credentialGrant };
 		this.#connected = connected;
 		this.#unwatch = connected.credential.subscribe(() => this.#notify());
 		void session.closed.then((end) => {
@@ -356,6 +386,23 @@ export class Verdict {
 	gaveUp(err: Error): void {
 		this.#gaveUp = err;
 		this.#notify();
+	}
+
+	/** Bumps whenever a token's verdict may have changed, for {@link status} readers. */
+	get epoch(): Getter<number> {
+		return this.#epoch;
+	}
+
+	/**
+	 * Where the peer stands on `token`: held on its own AUTH stream (a retiring one included while
+	 * its grant is held), or the connection credential the latest dial carried. Anything else
+	 * reads as unanswered with no grant.
+	 */
+	status(token: string): TokenStatus {
+		const held = this.#held?.status(token);
+		if (held) return held;
+		if (this.#dialed === undefined || token !== this.#dialed) return UNPRESENTED;
+		return { verdict: this.#credential(), grant: this.#connected?.grant.peek() };
 	}
 
 	/** The tokens the source holds may have changed, such as a set the effect has yet to see. */

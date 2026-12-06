@@ -34,6 +34,7 @@ import type { Liveness as LivenessType } from "./liveness.ts";
 import { type Backoff as BackoffType, pumpAnnounced, Reload, type ReloadStatus } from "./reload.ts";
 import type { Session as SessionType } from "./session.ts";
 import type { Probe as ProbeType, Sample as SampleType, Stats as StatsType } from "./stats.ts";
+import type { TokenStatus as TokenStatusType } from "./tokens.ts";
 import type { Transport as TransportType } from "./transport.ts";
 
 /** How long an unreferenced shared connection lingers before it actually closes. */
@@ -499,6 +500,30 @@ export class Connection {
 	}
 
 	/**
+	 * Watch the peer's verdict on configured `token` and the grant it holds, like Rust's
+	 * `Tokens::watch`: while it is in {@link ConnectionProps.tokens}, the connection credential the
+	 * latest dial carried, or a replaced token whose grant is still held. Any other token reads as
+	 * unanswered with no grant, and so does every token while no connection is held. It follows
+	 * a new connection, such as one a version change built.
+	 *
+	 * Unlike {@link answered}, it follows the token past its first verdict: a revocation turns it
+	 * into a refusal, and it presents nothing new to the peer.
+	 */
+	watch(token: string): Getter<TokenStatusType> {
+		// One watch per loop, so following it resubscribes only when the loop changes.
+		const watches = new WeakMap<Reload, Getter<TokenStatusType>>();
+		const current = new Follow(
+			new Derived([this.#loop], (loop) => {
+				if (!loop) return undefined;
+				const watch = watches.get(loop) ?? loop.watch(token);
+				watches.set(loop, watch);
+				return watch;
+			}),
+		);
+		return new Derived([current], (status) => status ?? { verdict: undefined, grant: undefined });
+	}
+
+	/**
 	 * Release this handle. The shared connection drains and closes once its last handle is
 	 * gone and the linger window passes; other handles on the URL are unaffected. Idempotent.
 	 */
@@ -514,6 +539,8 @@ export class Connection {
 export namespace Connection {
 	/** Options for {@link Connection}. @reexport */
 	export type Props = ConnectionProps;
+	/** Where the peer stands on one configured token, from {@link Connection.watch}. @reexport */
+	export type TokenStatus = TokenStatusType;
 	/** Options for {@link Connection.connect}. @reexport */
 	export type ConnectProps = ConnectPropsType;
 	/** Options for {@link Connection.accept}. @reexport */
