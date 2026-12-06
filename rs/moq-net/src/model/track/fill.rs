@@ -595,16 +595,23 @@ impl FillState {
 	/// The parts of `groups` a fill of whole groups out, queued or taken, still owes: a
 	/// frame slice asks for part of a group, which a subscription cannot.
 	pub(super) fn owing(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
-		let whole = |id: &u64| {
-			self.pending
-				.get(id)
-				.is_some_and(|pending| !pending.flight && pending.start.frame == 0 && pending.frame_end.is_none())
-		};
-		self.covers
-			.overlapping(&groups)
-			.filter(|(_, id)| whole(id))
-			.map(|(run, _)| run.start.max(groups.start)..run.end.min(groups.end))
-			.collect()
+		let mut owed = RangeSet::new();
+		// Every fill, not only those `covers` routes keys to: a whole-group fill split off a
+		// partial one covering the same group is routed nowhere, yet still owes it.
+		for pending in self.pending.values() {
+			if pending.flight || pending.start.frame != 0 || pending.frame_end.is_some() {
+				continue;
+			}
+			let result = pending.result.read();
+			for (run, _) in pending.wants.overlapping(&groups) {
+				owed.extend(
+					result
+						.resolved
+						.gaps(&(run.start.max(groups.start)..run.end.min(groups.end))),
+				);
+			}
+		}
+		owed
 	}
 
 	pub(super) fn has_queued(&self) -> bool {
