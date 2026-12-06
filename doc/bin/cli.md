@@ -301,8 +301,9 @@ open while any rendition is. The renditions share the connection smallest
 first: under congestion the smallest keeps playing while larger ones pause.
 `moq devices` prints every source id, each camera's kind where the system
 says, and each window's app. A display id stays the same for as long as that monitor
-stays connected: the monitor's device path on Windows, and `x11:` followed by
-the RandR monitor name on X11.
+stays connected: on Windows, the graphics adapter's device path and the
+connector's target id, which also hold while the monitor sleeps and across
+reboots, and on X11, `x11:` followed by the RandR monitor name.
 
 On Wayland, bare `--window` and bare `--display` ask the system portal to
 choose one window or screen; there is no id to look up or supply. An explicit

@@ -52,9 +52,11 @@ identity that survives a restart (the bundle identifier on macOS, the
 application user model id or executable path on Windows, the `WM_CLASS` class
 on X11) and a name, and `capture::icon(app, size)` fetches its icon as RGBA
 pixels. Each window carries a placement per display it shows on, in that
-display's pixels. Display ids name a monitor for as long as it stays connected,
+display's pixels. Display ids name a display for as long as it stays connected,
 and across reconnects where the system can tell it apart: its display UUID on
-macOS, its device path on Windows, and `x11:<RandR monitor name>` on X11.
+macOS, its graphics adapter's device path and connector (target id) on Windows,
+which hold while the monitor sleeps and across reboots, and
+`x11:<RandR monitor name>` on X11.
 
 `capture::Watch::desktop` and `capture::Watch::cameras` follow those lists,
 waking with the whole list on each change and keeping each item's id while it

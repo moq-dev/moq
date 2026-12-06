@@ -19,7 +19,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 	CONFIGRET, CR_SUCCESS,
 };
 use windows::Win32::Devices::Display::{
-	DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_MODE_INFO,
+	DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+	DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_MODE_INFO,
 	DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
 	DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
 	DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
@@ -156,10 +157,11 @@ struct Monitor {
 
 /// The connected displays, the main one first.
 ///
-/// Each is named by its monitor's device path, which stays the same while the
-/// monitor is connected, whatever else is plugged in: the GDI device name
-/// (`\\.\DISPLAY1`) follows the output the system assigns, which a newly
-/// connected monitor can reshuffle.
+/// Each is named by the output it shows on: its adapter's device path and the
+/// adapter's target id for the connector. Both stay the same while the monitor
+/// sleeps, which empties its own device path, and across reboots, whatever
+/// else is plugged in: the GDI device name (`\\.\DISPLAY1`) follows the
+/// output the system assigns, which a newly connected monitor can reshuffle.
 fn monitors() -> Result<Vec<Monitor>, Error> {
 	let mut handles = Vec::new();
 	// SAFETY: `handles` outlives the enumeration, which calls `collect_monitor`
@@ -186,7 +188,7 @@ fn monitors() -> Result<Vec<Monitor>, Error> {
 		let device = wide(&info.szDevice);
 		let primary = info.monitorInfo.dwFlags & 1 != 0; // MONITORINFOF_PRIMARY
 		let (id, name) = match targets.get(&device) {
-			Some(target) => (target.path.clone(), target.name.clone()),
+			Some(target) => (target.id.clone(), target.name.clone()),
 			// A display the configuration lists no monitor for still opens by
 			// its GDI name.
 			None => (device.clone(), device.trim_start_matches(r"\\.\").to_string()),
@@ -216,14 +218,14 @@ unsafe extern "system" fn collect_monitor(
 	true.into()
 }
 
-/// The monitor behind a display output.
+/// The output behind a GDI device.
 struct Target {
-	/// The monitor's device path.
-	path: String,
+	/// The [`Display::id`]: the adapter's device path and the target's id on it.
+	id: String,
 	name: String,
 }
 
-/// The monitor shown on each active GDI device, by the device's name.
+/// The output shown on each active GDI device, by the device's name.
 ///
 /// A session without access to the console's display configuration, such as
 /// a Remote Desktop one, gets none, and its displays list by their GDI names.
@@ -272,28 +274,40 @@ fn targets() -> Result<HashMap<String, Target>, Error> {
 		source.header.size = std::mem::size_of_val(&source) as u32;
 		source.header.adapterId = path.sourceInfo.adapterId;
 		source.header.id = path.sourceInfo.id;
+		let mut adapter = DISPLAYCONFIG_ADAPTER_NAME::default();
+		adapter.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+		adapter.header.size = std::mem::size_of_val(&adapter) as u32;
+		adapter.header.adapterId = path.targetInfo.adapterId;
 		let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
 		target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
 		target.header.size = std::mem::size_of_val(&target) as u32;
 		target.header.adapterId = path.targetInfo.adapterId;
 		target.header.id = path.targetInfo.id;
-		// SAFETY: each header's size says which struct it heads, and both
+		// SAFETY: each header's size says which struct it heads, and all three
 		// outlive the calls.
 		let found = unsafe {
 			DisplayConfigGetDeviceInfo(&mut source.header) == ERROR_SUCCESS.0 as i32
-				&& DisplayConfigGetDeviceInfo(&mut target.header) == ERROR_SUCCESS.0 as i32
+				&& DisplayConfigGetDeviceInfo(&mut adapter.header) == ERROR_SUCCESS.0 as i32
 		};
-		let path = wide(&target.monitorDevicePath);
-		if !found || path.is_empty() {
+		let adapter = wide(&adapter.adapterDevicePath);
+		if !found || adapter.is_empty() {
 			continue;
 		}
-		let friendly = wide(&target.monitorFriendlyDeviceName);
+		// The adapter's LUID changes each boot; its device path and the
+		// connector's target id do not.
+		let id = format!("{adapter}#{}", path.targetInfo.id);
+		// The monitor's own name, which a sleeping monitor may not report.
+		// SAFETY: as above.
+		let friendly = match unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } == ERROR_SUCCESS.0 as i32 {
+			true => wide(&target.monitorFriendlyDeviceName),
+			false => String::new(),
+		};
 		let internal = [
 			DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
 			DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
 			DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
 		]
-		.contains(&target.outputTechnology);
+		.contains(&path.targetInfo.outputTechnology);
 		let device = wide(&source.viewGdiDeviceName);
 		let name = match (friendly.is_empty(), internal) {
 			(false, _) => friendly,
@@ -301,7 +315,7 @@ fn targets() -> Result<HashMap<String, Target>, Error> {
 			(true, false) => device.trim_start_matches(r"\\.\").to_string(),
 		};
 		// A mirrored output shows on several monitors; the first names it.
-		targets.entry(device).or_insert(Target { path, name });
+		targets.entry(device).or_insert(Target { id, name });
 	}
 	Ok(targets)
 }
@@ -1399,8 +1413,8 @@ mod tests {
 
 	const CALCULATOR: &str = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
 
-	/// Every top-level window, shown or not, by the id a listing gives it.
-	fn every_window() -> HashSet<String> {
+	/// Every top-level window, shown, hidden, or cloaked.
+	fn every_window() -> Vec<HWND> {
 		unsafe extern "system" fn collect(handle: HWND, data: LPARAM) -> windows::core::BOOL {
 			// SAFETY: `every_window` passes a `Vec<HWND>` it holds across the enumeration.
 			unsafe { &mut *(data.0 as *mut Vec<HWND>) }.push(handle);
@@ -1411,9 +1425,25 @@ mod tests {
 		// only before returning.
 		unsafe { EnumWindows(Some(collect), LPARAM((&mut handles as *mut Vec<HWND>) as isize)) }.unwrap();
 		handles
+	}
+
+	/// Every top-level window of process `pid`.
+	fn windows_of(pid: u32) -> Vec<HWND> {
+		every_window()
 			.into_iter()
-			.map(|handle| format!("window:{}", handle.0 as usize))
+			.filter(|&handle| {
+				let mut owner = 0;
+				// SAFETY: `owner` outlives the call.
+				unsafe { GetWindowThreadProcessId(handle, Some(&mut owner)) };
+				owner == pid
+			})
 			.collect()
+	}
+
+	/// Ask a window to close, as its close button does.
+	fn close(handle: HWND) {
+		// SAFETY: posting a message borrows nothing; a window gone since is an error we ignore.
+		let _ = unsafe { PostMessageW(Some(handle), WM_CLOSE, WPARAM(0), LPARAM(0)) };
 	}
 
 	#[tokio::test]
@@ -1422,9 +1452,16 @@ mod tests {
 		kio::clock::host_time();
 		let mut watch = Watch::desktop(WindowEvents::default()).await.unwrap();
 		watch.next().await.unwrap();
-		// Windows open before the test are the user's, and left alone, even a
-		// hidden or cloaked one that the launch below brings back.
-		let before = every_window();
+		// Calculator runs one instance: launching it may bring back a window the
+		// user had, even a cloaked one under its old handle. Any Calculator
+		// window before the launch makes every one after it the user's to keep.
+		let calculator_before = {
+			let _com = Com::enter().unwrap();
+			let mut processes = HashMap::new();
+			every_window()
+				.into_iter()
+				.any(|handle| app(handle, &mut processes).is_some_and(|app| app.eq_ignore_ascii_case(CALCULATOR)))
+		};
 		let charmap = r"C:\Windows\System32\charmap.exe";
 		let mut child = std::process::Command::new(charmap).spawn().unwrap();
 		// Explorer hands the launch to the app and exits.
@@ -1432,24 +1469,18 @@ mod tests {
 			.arg(format!(r"shell:AppsFolder\{CALCULATOR}"))
 			.status()
 			.unwrap();
-		let wanted = [charmap, CALCULATOR];
-		let opened = |desktop: &Desktop| -> Vec<String> {
+		// Ready once the spawned Character Map lists a window and Calculator's
+		// app is listed, whichever window it chose to show.
+		let pid = child.id();
+		let desktop = until(&mut watch, "Character Map and Calculator listed", |desktop| {
+			let spawned = windows_of(pid);
 			desktop
 				.windows
 				.iter()
-				.filter(|window| !before.contains(&window.id))
-				.filter(|window| wanted.iter().any(|app| window.app.eq_ignore_ascii_case(app)))
-				.map(|window| window.id.clone())
-				.collect()
-		};
-		let desktop = until(&mut watch, "Character Map and Calculator", |desktop| {
-			let opened = opened(desktop);
-			wanted.iter().all(|app| {
-				desktop
-					.windows
+				.any(|window| spawned.iter().any(|handle| window.id == format!("window:{}", handle.0 as usize)))
+				&& [charmap, CALCULATOR]
 					.iter()
-					.any(|window| opened.contains(&window.id) && window.app.eq_ignore_ascii_case(app))
-			})
+					.all(|app| desktop.apps.iter().any(|listed| listed.id.eq_ignore_ascii_case(app)))
 		})
 		.await;
 
@@ -1489,18 +1520,32 @@ mod tests {
 			eprintln!("{name}: {app}, {opaque} of {} pixels opaque", 48 * 48);
 		}
 
-		// Calculator's window belongs to ApplicationFrameHost, yet lists as Calculator's.
-		let opened = opened(&desktop);
-		for id in &opened {
-			let handle: usize = id.trim_start_matches("window:").parse().unwrap();
-			// SAFETY: asks the window to close, as its close button does.
-			unsafe { PostMessageW(Some(HWND(handle as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+		// Character Map's windows are the spawned process's own. Calculator's
+		// window belongs to ApplicationFrameHost, yet lists as Calculator's; it
+		// is ours only when it is the one Calculator window and none was open
+		// before the launch.
+		let mut closing: Vec<String> = windows_of(pid)
+			.into_iter()
+			.map(|handle| format!("window:{}", handle.0 as usize))
+			.collect();
+		let calculator: Vec<&Window> = desktop
+			.windows
+			.iter()
+			.filter(|window| window.app.eq_ignore_ascii_case(CALCULATOR))
+			.collect();
+		match (calculator_before, calculator.as_slice()) {
+			(false, [window]) => closing.push(window.id.clone()),
+			_ => eprintln!("leaving Calculator open: it may be the user's"),
 		}
-		until(&mut watch, "both windows close", |desktop| {
-			!desktop.windows.iter().any(|window| opened.contains(&window.id))
+		for id in &closing {
+			let handle: usize = id.trim_start_matches("window:").parse().unwrap();
+			close(HWND(handle as *mut c_void));
+		}
+		until(&mut watch, "our windows close", |desktop| {
+			!desktop.windows.iter().any(|window| closing.contains(&window.id))
 		})
 		.await;
-		let _ = child.wait();
+		child.wait().unwrap();
 	}
 
 	/// Open a small, slow picture of `source` and read one frame of it.
