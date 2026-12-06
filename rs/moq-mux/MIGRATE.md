@@ -366,7 +366,7 @@ Replace `update(&value)` and `update(Timed::from(&value).at(instant))` with `upd
 ### JSON consumers return `Timed<T>` ([#5677](https://github.com/moq-dev/moq/pull/5677), [#7736](https://github.com/moq-dev/moq/pull/7736))
 
 `json::Consumer::next` / `poll_next` return `moq_json::Timed<T>` instead of `T`; read `.value`, and `.at`, the frame's `Timestamp` (the group key on a track without a timescale).
-On a snapshot track `next` yields every state; call `latest` / `poll_latest` for the newest. `latest` on a stream track fails with `UnsupportedMode`.
+On a snapshot track `next` skips a state a newer one superseded before you read it (use a stream track for every record); call `latest` / `poll_latest` for the newest. `latest` on a stream track fails with `UnsupportedMode`.
 `json::Consumer::from_track` takes a `moq_net::track::Consumer` instead of a `track::Subscriber` and is now `async`: a snapshot track's reader subscribes itself, and a stream track's subscription resolves before it returns. A refused snapshot subscription surfaces from the first read.
 
 ### JSON snapshot `delta_ratio` is `deltas`

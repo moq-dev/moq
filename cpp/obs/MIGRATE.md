@@ -14,16 +14,16 @@ When the first connection reaches no server, Start Streaming fails right away wi
 
 ### The MoQ output holds the video bitrate as a hard cap ([#9025](https://github.com/moq-dev/moq/pull/9025))
 
-Going live rewrites each video encoder's rate control so its configured bitrate is a hard peak: x264 on ABR, CRF, or CQP runs capped VBR, NVENC on CQP runs CQVBR (CBR and VBR stay, with `max_bitrate` at the cap), and every other encoder on a non-CBR mode runs CBR. Each replacement is logged as a warning. Rate options in `x264opts`, NVENC `opts`, or VA-API `ffmpeg_opts` stay as written and log a warning, since they can override the cap. An encoder already running uncapped for a recording makes the stream refuse to start: stop the recording first, or give the recording its own encoder. An encoder whose settings name no bitrate is left alone.
+Going live rewrites each video encoder's rate control so its configured bitrate is a hard peak: x264 on ABR, CRF, or CQP runs capped VBR, NVENC on CQP runs CQVBR (CBR stays, with `bitrate` at the cap, and VBR stays, with `max_bitrate` at the cap), and every other encoder on a non-CBR mode runs CBR. Each replacement is logged as a warning. Rate options in `x264opts`, NVENC `opts`, or VA-API `ffmpeg_opts` stay as written and log a warning, since they can override the cap. An encoder already running uncapped for a recording makes the stream refuse to start: stop the recording first, or give the recording its own encoder. An encoder whose settings name no bitrate is left alone.
 
 ### The video bitrate follows the bandwidth estimate ([#5845](https://github.com/moq-dev/moq/pull/5845))
 
-The configured video bitrate is now a ceiling: the encoder drops below it when the uplink narrows, with no opt-out.
+The configured video bitrate is now a ceiling: an encoder that can change its bitrate while live drops below it when the uplink narrows, with no opt-out. One that can't stays at its configured bitrate and logs why.
 An encoder shared with a recording follows too, so give the recording its own encoder to keep it at the full rate.
 
 ### The MoQ service tunes the stream encoder for low latency ([#8775](https://github.com/moq-dev/moq/pull/8775))
 
-Start Streaming with the MoQ service now turns off B-frames and lookahead, picks the encoder's low-latency tune, and caps the keyframe interval at 2 s on x264, NVENC, Quick Sync, AMF, VA-API, and VideoToolbox, keeping a shorter interval you chose. Other encoders are left unchanged. The dock's **Low latency** mode also caps the keyframe interval at 2 s.
+Start Streaming with the MoQ service now turns off B-frames and caps the keyframe interval at 2 s on x264, NVENC, Quick Sync, AMF, VA-API, and VideoToolbox, keeping a shorter interval you chose. x264 and NVENC also turn off lookahead and pick their low-latency tune, Quick Sync runs its ultra-low latency mode, and AMF turns off pre-analysis. Other encoders are left unchanged. The dock's **Low latency** mode also caps the keyframe interval at 2 s.
 
 ### The audio-only and video-only outputs are gone ([#6762](https://github.com/moq-dev/moq/pull/6762))
 

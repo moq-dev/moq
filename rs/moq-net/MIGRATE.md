@@ -195,9 +195,13 @@ while let Some(update) = announced.next().await {
 while let Some(event) = announced.next().await {
     if let announce::Event::Present(a) = event {
         let mut following = consumer.follow(&a.prefix, None)?;
-        while let Some(broadcast) = following.available().await? {
-            play(broadcast);
-        }
+        // A follower runs until its path goes offline, so give each one its own task.
+        tokio::spawn(async move {
+            while let Some(broadcast) = following.available().await? {
+                play(broadcast);
+            }
+            Ok::<_, moq_net::Error>(())
+        });
     }
 }
 ```
@@ -288,7 +292,7 @@ A prefix naming a moq-transport namespace field that holds `/` escapes it, as in
 
 ### Scopes, grants, and stats exclusions take prefixes ([#9251](https://github.com/moq-dev/moq/pull/9251), [#9800](https://github.com/moq-dev/moq/pull/9800))
 
-Scopes are path prefixes, not wildcard patterns. `moq_net::{Pattern, Patterns, InvalidPattern}` are gone; use `moq_net::{Prefix, Prefixes, InvalidPrefix}` (also under `moq_net::path`), and `moq_net::path::parts` to split a path into its decoded parts. A `Prefix` covers a path and every path beneath it, the empty prefix covers everything, and parsing one holding a `*` fails with `InvalidPrefix::Wildcard`.
+Scopes are path prefixes, not wildcard patterns. `moq_net::{Pattern, Patterns, InvalidPattern}` are gone; use `moq_net::{Prefix, Prefixes, InvalidPrefix}` (also under `moq_net::path`), and `moq_net::path::parts` to split a path into its segments, then `path::unescape` to decode each one. A `Prefix` covers a path and every path beneath it, the empty prefix covers everything, and parsing one holding a `*` fails with `InvalidPrefix::Wildcard`.
 
 - `origin::{Producer, Consumer}::scope(root, &prefixes)` takes `&Prefixes`, and `allowed()` returns `Prefixes`. For a shape a prefix cannot express, such as `*/camera` or `**/*.chat`, a discovery scope can use the enclosing prefix and filter `announce.prefix` yourself; an authorization scope must list each authorized prefix instead, since the enclosing prefix grants requests and publishing on its whole subtree.
 
@@ -454,7 +458,7 @@ A caller that holds the group behind `&mut` can write a whole frame with `write_
 
 Dropping the last `track::Producer` without a finish ends the track cleanly at its live edge while no reader wants it, where it used to abort with `Error::Dropped`.
 
-While a reader still wants it, a track a `broadcast::Requests` handler handed out is asked for again through that handler; one created with `create_track` or `reserve_track` is not, so serve a track from `broadcast::Requests` if it should renew. Otherwise the reader reads `Error::Dropped`, or `Unroutable` once the broadcast closed.
+While a reader still wants it, a track a `broadcast::Requests` handler handed out is asked for again through that handler; one created with `create_track` or `reserve_track` is not, so serve a track from `broadcast::Requests` if it should renew. Otherwise the reader reads `Error::Dropped`, or `Unroutable` once the broadcast closed. A relay reads `Dropped` as `StreamError::Internal` and asks the same source again, and reroutes only on `Unroutable`: where `abort(Error::Unroutable)` sent relays to another route, call `broadcast::Producer::close()` before dropping the track.
 
 A re-requested track accepted with an `Info` other than the one it was first accepted with aborts with `Error::MalformedTrack`.
 
@@ -910,9 +914,10 @@ A `transport::poll::Session` whose `reset_at` survives to the peer's reader (raw
 `Boxable` also requires `Offset: Send + Sync`.
 
 ```rust
-type Offset = ();
-fn offset(&self) -> Self::Offset {}
-fn reset_at(&mut self, _offset: &(), code: u32) { self.reset(code) }
+type Offset = u64; // bytes written so far
+fn offset(&self) -> u64 { self.written }
+// Deliver every byte before `offset`, then reset: never a plain `reset` that drops them.
+fn reset_at(&mut self, offset: &u64, code: u32) { ... }
 ```
 
 ### Session stats are keyed by label ([#5731](https://github.com/moq-dev/moq/pull/5731), [#8266](https://github.com/moq-dev/moq/pull/8266), [#9384](https://github.com/moq-dev/moq/pull/9384))

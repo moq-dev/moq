@@ -34,6 +34,7 @@ A `Broadcaster` from `Server::broadcaster` keeps its path followed while it or a
 `Broadcaster::master_playlist` and `Broadcaster::manifest` render the new layout.
 An embedder that answers through `Server::respond` needs no change; one that routes rendition URLs itself must percent-decode the token after splitting the `@{token}` segment from the path.
 Token delimiters such as `/`, `?`, `%`, and `#` are percent-encoded, just like rendition names.
+A session mints a different identity on each server for a publisher that names none, so a fleet of servers behind one name sets `server::Config::named`, which refuses a minted identity with `409 Conflict`, and has publishers name theirs.
 
 ### Segment requests carry a timeline reference
 
@@ -84,6 +85,7 @@ A rendition whose own timeline failed is left out of the manifest and master pla
 match rendition.media_playlist(query) {
 	Ok(Some(playlist)) => { /* serve it */ }
 	Ok(None) => { /* not ready yet: 404 */ }
+	Err(err) if err.is_denied() => { /* a denied reference: 403, no-store */ }
 	Err(err) => { /* the export failed: 5xx, no-store */ }
 }
 ```

@@ -57,7 +57,7 @@ New `handshakeTimeout` (a `Duration`, default 10 s, or `null` to wait indefinite
 how long `ready` waits for the peer's transport parameters. Durations must be positive;
 zero is refused. Sizes and counts (`maxStreams`, `receiveWindow`, `streamReceiveWindow`,
 `maxRecordSize`, `maxDatagramFrameSize`) are non-negative safe-integer numbers, not bigints:
-write `65536`, not `65536n`. Set `maxDatagramFrameSize` to a positive number or `null` to
+write `65536`, not `65536n`, and `maxRecordSize` is at least 16382. Set `maxDatagramFrameSize` to a positive number or `null` to
 disable it, replacing zero. Removed or unknown config keys throw `Unsupported QMux config setting`, and
 malformed values are refused before transport setup; an optional field set to `undefined`
 uses its default.

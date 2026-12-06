@@ -83,7 +83,8 @@ needs a `_` arm and a destructure needs `..`.
 - `Server::serve_publish(origin)`, `serve_consume(origin)`, and `serve_both(publish, subscribe)`
   are removed. Set `server::Config::publisher` and `subscriber` (or call `with_publisher`
   and `with_subscriber` on each request), then run the accept loop yourself: for each
-  `listener.accept().await?`, call `ok().await`.
+  `listener.accept().await?`, call `ok().await` and hold the returned `Session` until
+  `closed()` resolves, in its own task: dropping the last handle closes the session.
 
 ### The dial target is `connect::Target` ([#10685](https://github.com/moq-dev/moq/pull/10685))
 
@@ -249,7 +250,7 @@ Setting it without `SSLKEYLOGFILE` fails with `Error::KeylogUnset`.
 
 ### `moq-lite-07-wip` is `moq-lite-07` ([#10595](https://github.com/moq-dev/moq/pull/10595))
 
-`connect.version` (`--client-version`) and `listen.version` take `moq-lite-07` in place of
+`connect.version` (`--connect-version`) and `listen.version` take `moq-lite-07` in place of
 `moq-lite-07-wip`, and lite-07 is now the default: servers accept it and clients prefer it. A
 wip peer and a final peer refuse each other, so upgrade both ends together.
 

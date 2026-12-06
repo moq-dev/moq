@@ -40,8 +40,9 @@ Use a JWT library directly for a different application's payload and validation 
 - `GrantSchema` refuses a field it does not know, and is a pipe, so `GrantSchema.shape` is
   gone; parse with `GrantSchema.parse`.
 - A grant marks a cluster link with `link: "peer"` or `link: "upstream"`. `GrantSchema` output
-  pairs it with `peer: true`, which a relay before 0.22 reads, and reads `peer: true` alone
-  as `link: "peer"`.
+  pairs it with `peer: true`, which a relay before 0.22 reads in its place (as a plain peer,
+  even for an upstream: refuse a request with no `relay` where that matters), and reads
+  `peer: true` alone as `link: "peer"`.
 - `RequestSchema` adds the `attach` event, whose attached token is in `token` and whose id is
   `auth`; `revalidate` and `end` carry `auth` for an attached credential. Narrow on `event`
   before reading `auth`, and handle `attach` in an exhaustive `switch`.

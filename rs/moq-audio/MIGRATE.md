@@ -38,7 +38,7 @@ tokio::try_join!(capture.run(), driver.run())?;
 `encode::Producer<E>` is `encode::Producer`; `Producer::new` stays generic over the catalog it takes, so only named types change.
 `Producer::finish(&mut self)` is `finish(self) -> Result<encode::Finished, Error>`. Hold the `Finished` (it keeps `track_name` and `demand`) as long as you held the producer; a producer kept in a field moves out with `Option::take`.
 
-`Producer::abort(err)` is gone. Drop the producer, or the `Finished` it returned, to end the track unfinished; nothing can attach an error to an accepted track any more.
+`Producer::abort(err)` is gone. Drop the producer to end the track unfinished; nothing can attach an error to an accepted track any more. Dropping a `Finished` releases a track that already ended cleanly.
 
 ### Codecs return zero or more outputs ([#8270](https://github.com/moq-dev/moq/pull/8270))
 
@@ -46,11 +46,11 @@ tokio::try_join!(capture.run(), driver.run())?;
 
 ```rust
 encoder.encode(&pcm)?;
-while let Some(packet) = encoder.receive()? {
-    // publish packet
+while let Some(encoded) = encoder.receive()? {
+    // publish encoded
 }
 
-decoder.decode(&packet)?;
+decoder.decode(&payload)?;
 while let Some(decoded) = decoder.receive()? {
     // play decoded
 }
@@ -84,7 +84,7 @@ AAC decode and the echo canceller always compile. Delete `aac` from your `featur
 
 ### Playback fills a declared silence with comfort noise ([#8010](https://github.com/moq-dev/moq/pull/8010), [#8916](https://github.com/moq-dev/moq/pull/8916))
 
-`Sink::silence()` declares that the audio written so far is followed by a silence its publisher announced, such as a push-to-talk mute: once it has played, the sink plays comfort noise rather than running dry, and the `Observer` counts no gap. `Sink::resume()` starts the next utterance with the next write, one latency out, as a new sink's first write would. Call `silence()` at the decoder's `decode::Read::End` and `resume()` before the first frame after it. Existing callers need no change.
+`Sink::silence()` declares that the audio written so far is followed by a silence its publisher announced, such as a push-to-talk mute: once it has played, the sink plays comfort noise rather than running dry, and the `Observer` counts no gap. `Sink::resume()` starts the next utterance with the next write, one latency out, as a new sink's first write would. Call `silence()` at the decoder's `decode::Read::End`, keep writing the frames that start before its `end`, and call `resume()` before the first frame at or past `end`. Existing callers need no change.
 
 ### Volume and peak are on the sink's `Control` ([#8269](https://github.com/moq-dev/moq/pull/8269))
 

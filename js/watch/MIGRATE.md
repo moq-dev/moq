@@ -36,7 +36,7 @@ Pin an audio rendition the new way, with `controls.audio.target` or `new Player(
 ### `<moq-watch>.player` and the plumbing outputs are gone ([#8296](https://github.com/moq-dev/moq/pull/8296))
 
 - `el.player.X` is `el.X`: the element exposes the same `broadcast`, `video`, `audio`, `emitter`, `renderer`, `sync`, `text`, and `textRenderer`.
-- `Video.Renderer.out.frame` is gone: read `out.timestamp`. `Video.Decoder.out.frame` is gone: test `out.timestamp !== undefined`.
+- `Video.Renderer.out.frame` is gone: read `out.timestamp`. `Video.Decoder.out.frame` is gone: test `out.timestamp.peek() !== undefined`.
 - `Video.Decoder.out.jitter` and `Audio.Source.out.jitter` are gone, with no replacement; read `Sync.out.delay` for the playout delay.
 
 ### Element reflection and invalid configuration ([#6904](https://github.com/moq-dev/moq/pull/6904), [#8088](https://github.com/moq-dev/moq/pull/8088), [#10716](https://github.com/moq-dev/moq/pull/10716))
@@ -100,7 +100,7 @@ Override the ceiling with `viewer.max` (`controls.viewer.max` on the element), o
 
 ### `video.target.bitrate: 0` selects the lowest rendition ([#8018](https://github.com/moq-dev/moq/pull/8018))
 
-`bitrate` is a maximum, so `0` now always selects the lowest rendition with a known catalog bitrate.
+`bitrate` is a maximum, so `0` now selects the lowest rendition with a known catalog bitrate, unless `target.name` pins an available rendition.
 Previously, with a PROBE estimate, `0` let the estimate pick the rendition, as an omitted bitrate does.
 To select from the estimate, omit `bitrate` (or set it to `undefined`) instead of `0`.
 

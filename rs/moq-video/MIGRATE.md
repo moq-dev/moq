@@ -13,7 +13,7 @@ The 0.1 `encode::Producer`, which published encoded access units, is `encode::Pu
 - `publish` takes one `&Encoded`; call it once per access unit.
 - `tick`, `idle`, and `observe_lag` are gone: delete the calls, and disable a rendition with `Publisher::set_enabled(false)`.
 - `finish(&mut self)` is `finish(self) -> Result<encode::Finished, Error>`; hold the `Finished` while the track should stay published.
-- `abort(err)` is gone. Drop the `Publisher`, or the `Finished` it returned, to end the track unfinished; nothing can attach an error to an accepted track any more.
+- `abort(err)` is gone. Drop the `Publisher` to end the track unfinished; nothing can attach an error to an accepted track any more. Dropping a `Finished` releases a track that already ended cleanly.
 
 ```rust
 let reserved = catalog.reserve().with_interval(join);
@@ -21,7 +21,7 @@ let track = broadcast.unique_track(".avc3", reserved.track_info(hang::catalog::P
 let publisher = moq_video::encode::Publisher::new(track, reserved, rendition)?;
 ```
 
-If you ran an `Encoder` or `Sink` by hand and fed its output to the old producer, replace the loop with the new raw-frame producer: `let mut producer = encode::Producer::new(&broadcast, catalog, encode::Options::new(config)).await?;`, then `producer.write(frame).await?` per frame and `producer.finish().await?`. It follows the bandwidth grant, opens its own encoder, and its `cut`, `set_bitrate`, and `discontinuity` are `async`.
+If you ran an `Encoder` or `Sink` by hand and fed its output to the old producer, replace the loop with the new raw-frame producer: `let mut producer = encode::Producer::new(&broadcast, catalog, encode::Options::new(config)).await?;`, then `producer.write(frame).await?` per frame and `let finished = producer.finish().await?;`, holding `finished` while the track should stay published. It follows the bandwidth grant, opens its own encoder, and its `cut`, `set_bitrate`, and `discontinuity` are `async`.
 
 ### Capture takes one `encode::Capture`, and returns a `Publication` and a `Driver` ([#6517](https://github.com/moq-dev/moq/pull/6517), [#7164](https://github.com/moq-dev/moq/pull/7164), [#8269](https://github.com/moq-dev/moq/pull/8269), [#9923](https://github.com/moq-dev/moq/pull/9923))
 
@@ -95,7 +95,7 @@ Each platform handle is a `NonNull<c_void>` borrowed from the frame, valid while
 
 - `Surface::into_pixel_buffer()` returns the opaque `frame::apple::PixelBuffer` instead of `CFRetained<CVPixelBuffer>`. Read its pointer with `.buffer()` and keep the `PixelBuffer` alive while using it.
 - `frame::apple::PixelBuffer::buffer()` returns a `CVPixelBufferRef` instead of `&CVPixelBuffer`: `unsafe { ptr.cast::<CVPixelBuffer>().as_ref() }`.
-- `frame::d3d11::Texture::texture()` and `device()` return an `ID3D11Texture2D*` and an `ID3D11Device*`: use `ID3D11Texture2D::from_raw_borrowed(&ptr.as_ptr())` (likewise `ID3D11Device`), and `.clone()` to keep one.
+- `frame::d3d11::Texture::texture()` and `device()` return an `ID3D11Texture2D*` and an `ID3D11Device*`: use `ID3D11Texture2D::from_raw_borrowed(&ptr.as_ptr())`, an `Option<&ID3D11Texture2D>` (likewise `ID3D11Device`), and `.cloned()` it to keep one.
 - `frame::android::HardwareBuffer::buffer()` returns an `AHardwareBuffer*` instead of `Result<HardwareBufferRef, Error>`. To keep the allocation past the frame, call `AHardwareBuffer_acquire` on it (and `AHardwareBuffer_release` later). An image without a hardware buffer now fails at decode instead of at `buffer()`.
 
 ### Devices are config fields, not environment variables ([#8305](https://github.com/moq-dev/moq/pull/8305), [#8940](https://github.com/moq-dev/moq/pull/8940))

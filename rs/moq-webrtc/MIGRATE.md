@@ -43,7 +43,7 @@ The path is an `impl Into<moq_net::Path>`: pass a `Path`, from `moq_net::Path::n
 When the session ends, `pull` drops every media track unfinished; the caller owns the catalog and ends it.
 
 Spawn or select on the future to run other work alongside it, and drop it to end the session.
-A peer disconnect resolves `Ok(())`. A `publish` whose source publisher leaves fails, as does a WHEP server session's `Response::run`.
+A peer disconnect resolves `Ok(())`, as does a source broadcast that ends cleanly, once its last frames are sent. A `publish` whose source route fails errors, as does a WHEP server session's `Response::run`.
 
 ### A WHIP `DELETE` lingers
 

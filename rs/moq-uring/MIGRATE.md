@@ -17,7 +17,7 @@ the dependency is gone. Their opens, accepts, datagram receive, and close waits 
 inherent `poll_*` methods taking `&self` and a caller-owned `&kio::Waiter`, and opens take
 a `send::Options { group, priority }` with full `i64` priorities. Hand a session to
 moq-net as `transport::Local::new(session)`, and call moq-net's `connect`, `accept`, or
-`accept_request` in place of the removed `connect_lite`, `accept_lite`, and
+`handshake` in place of the removed `connect_lite`, `accept_lite`, and
 `accept_request_lite`. `web::Session::raw(connection)` wraps a raw QUIC connection.
 Custom transports implement `moq_net::transport::poll` directly.
 
@@ -105,7 +105,8 @@ config was built on a different `Arc<CryptoProvider>` is refused; build dial con
 ### `endpoint::Config` gains admission and reset settings ([#8003](https://github.com/moq-dev/moq/pull/8003), [#5910](https://github.com/moq-dev/moq/pull/5910), [#10066](https://github.com/moq-dev/moq/pull/10066))
 
 `quic::endpoint::Config` gains `admission` (a `kuic_sock::admission::Admission`), `handshake`,
-`reset_secret`, and `provider`. Build it with `..Default::default()` to keep the defaults.
+`reset_secret`, and `provider`, and is `#[non_exhaustive]`: start from `Config::default()` and
+assign the fields you set.
 
 ### `quic::Error` no longer carries TLS and WebTransport failures ([#8167](https://github.com/moq-dev/moq/pull/8167))
 

@@ -61,7 +61,7 @@ if (state.kind === "ended" && state.reason === "error") console.error(state.erro
 ### `Audio.Encoder` takes one `config`, and encoders take a `join` ([#8121](https://github.com/moq-dev/moq/pull/8121), [#10716](https://github.com/moq-dev/moq/pull/10716))
 
 `Audio.Encoder`'s `codec` and `groupDuration` props and signals are one `config: Signal<Audio.Config | undefined>` holding `{ codec, join }`, matching `Video.Encoder.config`; `volume` and `muted` stay separate signals.
-`new Audio.Encoder(name, { codec, groupDuration: 100 })` is `new Audio.Encoder(name, { config: { codec, join: Clock.Duration.millis(100) } })`, and `encoder.codec.set(codec)` is `encoder.config.set({ codec })`.
+`new Audio.Encoder(name, { codec, groupDuration: 100 })` is `new Audio.Encoder(name, { config: { codec, join: Clock.Duration.millis(100) } })`, and `encoder.codec.set(codec)` is `encoder.config.update((config) => ({ ...config, codec }))`, which keeps `join`.
 `Video.Config.keyframeInterval` is `join`: `{ keyframeInterval: 2000 }` is `{ join: Clock.Duration.millis(2000) }`.
 A zero `join` used to keyframe every video frame or put every audio frame in its own group; it now refuses the rendition. Pass a positive duration shorter than a frame for one group per frame.
 

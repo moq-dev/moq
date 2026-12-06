@@ -63,7 +63,7 @@ Set `QuicConfig.keylog` to `true` as well to capture them; without `SSLKEYLOGFIL
 `session.shutdown()` still returns at once, but it now requests a draining close instead of cancelling.
 Await the suspending `session.closed()` to wait for the drain and catch delivery failures.
 `Moq.close()` now cancels at once; to drain a `Moq`, call `moq.shutdown()`, await `moq.session.closed()`, then close it.
-`Moq.drain()` is removed: call `shutdown()` and then await `closed()` instead.
+`Moq.drain()` is removed: call `moq.shutdown()` and then await `moq.session.closed()` instead.
 
 ### `Transport` variants
 
@@ -86,7 +86,7 @@ Convert with `toKotlinDuration()` and `toJavaDuration()` where you want `kotlin.
 - `OriginProducer.createBroadcast(path)` and `Moq.createBroadcast(path)` are `route(path, RouteOptions())`, returning a `Route`; fill `route.broadcast()`. `Server.createBroadcast` is gone: see "`connect` takes a `ClientConfig`".
 - `BroadcastProducer.announce(route)` and `unannounce()` are `Route.announce()` and `withdraw()`; re-price with `setCost(cost)`. A route is visible at once unless `RouteOptions(hidden = true)`: set it and call `announce()` after filling the catalog to keep the old create-then-announce order.
 - `OriginProducer.dynamic(prefix, route)` and `OriginDynamic` are `claim(prefix, RouteOptions())` and `Claim`. `requestedBroadcast()` is `requested()`, returning null once the claim is retracted or the origin closes, and the `requestedBroadcasts()` flow is an extension on `Claim`; cancelling it while it waits retracts the claim. `update(route)` is gone: use `setCost`, `announce`, and `withdraw`.
-- `BroadcastRequest.accept(broadcast)` is `route(options)`, returning a `Route` for the requested path (create it hidden to fill it first, then `announce()`), or `serve(consumer)` to answer with a `BroadcastConsumer` you already hold.
+- `BroadcastRequest.accept(broadcast)` is `route(options)`, returning a `Route` for the requested path (create it hidden to fill it first, then `announce()`), or `serve(consumer)` to answer with a `BroadcastConsumer` you already hold under the claim's identity. A routed job mints its own identity unless its options name one, so a remote reader that resolved the path through the claim is reset onto the job once it announces: read such a path with `follow`.
 - `RouteOptions(hidden, cost, identity)` replaces the `Route` record you announced with: `hops` and `anonymous` are gone, and so is `cold`. `Route.identity()` and `Claim.identity()` report the stream's `Identity`, minted at creation and kept across `withdraw` and `announce`. Pass `RouteOptions(identity = StableIdentity(id, epoch))` only for a publisher that continues its group starts across restarts, raising `epoch` on each.
 
 Hold the `Route` (or `Claim`) for as long as the broadcast should stay announced: closing or cancelling it retracts it, while `BroadcastProducer.end()` still ends both. A `BroadcastProducer` alone no longer keeps it announced.
@@ -194,7 +194,7 @@ To keep a value's moq-lite byte, subtract 128 from it: 255 becomes 127, 128 beco
 ### Subscriptions take a delay and ranges ([#5732](https://github.com/moq-dev/moq/pull/5732), [#7077](https://github.com/moq-dev/moq/pull/7077), [#7403](https://github.com/moq-dev/moq/pull/7403), [#7697](https://github.com/moq-dev/moq/pull/7697), [#9265](https://github.com/moq-dev/moq/pull/9265), [#9719](https://github.com/moq-dev/moq/pull/9719))
 
 `Subscription(priority, maxAgeUs, groupStart, groupEnd)` is `Subscription(delay, ranges = null)`, and `delay` has no default: write `Subscription(delay = Delay(min = null, max = maxAge))`, or start from `Subscription.default()` (a zero max) and `copy` it. `Delay.max` replaces `maxAgeUs`: how late a non-latest group may fall before it is skipped, null for no subscriber limit. `Delay.min` is the target latency: a range with no start joins live that far behind the edge, and null reaches back as far as `max` allows.
-`ranges` is null for one range with no start, or a list of `Range(start, end, priority, order)` whose ends are `Timestamp?`, unscaled keys on an untimed track: `groupStart = g` is `Range(start = Timestamp.unscaled(g), end = null)`, and the exclusive `groupEnd = e` is the inclusive `end = Timestamp.unscaled(e - 1u)`. A count of groups back has no replacement. `priority` moves onto each `Range`, as a `Byte` (see "Priorities are signed").
+`ranges` is null for one range with no start, or a list of `Range(start, end, priority, order)` whose ends are `Timestamp?`, unscaled in the track's timescale (a scaled one throws `TimestampMismatch`): `groupStart = g` is `Range(start = Timestamp.unscaled(g), end = null)`, and the exclusive `groupEnd = e` is the inclusive `end = Timestamp.unscaled(e - 1u)`, or `ranges = emptyList()` when `e` is 0. A count of groups back has no replacement. `priority` moves onto each `Range`, as a `Byte` (see "Priorities are signed").
 A subscription reads only the groups its own ranges cover. `TrackConsumer.update` throws on a time an untimed track can't serve.
 
 ### Track demand reports whether it is wanted ([#5930](https://github.com/moq-dev/moq/pull/5930), [#9054](https://github.com/moq-dev/moq/pull/9054))

@@ -18,7 +18,7 @@ Following `@moq/net`, a read's `group` is a `bigint`: compare group sequences as
 
 ### `Container.Consumer` takes a `delay` ([#4917](https://github.com/moq-dev/moq/pull/4917), [#7311](https://github.com/moq-dev/moq/pull/7311), [#7597](https://github.com/moq-dev/moq/pull/7597))
 
-`ConsumerProps.maxAge` is `delay: GetterInit<Container.Delay>`, where `Container.Delay` is `{ min?: Duration | null; max?: Duration | null }` and an omitted field is zero. A leftover untyped `maxAge` is ignored.
+`ConsumerProps.maxAge` is `delay: GetterInit<Container.Delay>`, where `Container.Delay` is `{ min?: Duration | null; max?: Duration | null }`. An omitted `max` is zero; an omitted `min` makes the subscription reach back as far as `max` allows, while the consumer's own start reads it as zero. A leftover untyped `maxAge` is ignored.
 Replace `maxAge: ms` with `delay: { max: Duration.millis(ms) }`, or derive it from a signal. `max: null` is no limit.
 `min` is the playout delay: the consumer starts at the group covering the live edge less `min` plus any `warmup`. `max` bounds how late the reader falls: a missing group is given up once the group past it begins `max` behind the newest content.
 `Container.subscription(delay)` builds the subscription that places that start.

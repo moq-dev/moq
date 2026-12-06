@@ -21,7 +21,7 @@ producer.update(value, Json.next(track, Time.Timestamp.now()));
 
 The snapshot, stream, and window consumers' `next()` and async iterator yield `@moq/net`'s `Timed<T>`, `{ value, at }`, where `at` is the frame's `Time.Timestamp`: `Time.Timestamp.unscaled` at the group's key on a scale-less track.
 A window event's `value` is the `Event` that `next()` used to return; a record restated by a group header carries the header frame's time.
-A snapshot consumer's `next()` yields each state in order, skipping every group a newer one supersedes (see the entry below); call `latest()` to skip to the newest, as `next()` used to.
+A snapshot consumer's `next()` yields each state in order, skipping a group a newer one supersedes unless the consumer's `delay` keeps it deliverable (see the entry below); call `latest()` to skip to the newest, as `next()` used to.
 Where you awaited `next()` for the newest value, read `(await consumer.latest())?.value`.
 A caller that passes the result on as `any` or `unknown` still compiles, so search for every `next()` and `for await` rather than relying on type errors.
 

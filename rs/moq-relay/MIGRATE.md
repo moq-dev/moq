@@ -146,7 +146,7 @@ In Rust, `stats::Config::interval` is an `Option<moq_tokio::cli::Duration>` (`No
 ### `cluster.lan.secret` is a file path only (#5910)
 
 `--cluster-lan-secret`, `MOQ_CLUSTER_LAN_SECRET`, and `[cluster.lan] secret` no longer accept 64 hex characters inline.
-Write the hex to a file (`openssl rand -hex 32 > cluster.key`) and pass its path; `LanConfig::secret` is now a `PathBuf`.
+Write the hex to a file (`openssl rand -hex 32 > cluster.key`) and pass its path; `LanConfig::secret` is now an `Option<PathBuf>` instead of an `Option<String>`.
 
 ### Tiers are metric-safe names (#6778)
 

@@ -48,7 +48,7 @@ Every build captures qlog. Drop the check and always offer `quic_qlog`.
 
 ### Config and input structs grow ([#6177](https://github.com/moq-dev/moq/pull/6177), [#7068](https://github.com/moq-dev/moq/pull/7068), [#8060](https://github.com/moq-dev/moq/pull/8060), [#9553](https://github.com/moq-dev/moq/pull/9553), [#10434](https://github.com/moq-dev/moq/pull/10434))
 
-Fields are appended to structs you fill, so recompile against the new `moq.h` and zero-initialize them; a zeroed new field keeps the 0.6 behavior:
+Fields are appended to structs you fill, so recompile against the new `moq.h` and zero-initialize them. Each field listed here keeps the 0.6 behavior when zeroed; a zeroed `moq_track_info` and a decoder output's zeroed `start` don't, as their sections below explain:
 
 - `moq_client_config`: `quic_keylog`, `implementation` (your product tokens, advertised ahead of libmoq's), `tokens` (credentials every dial presents), `once` (dial once, never redial), and `backoff_max_unlimited`.
 - `moq_server_config`: `quic_keylog`, `implementation`, `versions`, and the `quic_*` transport knobs `moq_client_config` has.
@@ -257,7 +257,7 @@ To end its content first, call `moq_publish_catalog_finish`; the broadcast stays
 
 `moq_consume_video` and `moq_consume_audio` take `const moq_delay *delay` in place of `uint64_t max_age_us`; NULL is the default. `moq_video_decoder_output.max_age_us` and `moq_audio_decoder_output.max_age_us` are `moq_delay delay`, which changes both structs' layout.
 Set `delay.max_us` to the old `max_age_us`, or `delay.max_unlimited` for no limit: it is how long a missing group is waited for before it is skipped, so a zero max still skips a hole at once. Set your playout delay as `delay.min_us` with `delay.min_stated`: a cold join starts that far behind the live edge. A zeroed `moq_delay` behaves like a zero `max_age_us`.
-The decoder outputs gain `start` (`moq_decode_start`), and a zeroed one is `MOQ_DECODE_START_OLDEST`, which decodes every cached group, where 0.6 started at the newest. Set `start = MOQ_DECODE_START_LATEST` for live playback. `moq_audio_decoder_output` also gains `fixed` (hold exactly `delay.min_us` instead of measuring the playout delay), and `moq_video_decoder_output` gains `surface` (Apple only; fails with `MOQ_ERROR_UNSUPPORTED` elsewhere). Zero-initialize both structs.
+The decoder outputs gain `start` (`moq_decode_start`), and a zeroed one is `MOQ_DECODE_START_OLDEST`, which reaches back as far as `delay.max_us` keeps groups, where 0.6 started at the newest: set `delay.max_unlimited` as well to decode every cached group. Set `start = MOQ_DECODE_START_LATEST` for live playback. `moq_audio_decoder_output` also gains `fixed` (hold exactly `delay.min_us` instead of measuring the playout delay), and `moq_video_decoder_output` gains `surface` (Apple only; fails with `MOQ_ERROR_UNSUPPORTED` elsewhere). Zero-initialize both structs.
 
 ```c
 moq_video_decoder_output output = {

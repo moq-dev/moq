@@ -222,11 +222,9 @@ track.writeFrame({ payload: new TextEncoder().encode(JSON.stringify(value)), tim
 await producer.unused();
 // After
 const demand = producer.demand();
-await new Promise<void>((resolve) => {
-	const stop = demand.wanted.subscribe((wanted) => {
-		if (!wanted) { stop(); resolve(); }
-	});
-});
+while (demand.wanted.peek() && demand.closed.peek() === undefined) {
+	await Signals.Signal.race(demand.wanted, demand.closed);
+}
 ```
 
 ### Priorities are signed ([#6142](https://github.com/moq-dev/moq/pull/6142))
@@ -268,7 +266,7 @@ A live join (`Track.Live`) starts `min` behind the live edge (`Clock.Duration.ZE
 | `{}` | `{}` or `Track.Subscription.default()` |
 | `{ maxAge: Milli(d) }` | `{ ranges: [{ start: { live: { min: null, max: Clock.Duration.millis(d) } } }] }` |
 | `{ groups: { start: { included: a } } }` | `{ ranges: [{ start: a }] }`, `a` now a group start |
-| `{ groups: { end: { excluded: b } } }` | `{ ranges: [{ end: b - 1n }] }` |
+| `{ groups: { end: { excluded: b } } }` | `{ ranges: [{ end: b - 1n }] }` for `b > 0n`; `excluded: 0n` selected nothing, so drop that subscription |
 | `{ priority: p }` (`0..=255`) | `{ ranges: [{ start: { live: { min: Clock.Duration.ZERO } }, priority: p - 128 }] }` |
 
 A reader reads only its own ranges, whatever another subscriber widens the request to. Change them with `update({ ranges })`, which replaces every range. moq-lite before 07 and moq-transport carry one priority and order per subscription, the most urgent range's, and send a live join as an omitted start under the widest `max`.
@@ -368,7 +366,7 @@ datagrams?.write({ timestamp: Time.Timestamp.fromMillis(Date.now()), payload });
 ```
 
 A stream track and a datagram track may share a name. Datagram consumers start live, have only a priority (`setPriority`), and have no range, order, fetch, or cache, so a range never filters them. `finish()` drains existing readers, and `close()` without it ends them at once with a `StreamCode.Cancel` stream error; a datagram producer has no `abort(error)`. Close consumers when done. A datagram consumer binds to the broadcast's serving source when opened and does not move to a replacement route.
-moq-lite-05/06 keep their datagram format and carry both kinds of a name on one SUBSCRIBE, so create a datagram track before or with its same-name stream track there. moq-lite-01 to 04 refuse datagram requests. A datagram received over moq-lite-05/06 or moq-transport arrives untimed, keyed by its sequence.
+moq-lite-05/06 keep their datagram format and carry both kinds of a name on one SUBSCRIBE, so create a datagram track before or with its same-name stream track there. moq-lite-01 to 04 refuse datagram requests. A datagram received over moq-lite-05/06 arrives untimed, keyed by its sequence; see below for moq-transport.
 
 ### moq-transport datagram tracks
 
@@ -398,7 +396,7 @@ Passing `webtransport.protocols` or `websocket.protocols` throws a `TypeError`; 
 
 ### moq-transport drafts 14 through 17, 19, and 21 are removed ([#6753](https://github.com/moq-dev/moq/pull/6753), [#6754](https://github.com/moq-dev/moq/pull/6754))
 
-Peers must speak moq-transport draft 18, 20, or 22, or moq-lite; see [the upgrade guide](https://github.com/moq-dev/moq/blob/main/doc/setup/upgrade.md) for the rollout. A `versions` list naming a removed draft (`"moq-transport-14"`) throws `TypeError: unsupported version`, and so does the unpublished `"moq-lite-07-wip"`. Draft 23 is offered only when named (`"moq-transport-23"`). The moql SETUP (no ALPN, or `moql`) negotiates only moq-lite versions.
+Peers must speak moq-transport draft 18, 20, or 22 (or 23 when named), or moq-lite; see [the upgrade guide](https://github.com/moq-dev/moq/blob/main/doc/setup/upgrade.md) for the rollout. A `versions` list naming a removed draft (`"moq-transport-14"`) throws `TypeError: unsupported version`, and so does the unpublished `"moq-lite-07-wip"`. Draft 23 is offered only when named (`"moq-transport-23"`). The moql SETUP (no ALPN, or `moql`) negotiates only moq-lite versions.
 
 ### WebSocket receive windows match Rust
 

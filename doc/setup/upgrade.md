@@ -49,7 +49,10 @@ mostly be upgraded in any order, apart from these:
   list, and a relay refuses a cap on a session with no QUIC pacer, such as
   WebSocket: upgrade verifiers first, send either field only to a relay whose
   auth request names its version (`Request::relay`), and issue capped grants
-  only to QUIC clients.
+  only to QUIC clients. A released relay also reads an
+  [`upstream` link](/bin/relay/cluster#upstream-links) as a plain peer, which
+  can carry traffic between two upstreams: where that matters, refuse a relay
+  whose request names no version ([relay auth](/bin/relay/auth#the-contract)).
 
   **Audit exact-only grants before upgrading verifiers.** A bare `foo` minted
   since grants became patterns is exact to a released verifier, the one
@@ -83,7 +86,8 @@ mostly be upgraded in any order, apart from these:
 - **moq-lite 07 is final and the default** (#10595). Replace
   `moq-lite-07-wip` with `moq-lite-07` in `listen.version`, `connect.version`,
   the `--listen-version`/`--connect-version` flags, and a `@moq/net`
-  `versions` list before upgrading, or drop a list that only opted in: a relay
+  `versions` list as you upgrade each binary or package, since a released one
+  refuses `moq-lite-07`, or drop a list that only opted in: an upgraded relay
   still naming `moq-lite-07-wip` fails to load its config, and `@moq/net`
   throws on it. A wip peer and a final peer refuse each other, so keep
   `moq-lite-06` in any pinned list while the fleet rolls. An application that
@@ -164,11 +168,12 @@ mostly be upgraded in any order, apart from these:
   `/`), a `\` that escapes neither `\` nor `/`, or more than 4096 bytes closes
   the session with `PROTOCOL_VIOLATION`, and a control message longer than
   65,535 bytes is refused (it was 64 MiB), except moq-lite 01 and 02's
-  `ANNOUNCE_INIT`. On moq-transport, a namespace tuple field ending in `/`
-  closes the session with `PROTOCOL_VIOLATION`, a namespace whose escaped path
-  exceeds 4096 bytes is refused on decode, and a SUBSCRIBE, TRACK\_STATUS,
-  FETCH, or PUBLISH whose namespace and track name exceed 4096 bytes together
-  fails that request. A peer past the session's announcement cap loses the session with
+  `ANNOUNCE_INIT`. On moq-transport, a received namespace tuple field ending in
+  `/`, namespace whose escaped path exceeds 4096 bytes, or namespace and track
+  name exceeding 4096 bytes together closes the session with
+  `PROTOCOL_VIOLATION`. A SUBSCRIBE, TRACK\_STATUS, FETCH, or PUBLISH whose
+  namespace and track name would exceed 4096 bytes together fails only that
+  request on the sending node. A peer past the session's announcement cap loses the session with
   `TOO_MANY_REQUESTS` (`0x7`): 100,000 by default in moq-net and on a relay's
   cluster links, but 1,000 on a relay's client sessions
   (`limits.client.announces`), so raise that before upgrading a relay whose

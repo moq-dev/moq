@@ -90,7 +90,7 @@ err = route.Announce()
 ### Serving on demand
 
 - `OriginProducer.Dynamic(prefix, route)` is `Claim(prefix, moq.RouteOptions{...})`, returning a `*Claim`. `OriginDynamic.RequestedBroadcast(ctx)` is `Claim.Requested(ctx)` and `Requests(ctx)` is `All(ctx)`; `Update(route)` is `SetCost(cost)`. Ending `All`'s ctx retracts the claim.
-- `BroadcastRequest.Accept(broadcast)` is `BroadcastRequest.Route(moq.RouteOptions{...})`, which returns a `*Route` at the exact path to fill and announce, or `Serve(consumer)` to answer with a broadcast you already hold, without announcing it.
+- `BroadcastRequest.Accept(broadcast)` is `BroadcastRequest.Route(moq.RouteOptions{...})`, which returns a `*Route` at the exact path to fill and announce, or `Serve(consumer)` to answer with a broadcast you already hold under the claim's identity, without announcing it. A routed job mints its own identity unless its options name one, so a remote reader that resolved the path through the claim is reset onto the job once it announces: read such a path with `Follow`.
 - `Dynamic()` on `BroadcastProducer`, `TrackProducer`, and `TrackRequest` is `Requests()`. `BroadcastDynamic` is `BroadcastRequests` and `TrackDynamic` is `TrackRequests`; every `Requests(ctx)` iterator on them is `All(ctx)`.
 - `RequestedTrack(ctx)` returns `(nil, nil)` once the handler ends instead of an error.
 - `TrackRequest.Abort(code)` is `Reject(code)`.
@@ -122,7 +122,7 @@ for {
 ### Tracks
 
 - `TrackInfo` is a struct of the wrapper's own. `Priority` is `int8`, higher first, and the zero value is the midpoint that 0.7 spelled `127`: subtract 128 from an old value (255 becomes 127, 0 becomes -128). `MaxAgeUs *uint64` is `MaxAge time.Duration`, and zero now serves only the live edge: set `MaxAgeUnlimited` where nil meant no limit. A nil `Timescale` now publishes untimed instead of microseconds: set `Timescale: &micros` (1000000) to keep 0.7's default. `Compression` (`moq.DeflateCompression()`) and `Refresh` are new.
-- `Subscription` is a struct of the wrapper's own: `Priority`, `MaxAgeUs`, `GroupStart`, and `GroupEnd` are `Delay` and `Ranges`. `MaxAgeUs` (in microseconds, zero skipping at once) is `Delay.Max` (a `time.Duration`); `Delay.MaxUnlimited` sets no subscriber limit, and `Delay.Min` (a `*time.Duration`) is the playout delay where a live join starts. `Priority` (now `int8`, 0 the midpoint) and an optional `Order` move to each `Range`. `GroupStart` / `GroupEnd` are `Range.Start` / `End`, `*moq.Timestamp` values naming the group that contains that time, both inclusive: pass a group's first frame time (`moq.Unscaled(key)` on an untimed track) instead of a sequence number, and drop a range whose old exclusive end was 0. The zero `Subscription{}` equals `DefaultSubscription()`. A subscription reads only the groups its ranges cover.
+- `Subscription` is a struct of the wrapper's own: `Priority`, `MaxAgeUs`, `GroupStart`, and `GroupEnd` are `Delay` and `Ranges`. `MaxAgeUs` (in microseconds, zero skipping at once) is `Delay.Max` (a `time.Duration`); `Delay.MaxUnlimited` sets no subscriber limit, and `Delay.Min` (a `*time.Duration`) is the playout delay where a live join starts. `Priority` (now `int8`, 0 the midpoint) and an optional `Order` move to each `Range`. `GroupStart` / `GroupEnd` are `Range.Start` / `End`, `*moq.Timestamp` values naming the group that contains that time, each a group's start as `moq.Unscaled(start)` in the track's timescale instead of a sequence number; a scaled one fails with `TimestampMismatch`. `End` is inclusive where `GroupEnd` was exclusive: pass the last wanted group's start, and drop a range whose old exclusive end was 0. The zero `Subscription{}` equals `DefaultSubscription()`. A subscription reads only the groups its ranges cover.
 - `FetchGroupOptions.Priority` is `int8`.
 - `TrackProducer.Name()`, `Used`, and `Unused` are gone; read the name from the request or your own state, and watch `Demand()`.
 - `TrackDemand.IsUsed`, `Used`, and `Unused` are `Wanted() bool` and `WantedChanged(ctx) (bool, error)`; a publisher that refreshed on a join awaits `Refresh(ctx)`.
@@ -141,7 +141,7 @@ Groups are keyed by their first frame's timestamp, not a sequence number, and ev
 - `TrackProducer.AppendGroup()` is `AppendGroup(frame)`: the group starts at that first frame's timestamp, and a start at or before a held group is refused.
 - `TrackProducer.CreateGroup(sequence)` is `CreateGroup(frame)` on the track's `Requests()` handle, a `*TrackRequests`; use `AppendGroup` for groups that arrive in order. Groups below a created one that the track never produced stay owed while a `TrackRequests` handle lives, and are skipped once the last one is cancelled or released. Declare groups you will not produce with `TrackRequests.SkipGroups(start, end)` (final) or `DropGroups(start, end)` (dropped as not found).
 - `GroupProducer.Abort(code)` is `Abort()`, with no code: its readers end with a cancel, and a reader still owed the group asks the track's requests for it again. Call `Skip()` instead for a group that will never exist.
-- `Sequence()` on `GroupConsumer`, `GroupProducer`, and `media.GroupConsumer` is `Start()`, and `TrackProducer.FinishAt(finalSequence)` takes the final group's start. `BroadcastConsumer.FetchGroup(ctx, name, sequence, opts)` takes the group's start.
+- `Sequence()` on `GroupConsumer`, `GroupProducer`, and `media.GroupConsumer` is `Start()`, and `TrackProducer.FinishAt(finalSequence)` takes the exclusive start past the final group. `BroadcastConsumer.FetchGroup(ctx, name, sequence, opts)` takes the group's start.
 - `GroupConsumer.Frames(ctx)` is `All(ctx)`.
 
 ### Datagrams are their own tracks
@@ -150,7 +150,7 @@ Groups are keyed by their first frame's timestamp, not a sequence number, and ev
 
 ### `Allocator`
 
-`Bandwidth` is `Allocator`, and `Reserve(track, maxBps) (*Reservation, error)` is `Reserve(track.Demand(), maxBps) *Reservation`. `Reservation.Grant()` is `Rate()`.
+`Bandwidth` is `Allocator`, and `Reserve(track, maxBps) (*Reservation, error)` is `Reserve(demand, maxBps) *Reservation`, taking the `*TrackDemand` that `track.Demand()` returns with an error to check. `Reservation.Grant()` is `Rate()`.
 
 ### Media lives in `moq.dev/moq/media`
 
