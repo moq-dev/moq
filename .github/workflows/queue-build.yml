@@ -1,10 +1,11 @@
 name: Queue build
 
-# The merge queue's build of a group, on the host's self-hosted runner. Only
-# queue.yml calls it, at main: the moq-queue runner group admits only this
-# workflow at refs/heads/main, so no other workflow can reach the
-# runner, an approved fork run's included, and a PR's edit to this file runs
-# only after it lands.
+# The merge queue's build of a group, on moq-dev's self-hosted `public`
+# runners. Only queue.yml calls it, at main: the `public` runner group admits
+# only allowlisted workflows, this one at refs/heads/main among them
+# (kixel-ai/dotfiles nixos/modules/ci-public-workflows.nix), so no other
+# workflow can reach the runners, an approved fork run's included, and a PR's
+# edit to this file runs only after it lands.
 #
 # main's copy runs against every group's tree, and its local action comes from
 # that tree, so a PR that moves or deletes .github/actions/rust-cache fails its
@@ -23,7 +24,9 @@ jobs:
     # A caller's own event decides this, so a caller run for any other event
     # still gets no runner.
     if: github.event_name == 'merge_group'
-    runs-on: [self-hosted, moq-queue]
+    # Labels alone: with `group: public` the job never reached the group's idle
+    # runners (moq-dev/kodecs queues the same way).
+    runs-on: [self-hosted, public]
     # A merge group is one PR at build concurrency 1; `just ci` takes about 5-15
     # minutes. Backstop a hang below the queue's response window (90 minutes on
     # `main`, 240 on `release`, set in each branch's ruleset), so on a free
