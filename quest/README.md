@@ -39,7 +39,9 @@ every release: the cut, a release-plz patch, and a backport (rejected: only the
 cut, through `cut.md` requiring m0; per-quest blockers in `cut.md` alone). A
 regression or flake in a suite the release checks run, whether a release check
 or a Nightly batch finds it, is filed in m0, and a maintainer accepts it by
-deleting its quest with the decision recorded. A signal-only suite's failure
+deleting its quest with the decision recorded. The exception is a count
+regression a release check pins on its candidate: it is filed only once a
+Nightly batch counts the landing ([release count](/quest/m3/landing-counts/release-count.md)). A signal-only suite's failure
 (Interop, quic-interop, ietf-conformance, Smoke, Cache, sizes, the OSS
 scanner, the emulated legs, and the weekly tier) goes to m3 instead: Interop's
 to [interop green](/quest/m3/interop-green/README.md), the rest to the open
@@ -48,14 +50,15 @@ to [interop green](/quest/m3/interop-green/README.md), the rest to the open
 suites gate no release). Work that can only run after a release, such as archiving a mirror
 once a package publishes, joins m3 or waits under `## Parked`, so it never holds
 the release it waits on. The `release` branch's merge queue (to be renamed
-`stable` under kixel-ai/quest's main/stable contract) is to refuse every PR
-into it while `main`'s `quest/m0/` holds any quest, and Kixel Quest's
+`stable` under kixel-ai/quest's main/stable contract) and every publisher are
+to refuse a release while `main`'s `quest/m0/` holds any quest, through moq's
+own m0 gate in the [release checks](/quest/m3/ci/release-checks.md), since
+kixel-ai/quest dropped its `quest check --release` on 2026-12-04. Kixel Quest's
 `quest land` is to file a red release check, or a red Nightly batch suite
-the release checks also run, in m0 (a signal-only suite files in m3, below), as
-kixel-ai/quest's
-[m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md)
-and [red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)
-quests plan (decided 2026-12-01, maintainer, `/quest-plan` in kixel-ai/quest,
+the release checks also run, in m0 (a signal-only suite files in m3, below;
+a release check's count regression waits for a batch, above), as kixel-ai/quest's
+[red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md)
+quest plans (decided 2026-12-01, maintainer, `/quest-plan` in kixel-ai/quest,
 replacing the `kixel.quest release` check moq had planned, which let backports
 pass).
 

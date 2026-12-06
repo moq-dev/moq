@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every Rust landing on `main` is counted within about six hours by a Nightly batch suite, which compares exact swole instruction counts at the ends of the batch's range. A rise over 1% is bisected to the PR that landed it and filed as an m0 quest. A regression offset by an improvement in the same batch goes unnamed. Anything in m0 blocks every release, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. The release checks run the same suite over the landings no batch has counted yet, so nothing ships uncounted.
+Every Rust landing on `main` is counted within about six hours by a Nightly batch suite, which compares exact swole instruction counts at the ends of the batch's range. A rise over 1% is bisected to the PR that landed it and filed as an m0 quest. A regression offset by an improvement in the same batch goes unnamed. Anything in m0 blocks every release through moq's m0 gate, so the regression either gets fixed, or a maintainer accepts it by deleting the quest with the decision recorded. The release checks run the same suite over the landings no batch has counted yet, so nothing ships uncounted.
 
 Non-goals:
 
@@ -29,6 +29,8 @@ Decided 2026-12-06 (maintainer, on [moq-dev/moq#10272](https://github.com/moq-de
 - ✅ Only batch runs advance the suite's tested history, so a release-check failure stays red until a batch has counted the landing and filed its m0 quest (rejected: a release-check run counting as tested, where kixel-ai/quest's red-suites filer files nothing for a failure the queue pins on the candidate, so a rerun of the same candidate sees an empty range and passes).
 - ✅ A backport's release check has no accepted-disposition clearing: the accept file stays rejected (rejected: letting an accepted disposition for the exact release-base and candidate pair clear it).
 
+Decided 2026-12-06 (maintainer, revisiting a review finding on [moq-dev/moq#10272](https://github.com/moq-dev/moq/pull/10272) it had accepted): ✅ a moq-owned m0 gate in the [release checks](/quest/m3/ci/release-checks.md) holds every release while `main`'s `quest/m0/` holds a quest, since kixel-ai/quest dropped its `quest check --release` on 2026-12-04 and a red batch moves the tested history past its range (rejected: accepting that a release count rerun after that batch passes on an empty range while the regression's quest is open).
+
 Why, from the evaluation done the same day:
 
 - **swole's exact counts settled every real question:**
@@ -51,6 +53,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [kixel-ai/quest's red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) and [m0 gate](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/m0-gate.md) - file a red Nightly batch suite as an m0 quest naming its failing tests and range, and hold every PR into `release` while `quest/m0/` holds any quest
+- [kixel-ai/quest's red suites](https://github.com/kixel-ai/quest/blob/8ecc1f2b54df223f5f6583c25ddc630e9b741017/quest/m0/ci/red-suites.md) - files a red Nightly batch suite as an m0 quest naming its failing tests and range
+- [Every release candidate runs moq's release checks](/quest/m3/ci/release-checks.md) - its m0 gate holds every release while `main`'s `quest/m0/` holds any quest
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - the count suite needs it first
 - [Move the benches to swole's harness](/quest/m5/bench-harness.md) - counts a single-threaded bench once instead of five times, which makes each range cheaper
