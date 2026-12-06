@@ -762,6 +762,13 @@ test("the pump keeps frame ordinals in submit order", async () => {
 	const p = await pair("video");
 	const writes: Promise<void>[] = [];
 	const datagrams: Promise<void>[] = [];
+	// Read datagrams live, as they are written: the net track holds one only for 20 ms, which
+	// sealing and opening the frames below can outlast.
+	const live = (async () => {
+		const texts: string[] = [];
+		for (let i = 2; i < 200; i += 50) texts.push(datagramText(await p.dg.consumer.recv()));
+		return texts;
+	})();
 	const groups = await Promise.all(
 		[0, 1].map((i) => p.producer.appendGroup({ timestamp: ms(i), payload: text(`frame-${i}`) })),
 	);
@@ -778,7 +785,7 @@ test("the pump keeps frame ordinals in submit order", async () => {
 		for (let i = g; i < 200; i += 2) expect(await readText(received)).toBe(`frame-${i}`);
 		expect(await received.readFrame()).toBeUndefined();
 	}
-	for (let i = 2; i < 200; i += 50) expect(datagramText(await p.dg.consumer.recv())).toBe(`datagram-${i}`);
+	expect(await live).toEqual([2, 52, 102, 152].map((i) => `datagram-${i}`));
 });
 
 test("concurrent reads open in transport order", async () => {
