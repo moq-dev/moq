@@ -46,6 +46,9 @@ mod v4l2;
 #[cfg(all(target_os = "linux", feature = "vaapi"))]
 mod vaapi;
 
+#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+mod vulkan;
+
 /// An opened video encoder. Submit frames at the configured resolution, then
 /// receive zero or more access units in the codec's wire framing, each stamped
 /// with the timestamp of the frame it came from and marked when it is a
@@ -142,6 +145,12 @@ pub(crate) trait Backend {
 	/// The encoder name in use, e.g. `"videotoolbox"` (for logging and errors).
 	fn name(&self) -> &'static str;
 
+	/// Parameter sets available before the backend has seen a source frame.
+	#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+	fn parameter_sets(&self) -> Option<bytes::Bytes> {
+		None
+	}
+
 	/// The latency and compression controls this backend applied at open for
 	/// [`Config::preset`](super::Config::preset).
 	///
@@ -209,6 +218,7 @@ pub const NAMES: &[&str] = &[
 	"mediafoundation",
 	"mediacodec",
 	"nvenc",
+	"vulkan",
 	"vaapi",
 	"v4l2",
 	"openh264",
@@ -288,6 +298,15 @@ const HARDWARE: &[Candidate] = &[
 		cuts: true,
 		drives: Drives::Nvidia,
 		#[cfg(target_os = "linux")]
+		vulkan: true,
+	},
+	#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+	Candidate {
+		name: vulkan::NAME,
+		codecs: &[Codec::H264, Codec::H265],
+		open: vulkan::Encoder::open,
+		cuts: true,
+		drives: Drives::Render,
 		vulkan: true,
 	},
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]

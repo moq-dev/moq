@@ -15,7 +15,7 @@ ffmpeg, no GStreamer, no system codec to install. `moq import capture` and
 | Module | Does | Backends |
 | --- | --- | --- |
 | `capture` | Camera, display, window, or application frames | AVFoundation + ScreenCaptureKit (macOS), V4L2 + X11/portal + PipeWire (Linux), Media Foundation + Windows.Graphics.Capture (Windows) |
-| `encode` | Frames to H.264/H.265, published as a hang track | VideoToolbox, Media Foundation, NVENC, VAAPI, V4L2 M2M, MediaCodec (Android), openh264 |
+| `encode` | Frames to H.264/H.265, published as a hang track | VideoToolbox, Media Foundation, NVENC, Vulkan Video, VAAPI, V4L2 M2M, MediaCodec (Android), openh264 |
 | `decode` | A subscribed track back to frames | VideoToolbox, Media Foundation/DXVA, NVDEC, VAAPI, V4L2 M2M, MediaCodec (Android), openh264, libvpx |
 | `render` | A frame as a `wgpu` texture | wgpu, with zero-copy Metal and Vulkan imports |
 
@@ -57,8 +57,10 @@ allows it, frames stay on the GPU between capture, decode, encode, and render.
 
 Opt-in features: `capture`, `pipewire` (Linux portal capture and PipeWire
 cameras; links libpipewire), and `vpx` (links libvpx). `vaapi` (Intel and AMD on
-Linux), `v4l2` (ARM SoC codecs such as a Raspberry Pi's), and `nvidia` are on by
-default, since none needs anything on the build host.
+Linux), `v4l2` (ARM SoC codecs such as a Raspberry Pi's), `nvidia`, and
+`vulkan-video` are enabled by default. On Linux, `render::Exporter` can use
+Vulkan Video to scale and encode H.264 or H.265 on an AMD GPU with RADV.
+The driver must expose both Vulkan Video encode extensions.
 
 Every config that opens hardware (`encode::Config`, `decode::Config`,
 `resize::Config`, `encode::Capture`) has a `device` field, on every platform

@@ -28,7 +28,7 @@ categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 # explicitly. Workspace consumers opt out at the root manifest
 # (`default-features = false`) and pick per crate, so the relay and the language
 # bindings never build device or rendering stacks.
-default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
+default = ["mediacodec", "nvidia", "v4l2", "vaapi", "vulkan-video"]
 # Native camera and screen capture. Costs the build nothing on any platform:
 # Linux goes through kodecs-v4l (bindings checked in), macOS and Windows use OS
 # frameworks (Windows display/window capture requires Windows 10 2004+ WGC).
@@ -47,6 +47,9 @@ mediacodec = ["dep:ndk"]
 # this on still links GPU-less and starts driverless, falling back to the next
 # encoder or decoder.
 nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
+# Vulkan Video encoding of external images on Linux. The driver is loaded at
+# runtime and the compute shader compiles with pure Rust.
+vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
 # release builds and CI's test jobs enable it; hardware-only builds leave it off.
 openh264 = ["dep:openh264", "dep:openh264-sys2"]
@@ -171,6 +174,7 @@ ndk = { version = "0.9", optional = true, default-features = false, features = [
 
 [target.'cfg(target_os="linux")'.dependencies]
 ash = { workspace = true, optional = true }
+naga = { workspace = true, optional = true, features = ["wgsl-in", "spv-out"] }
 # xdg-desktop-portal ScreenCast and Camera negotiation for the `pipewire` feature
 # (pure Rust, zbus over DBus). The ScreenCast portal owns source selection: the
 # user picks a monitor or window in a compositor dialog, and we get back a PipeWire fd +

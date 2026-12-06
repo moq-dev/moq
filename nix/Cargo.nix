@@ -22642,6 +22642,16 @@ rec {
             packageId = "moq-net";
           }
           {
+            name = "naga";
+            packageId = "naga";
+            optional = true;
+            target = { target, features }: ("linux" == target."os" or null);
+            features = [
+              "wgsl-in"
+              "spv-out"
+            ];
+          }
+          {
             name = "ndk";
             packageId = "ndk";
             optional = true;
@@ -22864,6 +22874,7 @@ rec {
             "nvidia"
             "v4l2"
             "vaapi"
+            "vulkan-video"
           ];
           "mediacodec" = [ "dep:ndk" ];
           "nvidia" = [
@@ -22893,6 +22904,11 @@ rec {
           "v4l2" = [ "dep:kodecs-v4l" ];
           "vaapi" = [ "dep:kodecs-vaapi" ];
           "vpx" = [ "dep:libvpx-native-sys" ];
+          "vulkan-video" = [
+            "dep:ash"
+            "dep:bytemuck"
+            "dep:naga"
+          ];
         };
         resolvedDefaultFeatures = [
           "capture"
@@ -22905,6 +22921,7 @@ rec {
           "v4l2"
           "vaapi"
           "vpx"
+          "vulkan-video"
         ];
       };
       "moq-webrtc" = rec {

@@ -29,7 +29,10 @@ pub enum Device {
 impl Device {
 	/// The named render node, if any.
 	#[cfg_attr(
-		not(all(target_os = "linux", any(feature = "vaapi", feature = "nvidia"))),
+		not(all(
+			target_os = "linux",
+			any(feature = "vaapi", feature = "nvidia", feature = "vulkan-video")
+		)),
 		allow(dead_code, reason = "only the VA-API and NVIDIA backends open one")
 	)]
 	pub(crate) fn render(&self) -> Option<&Path> {

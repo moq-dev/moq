@@ -5053,6 +5053,7 @@ dependencies = [
  "linux-raw-sys 0.12.1",
  "moq-mux",
  "moq-net",
+ "naga",
  "ndk",
  "objc2 0.6.5",
  "objc2-av-foundation",

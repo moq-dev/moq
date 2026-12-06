@@ -14,6 +14,15 @@ Non-goal: running CARLA itself on AMD.
 
 ## Plan
 
+Decided 2026-12-06 (maintainer): Native producers attest the exported opaque
+allocation size, memory type, and image creation parameters. They release the
+image to the external queue family before signalling ready and reacquire it
+after the consumer's completion signal. The in-tree wgpu exporter performs
+these transfers internally, preserving Studio's `Exporter::new` call.
+Existing native producers migrate to the unsafe slot contract. The maintainer
+rejected limiting the backend to renderer-owned surfaces.
+[Decision](https://github.com/moq-dev/moq/pull/10836#issuecomment-7464977043)
+
 Moved from m5 to m3 on 2026-11-25 (maintainer, /quest-plan from the studio):
 the studio is its consumer. On the maintainer's Radeon (RDNA2 iGPU, Fedora),
 VA-API reads the studio's canvas back through the CPU at 14 ms a 1080p frame,
