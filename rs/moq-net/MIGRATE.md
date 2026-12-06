@@ -456,7 +456,7 @@ Dropping the last `track::Producer` without a finish ends the track cleanly at i
 
 While a reader still wants it, a track a `broadcast::Requests` handler handed out is asked for again through that handler; one created with `create_track` or `reserve_track` is not, so serve a track from `broadcast::Requests` if it should renew. Otherwise the reader reads `Error::Dropped`, or `Unroutable` once the broadcast closed.
 
-A re-requested track accepted with an `Info` other than the one it was first accepted with aborts with `MalformedTrack`.
+A re-requested track accepted with an `Info` other than the one it was first accepted with aborts with `Error::MalformedTrack`.
 
 ### Creating a track whose name is taken returns `None` ([#9150](https://github.com/moq-dev/moq/pull/9150))
 
