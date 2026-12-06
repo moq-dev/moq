@@ -37,11 +37,13 @@ Guidance:
     `CloseKind::Closed`) and closes QUIC with `error_to_http3(0)`.
   - Note that `web_transport_proto::Http3CapsuleReader` collapses `AsyncRead`
     errors inside `VarInt::read_optional` into `CapsuleError::UnexpectedEnd`
-    and other reads into `CapsuleError::Io`, losing any underlying
-    `recv::Error::Reset(code)`. Wrap `recv` in a small adapter in
-    `read_capsules` that records the `recv::Error::Reset(code)` before
-    `Http3CapsuleReader` erases it, so a peer `RESET_STREAM` on the CONNECT
-    stream is distinguished from a capsule framing/truncation failure.
+    and other reads into `CapsuleError::Io`, losing the underlying reset code.
+    Because `rs/moq-tokio/src/quic/driver/recv.rs:302-308` already records
+    `End::Reset(code)` on the stream when a read reaches a reset, borrow
+    `&mut recv` into `Http3CapsuleReader` and read the recorded reset code
+    through a `pub(crate)` accessor on `recv::Stream` when capsule reading
+    fails (avoiding error-matching and avoiding a second copy of terminal
+    state).
 - Split the live-QUIC `end` arm in `Session::run_recv`:
   - `Ok(None)` (clean CONNECT FIN with no capsule while QUIC is open): record
     `Error::Closed(0, String::new())` and close QUIC with `error_to_http3(0)`.
