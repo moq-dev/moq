@@ -747,8 +747,9 @@ impl<T> DialMap<T> {
 enum DialCommand {
 	/// The latest valid `--cluster-api-url` peer list.
 	Api(HashMap<PeerKey, DialTarget>),
-	/// A LAN peer this node should dial appeared or changed.
-	Found(DialTarget),
+	/// A LAN peer this node should dial appeared or changed. Boxed: a target dwarfs the
+	/// other variants.
+	Found(Box<DialTarget>),
 	/// A LAN peer's advertisement went away, by canonical key.
 	Lost(PeerKey),
 }
@@ -1568,7 +1569,7 @@ impl Mesh {
 				}
 				self.dialed.reconcile_api(&desired, &mut dial)
 			}
-			DialCommand::Found(target) => self.dialed.upsert(target, DialSource::Mdns, &mut dial),
+			DialCommand::Found(target) => self.dialed.upsert(*target, DialSource::Mdns, &mut dial),
 			DialCommand::Lost(peer) => self.dialed.release(&peer, DialSource::Mdns, &mut dial),
 		}
 		// A replaced dial keeps its peer's `/nodes` history; a peer that left the
@@ -2507,7 +2508,7 @@ impl Cluster {
 							continue;
 						}
 					};
-					let _ = commands.try_push(DialCommand::Found(target));
+					let _ = commands.try_push(DialCommand::Found(Box::new(target)));
 				}
 				Event::Lost(id) => {
 					let _ = commands.try_push(DialCommand::Lost(PeerKey::canonicalize(&id)));
@@ -4075,12 +4076,14 @@ mod tests {
 		assert!(format!("{err:#}").contains("nothing"), "{err:#}");
 		parse(r#"{"url":"https://cdn.example/","import":[]}"#).expect("an export-only link");
 
-		let mut config = Config::default();
-		config.connect = vec![
-			Peer::new("https://cdn.example/")
-				.with_mount("a", "b")
-				.with_mount("a/c", "d"),
-		];
+		let config = Config {
+			connect: vec![
+				Peer::new("https://cdn.example/")
+					.with_mount("a", "b")
+					.with_mount("a/c", "d"),
+			],
+			..Default::default()
+		};
 		let err = Cluster::new(Options::new(config))
 			.err()
 			.expect("overlapping mounts are refused");
