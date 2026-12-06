@@ -4409,7 +4409,10 @@ mod tests {
 		};
 		let mut published = publish.open().await.unwrap();
 		kio::clock::sleep(PUBLISH_IDLE_TIMEOUT + Duration::from_secs(10)).await;
-		assert!(published.next().await.unwrap().is_some(), "media waiting at the deadline was dropped");
+		assert!(
+			published.next().await.unwrap().is_some(),
+			"media waiting at the deadline was dropped"
+		);
 		assert!(published.next().await.unwrap().is_some());
 		stay.abort();
 	}
